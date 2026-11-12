@@ -211,9 +211,12 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// Prints the stage cost at the capacity-2^10 BN254 shape.
+/// Round 2 keeps the compact state (48 B per live 128-bit pair) and rounds 3
+/// and 4 bind from it into the quarter level (16 B per pair), so the stage's
+/// RSS growth stays near 64 B per live pair; the folded-row state plus its
+/// first tail output held 96.
 #[test]
-fn sparse_zerocheck_stage_peak_per_live_pair() {
+fn sparse_zerocheck_stage_rss_stays_below_80_bytes_per_live_pair() {
     let _guard = SERIAL.lock().unwrap();
     let (m, spec, pairs) = bn254_shape(10);
     let w = witness(m, &spec);
@@ -223,6 +226,10 @@ fn sparse_zerocheck_stage_peak_per_live_pair() {
          ({:.1} B/pair) peak_rss_growth={rss} ({:.1} B/pair)",
         heap as f64 / pairs as f64,
         rss as f64 / pairs as f64
+    );
+    assert!(
+        rss <= 80 * pairs,
+        "zerocheck stage RSS growth {rss} B exceeds 80 B per live pair ({pairs} pairs)"
     );
 }
 

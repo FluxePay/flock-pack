@@ -541,8 +541,6 @@ pub fn uni_skip_fold_and_round_pair_optimized_packed_padded(
                 table,
                 mlv_challenges,
                 move |pair| (pair & mask) >= useful_pairs_inclusive,
-                true,
-                None,
             )
         }
         // Multi-run (the multi-table slot schedule): no periodic pattern, so
@@ -555,7 +553,6 @@ pub fn uni_skip_fold_and_round_pair_optimized_packed_padded(
             table,
             mlv_challenges,
             padding,
-            true,
         ),
     }
 }
@@ -606,15 +603,12 @@ pub(crate) fn balanced_interval_tasks(
 }
 
 /// Zero a dead pair's four output slots. The fold buffers are allocated
-/// uninit, so every slot not folded into must be written — unless the caller
-/// reads only the useful intervals (`write_dead = false`).
+/// uninit, so every slot not folded into must be written.
 #[inline(always)]
-fn kill_pair(a: &mut [F128], b: &mut [F128], x0l: usize, x1l: usize, write_dead: bool) {
-    if write_dead {
-        for idx in [x0l, x1l] {
-            a[idx] = F128::ZERO;
-            b[idx] = F128::ZERO;
-        }
+fn kill_pair(a: &mut [F128], b: &mut [F128], x0l: usize, x1l: usize) {
+    for idx in [x0l, x1l] {
+        a[idx] = F128::ZERO;
+        b[idx] = F128::ZERO;
     }
 }
 
@@ -625,11 +619,9 @@ fn kill_pair(a: &mut [F128], b: &mut [F128], x0l: usize, x1l: usize, write_dead:
 /// Pair `p` reads rows `2p`, `2p+1` after the univariate round message and writes
 /// its two folded values to `a_out[2·(p − out_base)]` and the slot after it;
 /// `out_base` is the pair index the caller's output slice starts at. Dead
-/// pairs (`is_dead`) fold to zero and are skipped, zero-filled only when
-/// `write_dead`.
+/// pairs (`is_dead`) fold to zero and are zero-filled.
 ///
-/// Both round-2 dispatches — the dense one over output chunks and the
-/// support-proportional one over live intervals — call THIS body, so the
+/// Both padding regimes' round-2 dispatches call THIS body, so the
 /// arch-specific row folds exist once. That is deliberate: the run-list path
 /// was once a second copy of this loop and silently missed the NEON/AVX-512
 /// folds for as long as it had no production caller (~4.6 ms at m = 30).
@@ -642,7 +634,6 @@ fn fold_pair_run<D>(
     eq_lo: &[F128],
     lo_size: usize,
     is_dead: &D,
-    write_dead: bool,
     ps: usize,
     pe: usize,
     out_base: usize,
@@ -682,7 +673,7 @@ where
             let x0l = 2 * (pair - out_base);
             let x1l = x0l + 1;
             if is_dead(pair) {
-                kill_pair(a_out, b_out, x0l, x1l, write_dead);
+                kill_pair(a_out, b_out, x0l, x1l);
                 continue;
             }
             let x0g = 2 * pair;
@@ -744,7 +735,7 @@ where
             if is_dead(pair) {
                 // Padding hole: write zero (a_folded/b_folded were alloc'd
                 // uninit, so we have to write every slot we don't fold into).
-                kill_pair(a_out, b_out, x0l, x1l, write_dead);
+                kill_pair(a_out, b_out, x0l, x1l);
                 continue;
             }
             let x0g = 2 * pair;
@@ -789,7 +780,7 @@ where
                 let x0l = 2 * (p - out_base);
                 let x1l = x0l + 1;
                 if is_dead(p) {
-                    kill_pair(a_out, b_out, x0l, x1l, write_dead);
+                    kill_pair(a_out, b_out, x0l, x1l);
                     continue;
                 }
 
@@ -828,7 +819,7 @@ where
             let x0l = 2 * (pair - out_base);
             let x1l = x0l + 1;
             if is_dead(pair) {
-                kill_pair(a_out, b_out, x0l, x1l, write_dead);
+                kill_pair(a_out, b_out, x0l, x1l);
                 pair += 1;
                 continue;
             }
@@ -870,7 +861,7 @@ where
             let x1l = x0l + 1;
             if is_dead(pair) {
                 // See aarch64 branch above for why this zero write is needed.
-                kill_pair(a_out, b_out, x0l, x1l, write_dead);
+                kill_pair(a_out, b_out, x0l, x1l);
                 continue;
             }
             let x0g = 2 * pair;
@@ -908,10 +899,6 @@ where
 /// At `M = 30` that cost every multi-run zerocheck ~4.6 ms in this round
 /// (11.2 vs 6.6 ms) for bit-identical output, which is most of the multi-table
 /// zerocheck's overhead over the single-table path.
-///
-/// `write_dead`: when true, dead pairs are zero-filled so the whole output is
-/// valid; when false (the M6 sparse-tail prover) they are left untouched and
-/// the caller reads only the useful intervals.
 fn fold_and_round_pair_kernel<D>(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -920,8 +907,6 @@ fn fold_and_round_pair_kernel<D>(
     table: &UniSkipFoldTable,
     mlv_challenges: &[F128],
     is_dead: D,
-    write_dead: bool,
-    live_pairs: Option<&[(usize, usize)]>,
 ) -> (Vec<F128>, Vec<F128>, F128, F128)
 where
     D: Fn(usize) -> bool + Sync,
@@ -936,29 +921,13 @@ where
     assert_eq!(a_packed.len(), n_out * n_chunks);
     assert_eq!(b_packed.len(), n_out * n_chunks);
     assert_eq!(mlv_challenges.len(), m - k_skip);
-    assert!(
-        live_pairs.is_none() || !write_dead,
-        "chunk skipping leaves dead chunks unwritten — write_dead callers \
-         must not pass live_pairs"
-    );
 
     // Uninit alloc — the parallel loop below writes every slot (dense path)
     // or explicitly writes F128::ZERO at padding holes (padded path).
     // Saves ~22 ms of sequential zero-fill at m=29 (256 MB total) that would
     // otherwise cap the parallel speedup of this phase at ~2.5× on 8 cores.
-    //
-    // LIVE-SPAN OUTPUT on the sparse dispatch: the buffer holds 2 slots per
-    // LIVE pair instead of the full padded `n_out`. The live pair count is
-    // count-derived and so identical at every capacity (6.0M at the m30 load),
-    // which is what takes this phase — and the scratch pool it shares with the
-    // open — off the capacity axis. Dead pairs are not stored at all rather
-    // than stored-and-skipped.
-    let out_len = match live_pairs {
-        Some(iv) => 2 * iv.iter().map(|&(s, e)| e - s).sum::<usize>(),
-        None => n_out,
-    };
-    let mut a_folded: Vec<F128> = take_f128(out_len);
-    let mut b_folded: Vec<F128> = take_f128(out_len);
+    let mut a_folded: Vec<F128> = take_f128(n_out);
+    let mut b_folded: Vec<F128> = take_f128(n_out);
 
     let eq = SplitEqGhash::new(&mlv_challenges[1..]);
     let lo_size = 1usize << eq.n_lo;
@@ -968,93 +937,6 @@ where
     let chunk_size = 2 * lo_size;
     let eq_hi = &eq.hi;
     let eq_lo = &eq.lo;
-
-    // Support-proportional dispatch (M6 run-list sparse round 2): tasks come
-    // from the live pair-interval list, so both the task count and the work
-    // per task follow the DECLARED SUPPORT. The previous chunk-level skip
-    // still walked every pair of every partially-live chunk: at the m30 load
-    // that is 6.1M pair tests at ν = 14 but 97.5M at ν = 18 (91.5M of them
-    // dead) against an unchanged 6.0M live pairs, plus a `2^(m−k_skip−1)`-bool
-    // liveness table (8 MB → 128 MB) to allocate, fill and stream. Both are
-    // gone here: a task walks only live pairs, and `is_dead` is never
-    // consulted (the interval list IS the live set).
-    //
-    // Value-identical to the dense dispatch: the message is a sum of terms
-    // that each carry an `a·b` factor of zero off the support, and regrouping
-    // the XOR accumulation is exact (`reduce` is XOR-linear, so reducing a
-    // hi-run in pieces and adding equals adding then reducing).
-    if let Some(iv) = live_pairs {
-        // Task size: at most ~2^16 live pairs (the live work the dense
-        // dispatch gives one chunk at the anchor shape, so per-task fold
-        // cost stays in the measured-good regime), but never so coarse that
-        // the pool starves — a small support otherwise cuts into fewer
-        // tasks than threads and the round runs on one or two cores. Any
-        // task partition is byte-identical (the note above: reduction is
-        // XOR-linear, regrouping is exact), so the target only moves work,
-        // never values.
-        const LIVE_PAIRS_PER_TASK: usize = 1 << 16;
-        let live_total: usize = iv.iter().map(|&(s, e)| e - s).sum();
-        let threads = current_num_threads().max(1);
-        let target = (live_total / (4 * threads)).clamp(1 << 10, LIVE_PAIRS_PER_TASK);
-        let (pieces, tasks) = balanced_interval_tasks(iv, target);
-
-        // Each task owns the COMPACTED output span of its pieces — 2 slots per
-        // live pair, disjoint and in address order, so the buffers carve by
-        // successive `split_at_mut` with no gap arithmetic (the previous
-        // global carve had to skip `2*s - off` dead slots between tasks).
-        let mut work: Vec<(&[(usize, usize)], &mut [F128], &mut [F128])> =
-            Vec::with_capacity(tasks.len());
-        {
-            let (mut a_rem, mut b_rem): (&mut [F128], &mut [F128]) =
-                (&mut a_folded[..], &mut b_folded[..]);
-            for t in &tasks {
-                let span: usize = pieces[t.clone()].iter().map(|&(s, e)| 2 * (e - s)).sum();
-                let (a_task, rest) = take(&mut a_rem).split_at_mut(span);
-                a_rem = rest;
-                let (b_task, rest) = take(&mut b_rem).split_at_mut(span);
-                b_rem = rest;
-                work.push((&pieces[t.clone()], a_task, b_task));
-            }
-        }
-
-        let (sum1, sum_inf) = work
-            .into_par_iter()
-            .map(|(task_pieces, a_task, b_task)| {
-                let (mut s1, mut s_inf) = (F128::ZERO, F128::ZERO);
-                // Slots written so far in this task. `fold_pair_run` reads at
-                // the GLOBAL `2*pair` but writes at `2*(pair - out_base)`, so
-                // biasing `out_base` per piece compacts the output without the
-                // kernel body knowing — keeping one fold body shared with the
-                // dense dispatch and all three arch variants (bd0f222).
-                let mut local = 0usize;
-                for &(ps, pe) in task_pieces {
-                    let out_base = ps - local / 2;
-                    // Split at hi-block boundaries: one `eq_hi` factor per run,
-                    // hoisted out of the inner loop exactly as in the dense
-                    // dispatch.
-                    let mut t = ps;
-                    while t < pe {
-                        let run_end = (((t >> eq.n_lo) + 1) << eq.n_lo).min(pe);
-                        let (p1, pinf) = fold_pair_run(
-                            a_packed, b_packed, table, eq_lo, lo_size, &is_dead, write_dead, t,
-                            run_end, out_base, a_task, b_task,
-                        );
-                        let eq_h = eq_hi[t >> eq.n_lo];
-                        s1 += eq_h * p1.reduce();
-                        s_inf += eq_h * pinf.reduce();
-                        t = run_end;
-                    }
-                    local += 2 * (pe - ps);
-                }
-                (s1, s_inf)
-            })
-            .reduce(
-                || (F128::ZERO, F128::ZERO),
-                |(s1, sinf), (c1, cinf)| (s1 + c1, sinf + cinf),
-            );
-
-        return (a_folded, b_folded, mlv_challenges[0] * sum1, sum_inf);
-    }
 
     // Dense dispatch: each worker writes one disjoint chunk of
     // a_folded/b_folded and returns its (sum1, sum_inf) contribution.
@@ -1072,7 +954,6 @@ where
                 eq_lo,
                 lo_size,
                 &is_dead,
-                write_dead,
                 pair_idx_base,
                 pair_idx_base + lo_size,
                 pair_idx_base,
@@ -1102,14 +983,8 @@ where
 /// predicate. A pair (chunks `2k`, `2k+1` after the univariate round message) covers witness bits
 /// `[k·2^(k_skip+1), (k+1)·2^(k_skip+1))`; pairs whose window contains no
 /// useful bits fold to zero and are skipped. Output is byte-identical to the
-/// dense path when the padding/gap bits are honestly zero.
-///
-/// `write_dead`: when true (the public wrapper's contract), dead pairs are
-/// written `F128::ZERO` so the whole output is valid; when false (the M6
-/// sparse-tail prover, [`uni_skip_fold_and_round_pair_runs_sparse`]), dead
-/// pairs are left untouched — the caller promises to only read the useful
-/// intervals (zero-substituting the rest), which is what the sparse tail
-/// does.
+/// dense path when the padding/gap bits are honestly zero; dead pairs are
+/// written `F128::ZERO` so the whole output is valid.
 fn uni_skip_fold_and_round_pair_runs(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -1118,7 +993,6 @@ fn uni_skip_fold_and_round_pair_runs(
     table: &UniSkipFoldTable,
     mlv_challenges: &[F128],
     padding: &PaddingSpec,
-    write_dead: bool,
 ) -> (Vec<F128>, Vec<F128>, F128, F128) {
     assert!(
         padding.covered_bits() <= 1usize << m,
@@ -1126,11 +1000,8 @@ fn uni_skip_fold_and_round_pair_runs(
         padding.covered_bits()
     );
 
-    debug_assert!(write_dead, "the sparse path builds its own live-pair list");
-
-    // Dense mode: every output slot must be written, so the dispatch stays
-    // over the whole domain and the predicate comes from a precomputed
-    // per-pair table.
+    // Every output slot must be written, so the dispatch stays over the
+    // whole domain and the predicate comes from a precomputed per-pair table.
     let pair_bits = 1usize << (k_skip + 1);
     let n_out = 1usize << (m - k_skip);
     let mut pair_useful = vec![false; n_out / 2];
@@ -1147,67 +1018,7 @@ fn uni_skip_fold_and_round_pair_runs(
         table,
         mlv_challenges,
         |pair| !pair_useful[pair],
-        write_dead,
-        None,
     )
-}
-
-/// [`uni_skip_fold_and_round_pair_optimized_packed_padded`]'s multi-run path
-/// WITHOUT the dead-pair zero writes (M6): for sparse-support instances whose
-/// tail runs the support-proportional folds from the first round, the dead
-/// regions of the output are never read (the sparse tail zero-substitutes
-/// them, and zeroes them explicitly on any switch back to the dense
-/// kernels), so the `2·2^(m−k_skip)`-word zero fill can be skipped. Message
-/// and useful-interval values are byte-identical to the public wrapper.
-/// Multi-run specs only.
-/// Returns the fold outputs in LIVE-SPAN (compacted) storage together with the
-/// [`LiveLayout`] that maps them back to the padded domain: slot `2*rank(k)`
-/// and `2*rank(k)+1` hold live pair `k`'s two outputs. Dead pairs occupy no
-/// storage, so the buffers are count-derived — the same size at every capacity
-/// — instead of `2^(m-k_skip)`.
-pub fn uni_skip_fold_and_round_pair_runs_sparse(
-    a_packed: &[u8],
-    b_packed: &[u8],
-    m: usize,
-    k_skip: usize,
-    table: &UniSkipFoldTable,
-    mlv_challenges: &[F128],
-    padding: &PaddingSpec,
-) -> (Vec<F128>, Vec<F128>, F128, F128, LiveLayout) {
-    assert!(
-        padding.as_single_run().is_none(),
-        "the sparse round-2 variant is for multi-run specs only"
-    );
-    // The canonical live-pair interval list IS the skip predicate — the kernel
-    // visits live pairs only, so no per-pair table is built and `is_dead` is
-    // never consulted. A pair (chunks `2k`, `2k+1` after the univariate round message) covers witness
-    // bits `[k·2^(k_skip+1), (k+1)·2^(k_skip+1))`, which is exactly
-    // `useful_block_intervals` at block size `2^(k_skip+1)` (merged, so
-    // intervals that share a boundary pair are never processed twice).
-    let pair_intervals = padding.useful_block_intervals(k_skip + 1);
-    // Each live pair contributes the two adjacent output positions 2k, 2k+1,
-    // so the stored set is the pair list doubled — pair-aligned by
-    // construction, which is what keeps the NEXT round's fold pairs
-    // well-defined under compaction.
-    let store = LiveLayout::new(
-        pair_intervals
-            .iter()
-            .map(|&(s, e)| (2 * s, 2 * e))
-            .collect(),
-    );
-    let (a, b, msg1, msg_inf) = fold_and_round_pair_kernel(
-        a_packed,
-        b_packed,
-        m,
-        k_skip,
-        table,
-        mlv_challenges,
-        |_| false,
-        false,
-        Some(&pair_intervals),
-    );
-    debug_assert_eq!(a.len(), store.len(), "compacted output length");
-    (a, b, msg1, msg_inf, store)
 }
 
 // ---------------------------------------------------------------------------
@@ -2441,20 +2252,25 @@ impl UniSkipFoldTable {
 /// sweep where the incumbent lookahead round-2 needs a fold sweep plus an
 /// L2 re-read products sweep. Values are bit-identical to the scalar
 /// reference (exact field ops, order-free sums, linear reduction).
+///
+/// The chunk is `n_groups` groups of two pairs starting at the even global
+/// pair `pair_idx_base`, inside one `eq_hi` block; `eq_lo` starts at that
+/// pair's lo index. A pair for which `live` is false is stored as zero and
+/// contributes nothing (its honest value).
 #[allow(clippy::too_many_arguments)]
-fn round2_compact_chunk(
+fn round2_compact_chunk<L: Fn(usize) -> bool>(
     a_packed: &[u8],
     b_packed: &[u8],
     table: &UniSkipFoldTable,
     anchors: &mut [F128],
     deltas: &mut [u8],
     eq_lo: &[F128],
-    lo_size: usize,
-    row_base: usize,
+    n_groups: usize,
     pair_idx_base: usize,
-    pair_in_block_mask: usize,
-    useful_pairs_inclusive: usize,
+    live: &L,
 ) -> [F128; 8] {
+    debug_assert!(pair_idx_base.is_multiple_of(2));
+    debug_assert!(anchors.len() >= 4 * n_groups && deltas.len() >= 32 * n_groups);
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     // SAFETY: `aes` by the cfg; offsets bounded by the caller's length
     // asserts (same access pattern as the incumbent round-2 kernel).
@@ -2502,11 +2318,11 @@ fn round2_compact_chunk(
             WideNeon::zero(),
         ];
 
-        for u in 0..lo_size / 2 {
+        for u in 0..n_groups {
             let pe = 2 * u;
             let po = pe + 1;
-            let even_ok = ((pair_idx_base + pe) & pair_in_block_mask) < useful_pairs_inclusive;
-            let odd_ok = ((pair_idx_base + po) & pair_in_block_mask) < useful_pairs_inclusive;
+            let even_ok = live(pair_idx_base + pe);
+            let odd_ok = live(pair_idx_base + po);
 
             // Per pair: fold rows, store anchor + one 16 B delta vector.
             // Returns (a0, a1, b0, b1, deg): deg pairs skip their b folds
@@ -2520,7 +2336,7 @@ fn round2_compact_chunk(
                     vst1q_u64(deltas_ptr.add(16 * p).cast::<u64>(), zero);
                     return (zero, zero, zero, zero, false);
                 }
-                let x0g = row_base + 2 * p;
+                let x0g = 2 * (pair_idx_base + p);
                 let x1g = x0g + 1;
                 let a0_code = (a_pkt.add(x0g * 8) as *const u64).read_unaligned();
                 let a1_code = (a_pkt.add(x1g * 8) as *const u64).read_unaligned();
@@ -2622,11 +2438,9 @@ fn round2_compact_chunk(
         anchors,
         deltas,
         eq_lo,
-        lo_size,
-        row_base,
+        n_groups,
         pair_idx_base,
-        pair_in_block_mask,
-        useful_pairs_inclusive,
+        live,
     )
 }
 
@@ -2637,18 +2451,16 @@ fn round2_compact_chunk(
 /// weight. Portable reference; the NEON arm must match it bit for bit.
 #[cfg_attr(all(target_arch = "aarch64", target_feature = "aes"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
-fn round2_compact_chunk_scalar(
+fn round2_compact_chunk_scalar<L: Fn(usize) -> bool>(
     a_packed: &[u8],
     b_packed: &[u8],
     table: &UniSkipFoldTable,
     anchors: &mut [F128],
     deltas: &mut [u8],
     eq_lo: &[F128],
-    lo_size: usize,
-    row_base: usize,
+    n_groups: usize,
     pair_idx_base: usize,
-    pair_in_block_mask: usize,
-    useful_pairs_inclusive: usize,
+    live: &L,
 ) -> [F128; 8] {
     let n_chunks = table.n_chunks;
     let mut p1_even = F256Unreduced::ZERO;
@@ -2661,13 +2473,13 @@ fn round2_compact_chunk_scalar(
                      anchors: &mut [F128],
                      deltas: &mut [u8]|
      -> Option<(F128, F128, F128, F128)> {
-        if ((pair_idx_base + x_lo) & pair_in_block_mask) >= useful_pairs_inclusive {
+        if !live(pair_idx_base + x_lo) {
             anchors[2 * x_lo] = F128::ZERO;
             anchors[2 * x_lo + 1] = F128::ZERO;
             deltas[2 * x_lo * n_chunks..2 * (x_lo + 1) * n_chunks].fill(0);
             return None;
         }
-        let x0g = row_base + 2 * x_lo;
+        let x0g = 2 * (pair_idx_base + x_lo);
         let x1g = x0g + 1;
         let a0_bytes = &a_packed[x0g * n_chunks..(x0g + 1) * n_chunks];
         let a1_bytes = &a_packed[x1g * n_chunks..(x1g + 1) * n_chunks];
@@ -2686,7 +2498,7 @@ fn round2_compact_chunk_scalar(
         Some((a0, a1, b0, b1))
     };
 
-    for u in 0..lo_size / 2 {
+    for u in 0..n_groups {
         let even = fold_pair(2 * u, anchors, deltas);
         let odd = fold_pair(2 * u + 1, anchors, deltas);
         if even.is_none() && odd.is_none() {
@@ -2789,7 +2601,6 @@ pub fn uni_skip_fold_round23_compact_padded(
         .zip(deltas.par_chunks_mut(delta_chunk))
         .enumerate()
         .map(|(x_hi, (anchors_c, deltas_c))| {
-            let pair_idx_base = x_hi * lo_size;
             let out = round2_compact_chunk(
                 a_packed,
                 b_packed,
@@ -2797,11 +2608,9 @@ pub fn uni_skip_fold_round23_compact_padded(
                 anchors_c,
                 deltas_c,
                 eq_lo,
-                lo_size,
-                pair_idx_base * 2,
-                pair_idx_base,
-                pair_in_block_mask,
-                useful_pairs_inclusive,
+                lo_size / 2,
+                x_hi * lo_size,
+                &|p: usize| (p & pair_in_block_mask) < useful_pairs_inclusive,
             );
             let eq_h = eq_hi[x_hi];
             (
@@ -3122,6 +2931,289 @@ fn fold45_compact_chunk(
             w[3].reduce(),
         ]
     }
+}
+
+/// Sparse compact round-2 producer: [`uni_skip_fold_round23_compact_padded`]
+/// over the live support of a multi-run spec. One sweep over the live pairs
+/// yields the compact state, round 2's wire message and round 3's message as
+/// a deferred quadratic in rho1.
+///
+/// The state is stored per covered pair GROUP `g` (pairs `2g, 2g+1`, the two
+/// round-3 inputs of output `g`), in the same per-group layout as the dense
+/// producer, but only for the groups returned in the [`LiveLayout`]: dead
+/// groups occupy no storage. Groups are global, so the parity split (odd
+/// pair = odd lane of `r[k_skip+1]`) is the dense one across every interval.
+/// A dead pair inside a covered group (a live interval starting or ending on
+/// an odd pair) is stored as zero anchors and zero deltas — its honest value
+/// — and contributes no product. Distinct live pair intervals never touch,
+/// so they cover disjoint group ranges and every group is written by one
+/// task. Wire values are identical to the incumbent route (exact F128, pure
+/// reassociation). Requires `mlv_challenges[1] != 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn uni_skip_fold_round23_compact_sparse(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    m: usize,
+    k_skip: usize,
+    table: &UniSkipFoldTable,
+    mlv_challenges: &[F128],
+    padding: &PaddingSpec,
+) -> (UniSkipCompactFold, LiveLayout, F128, F128, DeferredRoundMsg) {
+    assert_eq!(k_skip, 6, "compact round-2 variant is k_skip=6 only");
+    assert_eq!(table.n_chunks, 8);
+    let n_chunks = table.n_chunks;
+    let n_out = 1usize << (m - k_skip);
+    let n_pairs = n_out / 2;
+    assert_eq!(a_packed.len(), n_out * n_chunks);
+    assert_eq!(b_packed.len(), n_out * n_chunks);
+    assert_eq!(mlv_challenges.len(), m - k_skip);
+    assert!(
+        padding.as_single_run().is_none(),
+        "the sparse compact round 2 is for multi-run specs only"
+    );
+    let r1 = mlv_challenges[1];
+    assert_ne!(
+        r1,
+        F128::ZERO,
+        "compact round-2 requires nonzero r[k_skip+1]"
+    );
+
+    // Live pairs: pair `k` (rows 2k, 2k+1 after the univariate round message)
+    // covers witness bits `[k·2^(k_skip+1), (k+1)·2^(k_skip+1))`.
+    let pairs = padding.useful_block_intervals(k_skip + 1);
+    let ranges: Vec<(usize, usize)> = pairs.iter().map(|&(s, e)| (s / 2, e.div_ceil(2))).collect();
+    let groups = LiveLayout::new(shrink_intervals(&pairs));
+    debug_assert_eq!(
+        groups.len(),
+        ranges.iter().map(|&(s, e)| e - s).sum::<usize>()
+    );
+    let mut anchors = take_f128(4 * groups.len());
+    let mut deltas = crate::scratch::take_u8(4 * n_chunks * groups.len());
+
+    // Same eq split and clamp as the dense producer; a group never straddles
+    // a lo block because lo blocks hold an even number of pairs.
+    let n_vars = mlv_challenges.len() - 1;
+    let eq = SplitEqGhash::with_n_hi(
+        &mlv_challenges[1..],
+        SplitEqGhash::MAX_N_HI.min(n_vars.saturating_sub(1)),
+    );
+    let lo_size = 1usize << eq.n_lo;
+    assert_eq!(lo_size * (1usize << eq.n_hi), n_pairs);
+    assert!(lo_size >= 2, "compact sweep pairs two x_lo per group");
+    let lo_mask = lo_size - 1;
+    let kappa = (F128::ONE + r1) * r1.inv();
+
+    // Tasks of roughly equal live work, cut from the group ranges (pieces
+    // never cross a range, so each piece has one bounding pair interval).
+    const GROUPS_PER_TASK: usize = 1 << 15;
+    let threads = current_num_threads().max(1);
+    let target = (groups.len() / (4 * threads)).clamp(1 << 9, GROUPS_PER_TASK);
+    let (pieces, tasks) = balanced_interval_tasks(&ranges, target);
+    let mut work: Vec<(&[(usize, usize)], &mut [F128], &mut [u8])> =
+        Vec::with_capacity(tasks.len());
+    {
+        let mut a_rem: &mut [F128] = &mut anchors[..];
+        let mut d_rem: &mut [u8] = &mut deltas[..];
+        for t in &tasks {
+            let span: usize = pieces[t.clone()].iter().map(|&(s, e)| e - s).sum();
+            let (a_task, rest) = take(&mut a_rem).split_at_mut(4 * span);
+            a_rem = rest;
+            let (d_task, rest) = take(&mut d_rem).split_at_mut(4 * n_chunks * span);
+            d_rem = rest;
+            work.push((&pieces[t.clone()], a_task, d_task));
+        }
+    }
+
+    let (sum1, sum_inf, agg) = work
+        .into_par_iter()
+        .map(|(task_pieces, a_task, d_task)| {
+            let (mut s1, mut s_inf, mut wa) = (F128::ZERO, F128::ZERO, [F128::ZERO; 6]);
+            let mut local = 0usize;
+            for &(gs, ge) in task_pieces {
+                let (ps, pe) = pairs[ranges.partition_point(|&(_, end)| end <= gs)];
+                let live = |p: usize| ps <= p && p < pe;
+                let mut g = gs;
+                while g < ge {
+                    let run_end = ((((2 * g) >> eq.n_lo) + 1) << eq.n_lo).div_ceil(2).min(ge);
+                    let n = run_end - g;
+                    let off = local + (g - gs);
+                    let out = round2_compact_chunk(
+                        a_packed,
+                        b_packed,
+                        table,
+                        &mut a_task[4 * off..4 * (off + n)],
+                        &mut d_task[4 * n_chunks * off..4 * n_chunks * (off + n)],
+                        &eq.lo[(2 * g) & lo_mask..],
+                        n,
+                        2 * g,
+                        &live,
+                    );
+                    let eq_h = eq.hi[(2 * g) >> eq.n_lo];
+                    s1 += eq_h * (kappa * out[0] + out[2]);
+                    s_inf += eq_h * (kappa * out[1] + out[3]);
+                    for (w, &v) in wa.iter_mut().zip(&out[2..]) {
+                        *w += eq_h * v;
+                    }
+                    g = run_end;
+                }
+                local += ge - gs;
+            }
+            (s1, s_inf, wa)
+        })
+        .reduce(
+            || (F128::ZERO, F128::ZERO, [F128::ZERO; 6]),
+            |(s1, si, mut wa), (c1, ci, wb)| {
+                for (a, v) in wa.iter_mut().zip(wb.iter()) {
+                    *a += *v;
+                }
+                (s1 + c1, si + ci, wa)
+            },
+        );
+
+    // As in the dense producer: every aggregate rode the odd lane's weight
+    // `r1·eq3`; one division puts all six back on `eq3`.
+    let r1_inv = r1.inv();
+    let la = deferred_msg_from_w([
+        r1_inv * agg[2],
+        r1_inv * agg[0],
+        r1_inv * agg[1],
+        r1_inv * agg[3],
+        r1_inv * agg[4],
+        r1_inv * agg[5],
+    ]);
+
+    (
+        UniSkipCompactFold { anchors, deltas },
+        groups,
+        mlv_challenges[0] * sum1,
+        sum_inf,
+        la,
+    )
+}
+
+/// Bind rho1 AND rho2 in one pass over the sparse compact state from
+/// [`uni_skip_fold_round23_compact_sparse`] and emit round 4's message.
+///
+/// The quarter-level output position of group `g` is `g`:
+///
+///   out = anc_e + rho2·(anc_e + anc_o) + fold_{rho1(1+rho2)}(δ_e)
+///                                       + fold_{rho1·rho2}(δ_o)
+///
+/// (see [`fold2_compact_round45_into`]). The output is stored over the
+/// PAIR-ALIGNED cover of the live groups (2 slots per covered quarter pair);
+/// a covered position whose group is not stored is an honest ZERO and is
+/// written as such. Round 4's message is the ordinary fused message over
+/// the quarter pairs: `(r_next[0]·G(1), G(∞))` with eq over `r_next[1..]`,
+/// `r_next.len() == log2(domain)`. Returns the quarter-level `(a, b)` in
+/// live-span storage and its [`LiveLayout`], the state the sparse tail
+/// ([`fold_and_round_pair_sparse_into`]) continues from with rho3 deferred.
+#[allow(clippy::too_many_arguments)]
+pub fn fold2_compact_round4_sparse(
+    compact: &UniSkipCompactFold,
+    groups: &LiveLayout,
+    table: &UniSkipFoldTable,
+    rho1: F128,
+    rho2: F128,
+    r_next: &[F128],
+    domain: usize,
+) -> (Vec<F128>, Vec<F128>, F128, F128, LiveLayout) {
+    let nc = table.n_chunks;
+    assert_eq!(nc, 8);
+    assert!(domain.is_power_of_two() && domain >= 4);
+    assert_eq!(r_next.len(), domain.trailing_zeros() as usize);
+    assert_eq!(compact.anchors.len(), 4 * groups.len());
+    assert_eq!(compact.deltas.len(), 4 * nc * groups.len());
+    debug_assert!(groups.intervals().last().is_none_or(|&(_, e)| e <= domain));
+
+    let table_l1 = table.scaled_linear(rho1 * (F128::ONE + rho2));
+    let table_l3 = table.scaled_linear(rho1 * rho2);
+    let eq = SplitEqGhash::new(&r_next[1..]);
+    let lo_mask = (1usize << eq.n_lo) - 1;
+
+    let pair_cover = shrink_intervals(groups.intervals());
+    let store_out = LiveLayout::new(pair_cover.iter().map(|&(s, e)| (2 * s, 2 * e)).collect());
+    let mut a_out = take_f128(store_out.len());
+    let mut b_out = take_f128(store_out.len());
+
+    // Group `g`'s quarter-level values from its compacted slot `j`.
+    let fold_group = |j: usize| -> (F128, F128) {
+        let anc = &compact.anchors[4 * j..4 * j + 4];
+        let d = &compact.deltas[4 * nc * j..4 * nc * (j + 1)];
+        let mut a = anc[0] + rho2 * (anc[0] + anc[2]);
+        let mut b = anc[1] + rho2 * (anc[1] + anc[3]);
+        for k in 0..nc {
+            a += table_l1[k * 256 + d[k] as usize];
+            b += table_l1[k * 256 + d[nc + k] as usize];
+            a += table_l3[k * 256 + d[2 * nc + k] as usize];
+            b += table_l3[k * 256 + d[3 * nc + k] as usize];
+        }
+        (a, b)
+    };
+
+    // Same task shape as the sparse tail fold.
+    const CHUNK: usize = 1 << 12;
+    let live_total: usize = pair_cover.iter().map(|&(s, e)| e - s).sum();
+    let threads = current_num_threads().max(1);
+    let target = (live_total / (4 * threads)).clamp(1 << 8, CHUNK);
+    let (pieces, tasks) = balanced_interval_tasks(&pair_cover, target);
+    let mut work: Vec<(&[(usize, usize)], &mut [F128], &mut [F128])> =
+        Vec::with_capacity(tasks.len());
+    {
+        let mut a_rem: &mut [F128] = &mut a_out[..];
+        let mut b_rem: &mut [F128] = &mut b_out[..];
+        for t in &tasks {
+            let span: usize = pieces[t.clone()].iter().map(|&(s, e)| 2 * (e - s)).sum();
+            let (a_task, rest) = take(&mut a_rem).split_at_mut(span);
+            a_rem = rest;
+            let (b_task, rest) = take(&mut b_rem).split_at_mut(span);
+            b_rem = rest;
+            work.push((&pieces[t.clone()], a_task, b_task));
+        }
+    }
+
+    let (sum1, sum_inf) = work
+        .into_par_iter()
+        .map(|(task_pieces, a_task, b_task)| {
+            // Group reads ascend within a task: a monotone cursor.
+            let mut cur = groups.seek(2 * task_pieces[0].0);
+            let (mut s1, mut s_inf) = (F128::ZERO, F128::ZERO);
+            let mut local = 0usize;
+            for &(piece_s, piece_e) in task_pieces {
+                let mut t = piece_s;
+                while t < piece_e {
+                    let run_end = (((t >> eq.n_lo) + 1) << eq.n_lo).min(piece_e);
+                    let mut p1 = F256Unreduced::ZERO;
+                    let mut p_inf = F256Unreduced::ZERO;
+                    for tt in t..run_end {
+                        let mut read = |g: usize| match groups.rank(&mut cur, g) {
+                            Some(j) => fold_group(j),
+                            None => (F128::ZERO, F128::ZERO),
+                        };
+                        let (a0, b0) = read(2 * tt);
+                        let (a1, b1) = read(2 * tt + 1);
+                        let o = local + 2 * (tt - piece_s);
+                        a_task[o] = a0;
+                        a_task[o + 1] = a1;
+                        b_task[o] = b0;
+                        b_task[o + 1] = b1;
+                        let eq_l = eq.lo[tt & lo_mask];
+                        p1 ^= eq_l.mul_unreduced(a1 * b1);
+                        p_inf ^= eq_l.mul_unreduced((a0 + a1) * (b0 + b1));
+                    }
+                    let eq_h = eq.hi[t >> eq.n_lo];
+                    s1 += eq_h * p1.reduce();
+                    s_inf += eq_h * p_inf.reduce();
+                    t = run_end;
+                }
+                local += 2 * (piece_e - piece_s);
+            }
+            (s1, s_inf)
+        })
+        .reduce(
+            || (F128::ZERO, F128::ZERO),
+            |(x1, xi), (y1, yi)| (x1 + y1, xi + yi),
+        );
+    (a_out, b_out, r_next[0] * sum1, sum_inf, store_out)
 }
 
 #[cfg(test)]

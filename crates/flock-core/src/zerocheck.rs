@@ -782,14 +782,17 @@ fn prove_packed_padded_inner<C: Challenger>(
     mlv_arg[1..].copy_from_slice(&r[k_skip + 1..]);
     // Support-proportional prover (M6): under a multi-run count-derived spec
     // the tables after the univariate round message are zero outside the declared support (the live
-    // interval list). While that support is sparse (live·16 ≤ n), round 2 and
+    // interval list). While that support is sparse (live·gate ≤ n), round 2 and
     // the tail rounds fold/evaluate over the live intervals only — every
     // skipped term carries an `a·b` factor of zero, so all messages and folded
     // values are byte-identical to the dense path.
     //
     // The buffers hold the LIVE SPAN, not the padded domain: dead positions get
     // no storage at all, so both the fold cost and the footprint are
-    // count-derived and the phase leaves the capacity axis entirely. When the
+    // count-derived and the phase leaves the capacity axis entirely. Round 2
+    // stores the compact variant-K state over the live pair groups (48 B per
+    // live pair instead of 64 for the folded rows), and rounds 3 and 4 bind
+    // from it in one pass into the quarter level. When the
     // tail leaves the sparse path — the live fraction crosses the gate, or the
     // domain drops below the fused threshold and the naive kernels need global
     // indexing — `expand_to_dense` scatters the live span back into a full
@@ -808,7 +811,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         n_out >= 8 && live_elems * sparse_tail_gate() <= n_out
     };
     // Cascade-family gates (dense single-run only — the kernels serve
-    // single-run padding, and the sparse path never defers challenges).
+    // single-run padding; the sparse tail defers one challenge at a time).
     // Integrated round-2 lookahead: round 2 emits the eight lookahead sums
     // alongside its fold, from which BOTH round 2's and round 3's messages
     // derive with zero further data passes. Compact variant K: rounds 2..5
@@ -879,7 +882,11 @@ fn prove_packed_padded_inner<C: Challenger>(
     let mut domain = 1usize << n_mlv;
     let (mut a_mlv, mut b_mlv, mut store, mut rho_prev, mut pending2, mut i);
     if sparse_from_round2 {
-        let (a, b, m1, mi, st) = multilinear::uni_skip_fold_and_round_pair_runs_sparse(
+        // Compact live-span state: round 2's message and round 3's (deferred
+        // in rho1) from one sweep, then rho1 and rho2 bound in one pass that
+        // emits round 4's message and leaves the quarter level for the
+        // sparse tail.
+        let (compact, groups, m1a, mia, la3) = multilinear::uni_skip_fold_round23_compact_sparse(
             a_packed,
             b_packed,
             m,
@@ -888,12 +895,37 @@ fn prove_packed_padded_inner<C: Challenger>(
             &mlv_arg,
             padding,
         );
-        multilinear_msgs.push((m1, mi));
-        challenger.observe_f128(m1);
-        challenger.observe_f128(mi);
-        let rho = sample_rho!();
-        mlv_rhos.push(rho);
-        (a_mlv, b_mlv, store, rho_prev, pending2, i) = (a, b, Some(st), rho, None, 0);
+        multilinear_msgs.push((m1a, mia));
+        challenger.observe_f128(m1a);
+        challenger.observe_f128(mia);
+        let rho1 = sample_rho!();
+        mlv_rhos.push(rho1);
+        let (m1b, mib) = eval_deferred_round_msg(&la3, rho1);
+        multilinear_msgs.push((m1b, mib));
+        challenger.observe_f128(m1b);
+        challenger.observe_f128(mib);
+        let rho2 = sample_rho!();
+        mlv_rhos.push(rho2);
+        let quarter = 1usize << (n_mlv - 2);
+        let mut r_next4 = vec![F128::ONE; n_mlv - 2];
+        r_next4[1..].copy_from_slice(&r[k_skip + 3..]);
+        let (a_q, b_q, m4_1, m4_inf, st) = multilinear::fold2_compact_round4_sparse(
+            &compact,
+            &groups,
+            &fold_table,
+            rho1,
+            rho2,
+            &r_next4,
+            quarter,
+        );
+        compact.recycle();
+        multilinear_msgs.push((m4_1, m4_inf));
+        challenger.observe_f128(m4_1);
+        challenger.observe_f128(m4_inf);
+        let rho3 = sample_rho!();
+        mlv_rhos.push(rho3);
+        domain = quarter;
+        (a_mlv, b_mlv, store, rho_prev, pending2, i) = (a_q, b_q, Some(st), rho3, None, 2);
     } else if use_compact_k {
         let cp = cascade_padding
             .as_ref()
