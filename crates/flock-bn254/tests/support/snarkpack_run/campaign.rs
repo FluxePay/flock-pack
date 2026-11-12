@@ -476,74 +476,94 @@ fn executables(out: &Path) -> (PathBuf, PathBuf) {
     );
     (producer, replay)
 }
-// Sample-only selection: explicit caller binaries, never the controller default.
+// Explicit caller binaries only, never the controller default.
+fn caller_executable(path: Option<&Path>, key: &str) -> Result<(PathBuf, fs::Metadata), String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = path.filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("missing caller {key}"))?;
+    let path = path.canonicalize().map_err(|e| format!("{key}: {e}"))?;
+    let metadata = fs::metadata(&path).map_err(|e| format!("{key}: {e}"))?;
+    if !metadata.is_file() || metadata.mode() & 0o111 == 0 || metadata.len() == 0 {
+        return Err(format!("{key}: nonempty executable file required"));
+    }
+    Ok((path, metadata))
+}
+fn executable_name(path: &Path) -> Result<String, String> {
+    path.file_name().and_then(|v| v.to_str()).map(str::to_owned)
+        .ok_or_else(|| "executable basename must be UTF-8".into())
+}
+fn executable_blake3(path: &Path) -> Result<String, String> {
+    Ok(blake3::hash(&fs::read(path).map_err(|e| e.to_string())?).to_hex().to_string())
+}
 pub(crate) fn sample_executables(
     out: &Path,
     producer: Option<&Path>,
     replay: Option<&Path>,
 ) -> Result<(PathBuf, PathBuf), String> {
     use std::os::unix::fs::MetadataExt;
-    let executable = |path: Option<&Path>, key: &str| {
-        let path = path.filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| format!("missing caller {key}"))?;
-        let path = path.canonicalize().map_err(|e| format!("{key}: {e}"))?;
-        let metadata = fs::metadata(&path).map_err(|e| format!("{key}: {e}"))?;
-        if !metadata.is_file() || metadata.mode() & 0o111 == 0 || metadata.len() == 0 {
-            return Err(format!("{key}: nonempty executable file required"));
-        }
-        Ok((path, metadata))
-    };
-    let (producer, producer_metadata) = executable(producer, "SP_PRODUCER_EXE")?;
-    let (replay, replay_metadata) = executable(replay, "SP_REPLAY_EXE")?;
+    let (producer, producer_metadata) = caller_executable(producer, "SP_PRODUCER_EXE")?;
+    let (replay, replay_metadata) = caller_executable(replay, "SP_REPLAY_EXE")?;
     if producer == replay || (producer_metadata.dev(), producer_metadata.ino())
         == (replay_metadata.dev(), replay_metadata.ino())
     {
         return Err("independently source-built child executable required".into());
     }
-    let name = |path: &Path| path.file_name().and_then(|v| v.to_str())
-        .map(str::to_owned).ok_or("executable basename must be UTF-8");
     save_json(
         &out.join("executables.json"),
-        &serde_json::json!({"producer":name(&producer)?,
-        "producer_blake3":blake3::hash(&fs::read(&producer).map_err(|e| e.to_string())?).to_hex().as_str(),
-        "replay":name(&replay)?,
-        "replay_blake3":blake3::hash(&fs::read(&replay).map_err(|e| e.to_string())?).to_hex().as_str()}),
+        &serde_json::json!({"producer":executable_name(&producer)?,
+        "producer_blake3":executable_blake3(&producer)?,
+        "replay":executable_name(&replay)?,
+        "replay_blake3":executable_blake3(&replay)?}),
     );
     Ok((producer, replay))
 }
+/// Producer-only selection records the producer alone; there is no reader.
+pub(crate) fn producer_executable(out: &Path, producer: Option<&Path>) -> Result<PathBuf, String> {
+    let (producer, _) = caller_executable(producer, "SP_PRODUCER_EXE")?;
+    save_json(
+        &out.join("executables.json"),
+        &serde_json::json!({"producer":executable_name(&producer)?,
+        "producer_blake3":executable_blake3(&producer)?}),
+    );
+    Ok(producer)
+}
 
-/// Only the bounded ordinary4096 producer/reload pair; never the full gate.
-pub fn finalize_samples(out: &Path) -> Result<(), String> {
-    let read = |path: &str| -> Result<serde_json::Value, String> {
-        serde_json::from_slice(&fs::read(out.join(path)).map_err(|e| format!("{path}: {e}"))?)
-            .map_err(|e| format!("{path}: {e}"))
-    };
-    let replay = read("replay.json")?;
-    if read("status.json")?["state"] != "produced"
-        || replay["verified"] != true
-        || replay["samples"] != 4
-        || replay["trust_api_rejections"] != 3
-    {
-        return Err("incomplete production/replay evidence".into());
+/// Caller-selected ordinary sample cell, parsed before any artifact or child.
+fn sample_n() -> usize {
+    match env::var("SP_N").as_deref() {
+        Ok("4096") => 4096,
+        Ok("65536") => 65536,
+        _ => panic!("invalid caller SP_N: sample cells require ordinary 4096 or 65536"),
     }
-    for child in ["sp_batch", "sp_reload"] {
-        let evidence = read(&format!("resource-{child}/result.json"))?;
-        if evidence["clean"] != true
-            || evidence["cleanup"] != true
-            || evidence["systemd_result"] != "success"
-        {
-            return Err("resource abort or incomplete child cannot complete samples".into());
-        }
+}
+fn read_evidence(out: &Path, path: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_slice(&fs::read(out.join(path)).map_err(|e| format!("{path}: {e}"))?)
+        .map_err(|e| format!("{path}: {e}"))
+}
+fn clean_child(out: &Path, child: &str) -> Result<(), String> {
+    let evidence = read_evidence(out, &format!("resource-{child}/result.json"))?;
+    if evidence["clean"] != true
+        || evidence["cleanup"] != true
+        || evidence["systemd_result"] != "success"
+    {
+        return Err(format!("resource abort or incomplete {child} child"));
+    }
+    Ok(())
+}
+/// The protected `sp_batch` child exited cleanly and saved warm-up + three
+/// inline-verified timing records for exactly the caller's `n`.
+fn produced_samples(out: &Path, n: usize) -> Result<(), String> {
+    if !matches!(n, 4096 | 65536) {
+        return Err("sample cells require ordinary N4096 or N65536".into());
+    }
+    clean_child(out, "sp_batch")?;
+    if read_evidence(out, "status.json")?["state"] != "produced" {
+        return Err("unsupported profile or incomplete production; inspect child status".into());
     }
     for i in 0..4 {
-        let replay = read(&format!("sample-{i}/replay.json"))?;
-        let timing = read(&format!("sample-{i}/timing.json"))?;
-        if replay["verified"] != true
-            || replay["hostile_rejections"].as_u64().unwrap_or(0) < 16
-            || replay["caller_trust"] != true
-            || replay["source_publics"] != true
-            || timing["verified"] != true
-            || timing["n"] != 4096
+        let timing = read_evidence(out, &format!("sample-{i}/timing.json"))?;
+        if timing["verified"] != true
+            || timing["n"] != n
             || timing["sample"] != i
             || timing["warmup"] != (i == 0)
             || ["native_ns", "witness_ns", "outer_ns", "joint_ns", "outer_bytes"]
@@ -552,9 +572,33 @@ pub fn finalize_samples(out: &Path) -> Result<(), String> {
             return Err(format!("incomplete verified sample-{i}"));
         }
     }
+    Ok(())
+}
+
+/// Only the bounded ordinary N4096/N65536 producer/reload pair; never the full gate.
+pub fn finalize_samples(out: &Path, n: usize) -> Result<(), String> {
+    produced_samples(out, n)?;
+    let replay = read_evidence(out, "replay.json")?;
+    if replay["verified"] != true
+        || replay["samples"] != 4
+        || replay["trust_api_rejections"] != 3
+    {
+        return Err("incomplete production/replay evidence".into());
+    }
+    clean_child(out, "sp_reload")?;
+    for i in 0..4 {
+        let replay = read_evidence(out, &format!("sample-{i}/replay.json"))?;
+        if replay["verified"] != true
+            || replay["hostile_rejections"].as_u64().unwrap_or(0) < 16
+            || replay["caller_trust"] != true
+            || replay["source_publics"] != true
+        {
+            return Err(format!("incomplete verified sample-{i}"));
+        }
+    }
     save_json(
         &out.join("complete.json"),
-        &serde_json::json!({"n":4096,"mixed":false,"mode":"samples",
+        &serde_json::json!({"n":n,"mixed":false,"mode":"samples",
         "samples":4,"warmup_samples":1,"timed_samples":3,"sample_only":true,
         "independent_reload":true,"hostile_outer_verifier":true,"full_context_complete":false,
         "detail":"sample-only; full rebuilt-context replay deferred to full final gate"}),
@@ -562,37 +606,72 @@ pub fn finalize_samples(out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const PRODUCER_ONLY: &str =
+    "producer-only timing; outer proofs verified inline by the producer; no independent reload; not a gate";
+/// Producer-only cell. Its record name, fields and controller state differ from
+/// sample-only and full-gate completion, which both require an independent reload.
+pub fn finalize_production(out: &Path, n: usize) -> Result<(), String> {
+    produced_samples(out, n)?;
+    save_json(
+        &out.join("producer-only.json"),
+        &serde_json::json!({"n":n,"mixed":false,"mode":"samples",
+        "samples":4,"warmup_samples":1,"timed_samples":3,"producer_only":true,
+        "independent_reload":false,"hostile_outer_verifier":false,"full_context_complete":false,
+        "detail":PRODUCER_ONLY}),
+    );
+    Ok(())
+}
+
 /// Exactly warmup + three samples, with the existing protected children.
 pub fn samples() {
+    let n = sample_n();
     let out = artifact_dir();
     fs::create_dir_all(&out).unwrap();
     let producer = env::var_os("SP_PRODUCER_EXE").map(PathBuf::from);
     let replay = env::var_os("SP_REPLAY_EXE").map(PathBuf::from);
-    let cell = out.join("ordinary-n4096");
+    let cell = out.join(format!("ordinary-n{n}"));
     let result = (|| -> Result<(), String> {
         let (producer, replay) = sample_executables(
             &out, producer.as_deref(), replay.as_deref(),
         )?;
         fs::create_dir(&cell).map_err(|e| e.to_string())?;
-        if !child(&producer, "sp_batch", &cell, 4096, false, "samples", None) {
+        if !child(&producer, "sp_batch", &cell, n, false, "samples", None) {
             return Err("incomplete resource-controlled producer".into());
         }
-        let produced: serde_json::Value = serde_json::from_slice(
-            &fs::read(cell.join("status.json")).map_err(|e| e.to_string())?,
-        ).map_err(|e| e.to_string())?;
-        if produced["state"] != "produced" {
-            return Err("unsupported profile or incomplete production; inspect child status".into());
-        }
-        if !child(&replay, "sp_reload", &cell, 4096, false, "samples", None) {
+        produced_samples(&cell, n)?;
+        if !child(&replay, "sp_reload", &cell, n, false, "samples", None) {
             return Err("incomplete resource-controlled independent reload".into());
         }
-        finalize_samples(&cell)
+        finalize_samples(&cell, n)
     })();
     match result {
         Ok(()) => status(
             &out, "samples_complete",
             "sample-only; full rebuilt-context replay deferred to full final gate",
         ),
+        Err(e) => denial(&out, &e),
+    }
+}
+
+/// Warm-up + three timed joint proofs from the explicit protected producer only,
+/// for per-candidate timing. Without an independent reload it never completes a
+/// sample-only cell or the full gate.
+pub fn produce() {
+    let n = sample_n();
+    let out = artifact_dir();
+    fs::create_dir_all(&out).unwrap();
+    let producer = env::var_os("SP_PRODUCER_EXE").map(PathBuf::from);
+    let cell = out.join(format!("ordinary-n{n}"));
+    let result = (|| -> Result<(), String> {
+        let producer = producer_executable(&out, producer.as_deref())?;
+        fs::create_dir(&cell).map_err(|e| e.to_string())?;
+        if !child(&producer, "sp_batch", &cell, n, false, "samples", None) {
+            return Err("incomplete resource-controlled producer".into());
+        }
+        finalize_production(&cell, n)
+    })();
+    match result {
+        Ok(()) => status(&out, "producer_only", &format!("n={n}; {PRODUCER_ONLY}")),
         Err(e) => denial(&out, &e),
     }
 }

@@ -520,62 +520,102 @@ fn sample_selector_rejects_missing_invalid_and_aliased_executables() {
 }
 
 // Synthetic metadata fixtures only: no proof bytes, trust generation or timings measured.
-fn sample_completion_fixture(label: &str) -> std::path::PathBuf {
+fn producer_cell_fixture(label: &str, n: usize) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "snarkpack-sample-completion-{}-{label}", std::process::id()
     ));
     std::fs::create_dir(&dir).unwrap();
     run::save_json(&dir.join("status.json"), &serde_json::json!({"state":"produced"}));
-    run::save_json(&dir.join("replay.json"), &serde_json::json!({
-        "samples":4,"verified":true,"trust_api_rejections":3
+    let resource = dir.join("resource-sp_batch");
+    std::fs::create_dir(&resource).unwrap();
+    run::save_json(&resource.join("result.json"), &serde_json::json!({
+        "clean":true,"cleanup":true,"systemd_result":"success"
     }));
-    for child in ["sp_batch", "sp_reload"] {
-        let resource = dir.join(format!("resource-{child}"));
-        std::fs::create_dir(&resource).unwrap();
-        run::save_json(&resource.join("result.json"), &serde_json::json!({
-            "clean":true,"cleanup":true,"systemd_result":"success"
-        }));
-    }
     for i in 0..4 {
         let sample = dir.join(format!("sample-{i}"));
         std::fs::create_dir(&sample).unwrap();
         run::save_json(&sample.join("timing.json"), &serde_json::json!({
-            "sample":i,"warmup":i==0,"n":4096,"verified":true,"outer_bytes":100,
+            "sample":i,"warmup":i==0,"n":n,"verified":true,"outer_bytes":100,
             "native_ns":1,"population_ns":1,"prepare_ns":1,"pack_ns":1,
             "witness_ns":3,"outer_ns":1,"joint_ns":6,"unattributed_ns":1
         }));
-        run::save_json(&sample.join("replay.json"), &serde_json::json!({
+    }
+    dir
+}
+
+fn sample_completion_fixture(label: &str, n: usize) -> std::path::PathBuf {
+    let dir = producer_cell_fixture(label, n);
+    run::save_json(&dir.join("replay.json"), &serde_json::json!({
+        "samples":4,"verified":true,"trust_api_rejections":3
+    }));
+    let resource = dir.join("resource-sp_reload");
+    std::fs::create_dir(&resource).unwrap();
+    run::save_json(&resource.join("result.json"), &serde_json::json!({
+        "clean":true,"cleanup":true,"systemd_result":"success"
+    }));
+    for i in 0..4 {
+        run::save_json(&dir.join(format!("sample-{i}/replay.json")), &serde_json::json!({
             "verified":true,"hostile_rejections":16,"caller_trust":true,"source_publics":true
         }));
     }
     dir
 }
 
+fn set_evidence(dir: &std::path::Path, file: &str, key: &str, value: serde_json::Value) {
+    let path = dir.join(file);
+    let mut evidence: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    evidence[key] = value;
+    std::fs::write(path, serde_json::to_vec(&evidence).unwrap()).unwrap();
+}
+
+fn remove_evidence(dir: &std::path::Path, path: &str) {
+    let path = dir.join(path);
+    if path.is_dir() {
+        std::fs::remove_dir_all(path).unwrap();
+    } else {
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 #[test]
 fn sample_completion_accepts_four_samples_without_rebuilt_contexts() {
-    let dir = sample_completion_fixture("valid");
-    let full = run::campaign::finalize_batch(&dir, 4096, false, "samples");
-    assert!(full.is_err(), "full gate must still demand rebuilt contexts");
-    assert!(!dir.join("complete.json").exists());
-    let result = run::campaign::finalize_samples(&dir);
-    // Cleanup even on semantic RED, so remote retries never reuse stale fixtures.
-    let complete = std::fs::read(dir.join("complete.json")).ok();
-    for attack in ["vk", "srs"] {
-        assert!(!dir.join(format!("wrong-{attack}.json")).exists());
-        assert!(!dir.join(format!("resource-sp_wrong_context{attack}")).exists());
+    for n in [4096, 65536] {
+        let dir = sample_completion_fixture(&format!("valid-{n}"), n);
+        let full = run::campaign::finalize_batch(&dir, n, false, "samples");
+        assert!(full.is_err(), "full gate must still demand rebuilt contexts");
+        assert!(!dir.join("complete.json").exists());
+        let result = run::campaign::finalize_samples(&dir, n);
+        // Cleanup even on semantic RED, so remote retries never reuse stale fixtures.
+        let complete = std::fs::read(dir.join("complete.json")).ok();
+        for attack in ["vk", "srs"] {
+            assert!(!dir.join(format!("wrong-{attack}.json")).exists());
+            assert!(!dir.join(format!("resource-sp_wrong_context{attack}")).exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(result.is_ok(), "four valid samples need sample-only completion: {result:?}");
+        let complete: serde_json::Value = serde_json::from_slice(&complete.unwrap()).unwrap();
+        assert_eq!(complete["n"], n);
+        assert_eq!(complete["mixed"], false);
+        assert_eq!(complete["samples"], 4);
+        assert_eq!(complete["warmup_samples"], 1);
+        assert_eq!(complete["timed_samples"], 3);
+        assert_eq!(complete["sample_only"], true);
+        assert_eq!(complete["independent_reload"], true);
+        assert_eq!(complete["full_context_complete"], false);
+        assert_eq!(complete["detail"], "sample-only; full rebuilt-context replay deferred to full final gate");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
-    assert!(result.is_ok(), "four valid samples need sample-only completion: {result:?}");
-    let complete: serde_json::Value = serde_json::from_slice(&complete.unwrap()).unwrap();
-    assert_eq!(complete["n"], 4096);
-    assert_eq!(complete["mixed"], false);
-    assert_eq!(complete["samples"], 4);
-    assert_eq!(complete["warmup_samples"], 1);
-    assert_eq!(complete["timed_samples"], 3);
-    assert_eq!(complete["sample_only"], true);
-    assert_eq!(complete["independent_reload"], true);
-    assert_eq!(complete["full_context_complete"], false);
-    assert_eq!(complete["detail"], "sample-only; full rebuilt-context replay deferred to full final gate");
+}
+
+#[test]
+fn sample_completion_rejects_records_for_another_batch_size() {
+    for (recorded, caller) in [(4096, 65536), (65536, 4096), (4096, 2), (4096, 8192), (65536, 32768)] {
+        let dir = sample_completion_fixture(&format!("size-{recorded}-{caller}"), recorded);
+        let result = run::campaign::finalize_samples(&dir, caller);
+        let completed = dir.join("complete.json").exists();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err() && !completed, "recorded N{recorded} accepted as N{caller}");
+    }
 }
 
 #[test]
@@ -605,13 +645,13 @@ fn sample_completion_rejects_partial_bad_counts_and_failed_evidence() {
         ("sample-3/timing.json", "joint_ns", json!(0)),
     ];
     for (i, (file, key, value)) in mutations.into_iter().enumerate() {
-        let dir = sample_completion_fixture(&format!("bad-{i}"));
+        let dir = sample_completion_fixture(&format!("bad-{i}"), 4096);
         let path = dir.join(file);
         let mut evidence: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         evidence[key] = value;
         std::fs::write(path, serde_json::to_vec(&evidence).unwrap()).unwrap();
-        let result = run::campaign::finalize_samples(&dir);
+        let result = run::campaign::finalize_samples(&dir, 4096);
         let completed = dir.join("complete.json").exists();
         std::fs::remove_dir_all(dir).unwrap();
         assert!(result.is_err() && !completed, "accepted {file}/{key}");
@@ -620,17 +660,203 @@ fn sample_completion_rejects_partial_bad_counts_and_failed_evidence() {
         "replay.json", "resource-sp_batch/result.json", "resource-sp_reload/result.json",
         "sample-3/timing.json", "sample-3/replay.json", "sample-3",
     ] {
-        let dir = sample_completion_fixture("missing");
+        let dir = sample_completion_fixture("missing", 4096);
         let path = dir.join(missing);
         if path.is_dir() {
             std::fs::remove_dir_all(path).unwrap();
         } else {
             std::fs::remove_file(path).unwrap();
         }
-        let result = run::campaign::finalize_samples(&dir);
+        let result = run::campaign::finalize_samples(&dir, 4096);
         let completed = dir.join("complete.json").exists();
         std::fs::remove_dir_all(dir).unwrap();
         assert!(result.is_err() && !completed, "accepted missing {missing}");
+    }
+}
+
+#[test]
+fn producer_only_completion_accepts_four_verified_samples_without_reload() {
+    for n in [4096, 65536] {
+        let dir = producer_cell_fixture(&format!("producer-valid-{n}"), n);
+        let result = run::campaign::finalize_production(&dir, n);
+        let record = std::fs::read(dir.join("producer-only.json")).ok();
+        // Producer evidence alone never completes a sample-only cell or a batch.
+        let samples = run::campaign::finalize_samples(&dir, n);
+        let full = run::campaign::finalize_batch(&dir, n, false, "samples");
+        let completed = dir.join("complete.json").exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(result.is_ok(), "N{n}: {result:?}");
+        assert!(samples.is_err() && full.is_err() && !completed, "N{n}");
+        let record: serde_json::Value = serde_json::from_slice(&record.unwrap()).unwrap();
+        assert_eq!(record["n"], n);
+        assert_eq!(record["mixed"], false);
+        assert_eq!(record["samples"], 4);
+        assert_eq!(record["warmup_samples"], 1);
+        assert_eq!(record["timed_samples"], 3);
+        assert_eq!(record["producer_only"], true);
+        assert_eq!(record["independent_reload"], false);
+        assert_eq!(record["full_context_complete"], false);
+        assert!(record.get("sample_only").is_none());
+    }
+}
+
+#[test]
+fn producer_only_completion_rejects_missing_or_unverified_samples() {
+    use serde_json::json;
+    for missing in ["sample-3", "sample-0/timing.json", "status.json"] {
+        let dir = producer_cell_fixture("producer-missing", 4096);
+        remove_evidence(&dir, missing);
+        let result = run::campaign::finalize_production(&dir, 4096);
+        let recorded = dir.join("producer-only.json").exists();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err() && !recorded, "accepted missing {missing}");
+    }
+    let mutations = [
+        ("status.json", "state", json!("NEEDS_PARENT")),
+        ("sample-3/timing.json", "verified", json!(false)),
+        ("sample-3/timing.json", "sample", json!(2)),
+        ("sample-3/timing.json", "warmup", json!(true)),
+        ("sample-0/timing.json", "warmup", json!(false)),
+        ("sample-3/timing.json", "joint_ns", json!(0)),
+        ("sample-1/timing.json", "outer_bytes", json!(0)),
+    ];
+    for (i, (file, key, value)) in mutations.into_iter().enumerate() {
+        let dir = producer_cell_fixture(&format!("producer-bad-{i}"), 65536);
+        set_evidence(&dir, file, key, value);
+        let result = run::campaign::finalize_production(&dir, 65536);
+        let recorded = dir.join("producer-only.json").exists();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err() && !recorded, "accepted {file}/{key}");
+    }
+}
+
+#[test]
+fn producer_only_completion_rejects_unclean_producer_resource_result() {
+    use serde_json::json;
+    let file = "resource-sp_batch/result.json";
+    let mutations = [
+        ("clean", json!(false)),
+        ("cleanup", json!(false)),
+        ("systemd_result", json!("oom-kill")),
+        ("systemd_result", json!("failed")),
+    ];
+    for (i, (key, value)) in mutations.into_iter().enumerate() {
+        let dir = producer_cell_fixture(&format!("producer-resource-{i}"), 65536);
+        set_evidence(&dir, file, key, value);
+        let result = run::campaign::finalize_production(&dir, 65536);
+        let recorded = dir.join("producer-only.json").exists();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err() && !recorded, "accepted {key}");
+    }
+    let dir = producer_cell_fixture("producer-resource-missing", 65536);
+    remove_evidence(&dir, file);
+    let result = run::campaign::finalize_production(&dir, 65536);
+    let recorded = dir.join("producer-only.json").exists();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.is_err() && !recorded, "accepted missing resource result");
+}
+
+#[test]
+fn producer_only_completion_rejects_wrong_batch_size() {
+    for (recorded, caller) in [(4096, 65536), (65536, 4096), (4096, 2), (4096, 8192), (65536, 32768)] {
+        let dir = producer_cell_fixture(&format!("producer-size-{recorded}-{caller}"), recorded);
+        let result = run::campaign::finalize_production(&dir, caller);
+        let written = dir.join("producer-only.json").exists();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.is_err() && !written, "recorded N{recorded} accepted as N{caller}");
+    }
+    // One record from another batch inside an otherwise matching cell.
+    let dir = producer_cell_fixture("producer-size-mixed", 65536);
+    set_evidence(&dir, "sample-2/timing.json", "n", serde_json::json!(4096));
+    let result = run::campaign::finalize_production(&dir, 65536);
+    let written = dir.join("producer-only.json").exists();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(result.is_err() && !written, "accepted a sample from another batch");
+}
+
+#[test]
+fn producer_selector_records_explicit_producer_and_rejects_invalid() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, producer, _) = sample_selector_fixture("producer-only");
+    let expected = producer.canonicalize().unwrap();
+    let producer_hash = blake3::hash(&std::fs::read(&producer).unwrap()).to_hex().to_string();
+    let selected = run::campaign::producer_executable(&dir, Some(&producer));
+    let record = std::fs::read(dir.join("executables.json")).ok();
+    let _ = std::fs::remove_file(dir.join("executables.json"));
+    let missing = dir.join("absent");
+    let nonexec = dir.join("non-executable");
+    std::fs::write(&nonexec, b"metadata only").unwrap();
+    std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let invalid: Vec<_> = [
+        None,
+        Some(std::path::Path::new("")),
+        Some(missing.as_path()),
+        Some(dir.as_path()),
+        Some(nonexec.as_path()),
+    ]
+    .into_iter()
+    .map(|path| {
+        let result = run::campaign::producer_executable(&dir, path);
+        (result, dir.join("executables.json").exists())
+    })
+    .collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(selected.unwrap(), expected);
+    let record: serde_json::Value = serde_json::from_slice(&record.unwrap()).unwrap();
+    assert_eq!(record["producer"], "frozen-producer");
+    assert_eq!(record["producer_blake3"], producer_hash);
+    assert!(record.get("replay").is_none());
+    for (i, (result, recorded)) in invalid.into_iter().enumerate() {
+        assert!(result.is_err() && !recorded, "invalid producer case {i}: {result:?}");
+    }
+}
+
+fn sample_entry(test: &str, n: Option<&str>, out: &std::path::Path) -> std::process::Output {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .env_clear()
+        .env("SP_ARTIFACT_DIR", out);
+    if let Some(n) = n {
+        child.env("SP_N", n);
+    }
+    child.output().unwrap()
+}
+
+#[test]
+fn sample_entries_reject_caller_batch_size_before_artifacts_or_children() {
+    let out = std::env::temp_dir().join(format!("snarkpack-sample-n-{}", std::process::id()));
+    for test in ["sp_samples", "sp_produce"] {
+        for n in [
+            None, Some(""), Some("2"), Some("4"), Some("2048"), Some("8192"), Some("32768"),
+            Some("04096"), Some("+4096"), Some("4096 "), Some("65535"), Some("65537"), Some("131072"),
+        ] {
+            let output = sample_entry(test, n, &out);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{test} {n:?}");
+            assert!(stderr.contains("invalid caller SP_N"), "{test} {n:?}: {stderr}");
+            assert!(!out.exists(), "{test} {n:?} wrote artifacts");
+        }
+    }
+}
+
+#[test]
+fn sample_entries_admit_both_batch_sizes_and_require_explicit_producer() {
+    for test in ["sp_samples", "sp_produce"] {
+        for n in [4096, 65536] {
+            let out = std::env::temp_dir().join(format!(
+                "snarkpack-sample-n-{}-{test}-{n}", std::process::id()
+            ));
+            let output = sample_entry(test, Some(n.to_string().as_str()), &out);
+            let status = std::fs::read(out.join("status.json")).ok();
+            let cell = out.join(format!("ordinary-n{n}")).exists();
+            let _ = std::fs::remove_dir_all(&out);
+            assert!(output.status.success(), "{test} N{n}: {}", String::from_utf8_lossy(&output.stderr));
+            let status: serde_json::Value = serde_json::from_slice(&status.unwrap()).unwrap();
+            assert_eq!(status["state"], "NEEDS_PARENT", "{test} N{n}");
+            assert_eq!(status["detail"], "missing caller SP_PRODUCER_EXE", "{test} N{n}");
+            assert!(!cell, "{test} N{n} created a cell without a producer");
+        }
     }
 }
 
@@ -773,9 +999,15 @@ fn sp_powers() {
 }
 
 #[test]
-#[ignore = "ordinary4096 warmup+3 protected samples and independent reload; full rebuilt contexts deferred; shared proof.lock"]
+#[ignore = "caller SP_N ordinary4096/65536 warmup+3 protected samples and independent reload; full rebuilt contexts deferred; shared proof.lock"]
 fn sp_samples() {
     run::campaign::samples();
+}
+
+#[test]
+#[ignore = "caller SP_N ordinary4096/65536 warmup+3 explicit protected producer samples only; no reload, never a gate; shared proof.lock"]
+fn sp_produce() {
+    run::campaign::produce();
 }
 
 #[test]
