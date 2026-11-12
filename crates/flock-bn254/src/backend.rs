@@ -2610,6 +2610,195 @@ mod tests {
         }
     }
 
+    /// Fp2Mul-only trace with random canonical inputs and evaluated outputs.
+    fn fp2_trace(count: usize, mut seed: u64) -> (Trace, WitnessFiller) {
+        use crate::trace::{Operation, limbs};
+        let p = integer(&BASE_MODULUS);
+        let mut trace = Trace { values: vec![None; 24 * count], public: vec![], ops: vec![] };
+        let mut w = vec![0u64; 24 * count];
+        for i in 0..count {
+            trace.ops.push(Operation {
+                kind: OpKind::Fp2Mul,
+                inputs: (24 * i..24 * i + 16).collect(),
+                outputs: (24 * i + 16..24 * i + 24).collect(),
+            });
+            for c in 0..4 {
+                let words: [u64; 4] = std::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                });
+                w[24 * i + 4 * c..24 * i + 4 * c + 4].copy_from_slice(&limbs(integer(&words) % &p));
+            }
+        }
+        trace.populate_wire_witness(&mut w);
+        (trace, w)
+    }
+
+    /// BLAKE3 of the Z/A/B buffers and the consumed stripe groups.
+    fn fill_digest(t: &Template, trace: &Trace, w: &WitnessFiller, nu: usize, elide: bool, poison: usize) -> String {
+        let k = t.table.r1cs.k();
+        let initial = (0..(k / 128) << nu)
+            .map(|i| match poison {
+                0 => F128::ZERO,
+                1 => F128::new(u64::MAX, u64::MAX),
+                _ => F128::new(
+                    (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15),
+                    (i as u64 + 7).wrapping_mul(0xd1b54a32d192ed03),
+                ),
+            })
+            .collect::<Vec<_>>();
+        let mut z = initial.clone();
+        let mut a = initial.clone();
+        let mut b = initial;
+        let stripe = t.fill(
+            trace,
+            w,
+            nu,
+            SlotWitnessDest {
+                z: &mut z,
+                a: &mut a,
+                b: &mut b,
+                elide_padding_writes: elide,
+                dead_padding_unread: true,
+            },
+        );
+        let mut hasher = blake3::Hasher::new();
+        for buffer in [&z, &a, &b] {
+            for chunk in buffer.chunks(4096) {
+                let bytes = chunk
+                    .iter()
+                    .flat_map(|v| v.lo.to_le_bytes().into_iter().chain(v.hi.to_le_bytes()))
+                    .collect::<Vec<_>>();
+                hasher.update(&bytes);
+            }
+        }
+        let rows = t.operations.len().div_ceil(t.pack);
+        hasher.update(&stripe[..rows.div_ceil(8) * k]);
+        hasher.finalize().to_hex().to_string()
+    }
+
+    #[test]
+    fn fp2_packed_fill_matches_incumbent_bytes() {
+        use crate::trace::limbs;
+        // Captured from the bit-plane evaluator with per-gate expression vectors.
+        const INCUMBENT: &[&str] = &[
+            "7b9ffd79fc8924b1d7ae1bb0cb76951945151c12119c605447174085941eb124",
+            "7b9ffd79fc8924b1d7ae1bb0cb76951945151c12119c605447174085941eb124",
+            "ec65148368db54bd666719c9e0e446dd48a978212a6f7db304fbd860b3affedd",
+            "ec65148368db54bd666719c9e0e446dd48a978212a6f7db304fbd860b3affedd",
+            "bcf9b428935aa4c4156e8f1c24e238f38401201cae16543b708150ad7876a75d",
+            "bcf9b428935aa4c4156e8f1c24e238f38401201cae16543b708150ad7876a75d",
+            "d8e33c1f09631697fb11d84e4471a47e32ac07e585121b738b5e8ce916461faf",
+            "d8e33c1f09631697fb11d84e4471a47e32ac07e585121b738b5e8ce916461faf",
+            "2a03216435caf70ddbccffdc618ac7325853111399c5b65e17fbb6c5c5a3d71d",
+            "2a03216435caf70ddbccffdc618ac7325853111399c5b65e17fbb6c5c5a3d71d",
+            "d925ab9ed8aab57152e598c7828fd1fb58fc0d9e1b342531ac1f8b78a73fdb04",
+            "d925ab9ed8aab57152e598c7828fd1fb58fc0d9e1b342531ac1f8b78a73fdb04",
+            "1641a235e42aa48bf34e6c6f32ca5169b04ef43188c7c10a68d6edf5afbe84f1",
+            "0f5efcf1efc0e9917695bf5bf9831d2d8ec61eaa7e73c3ad07873dbe3c203169",
+            "5f6ede722895127630c3150dd801e972bf283a0c65b85057040bd69dadf2da5e",
+            "e61115760642523ecb8a8551ea30cea8a24ff796668b155dba91d2c0a1fb2991",
+            "af5b2f05027a22e2cd2269b93bc3feef24654a963e7e37ae90afd923ea5c348c",
+            "af5b2f05027a22e2cd2269b93bc3feef24654a963e7e37ae90afd923ea5c348c",
+            "48fcafef88ebab7dc8f5161cf067d74c9012f8d31bbe0da7aa5b8e3b8597d037",
+            "48fcafef88ebab7dc8f5161cf067d74c9012f8d31bbe0da7aa5b8e3b8597d037",
+            "81b252871e87738262b84110fbcf644640f3cd2d77fea48a52514f2635ca4748",
+            "137766901792a5813324641461475fde662f4ec2c4f3a08ca7d29a146c9b9a5f",
+            "1cb115deb51d0d701e0f1a39905bb75ba24450616cb370ff3ba885b20619b22c",
+            "d93998c085efb114fa849691e7140a9008b9cf3a50838a1b193470cc1d45190b",
+        ];
+        let p = integer(&BASE_MODULUS);
+        let mut digests = Vec::new();
+        for (count, capacity) in [(1usize, 16usize), (63, 64), (64, 64), (65, 128), (65, 16), (1500, 2048)] {
+            let (trace, honest) = fp2_trace(count, 0x2545_f491_4f6c_dd1d ^ count as u64);
+            let mut boundary = honest.clone();
+            let max = limbs(&p - 1u32);
+            for c in 0..4 {
+                boundary[4 * c..4 * c + 4].copy_from_slice(&max);
+            }
+            trace.populate_wire_witness(&mut boundary);
+            // Supplied outputs stay as given: a wrong canonical value, a congruent
+            // noncanonical value and a noncanonical input with stale outputs.
+            let mut malformed = boundary.clone();
+            let op = &trace.ops[0];
+            malformed[op.outputs[0]] ^= 1;
+            let op = &trace.ops[count / 2];
+            let r = integer(&op.outputs[..4].iter().map(|&i| malformed[i]).collect::<Vec<_>>());
+            for (&wire, limb) in op.outputs[..4].iter().zip(limbs(r + &p)) {
+                malformed[wire] = limb;
+            }
+            let op = &trace.ops[count - 1];
+            for (&wire, limb) in op.inputs[4..8].iter().zip(limbs(&p + 1u32)) {
+                malformed[wire] = limb;
+            }
+            malformed[op.outputs[7]] ^= 1 << 63;
+            let t = Template::new(OpKind::Fp2Mul, (0..count).collect(), capacity);
+            let nu = capacity.ilog2() as usize;
+            for (name, w) in [("honest", &honest), ("malformed", &malformed)] {
+                for (elide, poison) in [(false, 1), (true, 2)] {
+                    let digest = fill_digest(&t, &trace, w, nu, elide, poison);
+                    println!("FP2_FILL_DIGEST count={count} pack={} witness={name} elide={elide} poison={poison} {digest}", t.pack);
+                    digests.push(digest);
+                }
+            }
+        }
+        println!("FP2_FILL_DIGESTS {digests:?}");
+        assert_eq!(digests, INCUMBENT, "packed Fp2 Z/A/B and stripe bytes must match the incumbent evaluator");
+    }
+
+    #[test]
+    #[ignore = "Fp2 fill timing over 30,000 rows; needs about 4 GiB and an otherwise idle test process"]
+    fn fp2_packed_fill_nanoseconds_per_row() {
+        let (count, nu) = (30_000usize, 15usize);
+        let (trace, w) = fp2_trace(count, 0x6a09_e667_f3bc_c908);
+        let t = Template::new(OpKind::Fp2Mul, (0..count).collect(), 1 << nu);
+        assert_eq!(t.pack, 1);
+        let k = t.table.r1cs.k();
+        let terms = t.table.gates.iter().map(|g| match g {
+            Gate::Input => 0,
+            Gate::Linear(x) | Gate::Zero(x) => x.len(),
+            Gate::Product(x, y) => x.len() + y.len(),
+        }).sum::<usize>();
+        let mut z = vec![F128::new(u64::MAX, u64::MAX); (k / 128) << nu];
+        let mut a = z.clone();
+        let mut b = z.clone();
+        let mut fill = || {
+            let start = Instant::now();
+            let stripe = t.fill(
+                &trace,
+                &w,
+                nu,
+                SlotWitnessDest {
+                    z: &mut z,
+                    a: &mut a,
+                    b: &mut b,
+                    elide_padding_writes: true,
+                    dead_padding_unread: true,
+                },
+            );
+            let ns = start.elapsed().as_nanos() as usize / count;
+            flock_core::scratch::give_u8(stripe);
+            ns
+        };
+        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        for (threads, reps) in [(rayon::current_num_threads(), 7), (1, 3)] {
+            let mut samples = (0..reps)
+                .map(|_| if threads == 1 { single.install(&mut fill) } else { fill() })
+                .collect::<Vec<_>>();
+            let warmup = samples.remove(0);
+            let listed = samples.clone();
+            samples.sort_unstable();
+            println!(
+                "FP2_FILL_NS_PER_ROW threads={threads} rows={count} width={k} gates={} terms={terms} warmup={warmup} samples={listed:?} min={} median={}",
+                t.table.gates.len(),
+                samples[0],
+                samples[samples.len() / 2]
+            );
+        }
+    }
+
     #[test]
     fn fused_fp2_registered_proof_reload() {
         use crate::extension::{Context,Element,Fp2};
