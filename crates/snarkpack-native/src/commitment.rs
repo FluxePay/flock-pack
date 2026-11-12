@@ -1,13 +1,8 @@
-use crate::ip;
 use crate::{batch_into_affine, Error};
 use ark_ec::{pairing::Pairing, AffineRepr};
 use ark_ff::CyclotomicMultSubgroup;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use ark_std::{
-    fmt::Debug,
-    ops::{AddAssign, MulAssign},
-    vec::Vec,
-};
+use ark_std::{fmt::Debug, ops::AddAssign, vec::Vec};
 use rayon::prelude::*;
 /// This module implements two binding commitment schemes used in the Groth16
 /// aggregation.
@@ -147,107 +142,3 @@ pub struct Output<F: CanonicalSerialize + CanonicalDeserialize + CyclotomicMultS
     pub F,
     pub F,
 );
-
-/// Commits to a single vector of G1 elements in the following way:
-/// $T = \prod_{i=0}^n e(A_i, v_{1,i})$
-/// $U = \prod_{i=0}^n e(A_i, v_{2,i})$
-/// Output is $(T,U)$
-pub fn single_g1<E: Pairing>(
-    vkey: &VKey<E>,
-    a_vec: &[E::G1Affine],
-) -> Result<Output<<E as Pairing>::TargetField>, Error> {
-    try_par! {
-        let a = ip::pairing::<E>(a_vec, &vkey.a),
-        let b = ip::pairing::<E>(a_vec, &vkey.b)
-    };
-    Ok(Output(a.0, b.0))
-}
-
-/// Commits to a tuple of G1 vector and G2 vector in the following way:
-/// $T = \prod_{i=0}^n e(A_i, v_{1,i})e(B_i,w_{1,i})$
-/// $U = \prod_{i=0}^n e(A_i, v_{2,i})e(B_i,w_{2,i})$
-/// Output is $(T,U)$
-pub fn pair<E: Pairing>(
-    vkey: &VKey<E>,
-    wkey: &WKey<E>,
-    a: &[E::G1Affine],
-    b: &[E::G2Affine],
-) -> Result<Output<<E as Pairing>::TargetField>, Error> {
-    try_par! {
-        // (A * v)
-        let t1 = ip::pairing::<E>(a, &vkey.a),
-        // (w * B)
-        let t2 = ip::pairing::<E>(&wkey.a, b),
-        let u1 = ip::pairing::<E>(a, &vkey.b),
-        let u2 = ip::pairing::<E>(&wkey.b, b)
-    };
-    // (A * v)(w * B)
-    let mut t1 = t1.0;
-    let mut u1 = u1.0;
-    t1.mul_assign(&t2.0);
-    u1.mul_assign(&u2.0);
-    Ok(Output(t1, u1))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::srs::structured_generators_scalar_power;
-    use ark_bls12_381::{Bls12_381 as Bls12, Fr, G1Projective, G2Projective};
-    use ark_ec::{CurveGroup, Group};
-    use ark_std::UniformRand;
-    use rand_core::SeedableRng;
-
-    #[test]
-    fn test_commit_single() {
-        let n = 6;
-        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0u64);
-        let h = G2Projective::generator();
-        let u = Fr::rand(&mut rng);
-        let v = Fr::rand(&mut rng);
-        let v1 = structured_generators_scalar_power(n, &h, &u);
-        let v2 = structured_generators_scalar_power(n, &h, &v);
-        let vkey = VKey::<Bls12> { a: v1, b: v2 };
-        let a = (0..n)
-            .map(|_| G1Projective::rand(&mut rng).into_affine())
-            .collect::<Vec<_>>();
-        let c1 = single_g1::<Bls12>(&vkey, &a).unwrap();
-        let c2 = single_g1::<Bls12>(&vkey, &a).unwrap();
-        assert_eq!(c1, c2);
-        let b = (0..n)
-            .map(|_| G1Projective::rand(&mut rng).into_affine())
-            .collect::<Vec<_>>();
-        let c3 = single_g1::<Bls12>(&vkey, &b).unwrap();
-        assert!(c1 != c3);
-    }
-
-    #[test]
-    fn test_commit_pair() {
-        let n = 6;
-        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0u64);
-        let h = G2Projective::generator();
-        let g = G1Projective::generator();
-        let u = Fr::rand(&mut rng);
-        let v = Fr::rand(&mut rng);
-        let v1 = structured_generators_scalar_power(n, &h, &u);
-        let v2 = structured_generators_scalar_power(n, &h, &v);
-        let w1 = structured_generators_scalar_power(2 * n, &g, &u);
-        let w2 = structured_generators_scalar_power(2 * n, &g, &v);
-
-        let vkey = VKey::<Bls12> { a: v1, b: v2 };
-        let wkey = WKey::<Bls12> {
-            a: w1[n..].to_vec(),
-            b: w2[n..].to_vec(),
-        };
-        let a = (0..n)
-            .map(|_| G1Projective::rand(&mut rng).into_affine())
-            .collect::<Vec<_>>();
-        let b = (0..n)
-            .map(|_| G2Projective::rand(&mut rng).into_affine())
-            .collect::<Vec<_>>();
-        let c1 = pair::<Bls12>(&vkey, &wkey, &a, &b).unwrap();
-        let c2 = pair::<Bls12>(&vkey, &wkey, &a, &b).unwrap();
-        assert_eq!(c1, c2);
-        pair::<Bls12>(&vkey, &wkey, &a[1..2], &b).expect_err("this should have failed");
-    }
-}

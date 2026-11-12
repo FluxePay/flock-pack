@@ -55,16 +55,20 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
         let c = proofs.iter().map(|proof| proof.c).collect::<Vec<_>>()
     };
 
-    // A and B are committed together in this scheme
-    // we need to take the reference so the macro doesn't consume the value
-    // first
-    let refa = &a;
-    let refb = &b;
-    let refc = &c;
-    try_par! {
-        let com_ab = commitment::pair::<E>(&srs.vkey, &srs.wkey, refa, refb),
-        let com_c = commitment::single_g1::<E>(&srs.vkey, refc)
-    };
+    // A and B are committed together in this scheme:
+    // T = e(A, v1) e(w1, B), U = e(A, v2) e(w2, B); C alone: T = e(C, v1),
+    // U = e(C, v2). v1, v2 and B are prepared once for all four outputs.
+    let com = ip::pairing_products::<E>(
+        &[&srs.vkey.a, &srs.vkey.b, &b],
+        &[
+            &[(&a, 0), (&srs.wkey.a, 2)],
+            &[(&a, 1), (&srs.wkey.b, 2)],
+            &[(&c, 0)],
+            &[(&c, 1)],
+        ],
+    )?;
+    let com_ab = commitment::Output(com[0], com[1]);
+    let com_c = commitment::Output(com[2], com[3]);
 
     // Derive a random scalar to perform a linear combination of proofs
     transcript.append_gt_pair(b"AB-commitment", (&com_ab.0, &com_ab.1));
@@ -84,15 +88,14 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
             .collect::<Vec<_>>(),
     );
 
-    let refb_r = &b_r;
-    let refr_vec = &r_vec;
-    try_par! {
+    let (ip_ab, agg_c) = rayon::join(
         // compute A * B^r for the verifier
-        let ip_ab = ip::pairing::<E>(&refa, &refb_r),
+        || ip::pairing_products::<E>(&[&b_r], &[&[(&a, 0)]]),
         // compute C^r for the verifier
-        let agg_c = ip::multiexponentiation::<E::G1Affine>(&refc, &refr_vec)
-    };
-    let agg_c = agg_c.into_affine();
+        || ip::multiexponentiation::<E::G1Affine>(&c, &r_vec),
+    );
+    let ip_ab = ip_ab?[0];
+    let agg_c = agg_c?.into_affine();
     // w^{r^{-1}}
     let wkey_r_inv = srs.wkey.scale(&r_inv)?;
 
@@ -105,18 +108,14 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
         &c,
         &wkey_r_inv,
         &r_vec,
-        &ip_ab.0,
+        &ip_ab,
         &agg_c,
     )?;
-    debug_assert!({
-        let computed_com_ab = commitment::pair::<E>(&srs.vkey, &wkey_r_inv, &a, &b_r).unwrap();
-        com_ab == computed_com_ab
-    });
 
     Ok(AggregateProof {
         com_ab,
         com_c,
-        ip_ab: ip_ab.0,
+        ip_ab,
         agg_c,
         tmipp: proof,
     })
@@ -217,51 +216,73 @@ fn gipa_tipp_mipp<E: Pairing>(
         let split = m_a.len() / 2;
 
         // TIPP ///
-        let (a_left, a_right) = m_a.split_at_mut(split);
-        let (b_left, b_right) = m_b.split_at_mut(split);
+        let (a_left, a_right) = m_a.split_at(split);
+        let (b_left, b_right) = m_b.split_at(split);
         // MIPP ///
         // c[:n']   c[n':]
-        let (c_left, c_right) = m_c.split_at_mut(split);
+        let (c_left, c_right) = m_c.split_at(split);
         // r[:n']   r[:n']
-        let (r_left, r_right) = m_r.split_at_mut(split);
+        let (r_left, r_right) = m_r.split_at(split);
 
         let (vk_left, vk_right) = vkey.split(split);
         let (wk_left, wk_right) = wkey.split(split);
 
-        // since we do this in parallel we take reference first so it can be
-        // moved within the macro's rayon scope.
-        let (rvk_left, rvk_right) = (&vk_left, &vk_right);
-        let (rwk_left, rwk_right) = (&wk_left, &wk_right);
-        let (ra_left, ra_right) = (&a_left, &a_right);
-        let (rb_left, rb_right) = (&b_left, &b_right);
-        let (rc_left, rc_right) = (&c_left, &c_right);
-        let (rr_left, rr_right) = (&r_left, &r_right);
-        // See section 3.3 for paper version with equivalent names
-        try_par! {
-            // TIPP part
-            let tab_l = commitment::pair::<E>(&rvk_left, &rwk_right, &ra_right, &rb_left),
-            let tab_r = commitment::pair::<E>(&rvk_right, &rwk_left, &ra_left, &rb_right),
-            // \prod e(A_right,B_left)
-            let zab_l = ip::pairing::<E>(&ra_right, &rb_left),
-            let zab_r = ip::pairing::<E>(&ra_left, &rb_right),
-
-            // MIPP part
-            // z_l = c[n':] ^ r[:n']
-            let zc_l = ip::multiexponentiation::<E::G1Affine>(rc_right, rr_left),
-            // Z_r = c[:n'] ^ r[n':]
-            let zc_r = ip::multiexponentiation::<E::G1Affine>(rc_left, rr_right),
-            // u_l = c[n':] * v[:n']
-            let tuc_l = commitment::single_g1::<E>(&rvk_left, rc_right),
-            // u_r = c[:n'] * v[n':]
-            let tuc_r = commitment::single_g1::<E>(&rvk_right, rc_left)
-        };
+        // See section 3.3 for paper version with equivalent names. Each v and
+        // B half is prepared once for every product of the round.
+        let (cross, (zc_l, zc_r)) = rayon::join(
+            || {
+                ip::pairing_products::<E>(
+                    &[
+                        &vk_left.a,
+                        &vk_left.b,
+                        &vk_right.a,
+                        &vk_right.b,
+                        b_left,
+                        b_right,
+                    ],
+                    &[
+                        // TIPP part: A[n':] * v[:n'] and w[n':] * B[:n']
+                        &[(a_right, 0), (&wk_right.a, 4)],
+                        &[(a_right, 1), (&wk_right.b, 4)],
+                        // A[:n'] * v[n':] and w[:n'] * B[n':]
+                        &[(a_left, 2), (&wk_left.a, 5)],
+                        &[(a_left, 3), (&wk_left.b, 5)],
+                        // \prod e(A_right,B_left), \prod e(A_left,B_right)
+                        &[(a_right, 4)],
+                        &[(a_left, 5)],
+                        // MIPP part
+                        // u_l = c[n':] * v[:n']
+                        &[(c_right, 0)],
+                        &[(c_right, 1)],
+                        // u_r = c[:n'] * v[n':]
+                        &[(c_left, 2)],
+                        &[(c_left, 3)],
+                    ],
+                )
+            },
+            || {
+                rayon::join(
+                    // z_l = c[n':] ^ r[:n']
+                    || ip::multiexponentiation::<E::G1Affine>(c_right, r_left),
+                    // Z_r = c[:n'] ^ r[n':]
+                    || ip::multiexponentiation::<E::G1Affine>(c_left, r_right),
+                )
+            },
+        );
+        let cross = cross?;
+        let (zc_l, zc_r) = (zc_l?, zc_r?);
+        let tab_l = commitment::Output(cross[0], cross[1]);
+        let tab_r = commitment::Output(cross[2], cross[3]);
+        let (zab_l, zab_r) = (cross[4], cross[5]);
+        let tuc_l = commitment::Output(cross[6], cross[7]);
+        let tuc_r = commitment::Output(cross[8], cross[9]);
 
         // Fiat-Shamir challenge
         // combine both TIPP and MIPP transcript
         // Every cross message precedes the coin that folds it.
         transcript.append_scalar(b"c_inv", &c_inv);
-        transcript.append_gt(b"zab_l", &zab_l.0);
-        transcript.append_gt(b"zab_r", &zab_r.0);
+        transcript.append_gt(b"zab_l", &zab_l);
+        transcript.append_gt(b"zab_r", &zab_r);
         transcript.append_g1(b"zc_l", &zc_l.into_affine());
         transcript.append_g1(b"zc_r", &zc_r.into_affine());
         transcript.append_gt_pair(b"tab_l", (&tab_l.0, &tab_l.1));
@@ -281,6 +302,7 @@ fn gipa_tipp_mipp<E: Pairing>(
 
         // c[:n'] + c[n':]^x
         compress(&mut m_c, split, &c);
+        let (r_left, r_right) = m_r.split_at_mut(split);
         r_left
             .par_iter_mut()
             .zip(r_right.par_iter_mut())
@@ -299,7 +321,7 @@ fn gipa_tipp_mipp<E: Pairing>(
 
         comms_ab.push((tab_l, tab_r));
         comms_c.push((tuc_l, tuc_r));
-        z_ab.push((zab_l.0, zab_r.0));
+        z_ab.push((zab_l, zab_r));
         z_c.push((zc_l.into_affine(), zc_r.into_affine()));
         challenges.push(c);
         challenges_inv.push(c_inv);
@@ -584,5 +606,48 @@ mod independent_quotient_regression {
                 .into_affine();
             assert_eq!((actual.0, actual.1), (expected_a, expected_b));
         }
+    }
+}
+
+#[cfg(test)]
+mod operation_counts {
+    use super::*;
+    use crate::ip::{FINAL_EXPONENTIATIONS, PREPARED_G2};
+    use ark_bn254::{Bn254, G1Projective, G2Projective};
+    use ark_std::UniformRand;
+    use rand_core::SeedableRng;
+
+    #[test]
+    fn aggregate_prepares_each_g2_input_once_per_pass_and_exponentiates_each_output_once() {
+        let (n, rounds) = (16, 4);
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(5);
+        let (ps, _) = crate::srs::setup_fake_srs::<Bn254, _>(&mut rng, n).specialize(n);
+        let proofs = (0..n)
+            .map(|_| Proof::<Bn254> {
+                a: G1Projective::rand(&mut rng).into_affine(),
+                b: G2Projective::rand(&mut rng).into_affine(),
+                c: G1Projective::rand(&mut rng).into_affine(),
+            })
+            .collect::<Vec<_>>();
+        // A one-thread pool keeps every pairing on the thread that reads the counters.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (prepared, exponentiations) = pool.install(|| {
+            PREPARED_G2.with(|c| c.set(0));
+            FINAL_EXPONENTIATIONS.with(|c| c.set(0));
+            let mut t = crate::transcript::new_merlin_transcript(b"operation counts");
+            aggregate_proofs(&ps, &mut t, &proofs).unwrap();
+            (
+                PREPARED_G2.with(|c| c.get()),
+                FINAL_EXPONENTIATIONS.with(|c| c.get()),
+            )
+        });
+        // v1, v2 and B for both commitments; B^r for Z_AB; each round's v and B halves.
+        assert_eq!(prepared, 3 * n + n + 6 * (n - 1));
+        // Four commitment outputs and Z_AB, then T/U of both pair commitments, both
+        // Z_AB and both single commitments per round.
+        assert_eq!(exponentiations, 4 + 1 + 10 * rounds);
     }
 }

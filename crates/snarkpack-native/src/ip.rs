@@ -1,36 +1,91 @@
 use crate::Error;
 use ark_ec::{
-    pairing::{MillerLoopOutput, Pairing, PairingOutput},
+    pairing::{MillerLoopOutput, Pairing},
     AffineRepr, VariableBaseMSM,
 };
+use ark_ff::One;
 use ark_std::vec::Vec;
+use rayon::prelude::*;
 
-pub(crate) fn pairing_miller_affine<E: Pairing>(
-    left: &[E::G1Affine],
-    right: &[E::G2Affine],
-) -> Result<MillerLoopOutput<E>, Error> {
-    if left.len() != right.len() {
-        return Err(Error::InvalidIPVectorLength);
-    }
-    let left = left
-        .iter()
-        .map(|e| E::G1Prepared::from(*e))
-        .collect::<Vec<_>>();
-    let right = right
-        .iter()
-        .map(|e| E::G2Prepared::from(*e))
-        .collect::<Vec<_>>();
-
-    Ok(E::multi_miller_loop(left, right))
+// Work performed on the calling thread; tests read them inside a one-thread pool.
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static PREPARED_G2: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FINAL_EXPONENTIATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Returns the miller loop result of the inner pairing product
-pub(crate) fn pairing<E: Pairing>(
-    left: &[E::G1Affine],
-    right: &[E::G2Affine],
-) -> Result<PairingOutput<E>, Error> {
-    let miller_result = pairing_miller_affine::<E>(left, right)?;
-    E::final_exponentiation(miller_result).ok_or(Error::InvalidPairing)
+/// Indices whose G2 inputs are prepared together. A chunk's prepared lines are
+/// dropped once every product has consumed them, so prepared memory stays at a
+/// few chunks per worker instead of whole vectors.
+const PREPARED_CHUNK: usize = 16;
+
+/// One inner pairing product: the product over its terms `(g1, j)` of
+/// $\prod_i e(g1_i, g2_{j,i})$, where `j` selects one of the shared G2 vectors.
+pub(crate) type Terms<'a, G1> = &'a [(&'a [G1], usize)];
+
+/// Returns every product's pairing value. All vectors have one common length.
+/// Each shared G2 vector is prepared once per chunk of indices for all products
+/// that consume it, and the Miller loops of one product are multiplied before
+/// its single final exponentiation, which equals the product of its pairings.
+pub(crate) fn pairing_products<E: Pairing>(
+    g2: &[&[E::G2Affine]],
+    products: &[Terms<'_, E::G1Affine>],
+) -> Result<Vec<E::TargetField>, Error> {
+    let len = g2.first().map_or(0, |v| v.len());
+    if g2.iter().any(|v| v.len() != len)
+        || products
+            .iter()
+            .flat_map(|terms| terms.iter())
+            .any(|(g1, j)| g1.len() != len || *j >= g2.len())
+    {
+        return Err(Error::InvalidIPVectorLength);
+    }
+    let one = vec![E::TargetField::one(); products.len()];
+    let miller = (0..len.div_ceil(PREPARED_CHUNK))
+        .into_par_iter()
+        .map(|chunk| {
+            let range = chunk * PREPARED_CHUNK..len.min((chunk + 1) * PREPARED_CHUNK);
+            let prepared = g2
+                .iter()
+                .map(|v| {
+                    v[range.clone()]
+                        .iter()
+                        .map(E::G2Prepared::from)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            #[cfg(test)]
+            PREPARED_G2.with(|c| c.set(c.get() + g2.len() * range.len()));
+            products
+                .iter()
+                .map(|terms| {
+                    let (p, q): (Vec<E::G1Prepared>, Vec<E::G2Prepared>) = terms
+                        .iter()
+                        .flat_map(|(g1, j)| {
+                            g1[range.clone()]
+                                .iter()
+                                .map(E::G1Prepared::from)
+                                .zip(prepared[*j].iter().cloned())
+                        })
+                        .unzip();
+                    E::multi_miller_loop(p, q).0
+                })
+                .collect::<Vec<_>>()
+        })
+        .reduce(
+            || one.clone(),
+            |a, b| a.into_iter().zip(b).map(|(x, y)| x * y).collect(),
+        );
+    #[cfg(test)]
+    FINAL_EXPONENTIATIONS.with(|c| c.set(c.get() + products.len()));
+    miller
+        .into_par_iter()
+        .map(|f| {
+            E::final_exponentiation(MillerLoopOutput(f))
+                .map(|out| out.0)
+                .ok_or(Error::InvalidPairing)
+        })
+        .collect()
 }
 
 pub(crate) fn multiexponentiation<G: AffineRepr>(
@@ -41,4 +96,82 @@ pub(crate) fn multiexponentiation<G: AffineRepr>(
         return Err(Error::InvalidPairing);
     }
     VariableBaseMSM::msm(left, right).map_err(|_| Error::InvalidIPVectorLength)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_bn254::{Bn254, Fq12, G1Affine, G1Projective, G2Affine, G2Projective};
+    use ark_ec::CurveGroup;
+    use ark_std::UniformRand;
+    use rand_core::SeedableRng;
+
+    fn g1s(rng: &mut rand_chacha::ChaChaRng, len: usize) -> Vec<G1Affine> {
+        (0..len)
+            .map(|i| match i % 7 {
+                3 => G1Affine::zero(),
+                _ => G1Projective::rand(rng).into_affine(),
+            })
+            .collect()
+    }
+    fn g2s(rng: &mut rand_chacha::ChaChaRng, len: usize) -> Vec<G2Affine> {
+        (0..len)
+            .map(|i| match i % 5 {
+                2 => G2Affine::zero(),
+                _ => G2Projective::rand(rng).into_affine(),
+            })
+            .collect()
+    }
+    fn oracle(terms: &[(&[G1Affine], &[G2Affine])]) -> Fq12 {
+        terms
+            .iter()
+            .flat_map(|(g1, g2)| g1.iter().zip(g2.iter()))
+            .map(|(a, b)| Bn254::pairing(*a, *b).0)
+            .product()
+    }
+
+    #[test]
+    fn shared_preparation_matches_independent_pairings() {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(3);
+        for len in [
+            0,
+            1,
+            PREPARED_CHUNK - 1,
+            PREPARED_CHUNK,
+            PREPARED_CHUNK + 1,
+            3 * PREPARED_CHUNK + 5,
+        ] {
+            let (x, y) = (g1s(&mut rng, len), g1s(&mut rng, len));
+            let (p, q) = (g2s(&mut rng, len), g2s(&mut rng, len));
+            let out = pairing_products::<Bn254>(
+                &[&p, &q],
+                &[&[(&x, 0), (&y, 1)], &[(&x, 1)], &[(&y, 0), (&y, 0)], &[]],
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                vec![
+                    oracle(&[(&x, &p), (&y, &q)]),
+                    oracle(&[(&x, &q)]),
+                    oracle(&[(&y, &p), (&y, &p)]),
+                    Fq12::one(),
+                ],
+                "len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_preparation_rejects_mismatched_vectors() {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(4);
+        let (x, p) = (g1s(&mut rng, 4), g2s(&mut rng, 4));
+        assert!(pairing_products::<Bn254>(&[&p], &[&[(&x, 0)]]).is_ok());
+        for result in [
+            pairing_products::<Bn254>(&[&p, &p[1..]], &[&[(&x, 0)]]),
+            pairing_products::<Bn254>(&[&p], &[&[(&x[1..], 0)]]),
+            pairing_products::<Bn254>(&[&p], &[&[(&x, 1)]]),
+        ] {
+            assert!(matches!(result, Err(Error::InvalidIPVectorLength)));
+        }
+    }
 }
