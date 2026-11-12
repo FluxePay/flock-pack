@@ -1,4 +1,6 @@
 //! Bounded integer arithmetic with linear expressions folded into sparse rows.
+use ark_bn254::Fq;
+use ark_ff::{BigInt, PrimeField};
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
 use num_bigint::BigUint;
 use std::sync::OnceLock;
@@ -270,6 +272,65 @@ pub struct ArithmeticTable {
     pub(crate) table: BooleanTable,
 }
 
+/// Low 256 bits of a 256-bit product.
+const fn mul_low(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut i = 0;
+    while i < 4 {
+        let mut carry = 0u128;
+        let mut j = 0;
+        while i + j < 4 {
+            let t = out[i + j] as u128 + a[i] as u128 * b[j] as u128 + carry;
+            out[i + j] = t as u64;
+            carry = t >> 64;
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+const fn wrapping_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    let mut i = 0;
+    while i < 4 {
+        let t = a[i] as u128 + b[i] as u128 + carry;
+        out[i] = t as u64;
+        carry = t >> 64;
+        i += 1;
+    }
+    out
+}
+
+const fn wrapping_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u64;
+    let mut i = 0;
+    while i < 4 {
+        let (t, first) = a[i].overflowing_sub(b[i]);
+        let (t, second) = t.overflowing_sub(borrow);
+        out[i] = t;
+        borrow = (first | second) as u64;
+        i += 1;
+    }
+    out
+}
+
+/// p² modulo 2^256 for the base field modulus p.
+const P_SQUARED_LOW: [u64; 4] = mul_low(crate::BASE_MODULUS, crate::BASE_MODULUS);
+/// p^-1 modulo 2^256: Newton steps from p, which is its own inverse modulo 8,
+/// each doubling the correct low bits (3 -> 384).
+const P_INVERSE: [u64; 4] = {
+    let mut x = crate::BASE_MODULUS;
+    let mut i = 0;
+    while i < 7 {
+        x = mul_low(x, wrapping_sub([2, 0, 0, 0], mul_low(crate::BASE_MODULUS, x)));
+        i += 1;
+    }
+    x
+};
+
 /// Fq-only exact joint reduction for (a+bu)(c+du), u²=-1.
 /// External 128-bit words: a,b,c,d in 0..16; r0,r1 in 16..24.
 /// Internal q0,q1 occupy raw Boolean bits 3072..3328 and 3328..3584.
@@ -333,29 +394,31 @@ impl Fp2MulTable {
     }
     pub fn new() -> Self { Self { table: Self::builder().finish() } }
     pub fn geometry() -> usize { Self::builder().gates.len() }
-    fn numerators(inputs: &[u64]) -> (BigUint, BigUint) {
-        assert_eq!(inputs.len(),16);
-        let p = crate::trace::integer(&crate::BASE_MODULUS);
-        // Auxiliary fallback reduces malformed values; raw slots stay untouched.
-        let v = inputs.chunks_exact(4).map(|x| {
-            let x = crate::trace::integer(x); if x < p { x } else { x % &p }
-        }).collect::<Vec<_>>();
-        let a = &v[0] * &v[2]; let b = &v[1] * &v[3];
-        let c = (&v[0] + &v[1]) * (&v[2] + &v[3]);
-        (&p * &p + &a - &b, c - a - b)
-    }
     pub fn evaluate(inputs: &[u64]) -> Vec<u64> {
-        let p = crate::trace::integer(&crate::BASE_MODULUS);
-        let (x,y) = Self::numerators(inputs);
-        [crate::trace::limbs(x % &p), crate::trace::limbs(y % &p)].concat()
+        Self::advice(inputs).1.to_vec()
     }
-    pub fn advice(inputs: &[u64]) -> (Vec<u64>, Vec<u64>) {
-        let p = crate::trace::integer(&crate::BASE_MODULUS);
-        let (x,y) = Self::numerators(inputs);
-        let q0 = &x / &p; let q1 = &y / &p;
-        let r0 = x - &q0 * &p; let r1 = y - &q1 * &p;
-        ([crate::trace::limbs(q0),crate::trace::limbs(q1)].concat(),
-         [crate::trace::limbs(r0),crate::trace::limbs(r1)].concat())
+    /// Quotients and remainders modulo p of x = p² + ac - bd and y = ad + bc.
+    pub fn advice(inputs: &[u64]) -> ([u64; 8], [u64; 8]) {
+        assert_eq!(inputs.len(),16);
+        // Auxiliary fallback reduces malformed values; raw slots stay untouched.
+        let v: [[u64; 4]; 4] = std::array::from_fn(|i| {
+            let mut x: [u64; 4] = inputs[4 * i..4 * i + 4].try_into().unwrap();
+            while x.iter().rev().cmp(crate::BASE_MODULUS.iter().rev()).is_ge() {
+                x = wrapping_sub(x, crate::BASE_MODULUS);
+            }
+            x
+        });
+        let f = v.map(|x| Fq::from_bigint(BigInt::new(x)).expect("reduced below p"));
+        let r0 = (f[0] * f[2] - f[1] * f[3]).into_bigint().0;
+        let r1 = (f[0] * f[3] + f[1] * f[2]).into_bigint().0;
+        // x - r0 and y - r1 are multiples of the odd p with quotients below
+        // 2p < 2^256, so the low 256 bits and p^-1 mod 2^256 determine them.
+        let x = wrapping_sub(wrapping_add(P_SQUARED_LOW, mul_low(v[0], v[2])), mul_low(v[1], v[3]));
+        let y = wrapping_add(mul_low(v[0], v[3]), mul_low(v[1], v[2]));
+        let q0 = mul_low(wrapping_sub(x, r0), P_INVERSE);
+        let q1 = mul_low(wrapping_sub(y, r1), P_INVERSE);
+        let join = |a: [u64; 4], b: [u64; 4]| std::array::from_fn(|i| if i < 4 { a[i] } else { b[i - 4] });
+        (join(q0, q1), join(r0, r1))
     }
     pub fn witness(&self, inputs: &[u64], outputs: &[u64]) -> Vec<bool> {
         assert_eq!(outputs.len(),8);
@@ -607,6 +670,47 @@ mod fused_tests {
     fn set_q(z: &mut [bool], component: usize, x: &BigUint) {
         for bit in 0..256 { z[Fp2MulTable::QUOTIENT_BIT+component*256+bit] = x.bit(bit as u64); }
     }
+    #[test]
+    fn fused_fp2_advice_matches_integer_division_without_allocating() {
+        use crate::trace::cache_allocation::Counters;
+        use std::hint::black_box;
+        let p = integer(&crate::BASE_MODULUS);
+        let one = BigUint::from(1u32);
+        // Frozen integer advice: reduce raw components, then divide both numerators.
+        let oracle = |inputs: &[u64]| {
+            let v = inputs.chunks_exact(4).map(|x| integer(x) % &p).collect::<Vec<_>>();
+            let x = &p * &p + &v[0] * &v[2] - &v[1] * &v[3];
+            let y = &v[0] * &v[3] + &v[1] * &v[2];
+            ([limbs(&x / &p), limbs(&y / &p)].concat(), [limbs(&x % &p), limbs(&y % &p)].concat())
+        };
+        let values = [BigUint::ZERO, one.clone(), &p - 1u32, p.clone(), &p + 1u32,
+            &p * 2u32 - 1u32, &p * 5u32, (&one << 256usize) - 1u32];
+        let mut seed = 0x9b05_688c_2b3e_6c1fu64;
+        let mut cases = Vec::new();
+        for a in &values { for b in &values { for c in &values { for d in &values {
+            cases.push([a.clone(), b.clone(), c.clone(), d.clone()]);
+        }}}}
+        for _ in 0..256 {
+            cases.push(std::array::from_fn(|_| {
+                let words: [u64; 4] = std::array::from_fn(|_| {
+                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed
+                });
+                integer(&words)
+            }));
+        }
+        let mut allocations = 0;
+        for case in &cases {
+            let inputs = case.iter().flat_map(|x| limbs(x.clone())).collect::<Vec<_>>();
+            Counters::default().begin();
+            let (q, r) = black_box(Fp2MulTable::advice(black_box(&inputs)));
+            allocations += Counters::end().calls;
+            assert_eq!((q.to_vec(), r.to_vec()), oracle(&inputs), "inputs={case:?}");
+            assert_eq!(Fp2MulTable::evaluate(&inputs), oracle(&inputs).1);
+        }
+        println!("FP2_ADVICE cases={} allocations={allocations}", cases.len());
+        assert_eq!(allocations, 0, "advice must use fixed-size words");
+    }
+
     #[test]
     fn fused_fp2_exact_kernel() {
         let table = Fp2MulTable::new();

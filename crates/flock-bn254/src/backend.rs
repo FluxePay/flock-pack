@@ -694,10 +694,11 @@ impl Template {
                         .map(|&i| &trace.ops[i]);
                     match &self.source {
                         Source::Fp2Mul(_) => {
-                            let (inputs,out) = if let Some(op) = op {
-                                (op.inputs.iter().map(|&i|w[i]).collect::<Vec<_>>(),
-                                 op.outputs.iter().map(|&i|w[i]).collect::<Vec<_>>())
-                            } else { (vec![0;16],vec![0;8]) };
+                            let (inputs, out): ([u64; 16], [u64; 8]) = if let Some(op) = op {
+                                assert_eq!((op.inputs.len(), op.outputs.len()), (16, 8));
+                                (std::array::from_fn(|j| w[op.inputs[j]]),
+                                 std::array::from_fn(|j| w[op.outputs[j]]))
+                            } else { ([0; 16], [0; 8]) };
                             let (q,r) = Fp2MulTable::advice(&inputs);
                             for (j,&word) in inputs.iter().chain(&r).enumerate() {
                                 insert_word(&mut z,offset+j*128,row,word);
