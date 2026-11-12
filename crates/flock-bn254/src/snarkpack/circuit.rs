@@ -159,6 +159,20 @@ fn polynomial(b: &CircuitBuilder, x: &BigUint, coins: &[BigUint]) -> BigUint {
             f.mul(b, &acc, &f.add(b, &one, &f.mul(b, coin, power)))
         })
 }
+/// sum_{i<2^k} rho^i = prod_{j<k} (1 + rho^(2^j)) for every rho, including 0, 1 and -1,
+/// with no division. The squarings are the operations `polynomial(rho, ..)` emits for
+/// a_star, so the builder shares them.
+fn geometric_sum(b: &CircuitBuilder, rho: &BigUint, k: usize) -> BigUint {
+    let f = PrimeField::new(b, SCALAR_MODULUS);
+    let one = constant(b, 1);
+    let mut power = rho.clone();
+    let mut sum = f.add(b, &one, &power);
+    for _ in 1..k {
+        power = f.mul(b, &power, &power);
+        sum = f.mul(b, &sum, &f.add(b, &one, &power));
+    }
+    sum
+}
 
 /// Trace/wire computation only. This does not authorize packed matrices or proofs.
 pub fn trace_preflight(n: usize, attempt: &EnforcedAttempt) -> Result<(u64, u64), String> {
@@ -249,12 +263,10 @@ impl Circuit {
             zn = f.mul(&b, &zn, &zn);
         }
         let fw_z = f.mul(&b, &zn, &polynomial(&b, &f.mul(&b, &rho_inverse, &z), &cs));
-        let one = constant(&b, 1);
-        let mut sum = constant(&b, 0);
+        let sum = geometric_sum(&b, &rho, k);
         let mut weighted_public = constant(&b, 0);
-        // Horner is total at rho=1 and preserves the caller's original order.
+        // Horner preserves the caller's original order.
         for u in publics.limbs.chunks_exact(4).rev() {
-            sum = f.add(&b, &f.mul(&b, &sum, &rho), &one);
             weighted_public = f.add(
                 &b,
                 &f.mul(&b, &weighted_public, &rho),
@@ -417,6 +429,10 @@ pub fn proof_preflight(
 #[cfg(test)]
 #[path = "runtime_guard_tests.rs"]
 mod runtime_guard_tests;
+
+#[cfg(test)]
+#[path = "circuit_tests.rs"]
+mod circuit_tests;
 
 pub struct CompiledCircuit {
     backend: crate::backend::CompiledTrace,

@@ -404,6 +404,31 @@ fn attacks(
             assert!(!diagnostics(&c.trace, &w), "bad inverse advice");
         }
     }
+    // Retain a forged S at its producer and rehint only its descendants.
+    let producer = c
+        .trace
+        .ops
+        .iter()
+        .position(|op| op.outputs == c.endpoints.sum.limbs)
+        .unwrap();
+    let sum = oracle::fr(scalar(&c.endpoints.sum, good));
+    w.clone_from(good);
+    c.endpoints
+        .sum
+        .populate_limbs(&mut w, &(sum + Fr::ONE).into_bigint().0);
+    let all = std::mem::take(&mut c.trace.ops);
+    c.trace.ops = all[producer + 1..].to_vec();
+    c.trace.populate_wire_witness(&mut w);
+    c.trace.ops = all;
+    assert_eq!(oracle::fr(scalar(&c.endpoints.sum, &w)), sum + Fr::ONE);
+    assert!(diagnostics(&c.trace, good));
+    assert!(!diagnostics(&c.trace, &w), "retained forged S");
+    assert_ne!(
+        c.endpoints.terminal_lhs[0].read(&w),
+        c.endpoints.terminal_rhs[0].read(&w),
+        "E0 rejects a retained forged S"
+    );
+    println!("RETAINED_FORGED_S producer_and_E0_reject=true");
     println!(
         "ATTACK_MATRIX valid_fields={} public_words={} raw=12 inverse={}",
         mutants.len(),
@@ -777,6 +802,40 @@ fn compile_gate_fails_closed() {
         profile_preflight(&g)
             .unwrap_err()
             .contains("strict SnarkPack prover profile m45")
+    );
+}
+
+#[test]
+fn scalar_work_beyond_the_weighted_public_sum_is_logarithmic() {
+    use flock_bn254::trace::FieldModulus;
+    let counts = [2usize, 4, 8].map(|n| {
+        let c = Circuit::emit(&trusted(n)).unwrap();
+        print_geometry(n, &c.trace);
+        let count = |kind| {
+            c.trace
+                .ops
+                .iter()
+                .filter(|op| op.kind == OpKind::Field(FieldModulus::Scalar, kind))
+                .count()
+        };
+        (n, count(Kind::Mul), count(Kind::Add))
+    });
+    println!("SCALAR_FIELD_OPERATIONS (n, mul, add) {counts:?}");
+    // The ordered weighted public sum is one Horner step per public input. Everything
+    // else may grow only by a fixed amount per folding round.
+    let per_round = counts
+        .windows(2)
+        .map(|pair| {
+            let publics = pair[1].0 - pair[0].0;
+            (
+                pair[1].1 - pair[0].1 - publics,
+                pair[1].2 - pair[0].2 - publics,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        per_round[0], per_round[1],
+        "per-round scalar work {per_round:?}"
     );
 }
 
