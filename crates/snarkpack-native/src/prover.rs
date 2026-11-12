@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::ops::{AddAssign, MulAssign, Neg};
 
 use super::{
-    commitment,
+    batch_into_affine, commitment,
     commitment::{VKey, WKey},
     compress,
     errors::Error,
@@ -77,11 +77,12 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     let r_inv = structured_scalar_power(proofs.len(), &r.inverse().unwrap());
 
     // B^{r}
-    let b_r = b
-        .par_iter()
-        .zip(r_vec.par_iter())
-        .map(|(bi, ri)| mul!(bi.into_group(), ri.clone()).into_affine())
-        .collect::<Vec<_>>();
+    let b_r = batch_into_affine(
+        &b.par_iter()
+            .zip(r_vec.par_iter())
+            .map(|(bi, ri)| mul!(bi.into_group(), ri.clone()))
+            .collect::<Vec<_>>(),
+    );
 
     let refb_r = &b_r;
     let refr_vec = &r_vec;

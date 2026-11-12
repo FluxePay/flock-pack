@@ -34,20 +34,71 @@ pub(crate) fn structured_scalar_power<F: Field>(num: usize, s: &F) -> Vec<F> {
     powers
 }
 
+/// Converts projective points to affine in parallel batches of at most
+/// `AFFINE_BATCH` points; each batch shares one field inversion (Montgomery's
+/// trick). The identity maps to the affine identity.
+pub(crate) fn batch_into_affine<G: CurveGroup>(points: &[G]) -> Vec<G::Affine> {
+    points
+        .par_chunks(AFFINE_BATCH)
+        .flat_map_iter(G::normalize_batch)
+        .collect()
+}
+const AFFINE_BATCH: usize = 1024;
+
 /// compress is similar to commit::{V,W}KEY::compress: it modifies the `vec`
 /// vector by setting the value at index $i:0 -> split$  $vec[i] = vec[i] +
 /// vec[i+split]^scaler$. The `vec` vector is half of its size after this call.
 pub(crate) fn compress<C: AffineRepr>(vec: &mut Vec<C>, split: usize, scaler: &C::ScalarField) {
-    let (left, right) = vec.split_at_mut(split);
-    left.par_iter_mut()
+    let (left, right) = vec.split_at(split);
+    let folded = left
+        .par_iter()
         .zip(right.par_iter())
-        .for_each(|(a_l, a_r)| {
-            //let mut x = mul!(a_r.into_group(), scaler.clone());
-            let sc = scaler.clone();
-            let mut x = a_r.mul(sc);
+        .map(|(a_l, a_r)| {
+            let mut x = a_r.mul(*scaler);
             x.add_assign(*a_l);
-            *a_l = x.into_affine();
-        });
-    let len = left.len();
-    vec.resize(len, C::zero());
+            x
+        })
+        .collect::<Vec<_>>();
+    *vec = batch_into_affine(&folded);
+}
+
+#[cfg(test)]
+mod batch_into_affine_tests {
+    use super::*;
+    use ark_bn254::{G1Projective, G2Projective};
+    use rand_core::SeedableRng;
+
+    fn matches_single_point_conversion<G: CurveGroup>(rng: &mut rand_chacha::ChaChaRng) {
+        for len in [
+            0,
+            1,
+            AFFINE_BATCH - 1,
+            AFFINE_BATCH,
+            AFFINE_BATCH + 1,
+            2 * AFFINE_BATCH + 3,
+        ] {
+            let points = (0..len)
+                .map(|i| {
+                    let p = G::rand(rng);
+                    match i % 5 {
+                        0 => G::zero(),
+                        // Cancellation leaves a noncanonical projective identity.
+                        1 => p - p,
+                        2 => p.into_affine().into_group(),
+                        _ => p + p,
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert!(len < 2 || points[1].is_zero());
+            let expected = points.iter().map(|p| p.into_affine()).collect::<Vec<_>>();
+            assert_eq!(batch_into_affine(&points), expected, "len={len}");
+        }
+    }
+
+    #[test]
+    fn batched_affine_conversion_matches_single_point_conversion() {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(11);
+        matches_single_point_conversion::<G1Projective>(&mut rng);
+        matches_single_point_conversion::<G2Projective>(&mut rng);
+    }
 }

@@ -1,6 +1,6 @@
 use crate::ip;
-use crate::Error;
-use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
+use crate::{batch_into_affine, Error};
+use ark_ec::{pairing::Pairing, AffineRepr};
 use ark_ff::CyclotomicMultSubgroup;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::{
@@ -74,19 +74,18 @@ where
         if self.a.len() != s_vec.len() {
             return Err(Error::InvalidKeyLength);
         }
-        let (a, b) = self
+        let (a, b): (Vec<G::Group>, Vec<G::Group>) = self
             .a
             .par_iter()
             .zip(self.b.par_iter())
             .zip(s_vec.par_iter())
-            .map(|((ap, bp), si)| {
-                let v1s = ap.mul(si).into_affine();
-                let v2s = bp.mul(si).into_affine();
-                (v1s, v2s)
-            })
+            .map(|((ap, bp), si)| (ap.mul(si), bp.mul(si)))
             .unzip();
 
-        Ok(Self { a: a, b: b })
+        Ok(Self {
+            a: batch_into_affine(&a),
+            b: batch_into_affine(&b),
+        })
     }
 
     /// Returns the left and right commitment key part. It makes copy.
@@ -113,7 +112,7 @@ where
         if left.a.len() != right.a.len() {
             return Err(Error::InvalidKeyLength);
         }
-        let (a, b): (Vec<G>, Vec<G>) = left
+        let (a, b): (Vec<G::Group>, Vec<G::Group>) = left
             .a
             .par_iter()
             .zip(left.b.par_iter())
@@ -124,11 +123,14 @@ where
                 let mut rb = right_b.mul(scale);
                 ra.add_assign(left_a);
                 rb.add_assign(left_b);
-                (ra.into_affine(), rb.into_affine())
+                (ra, rb)
             })
             .unzip();
 
-        Ok(Self { a: a, b: b })
+        Ok(Self {
+            a: batch_into_affine(&a),
+            b: batch_into_affine(&b),
+        })
     }
 
     /// Returns the first values in the vector of v1 and v2 (respectively
@@ -192,7 +194,7 @@ mod tests {
     use super::*;
     use crate::srs::structured_generators_scalar_power;
     use ark_bls12_381::{Bls12_381 as Bls12, Fr, G1Projective, G2Projective};
-    use ark_ec::Group;
+    use ark_ec::{CurveGroup, Group};
     use ark_std::UniformRand;
     use rand_core::SeedableRng;
 
