@@ -1,0 +1,353 @@
+use ark_bn254::{Bn254, Fq, Fq2, Fq6, Fq12, Fr, G1Affine, G2Affine};
+use ark_ec::{AffineRepr, pairing::Pairing};
+use ark_ff::{AdditiveGroup, Field, PrimeField};
+use flock_bn254::{
+    extension::{Context, Element, Fp12},
+    snarkpack::target::Gt,
+    tables::Kind,
+    trace::{BigUint, CircuitBuilder, FieldModulus, OpKind, WordKind},
+};
+fn products(t: &flock_bn254::trace::Trace) -> usize {
+    t.ops
+        .iter()
+        .map(|o| match o.kind {
+            OpKind::Field(FieldModulus::Base, Kind::Mul) => 1,
+            OpKind::Fp2Mul => 3,
+            _ => 0,
+        }).sum()
+}
+#[test]
+fn checked_gt_cost() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let raw = Fp12::witness(&c);
+    Gt::checked(&c, &raw);
+    let trace = b.build();
+    let n = products(&trace);
+    let mut counts = std::collections::BTreeMap::new();
+    for op in &trace.ops {
+        *counts.entry(format!("{:?}", op.kind)).or_insert(0usize) += 1;
+    }
+    for modulus in [FieldModulus::Base, FieldModulus::Scalar] {
+        for kind in [Kind::Add, Kind::Sub, Kind::Mul] {
+            counts.entry(format!("{:?}", OpKind::Field(modulus, kind))).or_insert(0);
+        }
+    }
+    for kind in [WordKind::And, WordKind::Or, WordKind::Xor, WordKind::Not,
+        WordKind::Eq, WordKind::Shl, WordKind::Select, WordKind::AssertEq,
+        WordKind::AssertEqCond, WordKind::RangeQ, WordKind::RangeR] {
+        counts.entry(format!("{:?}", OpKind::Word(kind))).or_insert(0);
+    }
+    for kind in [OpKind::InverseFq, OpKind::Blake3, OpKind::Bridge, OpKind::WeightedMac] {
+        counts.entry(format!("{kind:?}")).or_insert(0);
+    }
+    for (kind, count) in counts {
+        println!("GT_MEMBERSHIP_OP {kind}={count}");
+    }
+    println!("GT_MEMBERSHIP_FQ_PRODUCTS={n}");
+    assert!(n <= 2700, "membership product budget exceeded: {n}");
+}
+#[test]
+fn full_fr_power_cost() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let raw = Fp12::witness(&c);
+    let gt = Gt::checked(&c, &raw);
+    let exponent = BigUint::new_witness(&b, 4);
+    gt.pow(&c, &exponent);
+    let trace = b.build();
+    let n = products(&trace);
+    println!("GT_MEMBERSHIP_AND_POWER_FQ_PRODUCTS={n}");
+    assert!(
+        n <= 15000,
+        "membership plus full-Fr power budget exceeded: {n}"
+    );
+}
+fn dense() -> Fq12 {
+    let q = |a, b| Fq2::new(Fq::from(a), Fq::from(b));
+    Fq12::new(
+        Fq6::new(q(2u64, 3), q(5, 7), q(11, 13)),
+        Fq6::new(q(17, 19), q(23, 29), q(31, 37)),
+    )
+}
+#[test]
+fn gt_membership_negatives_and_native_order_oracle() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let raw = Fp12::witness(&c);
+    Gt::checked(&c, &raw);
+    let trace = b.build();
+    let a = dense();
+    let unitary = a.frobenius_map(6) * a.inverse().unwrap();
+    let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+    let cyclotomic = unitary.frobenius_map(2) * unitary;
+    assert_ne!(cyclotomic, Fq12::ZERO);
+    assert_eq!(
+        cyclotomic.frobenius_map(4) * cyclotomic,
+        cyclotomic.frobenius_map(2)
+    );
+    assert_ne!(unitary.pow(Fr::MODULUS), Fq12::ONE);
+    assert_eq!(unitary.frobenius_map(6) * unitary, Fq12::ONE);
+    assert_ne!(a.pow(Fr::MODULUS), Fq12::ONE);
+    assert_eq!((-Fq12::ONE).square(), Fq12::ONE);
+    assert_ne!(cyclotomic.pow(Fr::MODULUS), Fq12::ONE);
+    for (label, value) in [
+        ("cyclotomic_non_gt", cyclotomic),
+        ("identity", Fq12::ONE),
+        ("prime", prime),
+        ("inverse", prime.inverse().unwrap()),
+        ("product", prime * prime),
+        ("varied", prime.pow([0x13579bdf2468ace0, 0xfedcba9876543210])),
+        ("zero", Fq12::ZERO),
+        ("order2", -Fq12::ONE),
+        ("unitary", unitary),
+        ("arbitrary", a),
+    ] {
+        let expected = value != Fq12::ZERO && value.pow(Fr::MODULUS) == Fq12::ONE;
+        let mut w = trace.new_witness_filler();
+        raw.populate(&mut w, value);
+        trace.populate_wire_witness(&mut w);
+        // Here nonidentity positives check only the native order oracle.
+        // backend::tests::gt_registered_primitive_proof proves paired fixtures
+        // on one packed circuit; this loop streams invalid inputs and identity.
+        if !expected || value == Fq12::ONE {
+            assert_eq!(trace.satisfies(&w), expected, "{label}");
+        }
+        println!(
+            "GT_CASE {label} native_order_member={expected} matrix_checked={}",
+            !expected || value == Fq12::ONE
+        );
+    }
+    for (coefficient, wires) in raw.wires().chunks_exact(4).enumerate() {
+        let mut q_plus_one = flock_bn254::BASE_MODULUS;
+        q_plus_one[0] += 1;
+        for limbs in [flock_bn254::BASE_MODULUS, q_plus_one, [u64::MAX; 4]] {
+            let mut w = trace.new_witness_filler();
+            raw.populate(&mut w, Fq12::ONE);
+            BigUint { limbs: wires.to_vec() }.populate_limbs(&mut w, &limbs);
+            trace.populate_wire_witness(&mut w);
+            assert!(!trace.satisfies(&w), "alias coefficient {coefficient}");
+        }
+    }
+}
+
+#[test]
+fn full_fr_native_differentials_and_rehinted_attacks() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let raw = Fp12::witness(&c);
+    let gt = Gt::checked(&c, &raw);
+    let scalar = BigUint::new_inout(&b, 4);
+    let result = gt.pow(&c, &scalar);
+    let expected = Fp12::witness(&c);
+    result.value().assert_equal(&c, &expected);
+    let trace = b.build();
+    let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+    for scalar_value in [Fr::ZERO, Fr::ONE, -Fr::ONE, Fr::from(2u64).pow([253])] {
+        let mut w = trace.new_witness_filler();
+        raw.populate(&mut w, prime);
+        scalar.populate_limbs(&mut w, &scalar_value.into_bigint().0);
+        expected.populate(&mut w, prime.pow(scalar_value.into_bigint()));
+        trace.populate_wire_witness(&mut w);
+        // Positive readback only here; paired full-Fr proof acceptance lives in backend tests.
+        assert_eq!(
+            result.value().read(&w),
+            prime.pow(scalar_value.into_bigint())
+        );
+        // Recomputed field hints cannot satisfy the checked subgroup/output equations.
+        w[raw.wires()[0]] ^= 1;
+        trace.populate_wire_witness(&mut w);
+        assert!(!trace.satisfies(&w));
+        println!("GT_POWER boundary={:?}", scalar_value.into_bigint().0);
+    }
+    let mut w = trace.new_witness_filler();
+    raw.populate(&mut w, Fq12::ONE);
+    expected.populate(&mut w, Fq12::ONE);
+    scalar.populate_limbs(&mut w, &flock_bn254::SCALAR_MODULUS);
+    trace.populate_wire_witness(&mut w);
+    assert!(!trace.satisfies(&w));
+    scalar.populate_limbs(&mut w, &[u64::MAX; 4]);
+    trace.populate_wire_witness(&mut w);
+    assert!(!trace.satisfies(&w));
+}
+
+fn integer(limbs: &[u64]) -> num_bigint::BigUint {
+    num_bigint::BigUint::from_bytes_le(&limbs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+}
+fn coefficients(value: Fq12) -> [Fq; 12] {
+    [value.c0.c0.c0, value.c0.c0.c1, value.c0.c1.c0, value.c0.c1.c1,
+     value.c0.c2.c0, value.c0.c2.c1, value.c1.c0.c0, value.c1.c0.c1,
+     value.c1.c1.c0, value.c1.c1.c1, value.c1.c2.c0, value.c1.c2.c1]
+}
+#[test]
+fn exact_gt_integer_spec() {
+    use num_bigint::{BigInt, BigUint as Integer};
+    let q = integer(&Fq::MODULUS.0);
+    let r = integer(&Fr::MODULUS.0);
+    assert_eq!(q, integer(&flock_bn254::BASE_MODULUS));
+    assert_eq!(r, integer(&flock_bn254::SCALAR_MODULUS));
+    let t = 29793968203157093288u128;
+    assert_eq!(t, 6 * 4965661367192848881u128 + 2);
+    let phi = q.pow(4) - q.pow(2) + Integer::from(1u32);
+    let l = Integer::from(t) + &q + q.pow(3) - q.pow(2);
+    assert_eq!(&phi % &r, Integer::from(0u32));
+    assert_eq!(&l % &r, Integer::from(0u32));
+    let (mut a, mut b) = (phi, l);
+    while b != Integer::from(0u32) {
+        (a, b) = (b.clone(), a % b);
+    }
+    assert_eq!(a, r);
+    // Signed integers independently avoid the production unsigned update.
+    let mut remaining = BigInt::from(t);
+    let mut digits = Vec::new();
+    while remaining != BigInt::from(0) {
+        let digit = if &remaining % 2 == BigInt::from(0) { 0 }
+            else if &remaining % 4 == BigInt::from(1) { 1 } else { -1 };
+        digits.push(digit);
+        remaining = (remaining - digit) / 2;
+    }
+    assert_eq!(digits.len(), 66);
+    assert_eq!(digits.last(), Some(&1));
+    assert_eq!(digits.iter().filter(|&&d| d != 0).count(), 22);
+    assert!(digits.windows(2).all(|d| d[0] == 0 || d[1] == 0));
+    assert_eq!(digits.len() - 1, 65);
+    assert_eq!(digits[..65].iter().filter(|&&d| d != 0).count(), 21);
+    let reconstructed = digits.iter().rev().fold(BigInt::from(0), |v, &d| v * 2 + d);
+    assert_eq!(reconstructed, BigInt::from(t));
+    println!("GT_INTEGER gcd=r naf_len=66 squares=65 products=21");
+}
+#[test]
+fn gt_frobenius_and_chain_native_coefficients() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let raw = Fp12::witness(&c);
+    let gt = Gt::checked(&c, &raw);
+    assert_eq!(gt.value().wires(), raw.wires());
+    let trace = b.build();
+    let terminal = trace.ops.iter().rev().take(48).collect::<Vec<_>>();
+    assert!(terminal.iter().all(|o| o.kind == OpKind::Word(WordKind::AssertEq)));
+    let a = dense();
+    let unitary = a.frobenius_map(6) * a.inverse().unwrap();
+    let cyclotomic = unitary.frobenius_map(2) * unitary;
+    let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+    for value in [Fq12::ONE, cyclotomic, prime, cyclotomic.square()] {
+        let mut w = trace.new_witness_filler();
+        raw.populate(&mut w, value);
+        trace.populate_wire_witness(&mut w);
+        let t = 29793968203157093288u128;
+        let native = value.pow([t as u64, (t >> 64) as u64])
+            * value.frobenius_map(1) * value.frobenius_map(2).inverse().unwrap()
+            * value.frobenius_map(3);
+        let expected = coefficients(native).into_iter().flat_map(|v| v.into_bigint().0).collect::<Vec<_>>();
+        for (op, limb) in terminal.iter().rev().zip(expected) {
+            assert_eq!(w[op.inputs[0]], limb, "production short-chain terminal limb");
+        }
+    }
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let raw = Fp12::witness(&c);
+    let maps = [1, 2, 3, 4, 6].map(|p| raw.frobenius(&c, p));
+    let conjugate = raw.conjugate(&c);
+    let trace = b.build();
+    let q = integer(&Fq::MODULUS.0);
+    for value in [Fq12::ONE, a, cyclotomic, prime] {
+        let mut w = trace.new_witness_filler();
+        raw.populate(&mut w, value);
+        trace.populate_wire_witness(&mut w);
+        for (map, p) in maps.iter().zip([1, 2, 3, 4, 6]) {
+            let native = value.pow(q.pow(p).to_u64_digits());
+            assert_eq!(map.read(&w), native);
+            for (wires, coefficient) in map.wires().chunks_exact(4).zip(coefficients(native)) {
+                for (&wire, limb) in wires.iter().zip(coefficient.into_bigint().0) {
+                    assert_eq!(w[wire], limb);
+                }
+            }
+        }
+        assert_eq!(conjugate.read(&w), value.pow(q.pow(6).to_u64_digits()));
+    }
+    // Range-only positive avoids conflating canonicality with GT membership.
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let raw = Fp12::witness(&c);
+    for wires in raw.wires().chunks_exact(4) {
+        c.f.assert_canonical(c.b, &BigUint { limbs: wires.to_vec() });
+    }
+    let trace = b.build();
+    let mut w = trace.new_witness_filler();
+    let mut max_canonical = flock_bn254::BASE_MODULUS;
+    max_canonical[0] -= 1;
+    for wires in raw.wires().chunks_exact(4) {
+        BigUint { limbs: wires.to_vec() }.populate_limbs(&mut w, &max_canonical);
+    }
+    trace.populate_wire_witness(&mut w);
+    assert!(trace.satisfies(&w));
+    println!("GT_COEFFICIENTS frobenius=1,2,3,4,6 terminal_limbs=48 canonical_q_minus_one=true");
+}
+
+#[test]
+fn gt_cyclotomic_premise_control() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let raw = Fp12::witness(&c);
+    c.b.assert_eq("nonzero", raw.is_zero(&c), c.b.add_constant(0));
+    raw.frobenius(&c, 4).mul(&c, &raw).assert_equal(&c, &raw.frobenius(&c, 2));
+    let trace = b.build();
+    let a = dense();
+    let unitary = a.frobenius_map(6) * a.inverse().unwrap();
+    let cyclotomic = unitary.frobenius_map(2) * unitary;
+    assert_ne!(cyclotomic.pow(Fr::MODULUS), Fq12::ONE);
+    let mut w = trace.new_witness_filler();
+    raw.populate(&mut w, cyclotomic);
+    trace.populate_wire_witness(&mut w);
+    assert!(trace.satisfies(&w), "omitting short equation admits cyclotomic non-GT");
+    println!("GT_OMITTED_SHORT_CONTROL cyclotomic_non_gt_admitted=true");
+}
+
+#[test]
+fn joint_split_shipping_cost() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let x = Gt::checked(&c, &Fp12::witness(&c));
+    let y = Gt::checked(&c, &Fp12::witness(&c));
+    let a = BigUint::new_witness(&b, 4);
+    let d = BigUint::new_witness(&b, 4);
+    Gt::pow_product2(&c, &x, &a, &y, &d);
+    let trace = b.build();
+    let g = flock_bn254::backend::Geometry::for_trace(&trace);
+    let n = products(&trace);
+    println!("JOINT_COST scope=whole_two_admissions_plus_joint fqmul={n} dense={} committed={} padded={} copies={} tables={:?}",
+        g.dense_words, g.committed_words, g.padded_bits, g.copy_cells, g.tables);
+    assert!(n <= 15000, "joint full-Fr FqMul reduction: {n}");
+    assert!(g.dense_words <= 16000000, "joint dense-word reduction: {}", g.dense_words);
+}
+
+#[test]
+fn joint_split_native_boundaries() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let xr = Fp12::witness(&c);
+    let yr = Fp12::witness(&c);
+    let x = Gt::checked(&c, &xr);
+    let y = Gt::checked(&c, &yr);
+    let a = BigUint::new_witness(&b, 4);
+    let bscalar = BigUint::new_witness(&b, 4);
+    let out = Gt::pow_product2(&c, &x, &a, &y, &bscalar);
+    let trace = b.build();
+    let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+    let d = Fr::from(flock_bn254::trace::SCALAR_SPLIT_D);
+    let cases = [Fr::ZERO, Fr::ONE, -Fr::ONE, Fr::from(2u64).pow([253]), d-Fr::ONE, d, d+Fr::ONE];
+    for (left, right) in [(Fq12::ONE, prime), (prime, Fq12::ONE),
+        (prime, prime), (prime, prime.inverse().unwrap()), (prime, prime.pow([17]))] {
+        for (i, av) in cases.iter().enumerate() {
+            let bv = cases[(i + 3) % cases.len()];
+            let mut w = trace.new_witness_filler();
+            xr.populate(&mut w, left);
+            yr.populate(&mut w, right);
+            a.populate_limbs(&mut w, &av.into_bigint().0);
+            bscalar.populate_limbs(&mut w, &bv.into_bigint().0);
+            trace.populate_wire_witness(&mut w);
+            assert_eq!(out.value().read(&w), left.pow(av.into_bigint()) * right.pow(bv.into_bigint()));
+        }
+    }
+    println!("JOINT_NATIVE cases=35 full_Fr=true identities_equal_inverse=true");
+}

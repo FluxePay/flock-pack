@@ -1,0 +1,1099 @@
+//! Fixed operation trace. Native evaluation supplies advice; bounded tables check it.
+use crate::{
+    BASE_MODULUS, SCALAR_MODULUS,
+    tables::{ArithmeticTable, BooleanBuilder, BooleanTable, Expr, Gate, Kind},
+};
+use num_bigint::BigUint as Integer;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
+pub type Wire = usize;
+pub type WitnessFiller = Vec<u64>;
+#[derive(Clone)]
+pub struct BigUint {
+    pub limbs: Vec<Wire>,
+}
+pub const SCALAR_SPLIT_D: u128 = 147946756881789318990833708069417712966;
+
+impl BigUint {
+    /// Exact Euclidean split; both outputs retain four limbs and have zero high halves.
+    pub fn scalar_split(&self, b: &CircuitBuilder) -> (Self, Self) {
+        assert_eq!(self.limbs.len(), 4);
+        let out = b.emit(OpKind::Word(WordKind::ScalarSplit), self.limbs.clone(), 8);
+        (Self { limbs: out[..4].to_vec() }, Self { limbs: out[4..].to_vec() })
+    }
+    pub fn new_inout(b: &CircuitBuilder, n: usize) -> Self {
+        Self {
+            limbs: (0..n).map(|_| b.input(true)).collect(),
+        }
+    }
+    pub fn new_witness(b: &CircuitBuilder, n: usize) -> Self {
+        Self {
+            limbs: (0..n).map(|_| b.input(false)).collect(),
+        }
+    }
+    pub fn populate_limbs(&self, w: &mut WitnessFiller, x: &[u64]) {
+        assert_eq!(x.len(), self.limbs.len());
+        for (&i, &v) in self.limbs.iter().zip(x) {
+            w[i] = v;
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WordKind {
+    And,
+    Or,
+    Xor,
+    Not,
+    Eq,
+    Shl,
+    Select,
+    AssertEq,
+    AssertEqCond,
+    RangeQ,
+    RangeR,
+    /// Four canonical Fr input limbs; quotient four then remainder four output limbs.
+    ScalarSplit,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FieldModulus {
+    Base,
+    Scalar,
+}
+impl FieldModulus {
+    pub fn limbs(self) -> [u64; 4] {
+        match self {
+            Self::Base => BASE_MODULUS,
+            Self::Scalar => SCALAR_MODULUS,
+        }
+    }
+    fn from_limbs(limbs: [u64; 4]) -> Self {
+        match limbs {
+            BASE_MODULUS => Self::Base,
+            SCALAR_MODULUS => Self::Scalar,
+            _ => panic!("unsupported field modulus"),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpKind {
+    Field(FieldModulus, Kind),
+    /// Fq-only: four canonical components in, two canonical components out.
+    Fp2Mul,
+    InverseFq,
+    Blake3,
+    Bridge,
+    WeightedMac,
+    Word(WordKind),
+}
+#[derive(Clone, Debug)]
+pub struct Operation {
+    pub kind: OpKind,
+    pub inputs: Vec<Wire>,
+    pub outputs: Vec<Wire>,
+}
+/// Exact wire identity is required: equal advice values do not identify inputs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct OperationKey {
+    kind: OpKind,
+    inputs: [Wire; 8],
+    input_arity: usize,
+    output_arity: usize,
+}
+impl OperationKey {
+    fn new(kind: OpKind, inputs: &[Wire], output_arity: usize) -> Option<Self> {
+        let commutative_group = match kind {
+            OpKind::Field(_, Kind::Add | Kind::Mul) if output_arity == 4 => 4,
+            OpKind::Field(_, Kind::Sub) | OpKind::InverseFq if output_arity == 4 => 0,
+            OpKind::Word(WordKind::And | WordKind::Or | WordKind::Xor | WordKind::Eq)
+                if output_arity == 1 =>
+            {
+                1
+            }
+            OpKind::Word(WordKind::Not | WordKind::Shl | WordKind::Select) if output_arity == 1 => {
+                0
+            }
+            _ => return None,
+        };
+        assert!(inputs.len() <= 8);
+        let mut key = Self {
+            kind,
+            inputs: [0; 8],
+            input_arity: inputs.len(),
+            output_arity,
+        };
+        key.inputs[..inputs.len()].copy_from_slice(inputs);
+        // Compare complete operands; limb order within each field element is semantic.
+        if commutative_group != 0 {
+            let (a, b) = key.inputs[..inputs.len()].split_at_mut(commutative_group);
+            if a > b {
+                a.swap_with_slice(b);
+            }
+        }
+        Some(key)
+    }
+}
+#[derive(Default)]
+struct State {
+    values: Vec<Option<u64>>,
+    public: Vec<Wire>,
+    ops: Vec<Operation>,
+    canonical: HashSet<([Wire; 4], [u64; 4])>,
+    constants: HashMap<u64, Wire>,
+    derived: HashMap<OperationKey, usize>,
+    #[cfg(test)]
+    sharing_hits: HashMap<OpKind, usize>,
+    #[cfg(test)]
+    cache_allocation: cache_allocation::Counters,
+}
+#[derive(Default)]
+pub struct CircuitBuilder {
+    state: RefCell<State>,
+}
+impl CircuitBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    fn input(&self, public: bool) -> Wire {
+        let mut s = self.state.borrow_mut();
+        let i = s.values.len();
+        s.values.push(None);
+        if public {
+            s.public.push(i);
+        }
+        i
+    }
+    pub fn add_constant_64(&self, v: u64) -> Wire {
+        let mut s = self.state.borrow_mut();
+        if let Some(&i) = s.constants.get(&v) {
+            return i;
+        }
+        let i = s.values.len();
+        s.values.push(Some(v));
+        s.constants.insert(v, i);
+        i
+    }
+    pub fn add_constant(&self, v: u64) -> Wire {
+        self.add_constant_64(v)
+    }
+    fn emit(&self, kind: OpKind, inputs: Vec<Wire>, n: usize) -> Vec<Wire> {
+        let mut s = self.state.borrow_mut();
+        let key = OperationKey::new(kind, &inputs, n);
+        if let Some(index) = key.as_ref().and_then(|key| s.derived.get(key)).copied() {
+            #[cfg(test)]
+            {
+                *s.sharing_hits.entry(kind).or_default() += 1;
+            }
+            return s.ops[index].outputs.clone();
+        }
+        let outputs = (0..n)
+            .map(|_| {
+                let i = s.values.len();
+                s.values.push(None);
+                i
+            })
+            .collect::<Vec<_>>();
+        if let Some(key) = key {
+            let index = s.ops.len();
+            #[cfg(test)]
+            s.cache_allocation.begin();
+            s.derived.insert(key, index);
+            #[cfg(test)]
+            {
+                s.cache_allocation = cache_allocation::Counters::end();
+            }
+        }
+        s.ops.push(Operation {
+            kind,
+            inputs,
+            outputs: outputs.clone(),
+        });
+        outputs
+    }
+    fn word(&self, kind: WordKind, inputs: &[Wire]) -> Wire {
+        let constants = inputs
+            .iter()
+            .map(|&i| self.state.borrow().values[i])
+            .collect::<Option<Vec<_>>>();
+        if let Some(v) = constants {
+            return self.add_constant_64(word_eval(kind, &v));
+        }
+        self.emit(OpKind::Word(kind), inputs.to_vec(), 1)[0]
+    }
+    pub fn band(&self, a: Wire, b: Wire) -> Wire {
+        if a == b {
+            a
+        } else {
+            self.word(WordKind::And, &[a, b])
+        }
+    }
+    pub fn bor(&self, a: Wire, b: Wire) -> Wire {
+        if a == b {
+            a
+        } else {
+            self.word(WordKind::Or, &[a, b])
+        }
+    }
+    pub fn bxor(&self, a: Wire, b: Wire) -> Wire {
+        if a == b {
+            self.add_constant_64(0)
+        } else {
+            self.word(WordKind::Xor, &[a, b])
+        }
+    }
+    pub fn bnot(&self, a: Wire) -> Wire {
+        self.word(WordKind::Not, &[a])
+    }
+    pub fn icmp_eq(&self, a: Wire, b: Wire) -> Wire {
+        if a == b {
+            self.add_constant_64(u64::MAX)
+        } else {
+            self.word(WordKind::Eq, &[a, b])
+        }
+    }
+    pub fn shl(&self, a: Wire, n: u32) -> Wire {
+        let amount = self.add_constant_64(n as u64);
+        self.word(WordKind::Shl, &[a, amount])
+    }
+    pub fn select(&self, c: Wire, a: Wire, b: Wire) -> Wire {
+        if a == b {
+            a
+        } else {
+            self.word(WordKind::Select, &[c, a, b])
+        }
+    }
+    pub fn assert_eq(&self, _: &str, a: Wire, b: Wire) {
+        if a != b {
+            self.emit(OpKind::Word(WordKind::AssertEq), vec![a, b], 0);
+        }
+    }
+    pub fn assert_eq_cond(&self, _: &str, a: Wire, b: Wire, c: Wire) {
+        if a != b {
+            self.emit(OpKind::Word(WordKind::AssertEqCond), vec![a, b, c], 0);
+        }
+    }
+    pub(crate) fn weighted_mac(&self, rho: &BigUint, x: &BigUint, t: &BigUint) -> BigUint {
+        assert_eq!(rho.limbs.len(), 4);
+        assert_eq!(x.limbs.len(), 4);
+        assert_eq!(t.limbs.len(), 4);
+        let inputs = rho
+            .limbs
+            .iter()
+            .chain(&x.limbs)
+            .chain(&t.limbs)
+            .copied()
+            .collect();
+        let limbs = self.emit(OpKind::WeightedMac, inputs, 4);
+        self.state
+            .borrow_mut()
+            .canonical
+            .insert((limbs.clone().try_into().unwrap(), SCALAR_MODULUS));
+        BigUint { limbs }
+    }
+    pub(crate) fn compress(&self, inputs: Vec<Wire>) -> Vec<Wire> {
+        assert_eq!(inputs.len(), 14);
+        self.emit(OpKind::Blake3, inputs, 8)
+    }
+    pub(crate) fn fp2_mul(&self, values: [&BigUint; 4]) -> (BigUint, BigUint) {
+        for v in values { assert_eq!(v.limbs.len(), 4); }
+        let inputs = values.iter().flat_map(|v| v.limbs.iter().copied()).collect::<Vec<_>>();
+        let constants = inputs.iter().map(|&i| self.state.borrow().values[i]).collect::<Option<Vec<_>>>();
+        let output = if let Some(v) = constants.filter(|v| v.chunks_exact(4)
+            .all(|x| integer(x) < integer(&BASE_MODULUS))) {
+            crate::tables::Fp2MulTable::evaluate(&v).into_iter().map(|x| self.add_constant_64(x)).collect()
+        } else {
+            // Deliberately uncached: OperationKey remains eight wires.
+            self.emit(OpKind::Fp2Mul, inputs, 8)
+        };
+        for part in output.chunks_exact(4) {
+            self.state.borrow_mut().canonical.insert((part.try_into().unwrap(), BASE_MODULUS));
+        }
+        (BigUint { limbs: output[..4].to_vec() }, BigUint { limbs: output[4..].to_vec() })
+    }
+    #[cfg(test)]
+    pub(crate) fn operation_counts(&self) -> HashMap<OpKind, usize> {
+        let mut counts = HashMap::new();
+        for op in &self.state.borrow().ops {
+            *counts.entry(op.kind).or_insert(0) += 1;
+        }
+        counts
+    }
+    #[cfg(test)]
+    pub(crate) fn sharing_statistics(&self) -> serde_json::Value {
+        let s = self.state.borrow();
+        let entries = s.derived.len();
+        let capacity = s.derived.capacity();
+        // Conservative bucket/control allocation charge, not allocator telemetry.
+        // Doubling covers table slack; triple live covers overlapping growth tables.
+        let live_bound =
+            2 * capacity.next_power_of_two() * (std::mem::size_of::<(OperationKey, usize)>() + 1)
+                + 64;
+        let hits = s
+            .sharing_hits
+            .iter()
+            .map(|(k, v)| (format!("{k:?}"), *v))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        serde_json::json!({"entries":entries,"capacity":capacity,"hits":hits,
+            "key_bytes":std::mem::size_of::<OperationKey>(),
+            "cache_requested_live_bytes":s.cache_allocation.live,
+            "cache_requested_peak_bytes":s.cache_allocation.peak,
+            "cache_requested_total_bytes":s.cache_allocation.total,
+            "cache_allocation_calls":s.cache_allocation.calls,
+            "cache_live_allocation_bound_bytes":live_bound,
+            "cache_growth_peak_bound_bytes":3 * live_bound,
+            "values_capacity":s.values.capacity(),"operations_capacity":s.ops.capacity(),
+            "canonical_entries":s.canonical.len(),"canonical_capacity":s.canonical.capacity(),
+            "constant_entries":s.constants.len(),"constant_capacity":s.constants.capacity()})
+    }
+    pub fn build(self) -> Trace {
+        let s = self.state.into_inner();
+        #[cfg(test)]
+        {
+            s.cache_allocation.begin();
+            drop(s.derived);
+            assert_eq!(cache_allocation::Counters::end().live, 0);
+        }
+        Trace {
+            values: s.values,
+            public: s.public,
+            ops: s.ops,
+        }
+    }
+}
+pub struct PrimeField {
+    modulus: [u64; 4],
+}
+impl PrimeField {
+    pub fn new(_: &CircuitBuilder, modulus: [u64; 4]) -> Self {
+        assert!(modulus == BASE_MODULUS || modulus == SCALAR_MODULUS);
+        Self { modulus }
+    }
+    pub fn assert_canonical(&self, b: &CircuitBuilder, v: &BigUint) {
+        let key = (v.limbs.clone().try_into().unwrap(), self.modulus);
+        if b.state.borrow_mut().canonical.insert(key) {
+            b.emit(
+                OpKind::Word(if self.modulus == BASE_MODULUS {
+                    WordKind::RangeQ
+                } else {
+                    WordKind::RangeR
+                }),
+                v.limbs.clone(),
+                0,
+            );
+        }
+    }
+    fn op(&self, b: &CircuitBuilder, k: OpKind, a: &BigUint, c: Option<&BigUint>) -> BigUint {
+        assert_eq!(a.limbs.len(), 4);
+        if let Some(c) = c {
+            assert_eq!(c.limbs.len(), 4);
+        }
+        let mut inputs = a.limbs.clone();
+        if let Some(c) = c {
+            inputs.extend(&c.limbs);
+        }
+        let constants = inputs
+            .iter()
+            .map(|&i| b.state.borrow().values[i])
+            .collect::<Option<Vec<_>>>()
+            .filter(|v| {
+                let p = integer(&self.modulus);
+                v.chunks(4).all(|v| integer(v) < p)
+                    && (k != OpKind::InverseFq || integer(v) != Integer::ZERO)
+            });
+        let limbs = if let Some(v) = constants {
+            field_eval(k, &v)
+                .into_iter()
+                .map(|v| b.add_constant_64(v))
+                .collect()
+        } else {
+            b.emit(k, inputs, 4)
+        };
+        let result = BigUint { limbs };
+        b.state
+            .borrow_mut()
+            .canonical
+            .insert((result.limbs.clone().try_into().unwrap(), self.modulus));
+        result
+    }
+    pub fn add(&self, b: &CircuitBuilder, a: &BigUint, c: &BigUint) -> BigUint {
+        self.op(
+            b,
+            OpKind::Field(FieldModulus::from_limbs(self.modulus), Kind::Add),
+            a,
+            Some(c),
+        )
+    }
+    pub fn sub(&self, b: &CircuitBuilder, a: &BigUint, c: &BigUint) -> BigUint {
+        self.op(
+            b,
+            OpKind::Field(FieldModulus::from_limbs(self.modulus), Kind::Sub),
+            a,
+            Some(c),
+        )
+    }
+    pub fn mul(&self, b: &CircuitBuilder, a: &BigUint, c: &BigUint) -> BigUint {
+        self.op(
+            b,
+            OpKind::Field(FieldModulus::from_limbs(self.modulus), Kind::Mul),
+            a,
+            Some(c),
+        )
+    }
+    pub fn inverse(&self, b: &CircuitBuilder, a: &BigUint) -> BigUint {
+        assert_eq!(self.modulus, BASE_MODULUS, "inverse is Fq only");
+        self.op(b, OpKind::InverseFq, a, None)
+    }
+}
+pub fn select(b: &CircuitBuilder, c: Wire, a: &BigUint, d: &BigUint) -> BigUint {
+    BigUint {
+        limbs: a
+            .limbs
+            .iter()
+            .zip(&d.limbs)
+            .map(|(&a, &d)| b.select(c, a, d))
+            .collect(),
+    }
+}
+pub(crate) fn integer(v: &[u64]) -> Integer {
+    Integer::from_bytes_le(&v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+}
+pub(crate) fn limbs(v: Integer) -> Vec<u64> {
+    let mut v = v.to_u64_digits();
+    v.resize(4, 0);
+    v
+}
+// Four-limb addition modulo 2^256; also used to repair a wrapped subtraction.
+fn add_limbs(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut out = [0; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let sum = u128::from(a[i]) + u128::from(b[i]) + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    out
+}
+fn sub_limbs(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0; 4];
+    let mut borrow = false;
+    for i in 0..4 {
+        let (word, first) = a[i].overflowing_sub(b[i]);
+        let (word, second) = word.overflowing_sub(u64::from(borrow));
+        out[i] = word;
+        borrow = first || second;
+    }
+    (out, borrow)
+}
+fn field_eval(k: OpKind, v: &[u64]) -> Vec<u64> {
+    let modulus = match k {
+        OpKind::Field(modulus, _) => modulus,
+        OpKind::InverseFq => FieldModulus::Base,
+        _ => unreachable!(),
+    };
+    if matches!(k, OpKind::Field(_, Kind::Add | Kind::Sub)) && v.len() == 8 {
+        let p = modulus.limbs();
+        let a: &[u64; 4] = v[..4].try_into().unwrap();
+        let b: &[u64; 4] = v[4..].try_into().unwrap();
+        if a.iter().rev().cmp(p.iter().rev()).is_lt()
+            && b.iter().rev().cmp(p.iter().rev()).is_lt()
+        {
+            let out = if matches!(k, OpKind::Field(_, Kind::Add)) {
+                // Both registered p < 2^254: a+b < 2p < 2^255, no lost carry.
+                let sum = add_limbs(a, b);
+                let (reduced, borrow) = sub_limbs(&sum, &p);
+                if borrow { sum } else { reduced }
+            } else {
+                let (difference, borrow) = sub_limbs(a, b);
+                // If a<b, (2^256+a-b+p) mod 2^256 = a-b+p in [0,p).
+                if borrow { add_limbs(&difference, &p) } else { difference }
+            };
+            return out.to_vec();
+        }
+    }
+    let p = integer(&modulus.limbs());
+    let a = integer(&v[..4]);
+    let b = if v.len() > 4 {
+        integer(&v[4..])
+    } else {
+        Integer::ZERO
+    };
+    limbs(match k {
+        OpKind::Field(_, Kind::Add) => (a + b) % &p,
+        OpKind::Field(_, Kind::Sub) => (a + &p - (b % &p)) % &p,
+        OpKind::Field(_, Kind::Mul) => (a * b) % &p,
+        OpKind::InverseFq => a.modpow(&(&p - 2u32), &p),
+        _ => unreachable!(),
+    })
+}
+fn word_eval(k: WordKind, v: &[u64]) -> u64 {
+    match k {
+        WordKind::And => v[0] & v[1],
+        WordKind::Or => v[0] | v[1],
+        WordKind::Xor => v[0] ^ v[1],
+        WordKind::Not => !v[0],
+        WordKind::Eq => {
+            if v[0] == v[1] {
+                u64::MAX
+            } else {
+                0
+            }
+        }
+        WordKind::Shl => v[0].wrapping_shl(v[1] as u32),
+        WordKind::Select => {
+            if v[0] >> 63 == 1 {
+                v[1]
+            } else {
+                v[2]
+            }
+        }
+        _ => 0,
+    }
+}
+pub struct Trace {
+    pub(crate) values: Vec<Option<u64>>,
+    pub public: Vec<Wire>,
+    pub ops: Vec<Operation>,
+}
+impl Trace {
+    pub fn new_witness_filler(&self) -> WitnessFiller {
+        self.values.iter().map(|v| v.unwrap_or(0)).collect()
+    }
+    pub fn populate_wire_witness(&self, w: &mut WitnessFiller) {
+        for op in &self.ops {
+            let v = op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
+            let out = match op.kind {
+                OpKind::Word(WordKind::ScalarSplit) => {
+                    let a = integer(&v);
+                    let d = Integer::from(SCALAR_SPLIT_D);
+                    let mut out = limbs(&a / &d);
+                    out.extend(limbs(a % d));
+                    out
+                }
+                OpKind::Word(k) => vec![word_eval(k, &v)],
+                OpKind::Blake3 => crate::transcript::evaluate(&v),
+                OpKind::Bridge => vec![],
+                OpKind::WeightedMac => limbs(crate::weighted_scalar::ScalarTable::advice(&v).1),
+                OpKind::Fp2Mul => crate::tables::Fp2MulTable::evaluate(&v),
+                k => field_eval(k, &v),
+            };
+            for (&i, &v) in op.outputs.iter().zip(&out) {
+                w[i] = v;
+            }
+        }
+    }
+    /// Streams actual table equations; only one bounded row is resident at once.
+    pub fn satisfies(&self, w: &WitnessFiller) -> bool {
+        if w.len() != self.values.len()
+            || self
+                .values
+                .iter()
+                .zip(w)
+                .any(|(c, &v)| c.is_some_and(|c| c != v))
+        {
+            return false;
+        }
+        let mut scalar = None;
+        let mut fused = None;
+        let mut hash = None;
+        let mut fields = HashMap::new();
+        let mut words = HashMap::new();
+        let mut checked = HashSet::new();
+        // Equal table/IO tuples have identical generated rows. Check each once;
+        // the production prover still commits every row and every copy edge.
+        let ordered = self
+            .ops
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o.kind,
+                    OpKind::Word(
+                        WordKind::AssertEq
+                            | WordKind::AssertEqCond
+                            | WordKind::RangeQ
+                            | WordKind::RangeR
+                    )
+                )
+            })
+            .chain(self.ops.iter().rev());
+        for op in ordered {
+            let inputs = op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
+            let outputs = op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
+            if !checked.insert((
+                op.kind,
+                inputs.iter().chain(&outputs).copied().collect::<Vec<_>>(),
+            )) {
+                continue;
+            }
+            let valid = match op.kind {
+                OpKind::Fp2Mul => {
+                    let table = fused.get_or_insert_with(crate::tables::Fp2MulTable::new);
+                    table.table.satisfies(&table.witness(&inputs, &outputs))
+                }
+                OpKind::WeightedMac => {
+                    let table = scalar.get_or_insert_with(crate::weighted_scalar::ScalarTable::new);
+                    table.table.satisfies(&table.witness(&inputs, &outputs))
+                }
+                OpKind::Blake3 => {
+                    let table = hash.get_or_insert_with(crate::transcript::hash_table);
+                    table.satisfies(&crate::transcript::compression_row(&inputs, Some(&outputs)))
+                }
+                OpKind::Bridge => unreachable!("bridge lowering belongs to backend"),
+                OpKind::Word(k) => {
+                    let table = words.entry(k).or_insert_with(|| WordTable::new(k));
+                    let z = table.witness(&inputs, &outputs);
+                    table.table.satisfies(&z)
+                }
+                k => {
+                    let (modulus, kind) = match k {
+                        OpKind::Field(modulus, kind) => (modulus, kind),
+                        OpKind::InverseFq => (FieldModulus::Base, Kind::Mul),
+                        _ => unreachable!(),
+                    };
+                    let table = fields
+                        .entry((modulus, kind))
+                        .or_insert_with(|| ArithmeticTable::new(kind, modulus.limbs()));
+                    let a = integer(&inputs[..4]);
+                    let b = if k == OpKind::InverseFq {
+                        integer(&outputs)
+                    } else {
+                        integer(&inputs[4..])
+                    };
+                    let mut z = table.witness(&a, &b);
+                    let r = if k == OpKind::InverseFq {
+                        Integer::from(1u32)
+                    } else {
+                        integer(&outputs)
+                    };
+                    for i in 0..256 {
+                        z[768 + i] = r.bit(i as u64);
+                    }
+                    table.satisfies(&z)
+                }
+            };
+            if !valid {
+                return false;
+            }
+        }
+        true
+    }
+}
+pub(crate) struct WordTable {
+    pub table: BooleanTable,
+    pub inputs: usize,
+    pub outputs: usize,
+}
+impl WordTable {
+    pub fn new(k: WordKind) -> Self {
+        let (n, o) = match k {
+            WordKind::ScalarSplit => (4, 8),
+            WordKind::Not => (1, 1),
+            WordKind::Select => (3, 1),
+            WordKind::AssertEq => (2, 0),
+            WordKind::AssertEqCond => (3, 0),
+            WordKind::RangeQ | WordKind::RangeR => (4, 0),
+            _ => (2, 1),
+        };
+        let mut b = BooleanBuilder::new((n + o) * 128);
+        let words = (0..n + o)
+            .map(|j| (0..64).map(|i| vec![j * 128 + i]).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        for j in 0..n + o {
+            for i in 64..128 {
+                b.gates[j * 128 + i] = Gate::Linear(vec![]);
+            }
+        }
+        let expected = match k {
+            WordKind::ScalarSplit => {
+                let a = words[..4].concat();
+                let q = words[4..8].concat();
+                let rem = words[8..12].concat();
+                b.canonical(&a, &SCALAR_MODULUS);
+                for bit in q[128..].iter().chain(&rem[128..]) {
+                    b.zero(bit.clone());
+                }
+                let d = [SCALAR_SPLIT_D as u64, (SCALAR_SPLIT_D >> 64) as u64, 0, 0];
+                b.canonical(&rem, &d);
+                let constant = (0..128).map(|i| if SCALAR_SPLIT_D >> i & 1 == 1 {
+                    b.one()
+                } else { vec![] }).collect::<Vec<_>>();
+                let product = b.mul(&q[..128], &constant);
+                // Both arithmetic operations constrain their terminal carry to zero.
+                let sum = b.add(&product, &rem);
+                for (actual, expected) in sum.iter().zip(&a) {
+                    let diff = b.xor(actual, expected);
+                    b.zero(diff);
+                }
+                vec![]
+            }
+            WordKind::RangeQ | WordKind::RangeR => {
+                let a = words.concat();
+                b.canonical(
+                    &a,
+                    &if k == WordKind::RangeQ {
+                        BASE_MODULUS
+                    } else {
+                        SCALAR_MODULUS
+                    },
+                );
+                vec![]
+            }
+            WordKind::AssertEq | WordKind::AssertEqCond => {
+                for i in 0..64 {
+                    let d = b.xor(&words[0][i], &words[1][i]);
+                    let d = if k == WordKind::AssertEqCond {
+                        b.and(&d, &words[2][63])
+                    } else {
+                        d
+                    };
+                    b.zero(d);
+                }
+                vec![]
+            }
+            WordKind::Eq => {
+                let mut equal = b.one();
+                for i in 0..64 {
+                    let d = b.xor(&words[0][i], &words[1][i]);
+                    let same = b.xor(&d, &b.one());
+                    equal = b.and(&equal, &same);
+                }
+                vec![equal; 64]
+            }
+            WordKind::Shl => {
+                for bit in &words[1][6..] {
+                    b.zero(bit.clone());
+                }
+                let mut v = words[0].clone();
+                for j in 0..6 {
+                    let old = v.clone();
+                    for i in 0..64 {
+                        let shifted = if i >= 1 << j {
+                            old[i - (1 << j)].clone()
+                        } else {
+                            vec![]
+                        };
+                        let diff = b.xor(&shifted, &old[i]);
+                        let change = b.and(&diff, &words[1][j]);
+                        v[i] = b.xor(&old[i], &change);
+                    }
+                }
+                v
+            }
+            _ => (0..64)
+                .map(|i| {
+                    let a = &words[0][i];
+                    match k {
+                        WordKind::Not => b.xor(a, &b.one()),
+                        WordKind::And => b.and(a, &words[1][i]),
+                        WordKind::Xor => b.xor(a, &words[1][i]),
+                        WordKind::Or => {
+                            let d = b.xor(a, &words[1][i]);
+                            let p = b.and(a, &words[1][i]);
+                            b.xor(&d, &p)
+                        }
+                        WordKind::Select => {
+                            let d = b.xor(&words[1][i], &words[2][i]);
+                            let p = b.and(&words[0][63], &d);
+                            b.xor(&words[2][i], &p)
+                        }
+                        _ => unreachable!(),
+                    }
+                })
+                .collect::<Vec<Expr>>(),
+        };
+        if o == 1 {
+            for (i, e) in expected.iter().enumerate() {
+                let diff = b.xor(e, &words[n][i]);
+                b.zero(diff);
+            }
+        }
+        Self {
+            table: b.finish(),
+            inputs: n,
+            outputs: o,
+        }
+    }
+    pub fn witness(&self, inputs: &[u64], outputs: &[u64]) -> Vec<bool> {
+        let mut z = vec![false; self.table.r1cs.k()];
+        for (j, &v) in inputs.iter().chain(outputs).enumerate() {
+            for i in 0..64 {
+                z[j * 128 + i] = (v >> i) & 1 == 1;
+            }
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+#[cfg(test)]
+mod arithmetic_oracle_tests {
+    use super::*;
+
+    fn old_eval(k: OpKind, v: &[u64]) -> Vec<u64> {
+        let modulus = match k {
+            OpKind::Field(modulus, _) => modulus,
+            OpKind::InverseFq => FieldModulus::Base,
+            _ => unreachable!(),
+        };
+        let p = integer(&modulus.limbs());
+        let a = integer(&v[..4]);
+        let b = if v.len() > 4 { integer(&v[4..]) } else { Integer::ZERO };
+        let out = match k {
+            OpKind::Field(_, Kind::Add) => (a + b) % &p,
+            OpKind::Field(_, Kind::Sub) => (a + &p - (b % &p)) % &p,
+            OpKind::Field(_, Kind::Mul) => (a * b) % &p,
+            OpKind::InverseFq => a.modpow(&(&p - 2u32), &p),
+            _ => unreachable!(),
+        };
+        let mut words = out.to_u64_digits();
+        words.resize(4, 0);
+        words
+    }
+
+    #[test]
+    fn field_eval_matches_old_biguint_boundaries_and_inverse_zero() {
+        for modulus in [FieldModulus::Base, FieldModulus::Scalar] {
+            let p = integer(&modulus.limbs());
+            let mut values = vec![Integer::ZERO, Integer::from(1u32), &p - 1u32,
+                p.clone(), &p + 1u32, integer(&[u64::MAX; 4])];
+            for bit in [64usize, 128, 192] {
+                let carry = Integer::from(1u32) << bit;
+                values.extend([&carry - 1u32, carry]);
+            }
+            for a in &values {
+                for b in &values {
+                    let input = [limbs(a.clone()), limbs(b.clone())].concat();
+                    for kind in [Kind::Mul, Kind::Add, Kind::Sub] {
+                        let k = OpKind::Field(modulus, kind);
+                        assert_eq!(field_eval(k, &input), old_eval(k, &input),
+                            "kind={kind:?}, modulus={modulus:?}, a={a}, b={b}");
+                    }
+                }
+                if modulus == FieldModulus::Base {
+                    let input = limbs(a.clone());
+                    assert_eq!(field_eval(OpKind::InverseFq, &input), old_eval(OpKind::InverseFq, &input));
+                }
+            }
+        }
+        assert_eq!(field_eval(OpKind::InverseFq, &[0; 4]), vec![0; 4]);
+    }
+
+    #[test]
+    fn canonical_add_sub_field_eval_allocates_less_than_old_biguint() {
+        use cache_allocation::Counters;
+        use std::hint::black_box;
+
+        fn measured(f: impl FnOnce() -> Vec<u64>) -> (Vec<u64>, Counters) {
+            Counters::default().begin();
+            let out = black_box(f());
+            let counts = Counters::end();
+            (out, counts)
+        }
+
+        let mut unimproved = 0;
+        for modulus in [FieldModulus::Base, FieldModulus::Scalar] {
+            let mut totals = [(0, 0); 2];
+            let p = integer(&modulus.limbs());
+            let mut values = vec![Integer::ZERO, Integer::from(1u32), &p - 1u32];
+            for bit in [64usize, 128, 192] {
+                let carry = Integer::from(1u32) << bit;
+                values.extend([&carry - 1u32, carry]);
+            }
+            for a in &values {
+                for b in &values {
+                    assert!(a < &p && b < &p);
+                    let input = [limbs(a.clone()), limbs(b.clone())].concat();
+                    for (i, kind) in [Kind::Add, Kind::Sub].into_iter().enumerate() {
+                        let k = OpKind::Field(modulus, kind);
+                        let (old, before) = measured(|| old_eval(black_box(k), black_box(&input)));
+                        let (actual, after) = measured(|| field_eval(black_box(k), black_box(&input)));
+                        assert_eq!(actual, old, "{modulus:?} {kind:?} a={a} b={b}");
+                        assert!(before.calls > 0, "must observe actual BigUint allocations");
+                        // Strict per-pair reduction, including zero, carry, borrow,
+                        // and modular wrap. The returned Vec still may allocate.
+                        unimproved += usize::from(after.calls >= before.calls);
+                        totals[i].0 += after.calls;
+                        totals[i].1 += before.calls;
+                    }
+                }
+            }
+            eprintln!("canonical field_eval {modulus:?}: pairs=81 Add(actual,old)={:?} Sub(actual,old)={:?}", totals[0], totals[1]);
+        }
+        assert_eq!(unimproved, 0, "canonical field_eval work unchanged on {unimproved} pairs");
+    }
+
+    #[test]
+    fn field_eval_matches_old_biguint_random_and_nonstandard_lengths() {
+        let mut seed = 0x94e7_3bc0_8751_26adu64;
+        for modulus in [FieldModulus::Base, FieldModulus::Scalar] {
+            for sample in 0..256 {
+                let mut input = [0u64; 12];
+                for word in &mut input {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    *word = seed;
+                }
+                if sample % 2 == 0 {
+                    input[3] >>= 3;
+                    input[7] >>= 3;
+                }
+                for length in [4, 5, 7, 8, 9, 12] {
+                    for kind in [Kind::Add, Kind::Sub, Kind::Mul] {
+                        let k = OpKind::Field(modulus, kind);
+                        assert_eq!(field_eval(k, &input[..length]), old_eval(k, &input[..length]),
+                            "modulus={modulus:?} kind={kind:?} sample={sample} length={length}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn populated_trace_preserves_inputs_and_rejects_invalid_supplied_outputs() {
+        for modulus in [FieldModulus::Base, FieldModulus::Scalar] {
+            let p = integer(&modulus.limbs());
+            let mut kinds = vec![OpKind::Field(modulus, Kind::Mul),
+                OpKind::Field(modulus, Kind::Add), OpKind::Field(modulus, Kind::Sub)];
+            if modulus == FieldModulus::Base { kinds.push(OpKind::InverseFq); }
+            for kind in kinds {
+                let builder = CircuitBuilder::new();
+                let a = BigUint::new_inout(&builder, 4);
+                let b = BigUint::new_witness(&builder, 4);
+                let mut input_wires = a.limbs.clone();
+                if kind != OpKind::InverseFq { input_wires.extend(&b.limbs); }
+                let output = builder.emit(kind, input_wires.clone(), 4);
+                let trace = builder.build();
+                for value in [Integer::ZERO, Integer::from(1u32), &p - 1u32, p.clone(), &p + 1u32] {
+                    let mut witness = trace.new_witness_filler();
+                    a.populate_limbs(&mut witness, &limbs(value.clone()));
+                    b.populate_limbs(&mut witness, &[1, 0, 0, 0]);
+                    let inputs = input_wires.iter().map(|&i| witness[i]).collect::<Vec<_>>();
+                    trace.populate_wire_witness(&mut witness);
+                    assert_eq!(input_wires.iter().map(|&i| witness[i]).collect::<Vec<_>>(), inputs);
+                    let expected = old_eval(kind, &inputs);
+                    assert_eq!(output.iter().map(|&i| witness[i]).collect::<Vec<_>>(), expected);
+                    assert_eq!(trace.satisfies(&witness), value < p &&
+                        (kind != OpKind::InverseFq || value != Integer::ZERO));
+                    let result = integer(&expected);
+                    for supplied in [(&result + 1u32) % &p, &result + &p] {
+                        let mut bad = witness.clone();
+                        for (&wire, word) in output.iter().zip(limbs(supplied)) { bad[wire] = word; }
+                        assert!(!trace.satisfies(&bad), "kind={kind:?}, input={value}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unregistered_field_modulus_stays_rejected() {
+        assert!(std::panic::catch_unwind(|| PrimeField::new(&CircuitBuilder::new(), [17, 0, 0, 0])).is_err());
+        assert!(std::panic::catch_unwind(|| FieldModulus::from_limbs([17, 0, 0, 0])).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+
+    #[test]
+    fn hashes_assertions_and_independent_inputs_remain_distinct() {
+        let b = CircuitBuilder::new();
+        let ports = BigUint::new_inout(&b, 14);
+        let private = BigUint::new_witness(&b, 14);
+        assert!(ports.limbs.iter().all(|wire| !private.limbs.contains(wire)));
+        let first = b.compress(ports.limbs.clone());
+        let second = b.compress(ports.limbs.clone());
+        assert_ne!(first, second);
+        for _ in 0..2 {
+            b.assert_eq("same assertion", ports.limbs[0], private.limbs[0]);
+        }
+        let trace = b.build();
+        assert_eq!(trace.public, ports.limbs);
+        assert_eq!(trace.ops.len(), 4);
+        assert_eq!(
+            trace
+                .ops
+                .iter()
+                .filter(|op| op.kind == OpKind::Blake3)
+                .count(),
+            2
+        );
+    }
+}
+
+// Test telemetry scopes allocation tracking to interning or arithmetic oracle calls.
+// Requested allocation bytes exclude allocator metadata and retained free pages.
+#[cfg(test)]
+pub(crate) mod cache_allocation {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct Counters {
+        pub live: usize,
+        pub peak: usize,
+        pub total: usize,
+        pub calls: usize,
+    }
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static COUNTERS: Cell<Counters> = const { Cell::new(Counters { live: 0, peak: 0, total: 0, calls: 0 }) };
+    }
+    impl Counters {
+        pub fn begin(self) {
+            COUNTERS.with(|c| c.set(self));
+            ACTIVE.with(|a| {
+                assert!(!a.replace(true));
+            });
+        }
+        pub fn end() -> Self {
+            ACTIVE.with(|a| a.set(false));
+            COUNTERS.with(Cell::get)
+        }
+    }
+    fn record(allocated: usize, freed: usize) {
+        if ACTIVE.try_with(Cell::get).unwrap_or(false) {
+            COUNTERS.with(|cell| {
+                let mut c = cell.get();
+                c.live += allocated;
+                c.peak = c.peak.max(c.live);
+                c.live -= freed;
+                c.total += allocated;
+                c.calls += usize::from(allocated != 0);
+                cell.set(c);
+            });
+        }
+    }
+    struct Allocator;
+    #[global_allocator]
+    static ALLOCATOR: Allocator = Allocator;
+    unsafe impl GlobalAlloc for Allocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc(layout) };
+            if !p.is_null() {
+                record(layout.size(), 0);
+            }
+            p
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc_zeroed(layout) };
+            if !p.is_null() {
+                record(layout.size(), 0);
+            }
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            record(0, layout.size());
+            unsafe { System.dealloc(p, layout) };
+        }
+        unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let out = unsafe { System.realloc(p, layout, size) };
+            if !out.is_null() {
+                record(size, layout.size());
+            }
+            out
+        }
+    }
+}

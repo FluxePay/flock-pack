@@ -1,0 +1,366 @@
+//! Constrained BN254 extension tower: u²=-1, v³=9+u, w²=v.
+use crate::trace::{BigUint, select};
+use crate::trace::{CircuitBuilder, Wire, WitnessFiller};
+use crate::{BASE_MODULUS, PrimeField};
+use ark_bn254::{Fq, Fq2, Fq6, Fq6Config, Fq12, Fq12Config};
+use ark_ff::{AdditiveGroup, Field, Fp6Config, Fp12Config, PrimeField as NativePrime};
+
+pub struct Context<'a> {
+    pub b: &'a CircuitBuilder,
+    pub f: PrimeField,
+}
+impl<'a> Context<'a> {
+    pub fn new(b: &'a CircuitBuilder) -> Self {
+        Self {
+            b,
+            f: PrimeField::new(b, BASE_MODULUS),
+        }
+    }
+}
+
+/// Each constructor and operation preserves canonical base-field components.
+pub trait Element: Clone {
+    type Native: Field;
+    fn input(c: &Context<'_>) -> Self;
+    fn witness(c: &Context<'_>) -> Self;
+    fn constant(c: &Context<'_>, x: Self::Native) -> Self;
+    fn populate(&self, w: &mut WitnessFiller, x: Self::Native);
+    fn read(&self, w: &WitnessFiller) -> Self::Native;
+    fn wires(&self) -> Vec<Wire>;
+    fn add(&self, c: &Context<'_>, rhs: &Self) -> Self;
+    fn sub(&self, c: &Context<'_>, rhs: &Self) -> Self;
+    fn mul(&self, c: &Context<'_>, rhs: &Self) -> Self;
+    fn inverse(&self, c: &Context<'_>) -> Self;
+    fn select(c: &Context<'_>, bit: Wire, yes: &Self, no: &Self) -> Self;
+    fn square(&self, c: &Context<'_>) -> Self {
+        self.mul(c, self)
+    }
+    fn neg(&self, c: &Context<'_>) -> Self {
+        Self::zero(c).sub(c, self)
+    }
+    fn double(&self, c: &Context<'_>) -> Self {
+        self.add(c, self)
+    }
+    fn triple(&self, c: &Context<'_>) -> Self {
+        self.double(c).add(c, self)
+    }
+    fn zero(c: &Context<'_>) -> Self {
+        Self::constant(c, Self::Native::ZERO)
+    }
+    fn one(c: &Context<'_>) -> Self {
+        Self::constant(c, Self::Native::ONE)
+    }
+    fn equal(&self, c: &Context<'_>, rhs: &Self) -> Wire {
+        let diff = self
+            .wires()
+            .into_iter()
+            .zip(rhs.wires())
+            .map(|(a, b)| c.b.bxor(a, b))
+            .reduce(|a, b| c.b.bor(a, b))
+            .unwrap();
+        c.b.icmp_eq(diff, c.b.add_constant(0))
+    }
+    fn is_zero(&self, c: &Context<'_>) -> Wire {
+        self.equal(c, &Self::zero(c))
+    }
+    fn assert_equal(&self, c: &Context<'_>, rhs: &Self) {
+        for (a, b) in self.wires().into_iter().zip(rhs.wires()) {
+            c.b.assert_eq("extension equality", a, b);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Fp(pub BigUint);
+impl Element for Fp {
+    type Native = Fq;
+    fn input(c: &Context<'_>) -> Self {
+        let v = BigUint::new_inout(c.b, 4);
+        c.f.assert_canonical(c.b, &v);
+        Self(v)
+    }
+    fn witness(c: &Context<'_>) -> Self {
+        let v = BigUint::new_witness(c.b, 4);
+        c.f.assert_canonical(c.b, &v);
+        Self(v)
+    }
+    fn constant(c: &Context<'_>, x: Fq) -> Self {
+        Self(BigUint {
+            limbs: x
+                .into_bigint()
+                .0
+                .iter()
+                .map(|&v| c.b.add_constant_64(v))
+                .collect(),
+        })
+    }
+    fn populate(&self, w: &mut WitnessFiller, x: Fq) {
+        self.0.populate_limbs(w, &x.into_bigint().0);
+    }
+    fn read(&self, w: &WitnessFiller) -> Fq {
+        Fq::from_bigint(ark_ff::BigInt(
+            self.0
+                .limbs
+                .iter()
+                .map(|&v| w[v])
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap(),
+        ))
+        .unwrap()
+    }
+    fn wires(&self) -> Vec<Wire> {
+        self.0.limbs.clone()
+    }
+    fn add(&self, c: &Context<'_>, r: &Self) -> Self {
+        Self(c.f.add(c.b, &self.0, &r.0))
+    }
+    fn sub(&self, c: &Context<'_>, r: &Self) -> Self {
+        Self(c.f.sub(c.b, &self.0, &r.0))
+    }
+    fn mul(&self, c: &Context<'_>, r: &Self) -> Self {
+        Self(c.f.mul(c.b, &self.0, &r.0))
+    }
+    fn inverse(&self, c: &Context<'_>) -> Self {
+        Self(c.f.inverse(c.b, &self.0))
+    }
+    fn select(c: &Context<'_>, bit: Wire, y: &Self, n: &Self) -> Self {
+        Self(select(c.b, bit, &y.0, &n.0))
+    }
+}
+
+macro_rules! tower {
+    ($name:ident,$native:ty,$base:ty,$($field:ident),+ $(; $($method:item)*)?) => {
+        #[derive(Clone)] pub struct $name { $(pub $field:$base),+ }
+        impl Element for $name {
+            type Native=$native;
+            fn input(c:&Context<'_>)->Self { Self { $($field:<$base>::input(c)),+ } }
+            fn witness(c:&Context<'_>)->Self { Self { $($field:<$base>::witness(c)),+ } }
+            fn constant(c:&Context<'_>,x:Self::Native)->Self { Self { $($field:<$base>::constant(c,x.$field)),+ } }
+            fn populate(&self,w:&mut WitnessFiller,x:Self::Native) { $(self.$field.populate(w,x.$field);)+ }
+            fn read(&self,w:&WitnessFiller)->Self::Native { <$native>::new($(self.$field.read(w)),+) }
+            fn wires(&self)->Vec<Wire> { let mut v=Vec::new(); $(v.extend(self.$field.wires());)+ v }
+            fn add(&self,c:&Context<'_>,r:&Self)->Self { Self { $($field:self.$field.add(c,&r.$field)),+ } }
+            fn sub(&self,c:&Context<'_>,r:&Self)->Self { Self { $($field:self.$field.sub(c,&r.$field)),+ } }
+            fn mul(&self,c:&Context<'_>,r:&Self)->Self { self.product(c,r) }
+            fn inverse(&self,c:&Context<'_>)->Self { self.inv(c) }
+            fn select(c:&Context<'_>,bit:Wire,y:&Self,n:&Self)->Self { Self { $($field:<$base>::select(c,bit,&y.$field,&n.$field)),+ } }
+            $($($method)*)?
+        }
+    }
+}
+tower!(Fp2, Fq2, Fp, c0, c1;
+    fn square(&self, c: &Context<'_>) -> Self {
+        // u² = -1: (a + bu)² = (a+b)(a-b) + 2ab u.
+        Self {
+            c0: self.c0.add(c, &self.c1).mul(c, &self.c0.sub(c, &self.c1)),
+            c1: self.c0.mul(c, &self.c1).double(c),
+        }
+    }
+);
+tower!(Fp6, Fq6, Fp2, c0, c1, c2);
+tower!(Fp12, Fq12, Fp6, c0, c1;
+    fn square(&self, c: &Context<'_>) -> Self {
+        // (a + bw)^2 = (a+b)(a+vb) - ab - vab + 2ab w, where w^2 = v.
+        let ab = self.c0.mul(c, &self.c1);
+        Self {
+            c0: self.c0.add(c, &self.c1)
+                .mul(c, &self.c0.add(c, &self.c1.nonresidue(c)))
+                .sub(c, &ab)
+                .sub(c, &ab.nonresidue(c)),
+            c1: ab.double(c),
+        }
+    }
+);
+
+impl Fp2 {
+    fn product(&self, c: &Context<'_>, r: &Self) -> Self {
+        let (a,b) = c.b.fp2_mul([&self.c0.0, &self.c1.0, &r.c0.0, &r.c1.0]);
+        Self { c0: Fp(a), c1: Fp(b) }
+    }
+    fn inv(&self, c: &Context<'_>) -> Self {
+        let t = self.c0.square(c).add(c, &self.c1.square(c)).inverse(c);
+        Self {
+            c0: self.c0.mul(c, &t),
+            c1: self.c1.neg(c).mul(c, &t),
+        }
+    }
+    pub fn conjugate(&self, c: &Context<'_>) -> Self {
+        Self {
+            c0: self.c0.clone(),
+            c1: self.c1.neg(c),
+        }
+    }
+    pub fn frobenius(&self, c: &Context<'_>, p: usize) -> Self {
+        if p % 2 == 0 {
+            self.clone()
+        } else {
+            self.conjugate(c)
+        }
+    }
+    pub fn scale(&self, c: &Context<'_>, r: &Fp) -> Self {
+        Self {
+            c0: self.c0.mul(c, r),
+            c1: self.c1.mul(c, r),
+        }
+    }
+    pub fn nonresidue(&self, c: &Context<'_>) -> Self {
+        let a = self.c0.double(c).double(c).double(c).add(c, &self.c0);
+        let b = self.c1.double(c).double(c).double(c).add(c, &self.c1);
+        Self {
+            c0: a.sub(c, &self.c1),
+            c1: b.add(c, &self.c0),
+        }
+    }
+}
+impl Fp6 {
+    fn product(&self, c: &Context<'_>, r: &Self) -> Self {
+        let a = self.c0.mul(c, &r.c0);
+        let b = self.c1.mul(c, &r.c1);
+        let d = self.c2.mul(c, &r.c2);
+        Self {
+            c0: self
+                .c1
+                .add(c, &self.c2)
+                .mul(c, &r.c1.add(c, &r.c2))
+                .sub(c, &b)
+                .sub(c, &d)
+                .nonresidue(c)
+                .add(c, &a),
+            c1: self
+                .c0
+                .add(c, &self.c1)
+                .mul(c, &r.c0.add(c, &r.c1))
+                .sub(c, &a)
+                .sub(c, &b)
+                .add(c, &d.nonresidue(c)),
+            c2: self
+                .c0
+                .add(c, &self.c2)
+                .mul(c, &r.c0.add(c, &r.c2))
+                .sub(c, &a)
+                .add(c, &b)
+                .sub(c, &d),
+        }
+    }
+    fn inv(&self, c: &Context<'_>) -> Self {
+        let a = self
+            .c0
+            .square(c)
+            .sub(c, &self.c1.mul(c, &self.c2).nonresidue(c));
+        let b = self
+            .c2
+            .square(c)
+            .nonresidue(c)
+            .sub(c, &self.c0.mul(c, &self.c1));
+        let d = self.c1.square(c).sub(c, &self.c0.mul(c, &self.c2));
+        let t = self
+            .c0
+            .mul(c, &a)
+            .add(
+                c,
+                &self.c2.mul(c, &b).add(c, &self.c1.mul(c, &d)).nonresidue(c),
+            )
+            .inverse(c);
+        Self {
+            c0: a.mul(c, &t),
+            c1: b.mul(c, &t),
+            c2: d.mul(c, &t),
+        }
+    }
+    pub fn nonresidue(&self, c: &Context<'_>) -> Self {
+        Self {
+            c0: self.c2.nonresidue(c),
+            c1: self.c0.clone(),
+            c2: self.c1.clone(),
+        }
+    }
+    pub fn scale(&self, c: &Context<'_>, r: &Fp2) -> Self {
+        Self {
+            c0: self.c0.mul(c, r),
+            c1: self.c1.mul(c, r),
+            c2: self.c2.mul(c, r),
+        }
+    }
+    pub fn frobenius(&self, c: &Context<'_>, p: usize) -> Self {
+        Self {
+            c0: self.c0.frobenius(c, p),
+            c1: self.c1.frobenius(c, p).mul(
+                c,
+                &Fp2::constant(c, Fq6Config::FROBENIUS_COEFF_FP6_C1[p % 6]),
+            ),
+            c2: self.c2.frobenius(c, p).mul(
+                c,
+                &Fp2::constant(c, Fq6Config::FROBENIUS_COEFF_FP6_C2[p % 6]),
+            ),
+        }
+    }
+    pub fn mul_01(&self, c: &Context<'_>, x: &Fp2, y: &Fp2) -> Self {
+        let a = self.c0.mul(c, x);
+        let b = self.c1.mul(c, y);
+        Self {
+            c0: self.c2.mul(c, y).nonresidue(c).add(c, &a),
+            c1: self
+                .c0
+                .add(c, &self.c1)
+                .mul(c, &x.add(c, y))
+                .sub(c, &a)
+                .sub(c, &b),
+            c2: self.c2.mul(c, x).add(c, &b),
+        }
+    }
+}
+impl Fp12 {
+    fn product(&self, c: &Context<'_>, r: &Self) -> Self {
+        let a = self.c0.mul(c, &r.c0);
+        let b = self.c1.mul(c, &r.c1);
+        Self {
+            c0: a.add(c, &b.nonresidue(c)),
+            c1: self
+                .c0
+                .add(c, &self.c1)
+                .mul(c, &r.c0.add(c, &r.c1))
+                .sub(c, &a)
+                .sub(c, &b),
+        }
+    }
+    fn inv(&self, c: &Context<'_>) -> Self {
+        let t = self
+            .c0
+            .square(c)
+            .sub(c, &self.c1.square(c).nonresidue(c))
+            .inverse(c);
+        Self {
+            c0: self.c0.mul(c, &t),
+            c1: self.c1.neg(c).mul(c, &t),
+        }
+    }
+    pub fn conjugate(&self, c: &Context<'_>) -> Self {
+        Self {
+            c0: self.c0.clone(),
+            c1: self.c1.neg(c),
+        }
+    }
+    pub fn frobenius(&self, c: &Context<'_>, p: usize) -> Self {
+        Self {
+            c0: self.c0.frobenius(c, p),
+            c1: self.c1.frobenius(c, p).scale(
+                c,
+                &Fp2::constant(c, Fq12Config::FROBENIUS_COEFF_FP12_C1[p % 12]),
+            ),
+        }
+    }
+    pub fn mul_034(&self, c: &Context<'_>, x: &Fp2, y: &Fp2, z: &Fp2) -> Self {
+        let a = self.c0.scale(c, x);
+        let b = self.c1.mul_01(c, y, z);
+        Self {
+            c0: b.nonresidue(c).add(c, &a),
+            c1: self
+                .c0
+                .add(c, &self.c1)
+                .mul_01(c, &x.add(c, y), z)
+                .sub(c, &a)
+                .sub(c, &b),
+        }
+    }
+}

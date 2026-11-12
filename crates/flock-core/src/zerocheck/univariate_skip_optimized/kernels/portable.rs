@@ -1,0 +1,270 @@
+#[cfg(not(target_arch = "aarch64"))]
+use crate::zerocheck::univariate_skip_optimized::F128;
+use crate::{
+    field::gf2_8::gf8_reduce,
+    zerocheck::univariate_skip_optimized::{F8, InvNttTableByteSingleGf8, N_CHUNKS},
+};
+#[cfg(test)]
+thread_local! {
+    static TRANSPOSE_BIT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCALAR_INNER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Scalar bit transpose for C.
+///
+/// Input bytes are indexed by `(x_small * 8 + b_chunk)` with bit `t`
+/// selecting a lane. Output bytes are indexed by `(b_chunk * 8 + t)` with
+/// bit `x_small` selecting the inner polynomial coefficient.
+#[allow(dead_code)]
+pub(in super::super) fn bit_transpose_64bytes_scalar(input: &[u8; 64], output: &mut [u8; 64]) {
+    output.fill(0);
+    for (byte_idx, &input_byte) in input.iter().enumerate() {
+        let x_small = byte_idx / 8;
+        let b_chunk = byte_idx % 8;
+        for t in 0..8 {
+            #[cfg(test)]
+            TRANSPOSE_BIT_STEPS.with(|n| n.set(n.get() + 1));
+            if (input_byte >> t) & 1 != 0 {
+                output[b_chunk * 8 + t] |= 1u8 << x_small;
+            }
+        }
+    }
+}
+
+/// Transpose eight byte columns with independent 8-by-8 word swaps.
+#[inline]
+#[allow(dead_code)]
+pub(in super::super) fn bit_transpose_64bytes_word(input: &[u8; 64], output: &mut [u8; 64]) {
+    for column in 0..8 {
+        let word = u64::from_le_bytes(std::array::from_fn(|row| input[row * 8 + column]));
+        output[column * 8..column * 8 + 8]
+            .copy_from_slice(&crate::bits::transpose_8x8_bits(word).to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn dispatched_inner_matches_oracle_without_scalar_products() {
+        use crate::ntt::AdditiveNttGf8;
+        let table = InvNttTableByteSingleGf8::new(
+            &AdditiveNttGf8::new(6, F8::ZERO),
+            &AdditiveNttGf8::new(6, F8(64)),
+        );
+        let mut seed = 0xa513_bac7_11f9_e42du64;
+        let mut calls = 0;
+        #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+        super::super::x86_64::SSE2_INNER_CALLS.with(|n| n.set(0));
+        for pattern in 0..8 {
+            let mut a = [0u8; 2048];
+            let mut b = [0u8; 2048];
+            for (x, y) in a.iter_mut().zip(&mut b) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *x = seed as u8;
+                *y = match pattern {
+                    0 => 0,
+                    1 => 0xff,
+                    2 => 0x80,
+                    3 => 0xaa,
+                    _ => (seed >> 24) as u8,
+                };
+            }
+            for base in [0, 64, 1024] {
+                for medium in [0, 5, 15] {
+                    if base + medium * 64 + 64 > a.len() {
+                        continue;
+                    }
+                    let mut ac = [F8::ZERO; 64];
+                    let mut bc = [F8::ZERO; 64];
+                    let mut expected = [0u8; 64];
+                    shift_reduce_inner_ab_scalar(
+                        &a,
+                        &b,
+                        &table,
+                        base,
+                        medium,
+                        &mut expected,
+                        &mut ac,
+                        &mut bc,
+                    );
+                    SCALAR_INNER_CALLS.with(|n| n.set(0));
+                    let mut actual = [0xa5u8; 64];
+                    super::super::shift_reduce_inner_ab(
+                        &a,
+                        &b,
+                        &table,
+                        base,
+                        medium,
+                        &mut actual,
+                        &mut ac,
+                        &mut bc,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "pattern={pattern} base={base} medium={medium}"
+                    );
+                    calls += SCALAR_INNER_CALLS.with(|n| n.get());
+                }
+            }
+        }
+        assert_eq!(calls, 0, "x86 production kernel must batch field products");
+        #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+        assert_eq!(
+            super::super::x86_64::SSE2_INNER_CALLS.with(|n| n.get()),
+            0,
+            "AVX2 production must use full-width byte products"
+        );
+    }
+
+    #[test]
+    fn dispatched_transpose_matches_bits_without_per_bit_work() {
+        let mut seed = 0x91e1_0da5_c79e_7b1du64;
+        TRANSPOSE_BIT_STEPS.with(|n| n.set(0));
+        for case in 0..768 {
+            let mut input = [0u8; 64];
+            if case < 512 {
+                input[case / 8] = 1 << (case % 8);
+            } else if case < 516 {
+                input.fill([0, 0xff, 0xaa, 0x55][case - 512]);
+            } else {
+                for byte in &mut input {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    *byte = seed as u8;
+                }
+            }
+            let mut expected = [0u8; 64];
+            for row in 0..8 {
+                for column in 0..8 {
+                    for bit in 0..8 {
+                        expected[column * 8 + bit] |= ((input[row * 8 + column] >> bit) & 1) << row;
+                    }
+                }
+            }
+            let mut output = [0xa5u8; 64];
+            crate::zerocheck::univariate_skip_optimized::bit_transpose_64bytes(&input, &mut output);
+            assert_eq!(output, expected, "case {case}");
+        }
+        assert_eq!(
+            TRANSPOSE_BIT_STEPS.with(|n| n.get()),
+            0,
+            "production transpose must use word operations"
+        );
+    }
+}
+
+/// Scalar shift-reduce kernel and oracle for the architecture backends.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn shift_reduce_inner_ab_scalar(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    inv_table: &InvNttTableByteSingleGf8,
+    chunk_byte_base: usize,
+    b_med: usize,
+    out: &mut [u8; 64],
+    a_col: &mut [F8],
+    b_col: &mut [F8],
+) {
+    #[cfg(test)]
+    SCALAR_INNER_CALLS.with(|n| n.set(n.get() + 1));
+    let mut acc = [0u16; 64];
+    let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
+    for k in 0..8 {
+        let chunk_off = byte_base_b + k * N_CHUNKS;
+        inv_table.apply(&a_packed[chunk_off..chunk_off + N_CHUNKS], a_col);
+        inv_table.apply(&b_packed[chunk_off..chunk_off + N_CHUNKS], b_col);
+        for lane in 0..64 {
+            let y = (a_col[lane] * b_col[lane]).0 as u16;
+            acc[lane] ^= y << k;
+        }
+    }
+    for lane in 0..64 {
+        out[lane] = gf8_reduce(acc[lane]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) fn accumulate_convert(
+    chunk_ab_bytes: &[[u8; 64]; 16],
+    chunk_c_bytes: &[[u8; 64]; 16],
+    n_b_med: usize,
+    convert: &[F128],
+    eq_lo_val: F128,
+    partial_ab: &mut [F128; 64],
+    partial_c: &mut [F128; 64],
+) {
+    for lane in 0..64 {
+        let mut converted_ab = F128::ZERO;
+        let mut converted_c = F128::ZERO;
+        for b_med in 0..n_b_med {
+            let table_base = b_med * 256;
+            converted_ab += convert[table_base + chunk_ab_bytes[b_med][lane] as usize];
+            converted_c += convert[table_base + chunk_c_bytes[b_med][lane] as usize];
+        }
+        partial_ab[lane] += converted_ab * eq_lo_val;
+        partial_c[lane] += converted_c * eq_lo_val;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// AB-only drain: used when the C banks come from the lincheck-stripe fold,
+/// so the C transpose and gathers are skipped entirely.
+#[cfg(not(target_arch = "aarch64"))]
+pub(super) fn accumulate_convert_ab_only(
+    chunk_ab_bytes: &[[u8; 64]; 16],
+    n_b_med: usize,
+    convert: &[F128],
+    eq_lo_val: F128,
+    partial_ab: &mut [F128; 64],
+) {
+    for lane in 0..64 {
+        let mut converted_ab = F128::ZERO;
+        for b_med in 0..n_b_med {
+            converted_ab += convert[b_med * 256 + chunk_ab_bytes[b_med][lane] as usize];
+        }
+        partial_ab[lane] += converted_ab * eq_lo_val;
+    }
+}
+
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    )
+)))]
+pub(super) fn accumulate_convert_with_s_hat_v(
+    chunk_ab_bytes: &[[u8; 64]; 16],
+    chunk_c_bytes: &[[u8; 64]; 16],
+    n_b_med: usize,
+    convert: &[F128],
+    eq_lo_val: F128,
+    partial_ab: &mut [F128; 64],
+    partial_c_0: &mut [F128; 64],
+    partial_c_1: &mut [F128; 64],
+) {
+    for lane in 0..64 {
+        let mut converted_ab = F128::ZERO;
+        let mut converted_c_0 = F128::ZERO;
+        let mut converted_c_1 = F128::ZERO;
+        for b_med in 0..n_b_med {
+            let table_base = b_med * 256;
+            let c = chunk_c_bytes[b_med][lane] as usize;
+            converted_ab += convert[table_base + chunk_ab_bytes[b_med][lane] as usize];
+            converted_c_0 += convert[table_base + (c & 0x55)];
+            converted_c_1 += convert[table_base + (c & 0xaa)];
+        }
+        partial_ab[lane] += converted_ab * eq_lo_val;
+        partial_c_0[lane] += converted_c_0 * eq_lo_val;
+        partial_c_1[lane] += converted_c_1 * eq_lo_val;
+    }
+}

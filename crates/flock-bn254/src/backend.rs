@@ -1,0 +1,2842 @@
+//! Balanced bounded tables, word-aligned IO, and production Flock composition.
+use crate::transcript::{self, DOMAIN};
+use crate::weighted_scalar::ScalarTable;
+use crate::{
+    tables::{ArithmeticTable, BooleanBuilder, BooleanTable, Fp2MulTable, Gate, Kind},
+    trace::{FieldModulus, OpKind, Trace, WitnessFiller, WordKind, WordTable, integer},
+};
+use flock_core::{
+    circuit::{Cell, CellSpace, Circuit},
+    field::F128,
+    pcs::{Commitment, PcsParams, ligerito::LigeritoProfile},
+    proof::R1csProofCircuitMerged,
+    schedule::{IoWord, Registry, TableType},
+    union::{SlotWitnessDest, UnionInstance},
+    verifier::verify_ligerito_union_circuit,
+};
+use flock_prover::r1cs_hashes::blake3 as hash;
+use flock_prover::{
+    challenger::FsChallenger,
+    prover::{UnionSlotProverInput, prove_fast_ligerito_union_circuit},
+};
+use rayon::prelude::*;
+use std::{collections::HashMap, sync::Mutex, time::Instant};
+enum Source {
+    Arithmetic(ArithmeticTable),
+    Word(WordTable),
+    Hash,
+    Bridge,
+    Scalar(ScalarTable),
+    Fp2Mul(Fp2MulTable),
+}
+struct Template {
+    kind: OpKind,
+    source: Source,
+    table: BooleanTable,
+    pack: usize,
+    base_k: usize,
+    ports: Vec<usize>,
+    operations: Vec<usize>,
+    #[cfg(test)]
+    task_rows: Mutex<Vec<usize>>,
+    #[cfg(test)]
+    scalar_rows: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    stored_words: std::sync::atomic::AtomicUsize,
+}
+fn expanded(i: usize) -> usize {
+    if i < 1024 {
+        (i / 64) * 128 + i % 64
+    } else {
+        i + 1024
+    }
+}
+fn mapped(g: &Gate, map: impl Fn(usize) -> usize) -> Gate {
+    let e = |v: &Vec<usize>| v.iter().copied().map(&map).collect();
+    match g {
+        Gate::Input => Gate::Input,
+        Gate::Linear(a) => Gate::Linear(e(a)),
+        Gate::Zero(a) => Gate::Zero(e(a)),
+        Gate::Product(a, b) => Gate::Product(e(a), e(b)),
+    }
+}
+/// Exchange the bit and operation axes of a 64 by 64 Boolean tile.
+fn transpose(words: &mut [u64; 64]) {
+    for (shift, mask) in [
+        (1, 0x5555_5555_5555_5555),
+        (2, 0x3333_3333_3333_3333),
+        (4, 0x0f0f_0f0f_0f0f_0f0f),
+        (8, 0x00ff_00ff_00ff_00ff),
+        (16, 0x0000_ffff_0000_ffff),
+        (32, 0x0000_0000_ffff_ffff),
+    ] {
+        for base in (0..64).step_by(2 * shift) {
+            for i in base..base + shift {
+                let t = ((words[i] >> shift) ^ words[i + shift]) & mask;
+                words[i] ^= t << shift;
+                words[i + shift] ^= t;
+            }
+        }
+    }
+}
+
+fn insert_word(planes: &mut [u64], offset: usize, row: usize, word: u64) {
+    for bit in 0..64 {
+        planes[offset + bit] |= ((word >> bit) & 1) << row;
+    }
+}
+
+fn eval_planes(expr: &[usize], z: &[u64]) -> u64 {
+    expr.iter().fold(0, |v, &i| v ^ z[i])
+}
+
+fn partition_columns(buffer: &mut [F128], rows: usize, task_rows: usize) -> Vec<Vec<&mut [F128]>> {
+    let mut tasks = (0..rows / task_rows)
+        .map(|_| Vec::with_capacity(buffer.len() / rows))
+        .collect::<Vec<_>>();
+    for column in buffer.chunks_exact_mut(rows) {
+        for (task, part) in tasks.iter_mut().zip(column.chunks_exact_mut(task_rows)) {
+            task.push(part);
+        }
+    }
+    tasks
+}
+
+impl Template {
+    fn new(kind: OpKind, operations: Vec<usize>, capacity: usize) -> Self {
+        if kind == OpKind::Blake3 {
+            assert!(operations.len() <= capacity, "hash capacity");
+            return Self {
+                kind,
+                source: Source::Hash,
+                table: transcript::hash_table(),
+                pack: 1,
+                base_k: hash::K,
+                ports: hash::io_schema().iter().map(|p| p.word_col).collect(),
+                operations,
+                #[cfg(test)]
+                task_rows: Mutex::new(Vec::new()),
+                #[cfg(test)]
+                scalar_rows: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                stored_words: std::sync::atomic::AtomicUsize::new(0),
+            };
+        }
+        let pack = operations.len().div_ceil(capacity).next_power_of_two();
+        let (source, base, ports) = match kind {
+            OpKind::Fp2Mul => {
+                let source = Fp2MulTable::new();
+                let mut b = BooleanBuilder::new(source.table.one);
+                b.gates = source.table.gates.clone();
+                (Source::Fp2Mul(source), b.finish(), (0..24).collect())
+            }
+            OpKind::Field(modulus, k) => {
+                let source = ArithmeticTable::new(k, modulus.limbs());
+                let old = &source.table;
+                let mut b = BooleanBuilder::new(2048);
+                b.gates = vec![Gate::Linear(vec![]); old.gates.len() + 1024];
+                b.one = expanded(old.one);
+                for (i, g) in old.gates.iter().enumerate() {
+                    b.gates[expanded(i)] = mapped(g, expanded);
+                }
+                let base = b.finish();
+                (
+                    Source::Arithmetic(source),
+                    base,
+                    (0..8).chain(12..16).collect::<Vec<_>>(),
+                )
+            }
+            OpKind::Word(k) => {
+                let source = WordTable::new(k);
+                let mut b = BooleanBuilder::new(source.table.one);
+                b.gates = source.table.gates.clone();
+                let base = b.finish();
+                let ports = (0..source.inputs + source.outputs).collect();
+                (Source::Word(source), base, ports)
+            }
+            OpKind::WeightedMac => {
+                let source = ScalarTable::new();
+                let mut b = BooleanBuilder::new(source.table.one);
+                b.gates = source.table.gates.clone();
+                (
+                    Source::Scalar(source),
+                    b.finish(),
+                    (0..12).chain(16..20).collect(),
+                )
+            }
+            OpKind::Bridge => (Source::Bridge, transcript::bridge_table(), vec![0, 1, 2]),
+            _ => unreachable!(),
+        };
+        let base_k = base.r1cs.k();
+        let mut b = BooleanBuilder::new(base.one);
+        b.gates.clear();
+        for lane in 0..pack {
+            let offset = lane * base_k;
+            for (i, g) in base.gates.iter().enumerate() {
+                b.gates.push(if lane > 0 && i == base.one {
+                    Gate::Linear(vec![base.one])
+                } else {
+                    mapped(g, |i| i + offset)
+                });
+            }
+            if lane + 1 < pack {
+                b.gates.resize((lane + 1) * base_k, Gate::Linear(vec![]));
+            }
+        }
+        let table = b.finish();
+        Self {
+            kind,
+            source,
+            table,
+            pack,
+            base_k,
+            ports,
+            operations,
+            #[cfg(test)]
+            task_rows: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            scalar_rows: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            stored_words: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    fn io(&self) -> Vec<IoWord> {
+        if matches!(self.source, Source::Hash) {
+            return hash::io_schema();
+        }
+        (0..self.pack)
+            .flat_map(|j| {
+                self.ports
+                    .iter()
+                    .map(move |&p| IoWord::output(j * self.base_k / 128 + p))
+            })
+            .collect()
+    }
+    fn row(&self, trace: &Trace, w: &WitnessFiller, row: usize) -> Vec<bool> {
+        #[cfg(test)]
+        self.scalar_rows
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if matches!(self.source, Source::Hash) {
+            let op = &trace.ops[self.operations[row]];
+            let inputs = op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
+            let outputs = op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
+            return transcript::compression_row(&inputs, Some(&outputs));
+        }
+        let mut z = vec![false; self.table.r1cs.k()];
+        for lane in 0..self.pack {
+            let op = self
+                .operations
+                .get(row * self.pack + lane)
+                .map(|&i| &trace.ops[i]);
+            let inputs = op
+                .map(|op| op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let outputs = op
+                .map(|op| op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>())
+                .unwrap_or_default();
+            let base = match &self.source {
+                Source::Fp2Mul(table) => {
+                    if op.is_some() { table.witness(&inputs, &outputs) }
+                    else { table.witness(&[0;16], &[0;8]) }
+                }
+                Source::Hash => unreachable!(),
+                Source::Scalar(table) => {
+                    if op.is_some() {
+                        table.witness(&inputs, &outputs)
+                    } else {
+                        let mut inputs = vec![0; 12];
+                        inputs[0] = 1;
+                        table.witness(&inputs, &[0; 4])
+                    }
+                }
+                Source::Bridge => {
+                    let table = transcript::bridge_table();
+                    let mut z = vec![false; self.base_k];
+                    for (j, &v) in inputs.iter().enumerate() {
+                        for bit in 0..64 {
+                            z[j * 128 + bit] = (v >> bit) & 1 != 0;
+                        }
+                    }
+                    table.fill(&mut z);
+                    z
+                }
+                Source::Arithmetic(table) => {
+                    let (a, b, r) = if let Some(op) = op {
+                        let a = integer(&inputs[..4]);
+                        if op.kind == OpKind::InverseFq {
+                            (a, integer(&outputs), 1u32.into())
+                        } else {
+                            (a, integer(&inputs[4..]), integer(&outputs))
+                        }
+                    } else {
+                        (0u32.into(), 0u32.into(), 0u32.into())
+                    };
+                    let mut compact = table.witness(&a, &b);
+                    for i in 0..256 {
+                        compact[768 + i] = r.bit(i as u64);
+                    }
+                    let mut out = vec![false; self.base_k];
+                    for (i, &v) in compact.iter().take(table.useful_bits()).enumerate() {
+                        out[expanded(i)] = v;
+                    }
+                    out
+                }
+                Source::Word(table) => {
+                    if op.is_some() {
+                        table.witness(&inputs, &outputs)
+                    } else {
+                        let ins = vec![0; table.inputs];
+                        let out = vec![
+                            if matches!(self.kind, OpKind::Word(WordKind::Not | WordKind::Eq)) {
+                                u64::MAX
+                            } else {
+                                0
+                            };
+                            table.outputs
+                        ];
+                        table.witness(&ins, &out)
+                    }
+                }
+            };
+            z[lane * self.base_k..(lane + 1) * self.base_k].copy_from_slice(&base);
+        }
+        z
+    }
+    fn fill(
+        &self,
+        trace: &Trace,
+        w: &WitnessFiller,
+        nu: usize,
+        dst: SlotWitnessDest<'_>,
+    ) -> Vec<u8> {
+        if matches!(self.source, Source::Hash) {
+            let blocks = self
+                .operations
+                .iter()
+                .map(|&i| {
+                    transcript::compression(
+                        &trace.ops[i]
+                            .inputs
+                            .iter()
+                            .map(|&wire| w[wire])
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            return hash::generate_witness_batch_major_partial_into(&blocks, nu, dst);
+        }
+        let k = self.table.r1cs.k();
+        let rows = 1 << nu;
+        let tasks = rayon::current_num_threads()
+            .next_power_of_two()
+            .min((rows / 64).max(1));
+        let task_rows = rows / tasks;
+        // The union fold reads ceil(count / 8) stripe groups. fill_rows
+        // overwrites every k-plane byte in those groups, with unused high
+        // bits zeroed by its live mask; later groups are not consumed.
+        let mut stripe = flock_core::scratch::take_u8(k * rows / 8);
+        partition_columns(dst.z, rows, task_rows)
+            .into_par_iter()
+            .zip(partition_columns(dst.a, rows, task_rows))
+            .zip(partition_columns(dst.b, rows, task_rows))
+            .zip(stripe.par_chunks_mut(k * task_rows / 8))
+            .enumerate()
+            .for_each(|(task, (((z, a), b), stripe))| {
+                self.fill_rows(
+                    trace,
+                    w,
+                    task * task_rows,
+                    task_rows,
+                    dst.elide_padding_writes,
+                    [z, a, b],
+                    stripe,
+                );
+            });
+        stripe
+    }
+
+    fn fill_rows(
+        &self,
+        trace: &Trace,
+        w: &WitnessFiller,
+        first: usize,
+        capacity: usize,
+        elide_padding_writes: bool,
+        mut columns: [Vec<&mut [F128]>; 3],
+        stripe: &mut [u8],
+    ) {
+        let k = self.table.r1cs.k();
+        let count = self
+            .operations
+            .len()
+            .div_ceil(self.pack)
+            .saturating_sub(first)
+            .min(capacity);
+        #[cfg(test)]
+        self.task_rows.lock().unwrap().push(count);
+        // elide_padding_writes guarantees zeroed or unread dropped words.
+        // The narrower dead_padding_unread flag alone does not cover z.
+        // Skip kernels read 512-bit windows: four packed rows. Below 64
+        // rows, an 8192-bit window spans columns and can read their gaps.
+        let clear_end = if elide_padding_writes && capacity >= 64 {
+            count.next_multiple_of(4)
+        } else {
+            capacity
+        };
+        for column in columns.iter_mut().flatten() {
+            column[count..clear_end].fill(F128::ZERO);
+            #[cfg(test)]
+            self.stored_words
+                .fetch_add(clear_end - count, std::sync::atomic::Ordering::Relaxed);
+        }
+        if count == 0 {
+            return;
+        }
+        let mut z = vec![0u64; k];
+        let mut a = vec![0u64; k];
+        let mut b = vec![0u64; k];
+        let output_bits = if matches!(self.source, Source::Fp2Mul(_)) { 512 } else { 256 };
+        let mut outputs = vec![0u64; output_bits * self.pack];
+        for start in (0..count).step_by(64) {
+            z.fill(0);
+            outputs.fill(0);
+            let live = (count - start).min(64);
+            let mask = u64::MAX >> (64 - live);
+            z[self.table.one] = mask;
+            for row in 0..live {
+                for lane in 0..self.pack {
+                    let offset = lane * self.base_k;
+                    let op = self
+                        .operations
+                        .get((first + start + row) * self.pack + lane)
+                        .map(|&i| &trace.ops[i]);
+                    match &self.source {
+                        Source::Fp2Mul(_) => {
+                            let (inputs,out) = if let Some(op) = op {
+                                (op.inputs.iter().map(|&i|w[i]).collect::<Vec<_>>(),
+                                 op.outputs.iter().map(|&i|w[i]).collect::<Vec<_>>())
+                            } else { (vec![0;16],vec![0;8]) };
+                            let (q,r) = Fp2MulTable::advice(&inputs);
+                            for (j,&word) in inputs.iter().chain(&r).enumerate() {
+                                insert_word(&mut z,offset+j*128,row,word);
+                            }
+                            for (j,&word) in q.iter().enumerate() {
+                                insert_word(&mut z,offset+Fp2MulTable::QUOTIENT_BIT+j*64,row,word);
+                            }
+                            for (limb,&word) in out.iter().enumerate() {
+                                insert_word(&mut outputs,lane*output_bits+limb*64,row,word);
+                            }
+                        }
+                        Source::Hash => unreachable!(),
+                        Source::Scalar(_) => {
+                            let (inputs, out) = if let Some(op) = op {
+                                (
+                                    op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
+                                    op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
+                                )
+                            } else {
+                                let mut inputs = vec![0; 12];
+                                inputs[0] = 1;
+                                (inputs, vec![0; 4])
+                            };
+                            let (q, r) = ScalarTable::advice(&inputs);
+                            let mut q = q.to_u64_digits();
+                            q.resize(4, 0);
+                            let mut r = r.to_u64_digits();
+                            r.resize(4, 0);
+                            for (j, &word) in inputs.iter().chain(&q).chain(&r).enumerate() {
+                                insert_word(&mut z, offset + j * 128, row, word);
+                            }
+                            for (limb, &word) in out.iter().enumerate() {
+                                insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
+                            }
+                        }
+                        Source::Bridge => {
+                            if let Some(op) = op {
+                                for (j, &wire) in op.inputs.iter().enumerate() {
+                                    insert_word(&mut z, offset + j * 128, row, w[wire]);
+                                }
+                            }
+                        }
+                        Source::Arithmetic(table) => {
+                            let (left, right, result) = if let Some(op) = op {
+                                let ins = op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
+                                let out = op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
+                                if op.kind == OpKind::InverseFq {
+                                    (integer(&ins), integer(&out), 1u32.into())
+                                } else {
+                                    (integer(&ins[..4]), integer(&ins[4..]), integer(&out))
+                                }
+                            } else {
+                                (0u32.into(), 0u32.into(), 0u32.into())
+                            };
+                            let (q, r) = table.advice(&left, &right);
+                            for (j, value) in [&left, &right, &q, &r].iter().enumerate() {
+                                for (limb, word) in value.iter_u64_digits().take(4).enumerate() {
+                                    insert_word(&mut z, offset + (j * 4 + limb) * 128, row, word);
+                                }
+                            }
+                            for (limb, word) in result.iter_u64_digits().take(4).enumerate() {
+                                insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
+                            }
+                        }
+                        Source::Word(table) => {
+                            if let Some(op) = op {
+                                for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
+                                    insert_word(&mut z, offset + j * 128, row, w[wire]);
+                                }
+                            } else if matches!(
+                                self.kind,
+                                OpKind::Word(WordKind::Not | WordKind::Eq)
+                            ) {
+                                insert_word(&mut z, offset + table.inputs * 128, row, u64::MAX);
+                            }
+                        }
+                    }
+                }
+            }
+            for (i, gate) in self.table.gates.iter().enumerate() {
+                let (left, right) = match gate {
+                    Gate::Input => (z[i], z[i]),
+                    Gate::Linear(x) => (eval_planes(x, &z), mask),
+                    Gate::Product(x, y) => (eval_planes(x, &z), eval_planes(y, &z)),
+                    Gate::Zero(x) => (mask, eval_planes(x, &z)),
+                };
+                a[i] = left;
+                b[i] = right;
+                if !matches!(gate, Gate::Input | Gate::Zero(_)) {
+                    z[i] = left & right;
+                }
+            }
+            if matches!(self.source, Source::Arithmetic(_) | Source::Scalar(_) | Source::Fp2Mul(_)) {
+                // Auxiliary bits follow the computed remainder; IO follows the
+                // supplied trace. Invalid IO must still receive its exact A/B.
+                let mut changed = false;
+                for lane in 0..self.pack {
+                    for bit in 0..output_bits {
+                        let position = if matches!(self.source, Source::Fp2Mul(_)) {
+                            Fp2MulTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
+                        } else if matches!(self.source, Source::Scalar(_)) {
+                            2048 + (bit / 64) * 128 + bit % 64
+                        } else {
+                            expanded(768 + bit)
+                        };
+                        let i = lane * self.base_k + position;
+                        changed |= z[i] != outputs[lane * output_bits + bit];
+                        z[i] = outputs[lane * output_bits + bit];
+                    }
+                }
+                if changed {
+                    for i in 0..self.table.gates.len() {
+                        a[i] = eval_planes(&self.table.r1cs.a_0.rows[i], &z);
+                        b[i] = eval_planes(&self.table.r1cs.b_0.rows[i], &z);
+                    }
+                }
+            }
+            for (i, &plane) in z.iter().enumerate() {
+                for byte in 0..live.div_ceil(8) {
+                    stripe[(start / 8 + byte) * k + i] = (plane >> (byte * 8)) as u8;
+                }
+            }
+            for (planes, dest) in [&z, &a, &b].into_iter().zip(&mut columns) {
+                for (word, bits) in planes.chunks_exact(128).enumerate() {
+                    let mut lo: [u64; 64] = bits[..64].try_into().unwrap();
+                    let mut hi: [u64; 64] = bits[64..].try_into().unwrap();
+                    transpose(&mut lo);
+                    transpose(&mut hi);
+                    #[cfg(test)]
+                    self.stored_words
+                        .fetch_add(live, std::sync::atomic::Ordering::Relaxed);
+                    for row in 0..live {
+                        dest[word][start + row] = F128::new(lo[row], hi[row]);
+                    }
+                }
+            }
+        }
+    }
+}
+/// Geometry derived from operation counts and real gate builders, before CSR/CSC allocation.
+#[derive(Debug)]
+pub struct TableGeometry {
+    pub kind: OpKind,
+    pub operations: usize,
+    pub pack: usize,
+    pub rows: usize,
+    pub useful_bits: usize,
+    pub width: usize,
+    pub ports: usize,
+}
+#[derive(Debug)]
+pub struct Geometry {
+    pub tables: Vec<TableGeometry>,
+    pub width_sum: usize,
+    pub capacity: usize,
+    pub padded_bits: usize,
+    pub dense_words: usize,
+    pub committed_words: usize,
+    pub copy_cells: usize,
+    pub copy_classes: usize,
+    pub wired_cells: usize,
+}
+impl Geometry {
+    pub fn for_trace(trace: &Trace) -> Self {
+        let mut counts = HashMap::new();
+        for op in &trace.ops {
+            let kind = if op.kind == OpKind::InverseFq {
+                OpKind::Field(FieldModulus::Base, Kind::Mul)
+            } else {
+                op.kind
+            };
+            *counts.entry(kind).or_insert(0usize) += 1;
+            if kind == OpKind::Blake3 {
+                *counts.entry(OpKind::Bridge).or_insert(0) += 11;
+            }
+        }
+        let capacity = counts
+            .get(&OpKind::Field(FieldModulus::Base, Kind::Mul))
+            .copied()
+            .unwrap_or(16)
+            .max(16)
+            .max(counts.get(&OpKind::Fp2Mul).copied().unwrap_or(0))
+            .max(counts.get(&OpKind::Blake3).copied().unwrap_or(0))
+            .checked_next_power_of_two()
+            .expect("capacity overflow");
+        let mut tables = Vec::new();
+        let mut padded = 0usize;
+        let mut dense_words = 0usize;
+        let mut slots = 0usize;
+        for (kind, count) in counts {
+            let pack = count.div_ceil(capacity).next_power_of_two();
+            let (base_useful, ports) = match kind {
+                OpKind::Fp2Mul => (Fp2MulTable::geometry(), 24),
+                OpKind::Field(modulus, k) => {
+                    (ArithmeticTable::geometry(k, modulus.limbs()) + 1024, 12)
+                }
+                OpKind::Word(k) => {
+                    let t = WordTable::new(k);
+                    (t.table.r1cs.useful_bits, t.inputs + t.outputs)
+                }
+                OpKind::Blake3 => (hash::USEFUL_BITS, 11),
+                OpKind::Bridge => (385, 3),
+                OpKind::WeightedMac => (ScalarTable::geometry(), 16),
+                _ => unreachable!(),
+            };
+            let base_k = base_useful.next_power_of_two();
+            let useful = (pack - 1)
+                .checked_mul(base_k)
+                .unwrap()
+                .checked_add(base_useful)
+                .unwrap();
+            let k = base_k.checked_mul(pack).unwrap();
+            let rows = count.div_ceil(pack);
+            tables.push(TableGeometry { kind, operations: count, pack, rows,
+                useful_bits: useful, width: k, ports });
+            padded = padded.checked_add(k).unwrap();
+            dense_words = dense_words
+                .checked_add(rows.checked_mul(useful.div_ceil(128)).unwrap())
+                .unwrap();
+            slots = slots.checked_add(pack.checked_mul(ports).unwrap()).unwrap();
+            println!(
+                "GEOMETRY {kind:?} operations={count} pack={pack} rows={rows} useful={useful} k_log={} used_cols={}",
+                k.ilog2(),
+                useful.div_ceil(128)
+            );
+        }
+        let padded_bits = padded
+            .checked_next_power_of_two()
+            .unwrap()
+            .checked_mul(capacity)
+            .unwrap();
+        let publics = trace.public.len() + trace.values.iter().filter(|v| v.is_some()).count() + 2;
+        slots = slots.checked_add(publics.div_ceil(capacity)).unwrap();
+        let copy_cells = slots
+            .checked_next_power_of_two()
+            .unwrap()
+            .checked_mul(capacity)
+            .unwrap();
+        let committed_words = dense_words
+            .next_power_of_two()
+            .max(1 << 15)
+            .min(padded_bits / 128);
+        let mut used = vec![false; trace.values.len()];
+        for &i in &trace.public { used[i] = true; }
+        for (i, value) in trace.values.iter().enumerate() {
+            if value.is_some() { used[i] = true; }
+        }
+        for op in &trace.ops {
+            for &i in op.inputs.iter().chain(&op.outputs) { used[i] = true; }
+        }
+        let bridge_classes = tables.iter().filter(|t| t.kind == OpKind::Bridge)
+            .map(|t| t.operations).sum::<usize>();
+        let isolated_lanes = tables.iter().map(|t| (t.rows * t.pack - t.operations) * t.ports).sum::<usize>();
+        let copy_classes = used.into_iter().filter(|&v| v).count() + 2 + bridge_classes + isolated_lanes;
+        let wired_cells = tables.iter().map(|t| t.rows * t.pack * t.ports).sum::<usize>() + publics;
+        let geometry = Self {
+            tables,
+            width_sum: padded,
+            capacity,
+            padded_bits,
+            dense_words,
+            committed_words,
+            copy_cells,
+            copy_classes,
+            wired_cells,
+        };
+        println!(
+            "EARLY_GEOMETRY {geometry:?} dense_m={}",
+            committed_words.ilog2() + 7
+        );
+        geometry
+    }
+}
+
+pub struct ProductionTiming {
+    pub prepare_ns: u128,
+    pub pack_ns: u128,
+    pub prove_ns: u128,
+}
+
+pub struct CompiledTrace {
+    trace: Trace,
+    templates: Vec<Template>,
+    pub registry: Registry,
+    pub circuit: Circuit,
+    pub counts: Vec<usize>,
+    pub params: PcsParams,
+    fixed: Vec<u64>,
+}
+impl CompiledTrace {
+    pub fn new(mut trace: Trace) -> Self {
+        let geometry = Geometry::for_trace(&trace);
+        // Sparse templates, registry clones, CSC indices and copy-class construction.
+        let setup_bound = (6u64 << 30) + (geometry.copy_cells as u64) * 64;
+        let available = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+            s.lines().find_map(|line| {
+                line.strip_prefix("MemAvailable:")
+                    .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+                    .map(|v| v * 1024)
+            })
+        });
+        if let Some(available) = available {
+            assert!(
+                available >= setup_bound + (8u64 << 30),
+                "insufficient memory before CSR/CSC construction"
+            );
+        }
+        let mut bridges = HashMap::new();
+        let original_ops = trace.ops.len();
+        for i in 0..original_ops {
+            if trace.ops[i].kind != OpKind::Blake3 {
+                continue;
+            }
+            let words = trace.ops[i]
+                .inputs
+                .iter()
+                .chain(&trace.ops[i].outputs)
+                .copied()
+                .collect::<Vec<_>>();
+            for (port, pair) in words.chunks_exact(2).enumerate() {
+                let index = trace.ops.len();
+                bridges.insert(index, (i, port));
+                trace.ops.push(crate::trace::Operation {
+                    kind: OpKind::Bridge,
+                    inputs: pair.to_vec(),
+                    outputs: vec![],
+                });
+            }
+        }
+        let one = trace.values.len();
+        trace.values.push(Some(1));
+        let zero = trace.values.len();
+        trace.values.push(Some(0));
+        let mut groups: Vec<(OpKind, Vec<usize>)> = Vec::new();
+        let mut positions = HashMap::new();
+        for (i, op) in trace.ops.iter().enumerate() {
+            let kind = if op.kind == OpKind::InverseFq {
+                OpKind::Field(FieldModulus::Base, Kind::Mul)
+            } else {
+                op.kind
+            };
+            let index = *positions.entry(kind).or_insert_with(|| {
+                groups.push((kind, Vec::new()));
+                groups.len() - 1
+            });
+            groups[index].1.push(i);
+        }
+        let capacity = groups
+            .iter()
+            .find(|(k, _)| *k == OpKind::Field(FieldModulus::Base, Kind::Mul))
+            .map(|(_, v)| v.len())
+            .unwrap_or(16)
+            .max(16)
+            .next_power_of_two();
+        let capacity = capacity.max(
+            groups
+                .iter()
+                .find(|(k, _)| *k == OpKind::Blake3)
+                .map_or(0, |(_, v)| v.len().next_power_of_two()),
+        );
+        let capacity = capacity.max(groups.iter().find(|(k,_)| *k == OpKind::Fp2Mul)
+            .map_or(0, |(_,v)| v.len().next_power_of_two()));
+        let nu = capacity.ilog2() as usize;
+        let mut templates = groups
+            .into_iter()
+            .map(|(k, v)| Template::new(k, v, capacity))
+            .collect::<Vec<_>>();
+        templates.sort_by_key(|t| std::cmp::Reverse(t.table.r1cs.k_log));
+        let registry = Registry::new(
+            templates
+                .iter()
+                .map(|t| TableType::from_block_r1cs(&t.table.r1cs).with_io_schema(t.io()))
+                .collect(),
+            nu,
+        );
+        let counts = templates
+            .iter()
+            .map(|t| t.operations.len().div_ceil(t.pack))
+            .collect::<Vec<_>>();
+        let mut publics = trace
+            .public
+            .iter()
+            .map(|&wire| (wire, None))
+            .collect::<Vec<_>>();
+        publics.extend(
+            trace
+                .values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| v.map(|v| (i, Some(F128::new(v, 0))))),
+        );
+        let cells = CellSpace::new(&registry, publics.len());
+        let mut wires = vec![Vec::new(); trace.values.len()];
+        let mut slot = 0;
+        let mut locations = HashMap::new();
+        for (ty, t) in templates.iter().enumerate() {
+            for (j, &i) in t.operations.iter().enumerate() {
+                locations.insert(i, (slot + (j % t.pack) * t.ports.len(), j / t.pack));
+                let op = &trace.ops[i];
+                if op.kind == OpKind::Blake3 {
+                    continue;
+                }
+                let ids = if op.kind == OpKind::InverseFq {
+                    op.inputs
+                        .iter()
+                        .chain(&op.outputs)
+                        .copied()
+                        .chain([one, zero, zero, zero])
+                        .collect::<Vec<_>>()
+                } else {
+                    op.inputs
+                        .iter()
+                        .chain(&op.outputs)
+                        .copied()
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    ids.len(),
+                    t.ports.len() - usize::from(op.kind == OpKind::Bridge)
+                );
+                for (p, id) in ids.into_iter().enumerate() {
+                    wires[id].push(Cell {
+                        slot: slot + (j % t.pack) * t.ports.len() + p,
+                        row: j / t.pack,
+                    });
+                }
+            }
+            // Unused lanes in the last live row still have constrained, isolated IO cells.
+            for j in t.operations.len()..counts[ty] * t.pack {
+                for p in 0..t.ports.len() {
+                    wires.push(vec![Cell {
+                        slot: slot + (j % t.pack) * t.ports.len() + p,
+                        row: j / t.pack,
+                    }]);
+                }
+            }
+            slot += t.pack * t.ports.len();
+        }
+        for (bridge, (compression, port)) in bridges {
+            let (bridge_slot, bridge_row) = locations[&bridge];
+            let (hash_slot, hash_row) = locations[&compression];
+            wires.push(vec![
+                Cell {
+                    slot: bridge_slot + 2,
+                    row: bridge_row,
+                },
+                Cell {
+                    slot: hash_slot + port,
+                    row: hash_row,
+                },
+            ]);
+        }
+        assert_eq!(slot, cells.num_gate_slots());
+        for (i, &(wire, _)) in publics.iter().enumerate() {
+            wires[wire].push(Cell {
+                slot: slot + (i >> nu),
+                row: i % capacity,
+            });
+        }
+        let fixed = publics[trace.public.len()..]
+            .iter()
+            .map(|(_, v)| v.unwrap().lo)
+            .collect();
+        let circuit = Circuit::new_with_fixed_public(
+            &registry,
+            counts.clone(),
+            publics.into_iter().map(|(_, v)| v).collect(),
+            wires.into_iter().filter(|v| !v.is_empty()).collect(),
+        )
+        .unwrap();
+        let union = UnionInstance::new(&registry, counts.clone());
+        assert_eq!(union.dense_words(), geometry.dense_words);
+        assert_eq!(union.committed_words(), geometry.committed_words);
+        assert_eq!(1usize << circuit.cells().mu(), geometry.copy_cells);
+        assert_eq!(circuit.wires().len(), geometry.copy_classes);
+        assert_eq!(circuit.wires().iter().map(Vec::len).sum::<usize>(), geometry.wired_cells);
+        let params = PcsParams {
+            m: union.dense_m(),
+            log_inv_rate: 1,
+            log_batch_size: 6,
+            profile: LigeritoProfile::Fast,
+            num_lanes: union.commit_lanes(6),
+            merkle_hash: Default::default(),
+        };
+        println!(
+            "SHAPE ops={} values={} nu={nu} m={} tables={} cells={} dense_bytes={}",
+            trace.ops.len(),
+            trace.values.len(),
+            params.m,
+            templates.len(),
+            1usize << circuit.cells().mu(),
+            1usize << (params.m - 3)
+        );
+        for (t, count) in templates.iter().zip(&counts) {
+            t.table.r1cs.csc_lincheck_circuit();
+            println!(
+                "TABLE {:?} operations={} pack={} rows={count} useful={} k_log={} nonzeros={}",
+                t.kind,
+                t.operations.len(),
+                t.pack,
+                t.table.r1cs.useful_bits,
+                t.table.r1cs.k_log,
+                [&t.table.r1cs.a_0, &t.table.r1cs.b_0, &t.table.r1cs.c_0]
+                    .iter()
+                    .map(|m| m.rows.iter().map(Vec::len).sum::<usize>())
+                    .sum::<usize>()
+            );
+        }
+        Self {
+            trace,
+            templates,
+            registry,
+            circuit,
+            counts,
+            params,
+            fixed,
+        }
+    }
+    fn expanded_witness(&self, w: &WitnessFiller) -> WitnessFiller {
+        let mut w = w.clone();
+        w.extend([1, 0]);
+        w
+    }
+    pub fn populate_witness(&self, populate: impl FnOnce(&mut WitnessFiller)) -> WitnessFiller {
+        let mut w = self.trace.new_witness_filler();
+        populate(&mut w);
+        self.trace.populate_wire_witness(&mut w);
+        w.truncate(w.len() - 2);
+        w
+    }
+    pub fn check(&self, w: &WitnessFiller) -> bool {
+        let w = self.expanded_witness(w);
+        if self
+            .trace
+            .values
+            .iter()
+            .zip(&w)
+            .any(|(c, &v)| c.is_some_and(|c| c != v))
+        {
+            return false;
+        }
+        self.templates.iter().all(|t| {
+            (0..t.operations.len().div_ceil(t.pack))
+                .all(|row| t.table.satisfies(&t.row(&self.trace, &w, row)))
+        })
+    }
+    fn public(&self, variable: &[u64]) -> Vec<F128> {
+        variable
+            .iter()
+            .chain(&self.fixed)
+            .map(|&v| F128::new(v, 0))
+            .collect()
+    }
+    pub fn prove(&self, w: &WitnessFiller) -> Vec<u8> {
+        self.prove_with_timings(w).0
+    }
+    pub fn prove_with_timings(&self, w: &WitnessFiller) -> (Vec<u8>, ProductionTiming) {
+        assert!(
+            std::env::var_os("FLOCK_NO_GRIND").is_none(),
+            "strict production grinding required"
+        );
+        self.params
+            .ligerito_prover_config()
+            .expect("strict registered Fast geometry");
+        let prepare = Instant::now();
+        let variable = self.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let public = self.public(&variable);
+        let w = self.expanded_witness(w);
+        let union = UnionInstance::new(&self.registry, self.counts.clone());
+        let nu = self.registry.nu();
+        let witness_span: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
+        let inputs = self
+            .templates
+            .iter()
+            .map(|t| {
+                let w = &w;
+                let witness_span = &witness_span;
+                UnionSlotProverInput::in_place(
+                    move |dst| {
+                        let start = Instant::now();
+                        let stripe = t.fill(&self.trace, w, nu, dst);
+                        let end = Instant::now();
+                        let mut span = witness_span.lock().unwrap();
+                        span.0 = Some(span.0.map_or(start, |v| v.min(start)));
+                        span.1 = Some(span.1.map_or(end, |v| v.max(end)));
+                        eprintln!("WITNESS {:?} {:?}", t.kind, end - start);
+                        stripe
+                    },
+                    t.table.r1cs.csc_lincheck_circuit(),
+                )
+            })
+            .collect();
+        let prepare = prepare.elapsed();
+        let start = Instant::now();
+        let (proof, commitment, _) = prove_fast_ligerito_union_circuit(
+            &union,
+            &self.circuit,
+            &public,
+            &self.params,
+            inputs,
+            vec![],
+            &mut FsChallenger::new(DOMAIN),
+        );
+        let bytes = bincode::serialize(&(proof, commitment)).unwrap();
+        let total = start.elapsed();
+        let span = witness_span.into_inner().unwrap();
+        let pack = span.1.unwrap() - span.0.unwrap();
+        println!(
+            "WITNESS_PREP {prepare:?} WITNESS_PACK {pack:?} PROVE {:?} TOTAL {total:?} bytes={}",
+            total.saturating_sub(pack),
+            bytes.len()
+        );
+        (
+            bytes,
+            ProductionTiming {
+                prepare_ns: prepare.as_nanos(),
+                pack_ns: pack.as_nanos(),
+                prove_ns: total.saturating_sub(pack).as_nanos(),
+            },
+        )
+    }
+    pub fn verify(&self, bytes: &[u8], public: &[u64]) -> bool {
+        if public.len() != self.trace.public.len() {
+            return false;
+        }
+        let start = Instant::now();
+        let Ok((proof, commitment)) =
+            bincode::deserialize::<(R1csProofCircuitMerged, Commitment)>(bytes)
+        else {
+            return false;
+        };
+        let union = UnionInstance::new(&self.registry, self.counts.clone());
+        let circuits = self
+            .templates
+            .iter()
+            .map(|t| {
+                t.table.r1cs.csc_lincheck_circuit() as &dyn flock_core::lincheck::LincheckCircuit
+            })
+            .collect::<Vec<_>>();
+        let ok = verify_ligerito_union_circuit(
+            &union,
+            &self.circuit,
+            &self.public(public),
+            &circuits,
+            &commitment,
+            &proof,
+            &self.params,
+            &mut FsChallenger::new(DOMAIN),
+        )
+        .is_ok();
+        println!("VERIFY {:?} accepted={ok}", start.elapsed());
+        ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BASE_MODULUS;
+    use crate::trace::{BigUint, CircuitBuilder, PrimeField};
+    // Read the original admission's premise RHS; never emit arithmetic to find it.
+    fn gt_checked_frobenius2_wire(trace: &Trace, raw: &crate::extension::Fp12) -> usize {
+        use crate::extension::Element;
+        let raw = raw.wires();
+        assert_eq!(raw.len(), 48);
+        assert_eq!(raw.iter().collect::<std::collections::HashSet<_>>().len(), 48);
+        assert!(trace.ops.iter().all(|op| op.outputs.iter().all(|w| !raw.contains(w))));
+        let equalities = trace.ops.iter().enumerate()
+            .filter(|(_, op)| op.kind == OpKind::Word(WordKind::AssertEq))
+            .take(97).map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(equalities.len(), 97, "nonzero + premise48 + terminal48");
+        for block in [&equalities[1..49], &equalities[49..97]] {
+            assert!(block.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        }
+        // Fp12 wire order: c0.c0 (8), c0.c1 (8), ... . Gt::checked
+        // asserts frobenius(4)*raw == frobenius(2), with RHS in input[1].
+        let outputs = equalities[9..17].iter()
+            .map(|&i| trace.ops[i].inputs[1]).collect::<Vec<_>>();
+        let producers = trace.ops.iter().enumerate()
+            .filter(|(_, op)| op.outputs.contains(&outputs[0])).collect::<Vec<_>>();
+        assert_eq!(producers.len(), 1, "original Frobenius producer unique");
+        let (producer, op) = producers[0];
+        assert!(producer < equalities[1]);
+        assert_eq!(op.kind, OpKind::Fp2Mul);
+        assert_eq!(op.outputs, outputs, "all eight original premise RHS wires");
+        assert_eq!(&op.inputs[..8], &raw[8..16], "even Frobenius keeps raw Fp2 inputs");
+        outputs[0]
+    }
+
+    // This prefix is emitted by production admission, before any scalar pow.
+    fn gt_checked_attack_trace() -> (Trace, crate::extension::Fp12, usize) {
+        use crate::extension::{Context, Element, Fp12};
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let raw = Fp12::input(&ctx);
+        crate::snarkpack::target::Gt::checked(&ctx, &raw);
+        let trace = b.build();
+        let frobenius2_wire = gt_checked_frobenius2_wire(&trace, &raw);
+        assert!(trace.ops[trace.ops.len() - 48..].iter()
+            .all(|op| op.kind == OpKind::Word(WordKind::AssertEq)),
+            "original checked boundary ends with terminal48");
+        (trace, raw, frobenius2_wire)
+    }
+
+    fn gt_retained_producer_attacks(trace: &Trace, valid: &WitnessFiller) {
+        use crate::extension::Element;
+        let (checked, raw, frobenius2_wire) = gt_checked_attack_trace();
+        let boundary = checked.ops.len();
+        for (a, b) in checked.ops.iter().zip(&trace.ops) {
+            assert_eq!((a.kind, &a.inputs, &a.outputs), (b.kind, &b.inputs, &b.outputs));
+        }
+        assert!(trace.ops.len() >= boundary);
+        let equalities = checked.ops.iter().enumerate()
+            .filter(|(_, op)| op.kind == OpKind::Word(WordKind::AssertEq))
+            .map(|(i, _)| i).collect::<Vec<_>>();
+        assert_eq!(equalities.len(), 97, "nonzero + premise48 + terminal48");
+        for &equality in &equalities {
+            let local = Template::new(checked.ops[equality].kind, vec![equality], 1);
+            assert!(local.table.satisfies(&local.row(trace, valid, 0)), "honest checked equality");
+        }
+        let premise_end = equalities[48] + 1;
+        let short = (premise_end..boundary - 48)
+            .find(|&i| checked.ops[i].kind == OpKind::Fp2Mul).unwrap();
+        // First Granger-Scott pair multiplies raw c0.c0 by raw c1.c1.
+        let raw_wires = raw.wires();
+        assert_eq!(&checked.ops[short].inputs[..8], &raw_wires[..8]);
+        assert_eq!(&checked.ops[short].inputs[8..], &raw_wires[32..40]);
+        let final_wire = checked.ops[boundary - 48].inputs[0];
+        for (label, wire) in [
+            ("frobenius2", frobenius2_wire),
+            ("short_chain_square", checked.ops[short].outputs[0]),
+            ("final_product", final_wire),
+        ] {
+            let producer = checked.ops.iter().position(|op| op.outputs.contains(&wire)).unwrap();
+            assert!(producer < boundary - 48);
+            if label == "short_chain_square" { assert!(producer >= premise_end); }
+            let local = Template::new(trace.ops[producer].kind, vec![producer], 1);
+            assert!(local.table.satisfies(&local.row(trace, valid, 0)), "honest producer {label}");
+            let mut forged = valid.clone();
+            forged[wire] ^= 1;
+            let retained = forged[wire];
+            let suffix = Trace { values: vec![], public: vec![], ops: trace.ops[producer + 1..].to_vec() };
+            suffix.populate_wire_witness(&mut forged);
+            assert_eq!(forged[wire], retained, "forgery retained {label}");
+            assert!(!local.table.satisfies(&local.row(trace, &forged, 0)), "producer rejects {label}");
+            let consumer = checked.ops.iter().enumerate().skip(producer + 1)
+                .find(|(_, op)| matches!(op.kind, OpKind::Field(_, _) | OpKind::Fp2Mul) && op.inputs.contains(&wire))
+                .map(|(i, _)| i);
+            if let Some(consumer) = consumer {
+                let local = Template::new(trace.ops[consumer].kind, vec![consumer], 1);
+                assert!(local.table.satisfies(&local.row(trace, &forged, 0)), "rehinted consumer {label}");
+            } else {
+                assert_eq!(label, "final_product");
+                let equality = boundary - 48;
+                let local = Template::new(trace.ops[equality].kind, vec![equality], 1);
+                assert!(!local.table.satisfies(&local.row(trace, &forged, 0)), "terminal rejects forged product");
+            }
+            println!("GT_RETAINED_ATTACK label={label} checked_boundary={boundary} producer={producer} wire={wire} producer_kind={:?} consumer={consumer:?} consumer_kind={:?} terminal_equality={} retained=true producer_reject=true rehinted_logic=true", checked.ops[producer].kind, consumer.map(|i| checked.ops[i].kind), boundary - 48);
+        }
+    }
+
+    #[test]
+    fn gt_checked_retained_producer_attacks() {
+        use crate::extension::Element;
+        use ark_bn254::{Bn254, G1Affine, G2Affine};
+        use ark_ec::{AffineRepr, pairing::Pairing};
+        let (trace, raw, _) = gt_checked_attack_trace();
+        let mut w = trace.new_witness_filler();
+        raw.populate(&mut w, Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0);
+        trace.populate_wire_witness(&mut w);
+        gt_retained_producer_attacks(&trace, &w);
+    }
+
+    fn gt_primitive_circuit() -> (
+        CompiledTrace,
+        crate::extension::Fp12,
+        BigUint,
+        crate::extension::Fp12,
+        usize,
+    ) {
+        use crate::extension::{Context, Element, Fp12};
+        use crate::snarkpack::target::Gt;
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let raw = Fp12::input(&ctx);
+        let gt = Gt::checked(&ctx, &raw);
+        let scalar = BigUint::new_inout(&b, 4);
+        let output = gt.pow(&ctx, &scalar);
+        let expected = Fp12::input(&ctx);
+        output.value().assert_equal(&ctx, &expected);
+        let trace = b.build();
+        let frobenius2_wire = gt_checked_frobenius2_wire(&trace, &raw);
+        let geometry = Geometry::for_trace(&trace);
+        let packed = geometry.padded_bits as u64 / 8;
+        // Conservative stage envelope: 24 padded-domain buffers, 32 dense-domain
+        // F128 buffers, 64 F128 copy-domain buffers, and 8 GiB setup/worker allowance.
+        // Add 20% allocator margin and keep 8 GiB host reserve before any matrices.
+        let variable = 24 * packed
+            + 512 * geometry.committed_words as u64
+            + 1024 * geometry.copy_cells as u64
+            + (8u64 << 30);
+        let required = variable * 6 / 5 + (8u64 << 30);
+        let available = std::fs::read_to_string("/proc/meminfo")
+            .unwrap()
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("MemAvailable:")
+                    .map(|v| v.split_whitespace().next().unwrap().parse::<u64>().unwrap() * 1024)
+            })
+            .unwrap();
+        println!(
+            "GT_PRIMITIVE_PREFLIGHT variable_upper={variable} required={required} available={available}"
+        );
+        assert!(available >= required, "primitive resource reserve");
+        let c = CompiledTrace::new(trace);
+        (c, raw, scalar, expected, frobenius2_wire)
+    }
+
+    #[test]
+    #[ignore = "guarded complete GT primitive proof; shared lock required"]
+    fn gt_registered_primitive_proof() {
+        use crate::extension::Element;
+        use ark_bn254::{Bn254, Fr, G1Affine, G2Affine};
+        use ark_ec::{AffineRepr, pairing::Pairing};
+        use ark_ff::{AdditiveGroup, Field, PrimeField as NativePrime};
+        let (c, raw, scalar, expected, frobenius2_wire) = gt_primitive_circuit();
+        let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+        let exponent = -Fr::from(1u64);
+        let populate = |w: &mut WitnessFiller, value| {
+            raw.populate(w, value);
+            scalar.populate_limbs(w, &exponent.into_bigint().0);
+            expected.populate(w, prime.pow(exponent.into_bigint()));
+        };
+        let w = c.populate_witness(|w| populate(w, prime));
+        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let expanded = c.expanded_witness(&w);
+        let changed = c.populate_witness(|w| populate(w, prime * prime));
+        let changed = c.expanded_witness(&changed);
+        let nu = c.registry.nu();
+        let mut slots = Vec::new();
+        let mut cursor = 0;
+        for t in &c.templates {
+            slots.push(cursor);
+            cursor += t.io().len();
+        }
+        let producer = c.trace.ops.iter().position(|op| op.outputs.contains(&frobenius2_wire)).unwrap();
+        let ty = c.templates.iter().position(|t| t.operations.contains(&producer)).unwrap();
+        let t = &c.templates[ty];
+        let target_row = t.operations.iter().position(|&i| i == producer).unwrap() / t.pack;
+        let original = t.row(&c.trace, &expanded, target_row);
+        gt_retained_producer_attacks(&c.trace, &expanded);
+        let mut bad = original.clone();
+        bad[t.ports[0] * 128] ^= true;
+        assert!(
+            !t.table.satisfies(&bad),
+            "changed raw row port with stale hints"
+        );
+        let bad = t.row(&c.trace, &changed, target_row);
+        assert!(t.table.satisfies(&bad), "fresh local hints");
+        let read = |z: &[bool], port: &IoWord| {
+            let bits = &z[port.word_col * 128..port.word_col * 128 + 128];
+            F128::new(
+                (0..64).fold(0, |v, i| v | ((bits[i] as u64) << i)),
+                (0..64).fold(0, |v, i| v | ((bits[64 + i] as u64) << i)),
+            )
+        };
+        let mut broken = false;
+        for (p, port) in t.io().iter().enumerate() {
+            let cell = ((slots[ty] + p) << nu) + target_row;
+            if read(&bad, port) == read(&original, port) {
+                continue;
+            }
+            for class in c
+                .circuit
+                .wires()
+                .iter()
+                .filter(|class| class.contains(&cell))
+            {
+                for &other in class {
+                    let other_slot = other >> nu;
+                    let row = other % (1 << nu);
+                    if other_slot >= cursor {
+                        continue;
+                    }
+                    let j = slots
+                        .iter()
+                        .rposition(|&start| start <= other_slot)
+                        .unwrap();
+                    if j == ty && row == target_row {
+                        continue;
+                    }
+                    let neighbor = c.templates[j].row(&c.trace, &expanded, row);
+                    assert!(c.templates[j].table.satisfies(&neighbor));
+                    let honest = read(&neighbor, &c.templates[j].io()[other_slot - slots[j]]);
+                    assert_eq!(honest, read(&original, port));
+                    assert_ne!(honest, read(&bad, port));
+                    broken = true;
+                    break;
+                }
+                if broken {
+                    break;
+                }
+            }
+            if broken {
+                break;
+            }
+        }
+        assert!(broken, "registered copy edge detects locally rehinted row");
+        // One compiled circuit; independently computed public native powers.
+        let root = c.circuit.digest();
+        for (label, base, exponent) in [
+            ("identity_zero", ark_bn254::Fq12::ONE, Fr::ZERO),
+            ("prime_one", prime, Fr::ONE),
+            ("inverse_r_minus_one", prime.inverse().unwrap(), -Fr::ONE),
+            ("product_bit253", prime * prime, Fr::from(2u64).pow([253])),
+            ("varied_one", prime.pow([0x13579bdf2468ace0, 0xfedcba9876543210]), Fr::ONE),
+        ] {
+            let witness = c.populate_witness(|w| {
+                raw.populate(w, base);
+                scalar.populate_limbs(w, &exponent.into_bigint().0);
+                expected.populate(w, base.pow(exponent.into_bigint()));
+            });
+            let public = c.trace.public.iter().map(|&i| witness[i]).collect::<Vec<_>>();
+            let proof = c.prove(&witness);
+            assert!(c.verify(&proof, &public), "native positive {label}");
+            assert_eq!(c.circuit.digest(), root);
+            println!("GT_POSITIVE_PROOF case={label} accepted=true same_root=true public_words={}", public.len());
+        }
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        gt_wrong_context_rejections(&c, &proof, &public);
+        for i in 0..public.len() {
+            let mut bad = public.clone();
+            bad[i] ^= 1;
+            assert!(!c.verify(&proof, &bad));
+        }
+        assert!(!c.verify(&proof, &public[..99]));
+        let mut extra = public.clone();
+        extra.push(0);
+        assert!(!c.verify(&proof, &extra));
+        let mut corrupt = proof.clone();
+        let i = corrupt.len() / 2;
+        corrupt[i] ^= 1;
+        assert!(!c.verify(&corrupt, &public));
+        if let Some(dir) = std::env::var_os("SNARKPACK_PRIMITIVE_ARTIFACT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(dir.join("gt-primitive-proof.bin"), &proof).unwrap();
+            std::fs::write(dir.join("gt-primitive-root.bin"), c.circuit.digest()).unwrap();
+            std::fs::write(
+                dir.join("gt-primitive-public.json"),
+                serde_json::to_vec(&public).unwrap(),
+            )
+            .unwrap();
+        }
+        println!(
+            "GT_PRIMITIVE_PROOF bytes={} public_words={} copy_classes={} rehint_attack=true",
+            proof.len(),
+            public.len(),
+            c.circuit.wires().len()
+        );
+    }
+
+    fn gt_wrong_context_rejections(c: &CompiledTrace, proof: &[u8], public: &[u64]) {
+        let j = (1..public.len()).find(|&j| public[j] != public[0]).unwrap();
+        let mut reordered = public.to_vec();
+        reordered.swap(0, j);
+        assert_ne!(reordered, public);
+        assert!(!c.verify(proof, &reordered), "reordered distinct public words");
+        // Duplicate an existing equality: preserve every original constraint.
+        // Recompile the real registered backend with a different circuit shape.
+        let mut trace = Trace {
+            values: c.trace.values[..c.trace.values.len() - 2].to_vec(),
+            public: c.trace.public.clone(),
+            ops: c.trace.ops.clone(),
+        };
+        let equality = trace.ops.iter().find(|op| op.kind == OpKind::Word(WordKind::AssertEq)).unwrap().clone();
+        trace.ops.push(equality);
+        let wrong = CompiledTrace::new(trace);
+        assert_eq!(wrong.trace.public, c.trace.public);
+        assert_ne!(wrong.circuit.digest(), c.circuit.digest());
+        assert!(!wrong.verify(proof, public), "proof bound to circuit root");
+        println!("GT_CONTEXT reordered_distinct_reject=true strengthened_shape_root_reject=true");
+    }
+
+    #[test]
+    #[ignore = "saved GT primitive root replay; shared lock and artifact directory required"]
+    fn gt_primitive_saved_root_reload() {
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("SNARKPACK_PRIMITIVE_ARTIFACT_DIR").expect("artifact directory"),
+        );
+        let proof = std::fs::read(dir.join("gt-primitive-proof.bin")).unwrap();
+        let public: Vec<u64> =
+            serde_json::from_slice(&std::fs::read(dir.join("gt-primitive-public.json")).unwrap())
+                .unwrap();
+        let (c, _, _, _, _) = gt_primitive_circuit();
+        let saved_root = std::fs::read(dir.join("gt-primitive-root.bin")).unwrap();
+        assert_eq!(saved_root.as_slice(), c.circuit.digest().as_slice(), "saved root identity");
+        assert!(c.verify(&proof, &public));
+        gt_wrong_context_rejections(&c, &proof, &public);
+        println!("GT_SAVED_ROOT identity_match=true");
+        for i in 0..public.len() {
+            let mut bad = public.clone();
+            bad[i] ^= 1;
+            assert!(!c.verify(&proof, &bad));
+        }
+        assert!(!c.verify(&proof, &public[..public.len() - 1]));
+        let mut extra = public.clone();
+        extra.push(0);
+        assert!(!c.verify(&proof, &extra));
+        let mut corrupt = proof.clone();
+        let i = corrupt.len() / 2;
+        corrupt[i] ^= 1;
+        assert!(!c.verify(&corrupt, &public));
+        println!(
+            "GT_PRIMITIVE_RELOAD accepted=1 allword_rejections={} short=1 extra=1 corrupt=1",
+            public.len()
+        );
+    }
+
+    #[test]
+    fn gt_frobenius_same_raw_registered_attacks() {
+        use crate::extension::{Context, Element, Fp12};
+        use ark_bn254::{Fq, Fq2, Fq6, Fq12};
+        use ark_ff::{Field, AdditiveGroup};
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let x = Fp12::input(&ctx);
+        let y = Fp12::input(&ctx);
+        let fx = x.frobenius(&ctx, 2);
+        let fy = y.frobenius(&ctx, 2);
+        assert_ne!(fx.wires(), fy.wires(), "equal-valued distinct inputs retain distinct wires");
+        fx.assert_equal(&ctx, &fy);
+        let square = crate::pairing::cyclotomic_square(&ctx, &x);
+        let c = CompiledTrace::new(b.build());
+        let q = |a, b| Fq2::new(Fq::from(a), Fq::from(b));
+        let a = Fq12::new(Fq6::new(q(2u64, 3), q(5, 7), q(11, 13)),
+            Fq6::new(q(17, 19), q(23, 29), q(31, 37)));
+        let unitary = a.frobenius_map(6) * a.inverse().unwrap();
+        let value = unitary.frobenius_map(2) * unitary;
+        let w = c.populate_witness(|w| { x.populate(w, value); y.populate(w, value); });
+        assert_eq!(square.read(&w), value.square());
+        assert_eq!(fx.read(&w), fy.read(&w));
+        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let expanded = c.expanded_witness(&w);
+        let mut rows = c.templates.iter().map(|t| {
+            (0..t.operations.len().div_ceil(t.pack)).map(|r| t.row(&c.trace, &expanded, r)).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        assert!(wiring_ok(&c, &rows, &public));
+        let wire = fx.c0.c1.c0.wires()[0];
+        let producer = c.trace.ops.iter().position(|op| op.outputs.contains(&wire)).unwrap();
+        let ty = c.templates.iter().position(|t| t.operations.contains(&producer)).unwrap();
+        let t = &c.templates[ty];
+        let row = t.operations.iter().position(|&i| i == producer).unwrap() / t.pack;
+        let original = rows[ty][row].clone();
+        let changed = c.populate_witness(|w| { x.populate(w, value.square()); y.populate(w, value); });
+        rows[ty][row] = t.row(&c.trace, &c.expanded_witness(&changed), row);
+        assert!(t.table.satisfies(&rows[ty][row]), "transplanted Frobenius row locally valid");
+        assert!(!wiring_ok(&c, &rows, &public), "same-raw registered copy rejects transplant");
+        rows[ty][row] = original.clone();
+        rows[ty][row][t.ports[0] * 128 + 64] = true;
+        assert!(!t.table.satisfies(&rows[ty][row]), "high half bound");
+        rows[ty][row] = original;
+        rows[ty][row][t.table.one] = false;
+        assert!(!t.table.satisfies(&rows[ty][row]), "constant one bound");
+        assert_ne!(value, Fq12::ZERO);
+        println!("GT_SAME_RAW equal_distinct=true transplant_reject=true high_half_reject=true constant_reject=true cyclotomic_square_native=true");
+    }
+
+    #[test]
+    fn fp2_square_registered_copy_and_primitive_proof() {
+        use crate::extension::{Context, Element, Fp2};
+        use ark_bn254::{Fq, Fq2};
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let x = Fp2::input(&ctx);
+        let square = x.square(&ctx);
+        let c = CompiledTrace::new(b.build());
+        let w = c.populate_witness(|w| x.populate(w, Fq2::new(Fq::from(3u64), Fq::from(5u64))));
+        assert_eq!(
+            square.read(&w),
+            Fq2::new(Fq::from(3u64), Fq::from(5u64)) * Fq2::new(Fq::from(3u64), Fq::from(5u64))
+        );
+        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let expanded = c.expanded_witness(&w);
+        let mut rows = c
+            .templates
+            .iter()
+            .map(|t| {
+                (0..t.operations.len().div_ceil(t.pack))
+                    .map(|r| t.row(&c.trace, &expanded, r))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert!(wiring_ok(&c, &rows, &public));
+        let changed =
+            c.populate_witness(|w| x.populate(w, Fq2::new(Fq::from(7u64), Fq::from(5u64))));
+        let changed = c.expanded_witness(&changed);
+        let i = c
+            .templates
+            .iter()
+            .position(|t| t.kind == OpKind::Field(FieldModulus::Base, Kind::Mul))
+            .unwrap();
+        rows[i][0] = c.templates[i].row(&c.trace, &changed, 0);
+        assert!(c.templates[i].table.satisfies(&rows[i][0]));
+        assert!(!wiring_ok(&c, &rows, &public));
+        for t in &c.templates {
+            compare_fill(t, &c.trace, &expanded, c.registry.nu());
+        }
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        for i in 0..public.len() {
+            let mut bad = public.clone();
+            bad[i] ^= 1;
+            assert!(!c.verify(&proof, &bad));
+        }
+        assert!(!c.verify(&proof, &public[..public.len() - 1]));
+        let mut extra = public.clone();
+        extra.push(0);
+        assert!(!c.verify(&proof, &extra));
+        let mut corrupt = proof.clone();
+        let i = corrupt.len() / 2;
+        corrupt[i] ^= 1;
+        assert!(!c.verify(&corrupt, &public));
+        println!(
+            "PRIMITIVE_FP2_PROOF bytes={} public_mutations={}",
+            proof.len(),
+            public.len()
+        );
+    }
+    #[test]
+    fn packed_fill_matches_matrices_without_scalar_rows() {
+        let builder = CircuitBuilder::new();
+        let field = PrimeField::new(&builder, BASE_MODULUS);
+        let mut inputs = Vec::new();
+        for _ in 0..65 {
+            let a = BigUint::new_witness(&builder, 4);
+            let b = BigUint::new_witness(&builder, 4);
+            field.add(&builder, &a, &b);
+            inputs.push((a, b));
+        }
+        let trace = builder.build();
+        let mut w = trace.new_witness_filler();
+        for (i, (a, b)) in inputs.iter().enumerate() {
+            a.populate_limbs(&mut w, &[u64::MAX - i as u64, i as u64, 0, 0]);
+            b.populate_limbs(&mut w, &[i as u64, u64::MAX, 1, 0]);
+        }
+        trace.populate_wire_witness(&mut w);
+        let operations = trace
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| {
+                (op.kind == OpKind::Field(FieldModulus::Base, Kind::Add)).then_some(i)
+            })
+            .collect();
+        let t = Template::new(
+            OpKind::Field(FieldModulus::Base, Kind::Add),
+            operations,
+            256,
+        );
+        for (nu, workers) in [(7, 2usize), (8, 1), (8, 2), (8, 3)] {
+            t.task_rows.lock().unwrap().clear();
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| compare_fill(&t, &trace, &w, nu));
+            let tasks = t.task_rows.lock().unwrap();
+            assert_eq!(
+                tasks.len(),
+                workers.next_power_of_two(),
+                "production fill must partition work across available workers"
+            );
+            assert_eq!(tasks.iter().sum::<usize>(), 65);
+            assert!(tasks.iter().all(|&rows| rows <= (1 << nu) / tasks.len()));
+            if nu == 7 {
+                assert!(tasks.iter().all(|&rows| rows != 0));
+            }
+        }
+    }
+
+    #[test]
+    fn generic_padding_circuit_poison_identity_and_binding() {
+        use flock_core::scratch::give_f128;
+        let builder = CircuitBuilder::new();
+        let field = PrimeField::new(&builder, BASE_MODULUS);
+        let input = BigUint::new_inout(&builder, 4);
+        let seven = builder.add_constant_64(7);
+        let factor = BigUint {
+            limbs: vec![
+                seven,
+                builder.add_constant_64(0),
+                builder.add_constant_64(0),
+                builder.add_constant_64(0),
+            ],
+        };
+        let mut value = input.clone();
+        for _ in 0..49 {
+            value = field.mul(&builder, &value, &factor);
+        }
+        field.add(&builder, &value, &input);
+        let c = CompiledTrace::new(builder.build());
+        let w = c.populate_witness(|w| input.populate_limbs(w, &[3, 0, 0, 0]));
+        let expanded = c.expanded_witness(&w);
+        let union = UnionInstance::new(&c.registry, c.counts.clone());
+        let nu = c.registry.nu();
+        assert_eq!(nu, 6);
+        assert!(c.counts.contains(&49));
+        assert!(!union.compaction_is_identity());
+        let poison = F128::new(0xdeadbeefdeadbeef, 0x0123456789abcdef);
+        let compact = |elide| {
+            let mut z = vec![poison; union.packed_len()];
+            let mut a = z.clone();
+            let mut b = z.clone();
+            for (t, dst) in c
+                .templates
+                .iter()
+                .zip(union.slot_dests(&mut z, &mut a, &mut b, elide, true))
+            {
+                t.fill(&c.trace, &expanded, nu, dst);
+            }
+            union.compact_witness_unchecked(&z)
+        };
+        assert_eq!(compact(false), compact(true), "compacted Q identity");
+        let public = c.public(&[3, 0, 0, 0]);
+        let prove = |strict: bool, attack: usize| {
+            let mut changed = expanded.clone();
+            if attack == 1 {
+                changed[input.limbs[0]] = 5;
+            }
+            if attack == 2 {
+                changed[seven] = 8;
+            }
+            c.trace.populate_wire_witness(&mut changed);
+            let slots = c
+                .templates
+                .iter()
+                .map(|t| {
+                    let changed = &changed;
+                    let expanded = &expanded;
+                    let trace = &c.trace;
+                    UnionSlotProverInput::in_place(
+                        move |dst| {
+                            assert!(
+                                dst.elide_padding_writes && dst.dead_padding_unread,
+                                "fixture must exercise actual PooledDirty production mode"
+                            );
+                            for buf in [&mut *dst.z, &mut *dst.a, &mut *dst.b] {
+                                buf.fill(poison);
+                            }
+                            let mut stripe = t.fill(
+                                trace,
+                                if attack == 2 { changed } else { expanded },
+                                nu,
+                                SlotWitnessDest {
+                                    z: &mut *dst.z,
+                                    a: &mut *dst.a,
+                                    b: &mut *dst.b,
+                                    elide_padding_writes: !strict,
+                                    dead_padding_unread: true,
+                                },
+                            );
+                            if t.kind == OpKind::Field(FieldModulus::Base, Kind::Mul) {
+                                if attack == 1 {
+                                    let row = t.row(trace, changed, 0);
+                                    assert!(
+                                        t.table.satisfies(&row),
+                                        "copy attack stays locally valid"
+                                    );
+                                    let ar = t.table.r1cs.apply_a(&row);
+                                    let br = t.table.r1cs.apply_b(&row);
+                                    for (bits, dst) in [
+                                        (&row, &mut *dst.z),
+                                        (&ar, &mut *dst.a),
+                                        (&br, &mut *dst.b),
+                                    ] {
+                                        for (col, chunk) in bits.chunks_exact(128).enumerate() {
+                                            let lo = chunk[..64]
+                                                .iter()
+                                                .enumerate()
+                                                .fold(0u64, |v, (i, b)| v | ((*b as u64) << i));
+                                            let hi = chunk[64..]
+                                                .iter()
+                                                .enumerate()
+                                                .fold(0u64, |v, (i, b)| v | ((*b as u64) << i));
+                                            dst[col << nu] = F128::new(lo, hi);
+                                        }
+                                    }
+                                    for (i, bit) in row.iter().enumerate() {
+                                        stripe[i] = (stripe[i] & !1) | *bit as u8;
+                                    }
+                                }
+                                if attack == 3 {
+                                    dst.z[0].hi ^= 1;
+                                    stripe[64] ^= 1;
+                                }
+                                if attack == 4 {
+                                    let count = t.operations.len().div_ceil(t.pack);
+                                    assert_eq!(count, 49);
+                                    for buf in [&mut *dst.z, &mut *dst.a, &mut *dst.b] {
+                                        buf[count] = poison;
+                                    }
+                                }
+                                if attack == 5 {
+                                    let bit = t.table.r1cs.useful_bits;
+                                    assert_ne!(bit % 128, 0);
+                                    let word = &mut dst.z[(bit / 128) << nu];
+                                    if bit % 128 < 64 {
+                                        word.lo ^= 1 << (bit % 64);
+                                    } else {
+                                        word.hi ^= 1 << (bit % 64);
+                                    }
+                                    stripe[bit] ^= 1;
+                                }
+                            }
+                            stripe
+                        },
+                        t.table.r1cs.csc_lincheck_circuit(),
+                    )
+                })
+                .collect();
+            let (proof, commitment, _) = prove_fast_ligerito_union_circuit(
+                &union,
+                &c.circuit,
+                &public,
+                &c.params,
+                slots,
+                vec![],
+                &mut FsChallenger::new(DOMAIN),
+            );
+            bincode::serialize(&(proof, commitment)).unwrap()
+        };
+        let strict = prove(true, 0);
+        for _ in 0..6 {
+            give_f128(vec![poison; union.packed_len()]);
+        }
+        let dirty = prove(false, 0);
+        assert_eq!(strict, dirty, "proof AND commitment bytes must match");
+        assert!(c.verify(&dirty, &[3, 0, 0, 0]));
+        let production = c.prove(&w);
+        assert_eq!(strict, production, "default backend proof identity");
+        assert!(!c.verify(&dirty, &[4, 0, 0, 0]));
+        let mut corrupt = dirty.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 1;
+        assert!(!c.verify(&corrupt, &[3, 0, 0, 0]));
+        for attack in 1..=5 {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prove(false, attack)));
+            assert!(
+                result.is_err() || !c.verify(&result.unwrap(), &[3, 0, 0, 0]),
+                "copy/fixed/high-half/fringe/final-bit attack {attack} accepted"
+            );
+        }
+        println!(
+            "BN_PADDING_IDENTITY count=49 compact_Q=equal commitment=equal proof=equal bytes={} global_copy=reject fixed=reject high_half=reject fringe=reject final_bit=reject public=reject corrupt=reject",
+            dirty.len()
+        );
+    }
+
+    #[test]
+    fn generic_padding_counts_and_packed_lanes() {
+        use crate::trace::Operation;
+        for count in [0usize, 1, 3, 4, 7, 8, 49, 63, 64, 65] {
+            for pack in [1usize, 2, 4] {
+                if count == 0 && pack != 1 {
+                    continue;
+                }
+                let n = count * pack;
+                let mut trace = Trace {
+                    values: vec![None; 2 * n],
+                    public: vec![],
+                    ops: vec![],
+                };
+                for i in 0..n {
+                    trace.ops.push(Operation {
+                        kind: OpKind::Word(WordKind::Not),
+                        inputs: vec![2 * i],
+                        outputs: vec![2 * i + 1],
+                    });
+                }
+                let mut w = (0..2 * n)
+                    .map(|i| (i as u64).wrapping_mul(0x9e3779b97f4a7c15))
+                    .collect();
+                trace.populate_wire_witness(&mut w);
+                let mut t = Template::new(
+                    OpKind::Word(WordKind::Not),
+                    (0..n).collect(),
+                    if pack == 1 {
+                        128
+                    } else {
+                        count.next_power_of_two()
+                    },
+                );
+                assert_eq!(t.pack, pack);
+                if pack > 1 {
+                    t.operations.pop();
+                }
+                compare_fill(&t, &trace, &w, 7);
+                println!(
+                    "padding count={count} pack={pack} modes=4 destinations=zero/ones/random old_words={} bounded_words={}",
+                    3 * (t.table.r1cs.k() / 128) * (128 + count),
+                    3 * (t.table.r1cs.k() / 128) * count.next_multiple_of(4)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generic_padding_stores_are_bounded() {
+        use crate::trace::Operation;
+        let mut observed = Vec::new();
+        for count in [0usize, 49] {
+            let mut trace = Trace {
+                values: vec![None; 2 * count],
+                public: vec![],
+                ops: vec![],
+            };
+            for i in 0..count {
+                trace.ops.push(Operation {
+                    kind: OpKind::Word(WordKind::Not),
+                    inputs: vec![2 * i],
+                    outputs: vec![2 * i + 1],
+                });
+            }
+            let mut w = (0..2 * count).map(|i| i as u64).collect();
+            trace.populate_wire_witness(&mut w);
+            let t = Template::new(OpKind::Word(WordKind::Not), (0..count).collect(), 128);
+            let k = t.table.r1cs.k();
+            let mut z = vec![F128::new(u64::MAX, u64::MAX); k];
+            let mut a = z.clone();
+            let mut b = z.clone();
+            t.fill(
+                &trace,
+                &w,
+                7,
+                SlotWitnessDest {
+                    z: &mut z,
+                    a: &mut a,
+                    b: &mut b,
+                    elide_padding_writes: true,
+                    dead_padding_unread: true,
+                },
+            );
+            let stores = t.stored_words.load(std::sync::atomic::Ordering::Relaxed);
+            println!(
+                "STORE count={count} width={k} capacity=128 words={stores} bytes={}",
+                stores * 16
+            );
+            observed.push((stores, 3 * (k / 128) * count.next_multiple_of(4)));
+        }
+        for (stores, bound) in observed {
+            assert_eq!(
+                stores, bound,
+                "unread slot stores must be bounded by the live prefix and rounded fringe"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_padding_floor_tracks_actual_producer() {
+        use crate::{snarkpack::circuit::allocation_floor, trace::Operation};
+        let mut observed = Vec::new();
+        for count in [0usize, 49] {
+            for pack in [1usize, 2, 4] {
+                if count == 0 && pack != 1 {
+                    continue;
+                }
+                let n = count * pack - usize::from(pack > 1);
+                let mut trace = Trace {
+                    values: vec![None; 2 * n],
+                    public: vec![],
+                    ops: vec![],
+                };
+                for i in 0..n {
+                    trace.ops.push(Operation {
+                        kind: OpKind::Word(WordKind::Not),
+                        inputs: vec![2 * i],
+                        outputs: vec![2 * i + 1],
+                    });
+                }
+                let mut w = (0..2 * n).map(|i| i as u64).collect();
+                trace.populate_wire_witness(&mut w);
+                let t = Template::new(
+                    OpKind::Word(WordKind::Not),
+                    (0..n).collect(),
+                    if pack == 1 {
+                        128
+                    } else {
+                        count.next_power_of_two()
+                    },
+                );
+                assert_eq!(t.pack, pack);
+                let k = t.table.r1cs.k();
+                let mut z = vec![F128::new(u64::MAX, u64::MAX); k];
+                let mut a = z.clone();
+                let mut b = z.clone();
+                t.fill(
+                    &trace,
+                    &w,
+                    7,
+                    SlotWitnessDest {
+                        z: &mut z,
+                        a: &mut a,
+                        b: &mut b,
+                        elide_padding_writes: true,
+                        dead_padding_unread: true,
+                    },
+                );
+                let touched = t.stored_words.load(std::sync::atomic::Ordering::Relaxed) * 16;
+                let registry = Registry::new(vec![TableType::from_block_r1cs(&t.table.r1cs)], 7);
+                let union = UnionInstance::new(&registry, vec![count]);
+                let g = Geometry {
+                    tables: vec![TableGeometry {
+                        kind: t.kind,
+                        operations: n,
+                        pack,
+                        rows: n.div_ceil(pack),
+                        useful_bits: t.table.r1cs.useful_bits,
+                        width: k,
+                        ports: t.io().len(),
+                    }],
+                    width_sum: k,
+                    capacity: 128,
+                    padded_bits: union.packed_len() * 128,
+                    dense_words: union.dense_words(),
+                    committed_words: union.committed_words(),
+                    copy_cells: 0,
+                    copy_classes: 0,
+                    wired_cells: 0,
+                };
+                let floor = allocation_floor(&g).unwrap() as usize;
+                let q = g.committed_words * 16;
+                let combine = |generic: usize| {
+                    if g.committed_words == union.packed_len() {
+                        generic.max(q)
+                    } else {
+                        generic + q
+                    }
+                };
+                println!(
+                    "FLOOR count={count} pack={pack} rows={} width={k} floor={floor} producer_bytes={touched} q_bytes={q}",
+                    g.tables[0].rows
+                );
+                observed.push((floor, combine(k * count * 3 / 8), combine(touched)));
+                assert_eq!(touched, k * count.next_multiple_of(4) * 3 / 8);
+            }
+        }
+        for (floor, expected, observed_upper) in observed {
+            assert_eq!(floor, expected);
+            assert!(
+                floor <= observed_upper,
+                "necessary floor cannot exceed actual producer stores combined with Q"
+            );
+        }
+    }
+
+    fn compare_fill(t: &Template, trace: &Trace, w: &WitnessFiller, nu: usize) {
+        if matches!(t.source, Source::Hash) {
+            compare_fill_mode(t, trace, w, nu, false, false, 1);
+            return;
+        }
+        for (elide, unread, poison) in [
+            (false, false, 1),
+            (false, true, 2),
+            (true, false, 0),
+            (true, true, 0),
+            (true, true, 1),
+            (true, true, 2),
+        ] {
+            compare_fill_mode(t, trace, w, nu, elide, unread, poison);
+        }
+    }
+
+    fn compare_fill_mode(
+        t: &Template,
+        trace: &Trace,
+        w: &WitnessFiller,
+        nu: usize,
+        elide: bool,
+        unread: bool,
+        poison: usize,
+    ) -> Vec<u8> {
+        let k = t.table.r1cs.k();
+        let initial = (0..(k / 128) << nu)
+            .map(|i| match poison {
+                0 => F128::ZERO,
+                1 => F128::new(u64::MAX, u64::MAX),
+                _ => F128::new(
+                    (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15),
+                    (i as u64 + 7).wrapping_mul(0xd1b54a32d192ed03),
+                ),
+            })
+            .collect::<Vec<_>>();
+        let mut z = initial.clone();
+        let mut a = z.clone();
+        let mut b = z.clone();
+        t.scalar_rows.store(0, std::sync::atomic::Ordering::Relaxed);
+        t.stored_words
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        t.task_rows.lock().unwrap().clear();
+        let stripe = t.fill(
+            trace,
+            w,
+            nu,
+            SlotWitnessDest {
+                z: &mut z,
+                a: &mut a,
+                b: &mut b,
+                elide_padding_writes: elide,
+                dead_padding_unread: unread,
+            },
+        );
+        let scalar_rows = t.scalar_rows.load(std::sync::atomic::Ordering::Relaxed);
+        let count = t.operations.len().div_ceil(t.pack);
+        let end = if elide && nu >= 6 {
+            count.next_multiple_of(4)
+        } else {
+            1 << nu
+        };
+        if !matches!(t.source, Source::Hash) {
+            assert_eq!(
+                t.stored_words.load(std::sync::atomic::Ordering::Relaxed),
+                3 * (k / 128) * end,
+                "exact production Z/A/B stores"
+            );
+        }
+        for row in 0..1 << nu {
+            let reference = if row < t.operations.len().div_ceil(t.pack) {
+                t.row(trace, w, row)
+            } else {
+                vec![false; k]
+            };
+            let ar = t.table.r1cs.apply_a(&reference);
+            let br = t.table.r1cs.apply_b(&reference);
+            assert_eq!(t.table.r1cs.apply_c(&reference), reference);
+            for (actual, expected) in [(&z, &reference), (&a, &ar), (&b, &br)] {
+                for (i, &bit) in expected.iter().enumerate() {
+                    let address = (i / 128 << nu) + row;
+                    let word = actual[address];
+                    if row >= end {
+                        assert_eq!(word, initial[address], "unread tail must stay untouched");
+                        continue;
+                    }
+                    let value = if i % 128 < 64 {
+                        word.lo >> (i % 64)
+                    } else {
+                        word.hi >> (i % 64)
+                    };
+                    assert_eq!(value & 1, bit as u64, "row={row} bit={i}");
+                }
+            }
+            // The count-aware consumer reads ceil(count / 8) full bytes per
+            // plane, including the final byte's unused high bits. Do not read
+            // later stripe groups: pooled storage there is unspecified.
+            if row < count.next_multiple_of(8) {
+                for (i, &bit) in reference.iter().enumerate() {
+                    assert_eq!((stripe[row / 8 * k + i] >> (row % 8)) & 1, bit as u8);
+                }
+            }
+        }
+        assert_eq!(
+            scalar_rows, 0,
+            "production fill must avoid scalar Boolean rows"
+        );
+        stripe
+    }
+
+    #[test]
+    fn generic_stripe_pool_reuses_and_rewrites_consumed_bytes() {
+        use crate::trace::Operation;
+        use flock_core::scratch::give_u8;
+        const CHILD: &str = "FLOCK_BN254_STRIPE_POOL_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // The existing unit executable gets its own global scratch pool.
+            // No parallel parent test can take the seed or return a competitor.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backend::tests::generic_stripe_pool_reuses_and_rewrites_consumed_bytes",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            println!("{stdout}");
+            assert!(output.status.success(), "isolated pool check failed:\n{stdout}\n{stderr}");
+            assert!(stdout.contains("POOL_ORACLE cases="), "child must execute the oracle");
+            return;
+        }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let mut cases = 0;
+        let mut check = |t: &Template, trace: &Trace, w: &WitnessFiller, nu: usize, elide: bool, unread: bool, poison: usize| {
+            let len = t.table.r1cs.k() * (1usize << nu) / 8;
+            let seed = (0..len)
+                .map(|i| match poison {
+                    0 => 0,
+                    1 => u8::MAX,
+                    _ => (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(19) as u8,
+                })
+                .collect::<Vec<_>>();
+            let pointer = seed.as_ptr();
+            give_u8(seed);
+            // With only this test in the child, the seed remains allocated in
+            // the pool until real fill takes it. A fresh vec cannot alias it.
+            let stripe = pool.install(|| compare_fill_mode(t, trace, w, nu, elide, unread, poison));
+            assert_eq!(stripe.as_ptr(), pointer, "real Template::fill must reuse seeded U8 allocation");
+            let k = t.table.r1cs.k();
+            let count = t.operations.len().div_ceil(t.pack);
+            let weights = (0..1usize << nu)
+                .map(|i| F128::new(i as u64 + 1, (i as u64 + 3).wrapping_mul(0xd1b54a32d192ed03)))
+                .collect::<Vec<_>>();
+            let folded = flock_core::lincheck::partial_fold_packed_z_rows_padded(
+                &stripe, nu + t.table.r1cs.k_log, t.table.r1cs.k_log,
+                t.table.r1cs.useful_bits, &weights, count,
+            );
+            let mut expected = vec![F128::ZERO; k];
+            for (row, &weight) in weights[..count].iter().enumerate() {
+                for (i, bit) in t.row(trace, w, row).into_iter().enumerate().take(t.table.r1cs.useful_bits) {
+                    if bit { expected[i] += weight; }
+                }
+            }
+            assert_eq!(folded, expected, "shipping count-aware stripe fold must match scalar rows");
+            cases += 1;
+            stripe
+        };
+        for (count, pack, nu) in [
+            (49usize, 1usize, 7), (0, 1, 7), (1, 1, 4), (3, 2, 4),
+            (7, 1, 4), (8, 1, 4), (9, 2, 4), (49, 2, 7),
+            (49, 4, 7), (63, 1, 7), (64, 1, 7), (65, 1, 8), (128, 1, 7),
+        ] {
+            let n = count * pack;
+            let mut trace = Trace { values: vec![None; 2 * n], public: vec![], ops: vec![] };
+            for i in 0..n {
+                trace.ops.push(Operation {
+                    kind: OpKind::Word(WordKind::Not),
+                    inputs: vec![2 * i], outputs: vec![2 * i + 1],
+                });
+            }
+            let mut w = (0..2 * n).map(|i| (i as u64).wrapping_mul(0xd1b54a32d192ed03)).collect();
+            trace.populate_wire_witness(&mut w);
+            let mut t = Template::new(
+                OpKind::Word(WordKind::Not), (0..n).collect(),
+                if pack == 1 { 1 << nu } else { count.next_power_of_two() },
+            );
+            assert_eq!(t.pack, pack);
+            if pack > 1 { t.operations.pop(); }
+            for poison in 0..3 {
+                for (elide, unread) in [(false, false), (false, true), (true, false), (true, true)] {
+                    drop(check(&t, &trace, &w, nu, elide, unread, poison));
+                }
+            }
+        }
+        // Decode the real stripe into the existing scalar/global-copy oracle,
+        // including public input, fixed constants and a linked arithmetic row.
+        let builder = CircuitBuilder::new();
+        let field = PrimeField::new(&builder, BASE_MODULUS);
+        let input = BigUint::new_inout(&builder, 4);
+        let factor = BigUint { limbs: vec![builder.add_constant_64(7), builder.add_constant_64(0),
+            builder.add_constant_64(0), builder.add_constant_64(0)] };
+        let product = field.mul(&builder, &input, &factor);
+        field.mul(&builder, &product, &factor);
+        let c = CompiledTrace::new(builder.build());
+        let w = c.populate_witness(|w| input.populate_limbs(w, &[3, 0, 0, 0]));
+        let w = c.expanded_witness(&w);
+        for poison in 0..3 {
+            let rows = c.templates.iter().map(|t| {
+                let stripe = check(t, &c.trace, &w, c.registry.nu(), true, true, poison);
+                let k = t.table.r1cs.k();
+                (0..t.operations.len().div_ceil(t.pack)).map(|row| {
+                    (0..k).map(|i| (stripe[row / 8 * k + i] >> (row % 8)) & 1 != 0).collect()
+                }).collect()
+            }).collect::<Vec<_>>();
+            assert!(wiring_ok(&c, &rows, &[3, 0, 0, 0]));
+            assert!(!wiring_ok(&c, &rows, &[4, 0, 0, 0]));
+        }
+        println!("POOL_ORACLE cases={cases} poison=zero/ones/random scalar=equal global_copy=equal public=reject");
+    }
+
+    #[test]
+    fn packed_arithmetic_boundaries_partial_lanes_and_invalid_outputs() {
+        for modulus in [FieldModulus::Base, FieldModulus::Scalar] {
+            for kind in [Kind::Mul, Kind::Add, Kind::Sub] {
+                let builder = CircuitBuilder::new();
+                let field = PrimeField::new(&builder, modulus.limbs());
+                let mut inputs = Vec::new();
+                for _ in 0..17 {
+                    let a = BigUint::new_witness(&builder, 4);
+                    let b = BigUint::new_witness(&builder, 4);
+                    match kind {
+                        Kind::Mul => field.mul(&builder, &a, &b),
+                        Kind::Add => field.add(&builder, &a, &b),
+                        Kind::Sub => field.sub(&builder, &a, &b),
+                    };
+                    inputs.push((a, b));
+                }
+                let trace = builder.build();
+                let mut w = trace.new_witness_filler();
+                let mut seed = 0x91e1_0da5_c79e_7b1du64;
+                for (i, (a, b)) in inputs.iter().enumerate() {
+                    let mut next = || {
+                        let mut words = [0; 4];
+                        for word in &mut words {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            *word = seed;
+                        }
+                        words[3] >>= 3;
+                        words
+                    };
+                    let mut x = next();
+                    let mut y = next();
+                    if i == 0 {
+                        x = [0; 4];
+                        y = [0; 4];
+                    }
+                    if i == 1 {
+                        x = modulus.limbs();
+                        x[0] -= 1;
+                        y = x;
+                    }
+                    a.populate_limbs(&mut w, &x);
+                    b.populate_limbs(&mut w, &y);
+                }
+                trace.populate_wire_witness(&mut w);
+                let t = Template::new(OpKind::Field(modulus, kind), (0..17).collect(), 16);
+                compare_fill(&t, &trace, &w, 4);
+                w[trace.ops[0].outputs[0]] ^= 1;
+                compare_fill(&t, &trace, &w, 4);
+                assert!(!t.table.satisfies(&t.row(&trace, &w, 0)));
+                // Congruent, noncanonical supplied result must stay supplied and fail.
+                for (&wire, word) in trace.ops[0].outputs.iter().zip(modulus.limbs()) {
+                    w[wire] = word;
+                }
+                compare_fill(&t, &trace, &w, 4);
+                assert!(!t.table.satisfies(&t.row(&trace, &w, 0)));
+                let mut above = modulus.limbs();
+                above[0] += 1;
+                for raw in [modulus.limbs(), above, [u64::MAX; 4]] {
+                    inputs[0].0.populate_limbs(&mut w, &raw);
+                    trace.populate_wire_witness(&mut w);
+                    compare_fill(&t, &trace, &w, 4);
+                    assert!(!t.table.satisfies(&t.row(&trace, &w, 0)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_word_tables_and_inverse_match_scalar() {
+        use crate::trace::Operation;
+        for kind in [
+            WordKind::Not,
+            WordKind::And,
+            WordKind::Or,
+            WordKind::Xor,
+            WordKind::Select,
+            WordKind::Eq,
+            WordKind::Shl,
+            WordKind::AssertEq,
+            WordKind::AssertEqCond,
+            WordKind::RangeQ,
+            WordKind::RangeR,
+        ] {
+            let table = WordTable::new(kind);
+            let width = table.inputs + table.outputs;
+            let mut trace = Trace {
+                values: vec![None; 17 * width],
+                public: vec![],
+                ops: vec![],
+            };
+            for row in 0..17 {
+                trace.ops.push(Operation {
+                    kind: OpKind::Word(kind),
+                    inputs: (row * width..row * width + table.inputs).collect(),
+                    outputs: (row * width + table.inputs..(row + 1) * width).collect(),
+                });
+            }
+            let mut w = (0..trace.values.len())
+                .map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                .collect::<Vec<_>>();
+            if kind == WordKind::Shl {
+                for op in &trace.ops {
+                    w[op.inputs[1]] &= 63;
+                }
+            }
+            trace.populate_wire_witness(&mut w);
+            let t = Template::new(OpKind::Word(kind), (0..17).collect(), 16);
+            compare_fill(&t, &trace, &w, 4);
+            if table.outputs > 0 {
+                w[trace.ops[0].outputs[0]] ^= 1;
+            }
+            compare_fill(&t, &trace, &w, 4);
+        }
+        let builder = CircuitBuilder::new();
+        let field = PrimeField::new(&builder, BASE_MODULUS);
+        let a = BigUint::new_witness(&builder, 4);
+        let inverse = field.inverse(&builder, &a);
+        let trace = builder.build();
+        let mut w = trace.new_witness_filler();
+        a.populate_limbs(&mut w, &[3, 0, 0, 0]);
+        trace.populate_wire_witness(&mut w);
+        let t = Template::new(OpKind::Field(FieldModulus::Base, Kind::Mul), vec![0], 16);
+        compare_fill(&t, &trace, &w, 4);
+        w[inverse.limbs[0]] ^= 1;
+        compare_fill(&t, &trace, &w, 4);
+    }
+    fn wiring_ok(c: &CompiledTrace, rows: &[Vec<Vec<bool>>], public: &[u64]) -> bool {
+        let mut values = HashMap::new();
+        let mut slot = 0;
+        let nu = c.registry.nu();
+        for (t, rows) in c.templates.iter().zip(rows) {
+            let io = t.io();
+            for (row, z) in rows.iter().enumerate() {
+                if !t.table.satisfies(z) {
+                    return false;
+                }
+                for (p, port) in io.iter().enumerate() {
+                    let bits = &z[port.word_col * 128..port.word_col * 128 + 128];
+                    let mut lo = 0;
+                    let mut hi = 0;
+                    for (i, &bit) in bits.iter().enumerate() {
+                        if i < 64 {
+                            lo |= (bit as u64) << i;
+                        } else {
+                            hi |= (bit as u64) << (i - 64);
+                        }
+                    }
+                    values.insert(((slot + p) << nu) + row, F128::new(lo, hi));
+                }
+            }
+            slot += io.len();
+        }
+        for (i, v) in c.public(public).into_iter().enumerate() {
+            values.insert((slot << nu) + i, v);
+        }
+        c.circuit
+            .wires()
+            .iter()
+            .all(|class| class.iter().all(|i| values.get(i) == values.get(&class[0])))
+    }
+    #[test]
+    fn weighted_scalar_packed_and_global_binding() {
+        let b = CircuitBuilder::new();
+        let rho = BigUint::new_witness(&b, 4);
+        let x = BigUint::new_inout(&b, 4);
+        let zero = BigUint {
+            limbs: vec![b.add_constant_64(0); 4],
+        };
+        let first = b.weighted_mac(&rho, &x, &zero);
+        let second = b.weighted_mac(&rho, &x, &first);
+        let trace = b.build();
+        let mut w = trace.new_witness_filler();
+        rho.populate_limbs(&mut w, &[0, 0, 1, 0]);
+        let mut xvalue = crate::SCALAR_MODULUS;
+        xvalue[0] -= 1;
+        x.populate_limbs(&mut w, &xvalue);
+        trace.populate_wire_witness(&mut w);
+        let t = Template::new(OpKind::WeightedMac, vec![0, 1], 16);
+        compare_fill(&t, &trace, &w, 4);
+        w[second.limbs[0]] ^= 1;
+        compare_fill(&t, &trace, &w, 4);
+        assert!(!t.table.satisfies(&t.row(&trace, &w, 1)));
+        let c = CompiledTrace::new(trace);
+        let mut w = c.populate_witness(|w| {
+            rho.populate_limbs(w, &[7, 0, 0, 0]);
+            x.populate_limbs(w, &[9, 0, 0, 0]);
+        });
+        w = c.expanded_witness(&w);
+        let mut rows = vec![vec![
+            c.templates[0].row(&c.trace, &w, 0),
+            c.templates[0].row(&c.trace, &w, 1),
+        ]];
+        assert!(wiring_ok(&c, &rows, &[9, 0, 0, 0]));
+        w[rho.limbs[0]] = 11;
+        c.trace.populate_wire_witness(&mut w);
+        rows[0][1] = c.templates[0].row(&c.trace, &w, 1);
+        assert!(c.templates[0].table.satisfies(&rows[0][1]));
+        assert!(!wiring_ok(&c, &rows, &[9, 0, 0, 0]));
+    }
+
+    #[test]
+    fn weighted_hash_bridge_packed_and_copy_binding() {
+        let b = CircuitBuilder::new();
+        let input = BigUint::new_inout(&b, 2);
+        let output = transcript::xof(&b, &input.limbs, 2);
+        let rho = transcript::coefficient(&b, output[0], output[1]);
+        let trace = b.build();
+        let c = CompiledTrace::new(trace);
+        let w = c.populate_witness(|w| input.populate_limbs(w, &[19, 23]));
+        let w = c.expanded_witness(&w);
+        let rows_for = |w: &WitnessFiller| {
+            c.templates
+                .iter()
+                .map(|t| {
+                    (0..t.operations.len().div_ceil(t.pack))
+                        .map(|row| t.row(&c.trace, w, row))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = rows_for(&w);
+        assert!(wiring_ok(&c, &rows, &[19, 23]));
+        for t in &c.templates {
+            compare_fill(t, &c.trace, &w, c.registry.nu());
+        }
+        // All rows locally valid after a public-input alteration and full advice regeneration.
+        let mut changed = w.clone();
+        changed[input.limbs[0]] ^= 1;
+        c.trace.populate_wire_witness(&mut changed);
+        let changed_rows = rows_for(&changed);
+        for (t, rows) in c.templates.iter().zip(&changed_rows) {
+            assert!(rows.iter().all(|z| t.table.satisfies(z)));
+        }
+        assert!(!wiring_ok(&c, &changed_rows, &[19, 23]));
+        assert!(wiring_ok(&c, &changed_rows, &[18, 23]));
+        // Alternate bridges and Fr arithmetic are individually valid; original hash is retained.
+        let mut mixed = changed_rows;
+        let hash_index = c
+            .templates
+            .iter()
+            .position(|t| matches!(t.source, Source::Hash))
+            .unwrap();
+        mixed[hash_index] = rows[hash_index].clone();
+        assert!(!wiring_ok(&c, &mixed, &[18, 23]));
+        // A different IV plus every recomputed descendant still fails fixed binding.
+        let mut seed = w.clone();
+        let hash_op = c
+            .trace
+            .ops
+            .iter()
+            .find(|o| o.kind == OpKind::Blake3)
+            .unwrap();
+        seed[hash_op.inputs[0]] ^= 1;
+        c.trace.populate_wire_witness(&mut seed);
+        let seed_rows = rows_for(&seed);
+        for (t, rows) in c.templates.iter().zip(&seed_rows) {
+            assert!(rows.iter().all(|z| t.table.satisfies(z)));
+        }
+        assert!(!wiring_ok(&c, &seed_rows, &[19, 23]));
+        // Checker must preserve supplied tampered hash output, not replace it with native output.
+        let mut supplied = w.clone();
+        supplied[output[0]] ^= 1;
+        let t = &c.templates[hash_index];
+        assert!(!t.table.satisfies(&t.row(&c.trace, &supplied, 0)));
+        let arithmetic = c
+            .trace
+            .ops
+            .iter()
+            .position(|o| o.outputs == rho.limbs)
+            .unwrap();
+        let mut forged = w.clone();
+        forged[output[0]] ^= 1;
+        let op = &c.trace.ops[arithmetic];
+        let a = integer(
+            &op.inputs[..4]
+                .iter()
+                .map(|&i| forged[i])
+                .collect::<Vec<_>>(),
+        );
+        let value = a + 1u32;
+        let mut digits = value.to_u64_digits();
+        digits.resize(4, 0);
+        rho.populate_limbs(&mut forged, &digits);
+        let mut forged_rows = rows_for(&forged);
+        forged_rows[hash_index] = rows[hash_index].clone();
+        for (t, rows) in c.templates.iter().zip(&forged_rows) {
+            assert!(rows.iter().all(|z| t.table.satisfies(z)));
+        }
+        assert!(!wiring_ok(&c, &forged_rows, &[19, 23]));
+    }
+
+    #[test]
+    fn coordinated_rows_cannot_break_copy_or_zero_high_halves() {
+        let b = CircuitBuilder::new();
+        let f = PrimeField::new(&b, BASE_MODULUS);
+        let a = BigUint::new_inout(&b, 4);
+        let d = BigUint::new_witness(&b, 4);
+        let first = f.mul(&b, &a, &d);
+        f.mul(&b, &first, &d);
+        let trace = b.build();
+        let mut w = trace.new_witness_filler();
+        a.populate_limbs(&mut w, &[3, 0, 0, 0]);
+        d.populate_limbs(&mut w, &[3, 0, 0, 0]);
+        trace.populate_wire_witness(&mut w);
+        let c = CompiledTrace::new(trace);
+        let regenerated = c.populate_witness(|w| {
+            a.populate_limbs(w, &[3, 0, 0, 0]);
+            d.populate_limbs(w, &[3, 0, 0, 0]);
+        });
+        assert_eq!(regenerated, w);
+        let w = c.expanded_witness(&w);
+        let mut rows = c
+            .templates
+            .iter()
+            .map(|t| {
+                (0..t.operations.len().div_ceil(t.pack))
+                    .map(|r| t.row(&c.trace, &w, r))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert!(wiring_ok(&c, &rows, &[3, 0, 0, 0]));
+        let t = &c.templates[0];
+        let original = rows[0][0].clone();
+        rows[0][0][64] = true;
+        assert!(!t.table.satisfies(&rows[0][0]));
+        rows[0][0] = original.clone();
+        rows[0][0][t.table.one] = false;
+        assert!(!t.table.satisfies(&rows[0][0]));
+        let mut changed = w.clone();
+        changed[d.limbs[0]] = 4;
+        changed[first.limbs[0]] = 12;
+        rows[0][0] = t.row(&c.trace, &changed, 0);
+        assert!(t.table.satisfies(&rows[0][0]));
+        assert!(!wiring_ok(&c, &rows, &[3, 0, 0, 0]));
+        rows[0][0] = original;
+        assert!(!wiring_ok(&c, &rows, &[4, 0, 0, 0]));
+    }
+    #[test]
+    fn fused_fp2_packed_matrix_oracle() {
+        use crate::extension::{Context,Element,Fp2};
+        use ark_bn254::{Fq,Fq2};
+        for (count,capacity) in [(1usize,16usize),(63,128),(64,128),(65,128),(65,16)] {
+            let builder=CircuitBuilder::new(); let ctx=Context::new(&builder);
+            let inputs=(0..count).map(|_| {
+                let x=Fp2::input(&ctx); let y=Fp2::input(&ctx); let out=x.mul(&ctx,&y);
+                (x,y,out)
+            }).collect::<Vec<_>>();
+            let trace=builder.build(); let mut w=trace.new_witness_filler();
+            for (i,(x,y,_)) in inputs.iter().enumerate() {
+                x.populate(&mut w,Fq2::new(-Fq::from(i as u64+1),Fq::from(17u64)));
+                y.populate(&mut w,Fq2::new(Fq::from(29u64),-Fq::from(i as u64+2)));
+            }
+            trace.populate_wire_witness(&mut w);
+            let ids=trace.ops.iter().enumerate().filter_map(|(i,o)|(o.kind==OpKind::Fp2Mul).then_some(i)).collect();
+            let t=Template::new(OpKind::Fp2Mul,ids,capacity);
+            for row in 0..count.div_ceil(t.pack) { assert!(t.table.satisfies(&t.row(&trace,&w,row))); }
+            let nu=capacity.ilog2() as usize;
+            compare_fill_mode(&t,&trace,&w,nu,false,false,1);
+            compare_fill_mode(&t,&trace,&w,nu,true,true,2);
+            for wire in [inputs[count-1].2.wires()[0],inputs[count-1].2.wires()[7]] {
+                let mut bad=w.clone(); bad[wire]^=1;
+                compare_fill_mode(&t,&trace,&bad,nu,false,false,2);
+                assert!(!t.table.satisfies(&t.row(&trace,&bad,(count-1)/t.pack)));
+            }
+            println!("FUSED_PACKED count={count} pack={} capacity={capacity} scalar_ZAB=true supplied_bad_output_ZAB=true poisoned_destinations=true",t.pack);
+        }
+    }
+
+    #[test]
+    fn fused_fp2_registered_proof_reload() {
+        use crate::extension::{Context,Element,Fp2};
+        use ark_bn254::{Fq,Fq2};
+        let build=|coefficient: u64| {
+            let b=CircuitBuilder::new(); let ctx=Context::new(&b);
+            let x=Fp2::input(&ctx); let y=Fp2::input(&ctx);
+            let fixed=Fp2::constant(&ctx,Fq2::new(Fq::from(coefficient),Fq::from(11u64)));
+            let result=x.mul(&ctx,&y).mul(&ctx,&fixed);
+            let expected=Fp2::input(&ctx); result.assert_equal(&ctx,&expected);
+            (CompiledTrace::new(b.build()),x,y,expected,fixed)
+        };
+        let (c,x,y,expected,fixed)=build(7);
+        let xv=Fq2::new(-Fq::from(1u64),Fq::from(5u64));
+        let yv=Fq2::new(Fq::from(13u64),-Fq::from(1u64));
+        let fv=Fq2::new(Fq::from(7u64),Fq::from(11u64));
+        let w=c.populate_witness(|w| { x.populate(w,xv); y.populate(w,yv); expected.populate(w,xv*yv*fv); });
+        assert!(c.check(&w));
+        let public=c.trace.public.iter().map(|&i|w[i]).collect::<Vec<_>>();
+        let expanded=c.expanded_witness(&w);
+        let mut rows=c.templates.iter().map(|t|(0..t.operations.len().div_ceil(t.pack))
+            .map(|r|t.row(&c.trace,&expanded,r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert!(wiring_ok(&c,&rows,&public));
+        let changed=c.populate_witness(|w| { x.populate(w,xv+xv); y.populate(w,yv); expected.populate(w,(xv+xv)*yv*fv); });
+        let ty=c.templates.iter().position(|t|t.kind==OpKind::Fp2Mul).unwrap();
+        rows[ty][0]=c.templates[ty].row(&c.trace,&c.expanded_witness(&changed),0);
+        assert!(c.templates[ty].table.satisfies(&rows[ty][0]));
+        assert!(!wiring_ok(&c,&rows,&public));
+        let mut bad=w.clone(); bad[fixed.wires()[0]]^=1;
+        assert!(!c.check(&bad));
+        let proof=c.prove(&w); assert!(c.verify(&proof,&public));
+        let artifacts=SplitArtifacts::new("fused-fp2");
+        std::fs::write(artifacts.path.join("fused-fp2-proof.bin"),&proof).unwrap();
+        std::fs::write(artifacts.path.join("fused-fp2-root.bin"),c.circuit.digest()).unwrap();
+        std::fs::write(artifacts.path.join("fused-fp2-public.json"),serde_json::to_vec(&public).unwrap()).unwrap();
+        drop(c);
+        let (c,_,_,_,_)=build(7);
+        let root=std::fs::read(artifacts.path.join("fused-fp2-root.bin")).unwrap();
+        assert_eq!(root.as_slice(),c.circuit.digest().as_slice());
+        let saved=std::fs::read(artifacts.path.join("fused-fp2-proof.bin")).unwrap();
+        let public: Vec<u64>=serde_json::from_slice(&std::fs::read(artifacts.path.join("fused-fp2-public.json")).unwrap()).unwrap();
+        assert!(c.verify(&saved,&public));
+        for i in 0..public.len() { let mut bad=public.clone(); bad[i]^=1; assert!(!c.verify(&saved,&bad)); }
+        assert!(!c.verify(&saved,&public[..public.len()-1]));
+        let mut extra=public.clone(); extra.push(0); assert!(!c.verify(&saved,&extra));
+        let mut corrupt=saved.clone(); let mid=corrupt.len()/2; corrupt[mid]^=1;
+        assert!(!c.verify(&corrupt,&public));
+        gt_wrong_context_rejections(&c,&saved,&public);
+        let (wrong,_,_,_,_)=build(13);
+        assert_ne!(wrong.circuit.digest(),c.circuit.digest());
+        assert!(!wrong.verify(&saved,&public));
+        println!("FUSED_REGISTERED proof_bytes={} public_mutations={} root_rebuild=true coefficient_root_reject=true save_read=true",saved.len(),public.len());
+    }
+
+    struct SplitArtifacts { path: std::path::PathBuf, owned: bool }
+    impl SplitArtifacts {
+        fn new(name: &str) -> Self {
+            let retained = std::env::var_os("SNARKPACK_PRIMITIVE_ARTIFACT_DIR");
+            let owned = retained.is_none();
+            let path = retained.map(std::path::PathBuf::from).unwrap_or_else(|| {
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+                std::env::temp_dir().join(format!("flock-{name}-{}-{stamp}", std::process::id()))
+            });
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path, owned }
+        }
+    }
+    impl Drop for SplitArtifacts {
+        fn drop(&mut self) { if self.owned { std::fs::remove_dir_all(&self.path).unwrap(); } }
+    }
+
+    #[test]
+    fn scalar_split_integer_and_registered_attacks() {
+        use crate::trace::SCALAR_SPLIT_D;
+        use num_bigint::BigUint as N;
+        let d = N::from(SCALAR_SPLIT_D);
+        let modulus = integer(&crate::SCALAR_MODULUS);
+        assert!(d > (N::from(1u32) << 126usize));
+        assert!(d < (N::from(1u32) << 127usize));
+        assert!(modulus < (&d << 128usize));
+        let limbs = |n: &N| { let mut v = n.to_u64_digits(); v.resize(4, 0); v };
+        let table = WordTable::new(WordKind::ScalarSplit);
+        assert_eq!((table.inputs, table.outputs), (4, 8));
+        let check = |a: &N, q: &N, rem: &N| {
+            let mut output = limbs(q); output.extend(limbs(rem));
+            table.table.satisfies(&table.witness(&limbs(a), &output))
+        };
+        let mut values = vec![N::from(0u32), N::from(1u32), &d-1u32, d.clone(), &d+1u32,
+            &modulus-1u32, N::from(1u32)<<253];
+        for bit in 0usize..128 {
+            let n: N = N::from(1u32) << bit;
+            values.push(n.clone());
+            assert_eq!(check(&n, &N::from(0u32), &n), n < d);
+            let product = &n * &d;
+            assert_eq!(check(&product, &n, &N::from(0u32)), product < modulus);
+        }
+        for a in values {
+            let q = &a / &d; let rem = &a % &d;
+            assert!(check(&a, &q, &rem));
+            assert!(!check(&a, &(&q+1u32), &rem));
+            assert!(!check(&a, &q, &(&rem+1u32)));
+            if q != N::from(0u32) {
+                assert!(!check(&a, &(&q-1u32), &(&rem+&d)), "same integer, nonunique remainder alias");
+            }
+        }
+        assert!(!check(&modulus, &(&modulus / &d), &(&modulus % &d)), "Fr alias");
+        assert!(!check(&d, &N::from(0u32), &d), "remainder d");
+        assert!(!check(&N::from(0u32), &(N::from(1u32)<<128), &N::from(0u32)), "quotient high half");
+        assert!(!check(&N::from(0u32), &N::from(0u32), &(N::from(1u32)<<128)), "remainder high half");
+        let wrapped = &modulus + 7u32;
+        assert!(!check(&N::from(7u32), &(&wrapped / &d), &(&wrapped % &d)), "Fr modular wrap");
+        let max = (N::from(1u32)<<256)-1u32;
+        assert!(!check(&N::from(0u32), &max, &max), "integer overflow");
+
+        let b = CircuitBuilder::new();
+        let input = BigUint::new_inout(&b, 4);
+        let (q, rem) = input.scalar_split(&b);
+        let expected = BigUint::new_inout(&b, 8);
+        for (&a, &e) in q.limbs.iter().chain(&rem.limbs).zip(&expected.limbs) { b.assert_eq("split output", a, e); }
+        let fixed = BigUint { limbs: vec![b.add_constant_64(7), b.add_constant_64(0), b.add_constant_64(0), b.add_constant_64(0)] };
+        fixed.scalar_split(&b);
+        // Linked arithmetic consumer gives an existing registered Fast proof geometry.
+        PrimeField::new(&b, BASE_MODULUS).mul(&b, &input, &fixed);
+        let c = CompiledTrace::new(b.build());
+        let w = c.populate_witness(|w| {
+            input.populate_limbs(w, &[7, 0, 0, 0]);
+            expected.populate_limbs(w, &[0, 0, 0, 0, 7, 0, 0, 0]);
+        });
+        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let expanded = c.expanded_witness(&w);
+        let index = c.templates.iter().position(|t| t.kind == OpKind::Word(WordKind::ScalarSplit)).unwrap();
+        let t = &c.templates[index];
+        assert_eq!(t.ports.len(), 12);
+        compare_fill(t, &c.trace, &expanded, c.registry.nu());
+        let rows_for = |w: &WitnessFiller| c.templates.iter().map(|t| (0..t.operations.len().div_ceil(t.pack))
+            .map(|r| t.row(&c.trace, w, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let rows = rows_for(&expanded);
+        assert!(wiring_ok(&c, &rows, &public));
+        for &wire in q.limbs.iter().chain(&rem.limbs) {
+            let mut bad = expanded.clone(); bad[wire] ^= 1;
+            assert!(!t.table.satisfies(&t.row(&c.trace, &bad, 0)));
+            compare_fill(t, &c.trace, &bad, c.registry.nu());
+        }
+        for bit in [64, 4*128+64, 8*128+64, t.table.one, t.table.r1cs.useful_bits] {
+            let mut bad = rows[index][0].clone(); bad[bit] ^= true;
+            assert!(!t.table.satisfies(&bad));
+        }
+        let mut changed = expanded.clone(); changed[input.limbs[0]] = 8;
+        c.trace.populate_wire_witness(&mut changed);
+        let mut transplanted = rows.clone(); transplanted[index][0] = t.row(&c.trace, &changed, 0);
+        assert!(t.table.satisfies(&transplanted[index][0]));
+        assert!(!wiring_ok(&c, &transplanted, &public));
+        changed = expanded.clone(); changed[fixed.limbs[0]] = 8;
+        c.trace.populate_wire_witness(&mut changed);
+        assert!(!wiring_ok(&c, &rows_for(&changed), &public));
+        let mut wrong_public = public.clone(); wrong_public[0] ^= 1;
+        assert!(!wiring_ok(&c, &rows, &wrong_public));
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        assert!(!c.verify(&proof, &wrong_public));
+        gt_wrong_context_rejections(&c, &proof, &public);
+        let artifacts = SplitArtifacts::new("scalar-split");
+        let path = artifacts.path.join("scalar-split-proof.bin");
+        std::fs::write(&path, &proof).unwrap();
+        assert!(c.verify(&std::fs::read(path).unwrap(), &public));
+        // Force packed lanes and an incomplete final pack through actual Z/A/B generation.
+        let packed_builder = CircuitBuilder::new();
+        let mut packed_inputs = Vec::new();
+        for _ in 0..65 {
+            let a = BigUint::new_witness(&packed_builder, 4);
+            a.scalar_split(&packed_builder);
+            packed_inputs.push(a);
+        }
+        let packed_trace = packed_builder.build();
+        let mut packed_w = packed_trace.new_witness_filler();
+        for (i, a) in packed_inputs.iter().enumerate() { a.populate_limbs(&mut packed_w, &[i as u64, 0, 0, 0]); }
+        packed_trace.populate_wire_witness(&mut packed_w);
+        let packed = Template::new(OpKind::Word(WordKind::ScalarSplit), (0..65).collect(), 16);
+        assert_eq!(packed.pack, 8);
+        compare_fill(&packed, &packed_trace, &packed_w, 4);
+        println!("SCALAR_SPLIT integer_boundaries=true all128=true alias_wrap_highhalf=reject actual_AB_poison=true packed8_incomplete=true copy_fixed_public_root=reject proof_reload=true");
+    }
+
+    fn joint_split_primitive_circuit() -> (CompiledTrace, [crate::extension::Fp12; 2], [BigUint; 2], crate::extension::Fp12) {
+        use crate::extension::{Context, Element, Fp12};
+        use crate::snarkpack::target::Gt;
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let raw = [Fp12::input(&ctx), Fp12::input(&ctx)];
+        let bases = [Gt::checked(&ctx, &raw[0]), Gt::checked(&ctx, &raw[1])];
+        let scalars = [BigUint::new_inout(&b, 4), BigUint::new_inout(&b, 4)];
+        let result = Gt::pow_product2(&ctx, &bases[0], &scalars[0], &bases[1], &scalars[1]);
+        let expected = Fp12::input(&ctx);
+        result.value().assert_equal(&ctx, &expected);
+        let trace = b.build();
+        let geometry = Geometry::for_trace(&trace);
+        let variable = 24 * (geometry.padded_bits as u64 / 8)
+            + 512 * geometry.committed_words as u64 + 1024 * geometry.copy_cells as u64 + (8u64 << 30);
+        let required = variable * 6 / 5 + (8u64 << 30);
+        let available = std::fs::read_to_string("/proc/meminfo").unwrap().lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:").map(|v| v.split_whitespace().next().unwrap().parse::<u64>().unwrap()*1024)).unwrap();
+        assert!(available >= required, "joint primitive resource reserve");
+        (CompiledTrace::new(trace), raw, scalars, expected)
+    }
+
+    #[test]
+    #[ignore = "complete joint GT primitive proof; shared remote lock and memory reserve required"]
+    fn joint_split_registered_proof_reload() {
+        use crate::extension::Element;
+        use ark_bn254::{Bn254, Fr, G1Affine, G2Affine};
+        use ark_ec::{AffineRepr, pairing::Pairing};
+        use ark_ff::{Field, PrimeField, AdditiveGroup};
+        let (c, raw, scalars, expected) = joint_split_primitive_circuit();
+        let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+        let other = prime.pow([17]);
+        let av = -Fr::ONE;
+        let bv = Fr::from(2u64).pow([253]);
+        let w = c.populate_witness(|w| {
+            raw[0].populate(w, prime); raw[1].populate(w, other);
+            scalars[0].populate_limbs(w, &av.into_bigint().0);
+            scalars[1].populate_limbs(w, &bv.into_bigint().0);
+            expected.populate(w, prime.pow(av.into_bigint()) * other.pow(bv.into_bigint()));
+        });
+        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let d = Fr::from(crate::trace::SCALAR_SPLIT_D);
+        let boundaries = [Fr::ZERO, Fr::ONE, -Fr::ONE, Fr::from(2u64).pow([253]), d-Fr::ONE, d, d+Fr::ONE];
+        for (i, av) in boundaries.iter().enumerate() {
+            let bv = boundaries[(i+3)%boundaries.len()];
+            let (left, right) = match i % 5 {
+                0 => (ark_bn254::Fq12::ONE, prime),
+                1 => (prime, ark_bn254::Fq12::ONE),
+                2 => (prime, prime),
+                3 => (prime, prime.inverse().unwrap()),
+                _ => (prime, other),
+            };
+            let boundary_w = c.populate_witness(|w| {
+                raw[0].populate(w, left); raw[1].populate(w, right);
+                scalars[0].populate_limbs(w, &av.into_bigint().0);
+                scalars[1].populate_limbs(w, &bv.into_bigint().0);
+                expected.populate(w, left.pow(av.into_bigint()) * right.pow(bv.into_bigint()));
+            });
+            let boundary_public = c.trace.public.iter().map(|&i| boundary_w[i]).collect::<Vec<_>>();
+            let boundary_proof = c.prove(&boundary_w);
+            assert!(c.verify(&boundary_proof, &boundary_public));
+            println!("JOINT_BOUNDARY_PROOF case={i} accepted=true");
+        }
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        let artifacts = SplitArtifacts::new("joint-split");
+        std::fs::write(artifacts.path.join("joint-split-proof.bin"), &proof).unwrap();
+        std::fs::write(artifacts.path.join("joint-split-root.bin"), c.circuit.digest()).unwrap();
+        std::fs::write(artifacts.path.join("joint-split-public.json"), serde_json::to_vec(&public).unwrap()).unwrap();
+        drop(w); drop(c);
+        let (c, _, _, _) = joint_split_primitive_circuit();
+        let root = std::fs::read(artifacts.path.join("joint-split-root.bin")).unwrap();
+        assert_eq!(root.as_slice(), c.circuit.digest().as_slice());
+        let saved = std::fs::read(artifacts.path.join("joint-split-proof.bin")).unwrap();
+        let public: Vec<u64> = serde_json::from_slice(&std::fs::read(artifacts.path.join("joint-split-public.json")).unwrap()).unwrap();
+        assert!(c.verify(&saved, &public));
+        for i in (104..152).step_by(4).chain([0, 48, 96, 100]) {
+            let mut bad = public.clone(); bad[i] ^= 1;
+            assert!(!c.verify(&saved, &bad));
+        }
+        assert!(!c.verify(&saved, &public[..151]));
+        let mut corrupt = saved.clone(); let mid = corrupt.len()/2; corrupt[mid] ^= 1;
+        assert!(!c.verify(&corrupt, &public));
+        gt_wrong_context_rejections(&c, &saved, &public);
+        println!("JOINT_REGISTERED proof_reload=true rebuilt_root=true full_Fr_r_minus_1_topbit=true native_public_coefficients=12 bytes={}", saved.len());
+    }
+
+}
