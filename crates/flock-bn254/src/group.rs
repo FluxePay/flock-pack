@@ -209,13 +209,19 @@ impl Point<Fp2> {
                 .mul(c, &Fp2::constant(c, Config::TWIST_MUL_BY_Q_Y)),
         }
     }
-    /// BN254 subgroup criterion [6 X²]Q = psi(Q), including infinity.
+    /// BN254 G2 subgroup criterion, including infinity (Dai–Lin–Zhao–Zhou, eprint 2022/348):
+    /// [u+1]Q + psi([u]Q) + psi²([u]Q) = psi³([2u]Q) for the seed u.
+    /// On the twist psi² − t·psi + q = 0, so left minus right is a·psi + b with q ∤ b and
+    /// gcd(b² + abt + a²q, #E'(Fq2)) = r: its kernel in E'(Fq2) is exactly the order-r
+    /// subgroup, on which psi acts as [q mod r] = [6u²].
     pub fn assert_g2(&self, c: &Context<'_>) {
         self.assert_curve(c, g2::Config::COEFF_B);
-        let a = self.mul_constant(c, &[17887900258952609094, 8020209761171036667]);
-        let b = self.psi(c);
-        a.x.assert_equal(c, &b.x);
-        a.y.assert_equal(c, &b.y);
+        let u = self.mul_constant(c, Config::X);
+        let psi_u = u.psi(c);
+        let lhs = u.add(c, self).add(c, &psi_u).add(c, &psi_u.psi(c));
+        let rhs = u.add(c, &u).psi(c).psi(c).psi(c);
+        lhs.x.assert_equal(c, &rhs.x);
+        lhs.y.assert_equal(c, &rhs.y);
     }
     pub fn from_native(c: &Context<'_>, p: ark_bn254::G2Affine) -> Self {
         if p.infinity {

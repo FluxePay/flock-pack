@@ -1,5 +1,5 @@
-use ark_bn254::{Fq, Fq2, Fr, G1Affine, G2Affine};
-use ark_ec::{AffineRepr, CurveGroup};
+use ark_bn254::{Config, Fq, Fq2, Fr, G1Affine, G2Affine, g2};
+use ark_ec::{AffineRepr, CurveConfig, CurveGroup, bn::BnConfig, short_weierstrass::SWCurveConfig};
 use ark_ff::{AdditiveGroup, Field, PrimeField};
 use flock_bn254::{
     extension::{Context, Element, Fp, Fp2},
@@ -58,6 +58,224 @@ fn complete_group_and_subgroup_constraints() {
         circuit.populate_wire_witness(&mut w);
         assert_eq!(circuit.satisfies(&w), valid);
     }
+}
+
+/// Twist points with their r-torsion membership from the plain scalar oracle [r]P = O.
+fn twist_samples() -> Vec<(G2Affine, bool)> {
+    use num_bigint::BigUint as Integer;
+    let integer = |limbs: &[u64]| {
+        Integer::from_bytes_le(
+            &limbs
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let off = (0u64..)
+        .filter_map(|i| G2Affine::get_point_from_x_unchecked(Fq2::new(Fq::from(i), Fq::ONE), false))
+        .filter(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+        .take(3)
+        .collect::<Vec<_>>();
+    let order = integer(g2::Config::COFACTOR) * integer(Fr::MODULUS.as_ref());
+    // [r]P has order dividing the cofactor; [h r / 10069]P has order 10069.
+    let cofactor_torsion = off[0].mul_bigint(Fr::MODULUS).into_affine();
+    let small = off[1]
+        .mul_bigint((order / 10069u32).to_u64_digits())
+        .into_affine();
+    assert!(!cofactor_torsion.is_zero() && !small.is_zero());
+    assert!(small.mul_bigint([10069u64]).into_affine().is_zero());
+    let g = G2Affine::generator();
+    let s = Fr::from_le_bytes_mod_order(blake3::hash(b"subgroup sample").as_bytes());
+    let mut points = vec![
+        g,
+        G2Affine::identity(),
+        -g,
+        (g * s).into_affine(),
+        cofactor_torsion,
+        small,
+        (g.into_group() + small).into_affine(),
+    ];
+    points.extend(off);
+    points
+        .into_iter()
+        .map(|p| (p, p.mul_bigint(Fr::MODULUS).into_affine().is_zero()))
+        .collect()
+}
+
+/// The circuit's psi: conjugate both coordinates, then scale by the twist Frobenius constants.
+fn native_psi(p: G2Affine) -> G2Affine {
+    if p.is_zero() {
+        return p;
+    }
+    let (mut x, mut y) = (p.x, p.y);
+    x.conjugate_in_place();
+    y.conjugate_in_place();
+    G2Affine::new_unchecked(x * Config::TWIST_MUL_BY_Q_X, y * Config::TWIST_MUL_BY_Q_Y)
+}
+
+#[test]
+fn g2_subgroup_criterion_is_exact_for_the_circuit_psi() {
+    use num_bigint::{BigInt, BigUint as Integer};
+    let integer = |limbs: &[u64]| {
+        Integer::from_bytes_le(
+            &limbs
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let u = Integer::from(Config::X[0]);
+    let q = integer(Fq::MODULUS.as_ref());
+    let r = integer(Fr::MODULUS.as_ref());
+    let t = &q + Integer::from(1u32) - &r;
+    assert_eq!(t, Integer::from(6u32) * &u * &u + Integer::from(1u32));
+    let h = integer(g2::Config::COFACTOR);
+    assert_eq!(h, Integer::from(2u32) * &q - &r);
+    // psi² − t·psi + q = 0 on every twist point and psi = [q mod r] = [6u²] on G2.
+    let samples = twist_samples();
+    for &(p, _) in &samples {
+        let lhs = native_psi(native_psi(p)).into_group()
+            - native_psi(p).mul_bigint(t.to_u64_digits())
+            + p.mul_bigint(q.to_u64_digits());
+        assert!(lhs.into_affine().is_zero());
+        assert!(
+            p.mul_bigint((&h * &r).to_u64_digits())
+                .into_affine()
+                .is_zero()
+        );
+    }
+    let g = G2Affine::generator();
+    assert_eq!(
+        native_psi(g),
+        g.mul_bigint((&q % &r).to_u64_digits()).into_affine()
+    );
+    // f(X) = (u+1) + uX + uX² − 2uX³ reduced modulo X² − tX + q is aX + b.
+    let (u, q, r, t, h) = (
+        BigInt::from(u),
+        BigInt::from(q),
+        BigInt::from(r),
+        BigInt::from(t),
+        BigInt::from(h),
+    );
+    let (one, two) = (BigInt::from(1u32), BigInt::from(2u32));
+    let mut f = [&u + &one, u.clone(), u.clone(), -(&two * &u)];
+    for d in [3, 2] {
+        let c = std::mem::take(&mut f[d]);
+        f[d - 1] += &c * &t;
+        f[d - 2] -= &c * &q;
+    }
+    let (b, a) = (f[0].clone(), f[1].clone());
+    let lambda = &q % &r;
+    let on_g2 =
+        &u + &one + &u * &lambda + &u * &lambda * &lambda - &two * &u * &lambda * &lambda * &lambda;
+    assert_eq!(on_g2 % &r, BigInt::ZERO, "f(psi) vanishes on G2");
+    assert_ne!(&b % &q, BigInt::ZERO, "f(psi) is separable");
+    let degree = &b * &b + &a * &b * &t + &a * &a * &q;
+    let gcd = |mut x: BigInt, mut y: BigInt| {
+        while y != BigInt::ZERO {
+            (x, y) = (y.clone(), x % y);
+        }
+        x
+    };
+    assert_eq!(gcd(degree, &h * &r), r, "kernel in E'(Fq2) is exactly G2");
+    // The criterion itself, evaluated natively.
+    for (p, in_g2) in samples {
+        let up = p.mul_bigint(Config::X);
+        let psi_u = native_psi(up.into_affine());
+        let lhs = up + p + psi_u + native_psi(psi_u);
+        let rhs = native_psi(native_psi(native_psi((up + up).into_affine())));
+        assert_eq!(lhs.into_affine() == rhs, in_g2, "{p}");
+    }
+}
+
+#[test]
+fn g2_admission_accepts_exactly_the_r_torsion() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let point = Point::<Fp2>::input(&c);
+    point.assert_g2(&c);
+    let mut trace = b.build();
+    let samples = twist_samples();
+    assert!(samples.iter().any(|s| s.1) && samples.iter().any(|s| !s.1));
+    for &(p, in_g2) in &samples {
+        let mut w = trace.new_witness_filler();
+        let (x, y) = if p.is_zero() {
+            (Fq2::ZERO, Fq2::ZERO)
+        } else {
+            (p.x, p.y)
+        };
+        point.populate(&mut w, x, y);
+        trace.populate_wire_witness(&mut w);
+        assert_eq!(trace.satisfies(&w), in_g2, "{p}");
+    }
+    // The criterion ends with the sixteen limb equalities lhs = psi³([2u]Q). Forging the
+    // right side to equal the left side passes them but fails the retained producers.
+    let tail = trace.ops.len() - 16;
+    assert!(
+        trace.ops[tail..]
+            .iter()
+            .all(|op| op.kind == OpKind::Word(WordKind::AssertEq))
+    );
+    let (off, _) = samples.iter().find(|s| !s.1).unwrap();
+    let mut w = trace.new_witness_filler();
+    point.populate(&mut w, off.x, off.y);
+    trace.populate_wire_witness(&mut w);
+    for op in &trace.ops[tail..] {
+        w[op.inputs[1]] = w[op.inputs[0]];
+    }
+    let producers = trace.ops[..tail]
+        .iter()
+        .filter(|op| {
+            trace.ops[tail..]
+                .iter()
+                .any(|e| op.outputs.contains(&e.inputs[1]))
+        })
+        .count();
+    assert_eq!(producers, 2, "psi³ products of x and y");
+    assert!(!trace.satisfies(&w));
+    let equalities = trace.ops.split_off(tail);
+    let mut only = trace;
+    only.ops = equalities;
+    assert!(
+        only.satisfies(&w),
+        "forged right side passes the equalities"
+    );
+}
+
+#[test]
+fn g2_admission_costs_less_than_the_six_u_squared_criterion() {
+    use flock_bn254::backend::Geometry;
+    let cost = |shipping: bool| {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let point = Point::<Fp2>::input(&c);
+        if shipping {
+            point.assert_g2(&c);
+        } else {
+            // [6u²]Q = psi(Q), 6u² = q − r as two little-endian limbs.
+            point.assert_curve(&c, g2::Config::COEFF_B);
+            let a = point.mul_constant(&c, &[17887900258952609094, 8020209761171036667]);
+            let b = point.psi(&c);
+            a.x.assert_equal(&c, &b.x);
+            a.y.assert_equal(&c, &b.y);
+        }
+        let trace = b.build();
+        let products = trace
+            .ops
+            .iter()
+            .filter(|op| op.kind == OpKind::Fp2Mul)
+            .count();
+        (
+            products,
+            trace.ops.len(),
+            Geometry::for_trace(&trace).dense_words,
+        )
+    };
+    let (shipping, reference) = (cost(true), cost(false));
+    println!(
+        "G2_ADMISSION (fp2_products, operations, dense_words) shipping={shipping:?} six_u_squared={reference:?}"
+    );
+    assert!(shipping.0 < reference.0 && shipping.1 < reference.1 && shipping.2 < reference.2);
 }
 
 #[test]
