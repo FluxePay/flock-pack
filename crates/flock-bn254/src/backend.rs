@@ -62,9 +62,24 @@ fn mapped(g: &Gate, map: impl Fn(usize) -> usize) -> Gate {
         Gate::Product(a, b) => Gate::Product(e(a), e(b)),
     }
 }
-/// Exchange the bit and operation axes of four 64 by 64 Boolean tiles at
-/// once: lane `t` of `tiles[i]` is word `i` of tile `t`.
-fn transpose(tiles: &mut [[u64; 4]; 64]) {
+/// Bit-plane lanes per column: each lane holds 64 rows.
+const LANES: usize = 4;
+/// Rows evaluated per gate-program pass.
+const ROWS: usize = 64 * LANES;
+/// One column's bits for `ROWS` rows; lane `t` holds rows `64t..64t + 64`.
+type Plane = [u64; LANES];
+
+fn xor(x: Plane, y: Plane) -> Plane {
+    std::array::from_fn(|t| x[t] ^ y[t])
+}
+
+fn and(x: Plane, y: Plane) -> Plane {
+    std::array::from_fn(|t| x[t] & y[t])
+}
+
+/// Exchange the bit and row axes of `LANES` 64 by 64 Boolean tiles at once:
+/// lane `t` of `tiles[i]` is word `i` of tile `t`.
+fn transpose(tiles: &mut [Plane; 64]) {
     for (shift, mask) in [
         (1, 0x5555_5555_5555_5555),
         (2, 0x3333_3333_3333_3333),
@@ -76,7 +91,7 @@ fn transpose(tiles: &mut [[u64; 4]; 64]) {
         for block in tiles.chunks_exact_mut(2 * shift) {
             let (low, high) = block.split_at_mut(shift);
             for (x, y) in low.iter_mut().zip(high) {
-                for t in 0..4 {
+                for t in 0..LANES {
                     let d = ((x[t] >> shift) ^ y[t]) & mask;
                     x[t] ^= d << shift;
                     y[t] ^= d;
@@ -86,15 +101,15 @@ fn transpose(tiles: &mut [[u64; 4]; 64]) {
     }
 }
 
-/// Exchange the byte and word axes of four 8 by 8 byte tiles at once:
+/// Exchange the byte and word axes of `LANES` 8 by 8 byte tiles at once:
 /// lane `t` of `tiles[j]` is word `j` of tile `t`.
-fn transpose_bytes(tiles: &mut [[u64; 4]; 8]) {
+fn transpose_bytes(tiles: &mut [Plane; 8]) {
     for (shift, mask) in [(8, 0x00ff_00ff_00ff_00ff), (16, 0x0000_ffff_0000_ffff), (32, 0x0000_0000_ffff_ffff)] {
         let distance = shift / 8;
         for block in tiles.chunks_exact_mut(2 * distance) {
             let (low, high) = block.split_at_mut(distance);
             for (x, y) in low.iter_mut().zip(high) {
-                for t in 0..4 {
+                for t in 0..LANES {
                     let d = ((x[t] >> shift) ^ y[t]) & mask;
                     x[t] ^= d << shift;
                     y[t] ^= d;
@@ -222,50 +237,53 @@ impl GateProgram {
         slot.extend_from_slice(terms);
     }
 
-    /// Evaluates `gates` over 64-row bit planes; `next` is the first
-    /// expression of `gates.start`. `v` holds the planes, then the ring.
+    /// Evaluates `gates` over `ROWS`-row bit planes, writing their A/B
+    /// planes from `a[0]`, `b[0]`; `next` is the first expression of
+    /// `gates.start`. `v` holds the planes, then the ring.
     fn run(
         &self,
         gates: std::ops::Range<usize>,
         next: &mut usize,
-        mask: u64,
-        v: &mut [u64],
-        a: &mut [u64],
-        b: &mut [u64],
+        mask: Plane,
+        v: &mut [Plane],
+        a: &mut [Plane],
+        b: &mut [Plane],
     ) {
+        let first = gates.start;
         for i in gates {
+            let j = i - first;
             match self.steps[i] {
                 Step::Input => {
-                    a[i] = v[i];
-                    b[i] = v[i];
+                    a[j] = v[i];
+                    b[j] = v[i];
                 }
                 Step::Linear => {
                     let x = self.eval(next, v);
-                    a[i] = x;
-                    b[i] = mask;
-                    v[i] = x & mask;
+                    a[j] = x;
+                    b[j] = mask;
+                    v[i] = and(x, mask);
                 }
                 Step::Product => {
                     let x = self.eval(next, v);
                     let y = self.eval(next, v);
-                    a[i] = x;
-                    b[i] = y;
-                    v[i] = x & y;
+                    a[j] = x;
+                    b[j] = y;
+                    v[i] = and(x, y);
                 }
                 Step::Zero => {
                     let x = self.eval(next, v);
-                    a[i] = mask;
-                    b[i] = x;
+                    a[j] = mask;
+                    b[j] = x;
                 }
             }
         }
     }
 
-    fn eval(&self, next: &mut usize, v: &mut [u64]) -> u64 {
+    fn eval(&self, next: &mut usize, v: &mut [Plane]) -> Plane {
         let e = *next;
         *next += 1;
         let sources = &self.sources[self.ends[e] as usize..self.ends[e + 1] as usize];
-        let x = sources.iter().fold(0, |x, &s| x ^ v[s as usize]);
+        let x = sources.iter().fold([0; LANES], |x, &s| xor(x, v[s as usize]));
         v[self.planes + e % RING] = x;
         x
     }
@@ -315,14 +333,14 @@ fn push_difference(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
     out.extend_from_slice(&b[j..]);
 }
 
-fn insert_word(planes: &mut [u64], offset: usize, row: usize, word: u64) {
+fn insert_word(planes: &mut [Plane], offset: usize, row: usize, word: u64) {
     for bit in 0..64 {
-        planes[offset + bit] |= ((word >> bit) & 1) << row;
+        planes[offset + bit][row / 64] |= ((word >> bit) & 1) << (row % 64);
     }
 }
 
-fn eval_planes(expr: &[usize], z: &[u64]) -> u64 {
-    expr.iter().fold(0, |v, &i| v ^ z[i])
+fn eval_planes(expr: &[usize], z: &[Plane]) -> Plane {
+    expr.iter().fold([0; LANES], |v, &i| xor(v, z[i]))
 }
 
 fn partition_columns(buffer: &mut [F128], rows: usize, task_rows: usize) -> Vec<Vec<&mut [F128]>> {
@@ -654,17 +672,18 @@ impl Template {
             return;
         }
         // Bit planes, then the program's expression ring.
-        let mut z = vec![0u64; k + RING];
-        let mut a = vec![0u64; k];
-        let mut b = vec![0u64; k];
+        let mut z = vec![[0u64; LANES]; k + RING];
         let output_bits =
             if matches!(self.source, Source::Fp2Mul(_) | Source::Fp2Nonresidue(_)) { 512 } else { 256 };
-        let mut outputs = vec![0u64; output_bits * self.pack];
-        for start in (0..count).step_by(64) {
-            z.fill(0);
-            outputs.fill(0);
-            let live = (count - start).min(64);
-            let mask = u64::MAX >> (64 - live);
+        let mut outputs = vec![[0u64; LANES]; output_bits * self.pack];
+        for start in (0..count).step_by(ROWS) {
+            z.fill([0; LANES]);
+            outputs.fill([0; LANES]);
+            let live = (count - start).min(ROWS);
+            let mask: Plane = std::array::from_fn(|t| match live.saturating_sub(64 * t).min(64) {
+                0 => 0,
+                rows => u64::MAX >> (64 - rows),
+            });
             z[self.table.one] = mask;
             for row in 0..live {
                 for lane in 0..self.pack {
@@ -701,8 +720,8 @@ impl Template {
                             }
                             for (j, &value) in q.iter().enumerate() {
                                 for bit in 0..4 {
-                                    z[offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit] |=
-                                        ((value >> bit) & 1) << row;
+                                    z[offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit][row / 64] |=
+                                        ((value >> bit) & 1) << (row % 64);
                                 }
                             }
                             for (limb, &word) in out.iter().enumerate() {
@@ -787,14 +806,20 @@ impl Template {
                     })
                 });
             let gates = self.table.gates.len();
-            let pairs = (k / 128).div_ceil(2);
             let mut next = 0;
-            for pair in 0..pairs {
-                let range = (pair * 256).min(gates)..((pair + 1) * 256).min(gates);
+            let mut a = [[0u64; LANES]; 128];
+            let mut b = [[0u64; LANES]; 128];
+            for word in 0..k / 128 {
+                let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
+                if range.len() < 128 {
+                    a.fill([0; LANES]);
+                    b.fill([0; LANES]);
+                }
                 self.program.run(range, &mut next, mask, &mut z, &mut a, &mut b);
-                // Gates only read earlier gates: these two words are final.
+                // Gates only read earlier gates: this word is final.
                 if !changed {
-                    self.store_words(pair, start, live, [&z, &a, &b], &mut columns, stripe);
+                    let z = &z[word * 128..(word + 1) * 128];
+                    self.store_word(word, start, live, [z, &a, &b], &mut columns, stripe);
                 }
             }
             if changed {
@@ -804,12 +829,16 @@ impl Template {
                         z[self.output_index(lane, bit)] = outputs[lane * output_bits + bit];
                     }
                 }
+                let mut a = vec![[0u64; LANES]; k];
+                let mut b = vec![[0u64; LANES]; k];
                 for i in 0..gates {
                     a[i] = eval_planes(&self.table.r1cs.a_0.rows[i], &z);
                     b[i] = eval_planes(&self.table.r1cs.b_0.rows[i], &z);
                 }
-                for pair in 0..pairs {
-                    self.store_words(pair, start, live, [&z, &a, &b], &mut columns, stripe);
+                for word in 0..k / 128 {
+                    let words = word * 128..(word + 1) * 128;
+                    let planes = [&z[words.clone()], &a[words.clone()], &b[words]];
+                    self.store_word(word, start, live, planes, &mut columns, stripe);
                 }
             }
         }
@@ -841,54 +870,40 @@ impl Template {
             }
     }
 
-    /// Writes 128-bit words `2 * pair` and `2 * pair + 1` of the Z/A/B rows
-    /// and the lincheck stripe for the 64-row block at `start`.
-    fn store_words(
+    /// Writes 128-bit word `word` of the Z/A/B rows and of the lincheck
+    /// stripe for the block at `start`, from the word's 128 planes each.
+    fn store_word(
         &self,
-        pair: usize,
+        word: usize,
         start: usize,
         live: usize,
-        planes: [&[u64]; 3],
+        planes: [&[Plane]; 3],
         columns: &mut [Vec<&mut [F128]>; 3],
         stripe: &mut [u8],
     ) {
         let k = self.table.r1cs.k();
-        let words = 2 * pair..(2 * pair + 2).min(k / 128);
+        let mut rows = [F128::ZERO; ROWS];
         for (planes, dest) in planes.into_iter().zip(columns.iter_mut()) {
-            // Lanes: low and high halves of the first word, then the second.
-            let mut tiles = [[0u64; 4]; 64];
-            for (t, tile) in planes[words.start * 128..words.end * 128].chunks_exact(64).enumerate() {
-                for (i, &plane) in tile.iter().enumerate() {
-                    tiles[i][t] = plane;
-                }
+            let mut low: [Plane; 64] = planes[..64].try_into().unwrap();
+            let mut high: [Plane; 64] = planes[64..].try_into().unwrap();
+            transpose(&mut low);
+            transpose(&mut high);
+            for (row, value) in rows[..live].iter_mut().enumerate() {
+                *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
             }
-            transpose(&mut tiles);
-            for (j, word) in words.clone().enumerate() {
-                #[cfg(test)]
-                self.stored_words
-                    .fetch_add(live, std::sync::atomic::Ordering::Relaxed);
-                for (row, tile) in tiles[..live].iter().enumerate() {
-                    dest[word][start + row] = F128::new(tile[2 * j], tile[2 * j + 1]);
-                }
-            }
+            #[cfg(test)]
+            self.stored_words
+                .fetch_add(live, std::sync::atomic::Ordering::Relaxed);
+            dest[word][start..start + live].copy_from_slice(&rows[..live]);
         }
-        // Stripe group g of plane i is byte g of the Z plane: one 8 by 8
-        // byte transpose per eight planes, written as contiguous runs.
-        for word in words {
-            for (chunk, planes) in planes[0][word * 128..(word + 1) * 128].chunks_exact(32).enumerate() {
-                let mut tiles = [[0u64; 4]; 8];
-                for (t, tile) in planes.chunks_exact(8).enumerate() {
-                    for (j, &plane) in tile.iter().enumerate() {
-                        tiles[j][t] = plane;
-                    }
-                }
-                transpose_bytes(&mut tiles);
-                for (group, tile) in tiles[..live.div_ceil(8)].iter().enumerate() {
-                    let offset = (start / 8 + group) * k + word * 128 + chunk * 32;
-                    for (t, &bytes) in tile.iter().enumerate() {
-                        stripe[offset + 8 * t..offset + 8 * t + 8].copy_from_slice(&bytes.to_le_bytes());
-                    }
-                }
+        // Stripe group g holds byte g % 8 of lane g / 8 of every Z plane: one
+        // 8 by 8 byte transpose per eight planes.
+        for (chunk, planes) in planes[0].chunks_exact(8).enumerate() {
+            let mut tiles: [Plane; 8] = planes.try_into().unwrap();
+            transpose_bytes(&mut tiles);
+            for group in 0..live.div_ceil(8) {
+                let offset = (start / 8 + group) * k + word * 128 + chunk * 8;
+                stripe[offset..offset + 8].copy_from_slice(&tiles[group % 8][group / 8].to_le_bytes());
             }
         }
     }
@@ -2995,6 +3010,14 @@ mod tests {
     }
 
     #[test]
+    fn fp2_gate_evaluation_amortizes_reads_over_rows() {
+        let t = Template::new(OpKind::Fp2Mul, vec![0], 16);
+        let per_row = t.plane_reads() / ROWS;
+        println!("FP2_PLANE_READS_PER_ROW {per_row} rows_per_pass={ROWS}");
+        assert!(per_row < 16_000, "each program read must serve more rows");
+    }
+
+    #[test]
     fn tile_transposes_exchange_axes() {
         let mut seed = 0x853c_49e6_748f_ea9bu64;
         let mut next = || {
@@ -3003,18 +3026,18 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let mut bits = [[0u64; 4]; 64];
+        let mut bits = [[0u64; LANES]; 64];
         bits.iter_mut().flatten().for_each(|v| *v = next());
         let original = bits;
         transpose(&mut bits);
-        for (i, j, t) in (0..64).flat_map(|i| (0..64).flat_map(move |j| (0..4).map(move |t| (i, j, t)))) {
+        for (i, j, t) in (0..64).flat_map(|i| (0..64).flat_map(move |j| (0..LANES).map(move |t| (i, j, t)))) {
             assert_eq!((bits[i][t] >> j) & 1, (original[j][t] >> i) & 1, "bit tile {t} ({i},{j})");
         }
-        let mut bytes = [[0u64; 4]; 8];
+        let mut bytes = [[0u64; LANES]; 8];
         bytes.iter_mut().flatten().for_each(|v| *v = next());
         let original = bytes;
         transpose_bytes(&mut bytes);
-        for (i, j, t) in (0..8).flat_map(|i| (0..8).flat_map(move |j| (0..4).map(move |t| (i, j, t)))) {
+        for (i, j, t) in (0..8).flat_map(|i| (0..8).flat_map(move |j| (0..LANES).map(move |t| (i, j, t)))) {
             assert_eq!((bytes[i][t] >> (8 * j)) & 0xff, (original[j][t] >> (8 * i)) & 0xff, "byte tile {t} ({i},{j})");
         }
     }
