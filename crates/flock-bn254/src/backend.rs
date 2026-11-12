@@ -3071,10 +3071,33 @@ mod tests {
             "137766901792a5813324641461475fde662f4ec2c4f3a08ca7d29a146c9b9a5f",
             "1cb115deb51d0d701e0f1a39905bb75ba24450616cb370ff3ba885b20619b22c",
             "d93998c085efb114fa849691e7140a9008b9cf3a50838a1b193470cc1d45190b",
+            "50c4f0364638bb3b16700f8ae904368c659cdc3ecf23ccc7de4be9d98ccf0a43",
+            "50c4f0364638bb3b16700f8ae904368c659cdc3ecf23ccc7de4be9d98ccf0a43",
+            "5b896a600b3d8c554a42dde20ae6157f93febc958030d961833c23983a577d4f",
+            "5b896a600b3d8c554a42dde20ae6157f93febc958030d961833c23983a577d4f",
+            "70a03d44682abda1d5b7efab23e266e2172e5e055529aecf1bd00a16b8b817e3",
+            "70a03d44682abda1d5b7efab23e266e2172e5e055529aecf1bd00a16b8b817e3",
+            "5dc83faf67168ffa9db90b12c91097855bf5ef1a01c8d5cc0d8e3d33832ba7ba",
+            "5dc83faf67168ffa9db90b12c91097855bf5ef1a01c8d5cc0d8e3d33832ba7ba",
+            "d0df571ca4e3ee7e50be9f0b1299bee89c3b9f60484455d6dfa95e52c359d50b",
+            "24345a52e8a5a005c23ee9fcd07c3c2a86b1eac639b04bafb4252b3f1d5f8be4",
+            "4c7ef9bb75692fdabea57de51d86ee2ffb7c9b82ee129b215036c082b5165836",
+            "bc4a16f193807b69019c8c78c319ef86c6dbdaa1fb2909d36352575aaad79119",
         ];
         let p = integer(&BASE_MODULUS);
         let mut digests = Vec::new();
-        for (count, capacity) in [(1usize, 16usize), (63, 64), (64, 64), (65, 128), (65, 16), (1500, 2048)] {
+        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        for (count, capacity) in [
+            (1usize, 16usize),
+            (63, 64),
+            (64, 64),
+            (65, 128),
+            (65, 16),
+            (1500, 2048),
+            (255, 256),
+            (256, 256),
+            (257, 512),
+        ] {
             let (trace, honest) = fp2_trace(count, 0x2545_f491_4f6c_dd1d ^ count as u64);
             let mut boundary = honest.clone();
             let max = limbs(&p - 1u32);
@@ -3102,6 +3125,9 @@ mod tests {
             for (name, w) in [("honest", &honest), ("malformed", &malformed)] {
                 for (elide, poison) in [(false, 1), (true, 2)] {
                     let digest = fill_digest(&t, &trace, w, nu, elide, poison);
+                    // One task covers every row: whole passes up to the final fringe.
+                    let whole = single.install(|| fill_digest(&t, &trace, w, nu, elide, poison));
+                    assert_eq!(whole, digest, "fill bytes must not depend on the task partition");
                     println!("FP2_FILL_DIGEST count={count} pack={} witness={name} elide={elide} poison={poison} {digest}", t.pack);
                     digests.push(digest);
                 }
@@ -3221,7 +3247,20 @@ mod tests {
         use crate::extension::{Context, Element, Fp2};
         use ark_bn254::{Fq, Fq2};
         use ark_ff::{AdditiveGroup, Field};
-        for (count, capacity) in [(1usize, 16usize), (63, 128), (64, 128), (65, 128), (65, 16)] {
+        // A one-thread pool fills every row in one task: 256-row passes,
+        // partial final passes and unused lanes in a later pass.
+        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        for (count, capacity) in [
+            (1usize, 16usize),
+            (63, 128),
+            (64, 128),
+            (65, 128),
+            (65, 16),
+            (255, 256),
+            (256, 256),
+            (257, 512),
+            (513, 512),
+        ] {
             let builder = CircuitBuilder::new();
             let ctx = Context::new(&builder);
             let maps = (0..count).map(|_| {
@@ -3249,8 +3288,14 @@ mod tests {
                 assert!(t.table.satisfies(&t.row(&trace, &w, row)));
             }
             let nu = capacity.ilog2() as usize;
-            compare_fill_mode(&t, &trace, &w, nu, false, false, 1);
-            compare_fill_mode(&t, &trace, &w, nu, true, true, 2);
+            let rows = count.div_ceil(t.pack);
+            let compare = |w: &WitnessFiller, elide: bool, poison: usize| {
+                compare_fill_mode(&t, &trace, w, nu, elide, elide, poison);
+                single.install(|| compare_fill_mode(&t, &trace, w, nu, elide, elide, poison));
+                assert_eq!(t.task_rows.lock().unwrap().as_slice(), [rows], "one task covers every row");
+            };
+            compare(&w, false, 1);
+            compare(&w, true, 2);
             // Supplied malformed outputs reach Z/A/B unrepaired in both witness paths.
             let out = &maps[count - 1].1;
             let r0 = integer(&out.c0.0.limbs.iter().map(|&i| w[i]).collect::<Vec<_>>());
@@ -3265,11 +3310,12 @@ mod tests {
                 flipped.push(bad);
             }
             for bad in flipped.iter().chain([&alias]) {
-                compare_fill_mode(&t, &trace, bad, nu, false, false, 2);
+                compare(bad, false, 2);
                 assert!(!t.table.satisfies(&t.row(&trace, bad, (count - 1) / t.pack)));
             }
-            println!("NONRESIDUE_PACKED count={count} pack={} capacity={capacity} scalar_ZAB=true \
-                supplied_bad_output_ZAB=true noncanonical_alias_ZAB=true poisoned_destinations=true", t.pack);
+            println!("NONRESIDUE_PACKED count={count} pack={} rows={rows} capacity={capacity} scalar_ZAB=true \
+                single_task_ZAB=true supplied_bad_output_ZAB=true noncanonical_alias_ZAB=true \
+                poisoned_destinations=true", t.pack);
         }
     }
 
