@@ -1,7 +1,10 @@
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, VariableBaseMSM};
 use ark_ff::{Field, One};
 use ark_groth16::Proof;
-use ark_poly::polynomial::{univariate::DensePolynomial, DenseUVPolynomial};
+use ark_poly::polynomial::{
+    univariate::{DenseOrSparsePolynomial, DensePolynomial},
+    DenseUVPolynomial,
+};
 use ark_std::Zero;
 
 use rayon::prelude::*;
@@ -386,35 +389,38 @@ fn prove_commitment_w<G: AffineRepr>(
     r_shift: &G::ScalarField,
     kzg_challenge: &G::ScalarField,
 ) -> Result<KZGOpening<G>, Error> {
-    let n = srs_powers_alpha_table.len();
-    // this computes f(X) = \prod (1 + x (rX)^{2^j})
-    let mut fcoeffs = polynomial_coefficients_from_transcript(transcript, r_shift);
-    // this computes f_w(X) = X^n * f(X) - it simply shifts all coefficients to by n
-    let mut fwcoeffs = vec![G::ScalarField::zero(); fcoeffs.len()];
-    fwcoeffs.append(&mut fcoeffs);
-    let fw = DensePolynomial::from_coefficients_vec(fwcoeffs);
-
-    par! {
-        // this computes f(z)
-        let fz = polynomial_evaluation_product_form_from_transcript(&transcript, kzg_challenge, &r_shift),
-        // this computes the "shift" z^n
-        let zn = kzg_challenge.pow(&[n as u64])
-    };
-    // this computes f_w(z) by multiplying by zn
-    let mut fwz = fz;
-    fwz.mul_assign(&zn);
-
+    let (fw, fwz) = w_polynomial(transcript, r_shift, kzg_challenge);
     create_kzg_opening(
         srs_powers_alpha_table,
         srs_powers_beta_table,
-        fw,
+        DensePolynomial::from_coefficients_vec(fw),
         fwz,
         kzg_challenge,
     )
 }
 
+/// Returns the coefficients of f_w(X) = X^n f(X), where f(X) = \prod (1 + x (rX)^{2^j})
+/// has n coefficients, together with its value f_w(z) = z^n f(z).
+fn w_polynomial<F: Field>(transcript: &[F], r_shift: &F, z: &F) -> (Vec<F>, F) {
+    // this computes f(X) = \prod (1 + x (rX)^{2^j})
+    let mut fcoeffs = polynomial_coefficients_from_transcript(transcript, r_shift);
+    // this computes f_w(X) = X^n * f(X) - it shifts all n coefficients by n
+    let n = fcoeffs.len();
+    let mut fwcoeffs = vec![F::zero(); n];
+    fwcoeffs.append(&mut fcoeffs);
+
+    par! {
+        // this computes f(z)
+        let fz = polynomial_evaluation_product_form_from_transcript(transcript, z, r_shift),
+        // this computes the "shift" z^n
+        let zn = z.pow(&[n as u64])
+    };
+    (fwcoeffs, fz * zn)
+}
+
 /// Returns the KZG opening proof for the given commitment key. Specifically, it
-/// returns $g^{f(alpha) - f(z) / (alpha - z)}$ for $a$ and $b$.
+/// returns $g^{f(alpha) - f(z) / (alpha - z)}$ for $a$ and $b$, and rejects a
+/// claimed f(z) that is not the polynomial's value.
 fn create_kzg_opening<G: AffineRepr>(
     srs_powers_alpha_table: &[G], // h^alpha^i
     srs_powers_beta_table: &[G],  // h^beta^i
@@ -436,9 +442,18 @@ fn create_kzg_opening<G: AffineRepr>(
         ));
     }
 
-    // f_v(X) - f_v(z) / (X - z)
-    let quotient_polynomial = &(&poly - &DensePolynomial::from_coefficients_vec(vec![eval_poly]))
-        / &(DensePolynomial::from_coefficients_vec(vec![neg_kzg_challenge, G::ScalarField::one()]));
+    // f(X) - f(z) = (X - z) q(X) + rem; rem = 0 exactly when eval_poly = f(z)
+    let numerator = &poly - &DensePolynomial::from_coefficients_vec(vec![eval_poly]);
+    let divisor =
+        DensePolynomial::from_coefficients_vec(vec![neg_kzg_challenge, G::ScalarField::one()]);
+    let (quotient_polynomial, remainder) = DenseOrSparsePolynomial::from(numerator)
+        .divide_with_q_and_r(&divisor.into())
+        .expect("nonzero linear divisor");
+    if !remainder.is_zero() {
+        return Err(Error::InvalidProof(
+            "KZG evaluation leaves a nonzero remainder".to_string(),
+        ));
+    }
 
     let mut quotient_polynomial_coeffs = quotient_polynomial.coeffs;
     quotient_polynomial_coeffs.resize(srs_powers_alpha_table.len(), <G::ScalarField>::zero());
@@ -495,8 +510,8 @@ pub(super) fn polynomial_evaluation_product_form_from_transcript<F: Field>(
 }
 
 // Compute the coefficients of the polynomial $\prod_{j=0}^{l-1} (1 + x_{l-j}(rX)^{2j})$
-// It does this in logarithmic time directly; here is an example with 2
-// challenges:
+// It writes the n = 2^l coefficients directly with a constant number of
+// multiplications each (linear in n); here is an example with 2 challenges:
 //
 //     We wish to compute $(1+x_1ra)(1+x_0(ra)^2) = 1 +  x_1ra + x_0(ra)^2 + x_0x_1(ra)^3$
 //     Algorithm: $c_{-1} = [1]$; $c_j = c_{i-1} \| (x_{l-j} * c_{i-1})$; $r = r*r$
@@ -506,7 +521,7 @@ pub(super) fn polynomial_evaluation_product_form_from_transcript<F: Field>(
 //
 // This method expects the coefficients in reverse order so transcript[i] =
 // x_{l-j}.
-// f(Y) = Y^n * \prod (1 + x_{l-j-1} (r_shiftY^{2^j}))
+// f(Y) = \prod (1 + x_{l-j-1} (r_shiftY)^{2^j})
 fn polynomial_coefficients_from_transcript<F: Field>(transcript: &[F], r_shift: &F) -> Vec<F> {
     let mut coefficients = vec![F::one()];
     let mut power_2_r = *r_shift;
@@ -529,11 +544,10 @@ fn polynomial_coefficients_from_transcript<F: Field>(transcript: &[F], r_shift: 
 mod independent_quotient_regression {
     use super::*;
     use ark_bn254::{Bn254, Fr, G1Affine};
-    use ark_ff::{One, Zero};
-    use ark_poly::Polynomial;
+    use ark_ff::{One, PrimeField, Zero};
 
     #[test]
-    fn full_w_polynomial_quotient_identity() {
+    fn w_opening_uses_the_shifted_polynomial_and_its_value() {
         let srs = crate::srs::GenericSRS::<Bn254>::read(
             include_bytes!("../tests/data/merlin/srs.bin").as_slice(),
         )
@@ -560,13 +574,11 @@ mod independent_quotient_regression {
         let mut full = vec![Fr::zero(); n];
         full.extend(&coefficients);
         let eval = |a: &[Fr], z: Fr| a.iter().rev().fold(Fr::zero(), |s, c| s * z + c);
-        for z in [Fr::zero(), Fr::one(), Fr::from(19u64), -Fr::one()] {
+        let generic = Fr::from_le_bytes_mod_order(b"generic point for the w opening");
+        for z in [Fr::zero(), Fr::one(), -Fr::one(), Fr::from(19u64), generic] {
             let correct = eval(&full, z);
             assert_eq!(correct, z.pow([n as u64]) * eval(&coefficients, z));
-            let supplied = z.pow([(2 * n) as u64]) * eval(&coefficients, z);
-            if z == Fr::from(19u64) {
-                assert_ne!(supplied, correct);
-            }
+            assert_eq!(w_polynomial(&reversed, &shift, &z), (full.clone(), correct));
             let mut quotient = vec![Fr::zero(); full.len() - 1];
             for i in (1..full.len()).rev() {
                 quotient[i - 1] = full[i]
@@ -578,16 +590,6 @@ mod independent_quotient_regression {
             }
             for t in [Fr::zero(), Fr::one(), z, Fr::from(29u64)] {
                 assert_eq!(eval(&full, t) - correct, (t - z) * eval(&quotient, t));
-            }
-            let poly = DensePolynomial::from_coefficients_vec(full.clone());
-            let divisor = DensePolynomial::from_coefficients_vec(vec![-z, Fr::one()]);
-            for constant in [correct, supplied, Fr::from(41u64)] {
-                let q =
-                    &(&poly - &DensePolynomial::from_coefficients_vec(vec![constant])) / &divisor;
-                assert_eq!(
-                    q.evaluate(&Fr::from(29u64)),
-                    eval(&quotient, Fr::from(29u64))
-                );
             }
             let actual = prove_commitment_w::<G1Affine>(
                 &srs.g_alpha_powers[..2 * n],
@@ -605,6 +607,45 @@ mod independent_quotient_regression {
                 .unwrap()
                 .into_affine();
             assert_eq!((actual.0, actual.1), (expected_a, expected_b));
+        }
+        // The value shifted by the table length 2n instead of n is not f_w(z).
+        let shifted_twice = generic.pow([(2 * n) as u64]) * eval(&coefficients, generic);
+        assert_ne!(shifted_twice, eval(&full, generic));
+        assert!(create_kzg_opening::<G1Affine>(
+            &srs.g_alpha_powers[..2 * n],
+            &srs.g_beta_powers[..2 * n],
+            DensePolynomial::from_coefficients_vec(full.clone()),
+            shifted_twice,
+            &generic,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn kzg_opening_requires_the_claimed_evaluation() {
+        let srs = crate::srs::GenericSRS::<Bn254>::read(
+            include_bytes!("../tests/data/merlin/srs.bin").as_slice(),
+        )
+        .unwrap();
+        let coefficients = [5u64, 0, 3, 8].map(Fr::from).to_vec();
+        let eval = |z: Fr| coefficients.iter().rev().fold(Fr::zero(), |s, c| s * z + c);
+        let open = |value: Fr, z: Fr| {
+            create_kzg_opening::<G1Affine>(
+                &srs.g_alpha_powers[..4],
+                &srs.g_beta_powers[..4],
+                DensePolynomial::from_coefficients_vec(coefficients.clone()),
+                value,
+                &z,
+            )
+        };
+        for z in [Fr::zero(), Fr::one(), -Fr::one(), Fr::from(19u64)] {
+            assert!(open(eval(z), z).is_ok());
+            for wrong in [eval(z) + Fr::one(), Fr::from(41u64)] {
+                assert!(
+                    matches!(open(wrong, z), Err(Error::InvalidProof(_))),
+                    "accepted a value that is not f(z)"
+                );
+            }
         }
     }
 }
