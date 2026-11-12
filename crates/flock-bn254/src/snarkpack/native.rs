@@ -3,6 +3,7 @@ use super::wire::{self, Aggregate, G1, G2, Gt, Result, Round, Scalar};
 use ark04_bn254::{Bn254, Fq, Fq2, Fq6, Fq12, Fr, G1Affine, G2Affine};
 use ark04_ec::AffineRepr;
 use ark04_ff::PrimeField;
+use rayon::prelude::*;
 use snarkpack_native::{
     AggregateProof, CommitmentOutput as Pair, GipaProof, KZGOpening, TippMippProof,
 };
@@ -184,8 +185,10 @@ pub fn aggregate(
         return Err("original proof count");
     }
     let mut t = super::transcript::NativeTranscript::new(trust, publics)?;
+    // Points are checked independently in parallel; the first failure in proof
+    // order is reported.
     let proofs = proofs
-        .iter()
+        .par_iter()
         .map(|p| {
             Ok(ark04_groth16::Proof {
                 a: g1(G1::from_value(p.a)?),
@@ -193,6 +196,8 @@ pub fn aggregate(
                 c: g1(G1::from_value(p.c)?),
             })
         })
+        .collect::<Vec<Result<_>>>()
+        .into_iter()
         .collect::<Result<Vec<_>>>()?;
     let p = snarkpack_native::aggregate_proofs(&trust.prover, &mut t, &proofs)
         .map_err(|_| "Native aggregation failed")?;
@@ -220,4 +225,80 @@ pub fn verify(
         &mut t,
     )
     .map_err(|_| "Native verification failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{groth16, snarkpack::trust};
+    use ark_ec::CurveGroup;
+    use ark_ff::Field;
+    use rand08::SeedableRng;
+
+    fn fixture() -> (groth16::VerificationKey, groth16::Proof) {
+        let j: serde_json::Value =
+            serde_json::from_str(include_str!("../../testdata/ordinary-1.json")).unwrap();
+        let f = |v: &serde_json::Value| v.as_str().unwrap().parse::<ark_bn254::Fq>().unwrap();
+        let g = |v: &serde_json::Value| ark_bn254::G1Affine::new_unchecked(f(&v[0]), f(&v[1]));
+        let h = |v: &serde_json::Value| {
+            ark_bn254::G2Affine::new_unchecked(
+                ark_bn254::Fq2::new(f(&v[0]), f(&v[1])),
+                ark_bn254::Fq2::new(f(&v[2]), f(&v[3])),
+            )
+        };
+        let key = groth16::VerificationKey {
+            alpha: g(&j["alpha"]),
+            beta: h(&j["beta"]),
+            gamma: h(&j["gamma"]),
+            delta: h(&j["delta"]),
+            k: [g(&j["K"][0]), g(&j["K"][1])],
+        };
+        let proof = groth16::Proof {
+            a: g(&j["A"]),
+            b: h(&j["B"]),
+            c: g(&j["C"]),
+        };
+        (key, proof)
+    }
+
+    #[test]
+    fn checked_conversion_reports_the_first_invalid_proof_in_order() {
+        let (key, original) = fixture();
+        let srs = snarkpack_native::srs::setup_fake_srs::<Bn254, _>(
+            &mut rand08::rngs::StdRng::seed_from_u64(0x535253),
+            16,
+        );
+        let pin = trust::srs_digest(&srs, 16).unwrap();
+        let n = 8;
+        let bundle = trust::TrustedBundle::new(&key, &srs, 16, n, pin).unwrap();
+        let publics = (0..n).flat_map(|_| [9, 0, 0, 0]).collect::<Vec<u64>>();
+        let proofs = (1..=n)
+            .map(|i| {
+                let s = ark_bn254::Fr::from(i as u64);
+                groth16::Proof {
+                    a: (original.a * s).into_affine(),
+                    b: (original.b * s.inverse().unwrap()).into_affine(),
+                    c: original.c,
+                }
+            })
+            .collect::<Vec<_>>();
+        let good = aggregate(&bundle, &publics, &proofs).unwrap();
+        verify(&bundle, &publics, &good).unwrap();
+        let off_curve = ark_bn254::G1Affine::new_unchecked(1u64.into(), 1u64.into());
+        let torsion = (0..100u64)
+            .find_map(|i| {
+                ark_bn254::G2Affine::get_point_from_x_unchecked(
+                    ark_bn254::Fq2::new(i.into(), 1u64.into()),
+                    false,
+                )
+                .filter(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+            })
+            .unwrap();
+        for (g2_index, g1_index, expected) in [(1, 6, "invalid G2"), (6, 1, "invalid G1")] {
+            let mut bad = proofs.clone();
+            bad[g2_index].b = torsion;
+            bad[g1_index].c = off_curve;
+            assert_eq!(aggregate(&bundle, &publics, &bad).err(), Some(expected));
+        }
+    }
 }
