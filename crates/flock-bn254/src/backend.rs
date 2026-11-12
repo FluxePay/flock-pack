@@ -61,8 +61,9 @@ fn mapped(g: &Gate, map: impl Fn(usize) -> usize) -> Gate {
         Gate::Product(a, b) => Gate::Product(e(a), e(b)),
     }
 }
-/// Exchange the bit and operation axes of a 64 by 64 Boolean tile.
-fn transpose(words: &mut [u64; 64]) {
+/// Exchange the bit and operation axes of four 64 by 64 Boolean tiles at
+/// once: lane `t` of `tiles[i]` is word `i` of tile `t`.
+fn transpose(tiles: &mut [[u64; 4]; 64]) {
     for (shift, mask) in [
         (1, 0x5555_5555_5555_5555),
         (2, 0x3333_3333_3333_3333),
@@ -71,11 +72,32 @@ fn transpose(words: &mut [u64; 64]) {
         (16, 0x0000_ffff_0000_ffff),
         (32, 0x0000_0000_ffff_ffff),
     ] {
-        for base in (0..64).step_by(2 * shift) {
-            for i in base..base + shift {
-                let t = ((words[i] >> shift) ^ words[i + shift]) & mask;
-                words[i] ^= t << shift;
-                words[i + shift] ^= t;
+        for block in tiles.chunks_exact_mut(2 * shift) {
+            let (low, high) = block.split_at_mut(shift);
+            for (x, y) in low.iter_mut().zip(high) {
+                for t in 0..4 {
+                    let d = ((x[t] >> shift) ^ y[t]) & mask;
+                    x[t] ^= d << shift;
+                    y[t] ^= d;
+                }
+            }
+        }
+    }
+}
+
+/// Exchange the byte and word axes of four 8 by 8 byte tiles at once:
+/// lane `t` of `tiles[j]` is word `j` of tile `t`.
+fn transpose_bytes(tiles: &mut [[u64; 4]; 8]) {
+    for (shift, mask) in [(8, 0x00ff_00ff_00ff_00ff), (16, 0x0000_ffff_0000_ffff), (32, 0x0000_0000_ffff_ffff)] {
+        let distance = shift / 8;
+        for block in tiles.chunks_exact_mut(2 * distance) {
+            let (low, high) = block.split_at_mut(distance);
+            for (x, y) in low.iter_mut().zip(high) {
+                for t in 0..4 {
+                    let d = ((x[t] >> shift) ^ y[t]) & mask;
+                    x[t] ^= d << shift;
+                    y[t] ^= d;
+                }
             }
         }
     }
@@ -191,7 +213,7 @@ impl Template {
             }
         }
         let table = b.finish();
-        Self {
+        let template = Self {
             kind,
             source,
             table,
@@ -205,7 +227,20 @@ impl Template {
             scalar_rows: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             stored_words: std::sync::atomic::AtomicUsize::new(0),
+        };
+        if template.restores_outputs() {
+            let bits =
+                if matches!(template.source, Source::Fp2Mul(_) | Source::Fp2Nonresidue(_)) { 512 } else { 256 };
+            for lane in 0..pack {
+                for bit in 0..bits {
+                    assert!(
+                        matches!(template.table.gates[template.output_index(lane, bit)], Gate::Input),
+                        "supplied outputs must be input gates"
+                    );
+                }
+            }
         }
+        template
     }
     fn io(&self) -> Vec<IoWord> {
         if matches!(self.source, Source::Hash) {
@@ -526,65 +561,121 @@ impl Template {
                     }
                 }
             }
-            for (i, gate) in self.table.gates.iter().enumerate() {
-                let (left, right) = match gate {
-                    Gate::Input => (z[i], z[i]),
-                    Gate::Linear(x) => (eval_planes(x, &z), mask),
-                    Gate::Product(x, y) => (eval_planes(x, &z), eval_planes(y, &z)),
-                    Gate::Zero(x) => (mask, eval_planes(x, &z)),
-                };
-                a[i] = left;
-                b[i] = right;
-                if !matches!(gate, Gate::Input | Gate::Zero(_)) {
-                    z[i] = left & right;
+            // Auxiliary bits follow the computed remainder; IO follows the
+            // supplied trace. Supplied outputs sit on input gates, so they can
+            // be compared before the gates are evaluated.
+            let changed = self.restores_outputs()
+                && (0..self.pack).any(|lane| {
+                    (0..output_bits).any(|bit| {
+                        z[self.output_index(lane, bit)] != outputs[lane * output_bits + bit]
+                    })
+                });
+            let gates = self.table.gates.len();
+            let pairs = (k / 128).div_ceil(2);
+            for pair in 0..pairs {
+                for i in (pair * 256).min(gates)..((pair + 1) * 256).min(gates) {
+                    let gate = &self.table.gates[i];
+                    let (left, right) = match gate {
+                        Gate::Input => (z[i], z[i]),
+                        Gate::Linear(x) => (eval_planes(x, &z), mask),
+                        Gate::Product(x, y) => (eval_planes(x, &z), eval_planes(y, &z)),
+                        Gate::Zero(x) => (mask, eval_planes(x, &z)),
+                    };
+                    a[i] = left;
+                    b[i] = right;
+                    if !matches!(gate, Gate::Input | Gate::Zero(_)) {
+                        z[i] = left & right;
+                    }
+                }
+                // Gates only read earlier gates: these two words are final.
+                if !changed {
+                    self.store_words(pair, start, live, [&z, &a, &b], &mut columns, stripe);
                 }
             }
-            if matches!(
-                self.source,
-                Source::Arithmetic(_) | Source::Scalar(_) | Source::Fp2Mul(_) | Source::Fp2Nonresidue(_)
-            ) {
-                // Auxiliary bits follow the computed remainder; IO follows the
-                // supplied trace. Invalid IO must still receive its exact A/B.
-                let mut changed = false;
+            if changed {
+                // Invalid IO must still receive its exact A/B.
                 for lane in 0..self.pack {
                     for bit in 0..output_bits {
-                        let position = if matches!(self.source, Source::Fp2Mul(_)) {
-                            Fp2MulTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
-                        } else if matches!(self.source, Source::Fp2Nonresidue(_)) {
-                            Fp2NonresidueTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
-                        } else if matches!(self.source, Source::Scalar(_)) {
-                            2048 + (bit / 64) * 128 + bit % 64
-                        } else {
-                            expanded(768 + bit)
-                        };
-                        let i = lane * self.base_k + position;
-                        changed |= z[i] != outputs[lane * output_bits + bit];
-                        z[i] = outputs[lane * output_bits + bit];
+                        z[self.output_index(lane, bit)] = outputs[lane * output_bits + bit];
                     }
                 }
-                if changed {
-                    for i in 0..self.table.gates.len() {
-                        a[i] = eval_planes(&self.table.r1cs.a_0.rows[i], &z);
-                        b[i] = eval_planes(&self.table.r1cs.b_0.rows[i], &z);
+                for i in 0..gates {
+                    a[i] = eval_planes(&self.table.r1cs.a_0.rows[i], &z);
+                    b[i] = eval_planes(&self.table.r1cs.b_0.rows[i], &z);
+                }
+                for pair in 0..pairs {
+                    self.store_words(pair, start, live, [&z, &a, &b], &mut columns, stripe);
+                }
+            }
+        }
+    }
+
+    fn restores_outputs(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Arithmetic(_) | Source::Scalar(_) | Source::Fp2Mul(_) | Source::Fp2Nonresidue(_)
+        )
+    }
+
+    /// Plane of supplied output `bit` in `lane`; always an input gate.
+    fn output_index(&self, lane: usize, bit: usize) -> usize {
+        lane * self.base_k
+            + match self.source {
+                Source::Fp2Mul(_) => Fp2MulTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64,
+                Source::Fp2Nonresidue(_) => {
+                    Fp2NonresidueTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
+                }
+                Source::Scalar(_) => 2048 + (bit / 64) * 128 + bit % 64,
+                _ => expanded(768 + bit),
+            }
+    }
+
+    /// Writes 128-bit words `2 * pair` and `2 * pair + 1` of the Z/A/B rows
+    /// and the lincheck stripe for the 64-row block at `start`.
+    fn store_words(
+        &self,
+        pair: usize,
+        start: usize,
+        live: usize,
+        planes: [&[u64]; 3],
+        columns: &mut [Vec<&mut [F128]>; 3],
+        stripe: &mut [u8],
+    ) {
+        let k = self.table.r1cs.k();
+        let words = 2 * pair..(2 * pair + 2).min(k / 128);
+        for (planes, dest) in planes.into_iter().zip(columns.iter_mut()) {
+            // Lanes: low and high halves of the first word, then the second.
+            let mut tiles = [[0u64; 4]; 64];
+            for (t, tile) in planes[words.start * 128..words.end * 128].chunks_exact(64).enumerate() {
+                for (i, &plane) in tile.iter().enumerate() {
+                    tiles[i][t] = plane;
+                }
+            }
+            transpose(&mut tiles);
+            for (j, word) in words.clone().enumerate() {
+                #[cfg(test)]
+                self.stored_words
+                    .fetch_add(live, std::sync::atomic::Ordering::Relaxed);
+                for (row, tile) in tiles[..live].iter().enumerate() {
+                    dest[word][start + row] = F128::new(tile[2 * j], tile[2 * j + 1]);
+                }
+            }
+        }
+        // Stripe group g of plane i is byte g of the Z plane: one 8 by 8
+        // byte transpose per eight planes, written as contiguous runs.
+        for word in words {
+            for (chunk, planes) in planes[0][word * 128..(word + 1) * 128].chunks_exact(32).enumerate() {
+                let mut tiles = [[0u64; 4]; 8];
+                for (t, tile) in planes.chunks_exact(8).enumerate() {
+                    for (j, &plane) in tile.iter().enumerate() {
+                        tiles[j][t] = plane;
                     }
                 }
-            }
-            for (i, &plane) in z.iter().enumerate() {
-                for byte in 0..live.div_ceil(8) {
-                    stripe[(start / 8 + byte) * k + i] = (plane >> (byte * 8)) as u8;
-                }
-            }
-            for (planes, dest) in [&z, &a, &b].into_iter().zip(&mut columns) {
-                for (word, bits) in planes.chunks_exact(128).enumerate() {
-                    let mut lo: [u64; 64] = bits[..64].try_into().unwrap();
-                    let mut hi: [u64; 64] = bits[64..].try_into().unwrap();
-                    transpose(&mut lo);
-                    transpose(&mut hi);
-                    #[cfg(test)]
-                    self.stored_words
-                        .fetch_add(live, std::sync::atomic::Ordering::Relaxed);
-                    for row in 0..live {
-                        dest[word][start + row] = F128::new(lo[row], hi[row]);
+                transpose_bytes(&mut tiles);
+                for (group, tile) in tiles[..live.div_ceil(8)].iter().enumerate() {
+                    let offset = (start / 8 + group) * k + word * 128 + chunk * 32;
+                    for (t, &bytes) in tile.iter().enumerate() {
+                        stripe[offset + 8 * t..offset + 8 * t + 8].copy_from_slice(&bytes.to_le_bytes());
                     }
                 }
             }
@@ -2677,6 +2768,31 @@ mod tests {
         let rows = t.operations.len().div_ceil(t.pack);
         hasher.update(&stripe[..rows.div_ceil(8) * k]);
         hasher.finalize().to_hex().to_string()
+    }
+
+    #[test]
+    fn tile_transposes_exchange_axes() {
+        let mut seed = 0x853c_49e6_748f_ea9bu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut bits = [[0u64; 4]; 64];
+        bits.iter_mut().flatten().for_each(|v| *v = next());
+        let original = bits;
+        transpose(&mut bits);
+        for (i, j, t) in (0..64).flat_map(|i| (0..64).flat_map(move |j| (0..4).map(move |t| (i, j, t)))) {
+            assert_eq!((bits[i][t] >> j) & 1, (original[j][t] >> i) & 1, "bit tile {t} ({i},{j})");
+        }
+        let mut bytes = [[0u64; 4]; 8];
+        bytes.iter_mut().flatten().for_each(|v| *v = next());
+        let original = bytes;
+        transpose_bytes(&mut bytes);
+        for (i, j, t) in (0..8).flat_map(|i| (0..8).flat_map(move |j| (0..4).map(move |t| (i, j, t)))) {
+            assert_eq!((bytes[i][t] >> (8 * j)) & 0xff, (original[j][t] >> (8 * i)) & 0xff, "byte tile {t} ({i},{j})");
+        }
     }
 
     #[test]
