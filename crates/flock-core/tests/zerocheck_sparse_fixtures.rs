@@ -59,7 +59,7 @@ impl Challenger for Scripted {
         self.inner.supports_fused_pow_squeeze()
     }
     fn observe_label(&mut self, label: &[u8]) {
-        self.log.update(&[b'L']);
+        self.log.update(b"L");
         self.log.update(&(label.len() as u64).to_le_bytes());
         self.log.update(label);
         self.inner.observe_label(label);
@@ -79,7 +79,7 @@ impl Challenger for Scripted {
         self.inner.observe_f256(value);
     }
     fn observe_bytes(&mut self, bytes: &[u8]) {
-        self.log.update(&[b'B']);
+        self.log.update(b"B");
         self.log.update(&(bytes.len() as u64).to_le_bytes());
         self.log.update(bytes);
         self.inner.observe_bytes(bytes);
