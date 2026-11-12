@@ -882,29 +882,32 @@ impl Template {
         stripe: &mut [u8],
     ) {
         let k = self.table.r1cs.k();
-        let mut rows = [F128::ZERO; ROWS];
         for (planes, dest) in planes.into_iter().zip(columns.iter_mut()) {
             let mut low: [Plane; 64] = planes[..64].try_into().unwrap();
             let mut high: [Plane; 64] = planes[64..].try_into().unwrap();
             transpose(&mut low);
             transpose(&mut high);
-            for (row, value) in rows[..live].iter_mut().enumerate() {
-                *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
-            }
             #[cfg(test)]
             self.stored_words
                 .fetch_add(live, std::sync::atomic::Ordering::Relaxed);
-            dest[word][start..start + live].copy_from_slice(&rows[..live]);
+            for (row, value) in dest[word][start..start + live].iter_mut().enumerate() {
+                *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
+            }
         }
         // Stripe group g holds byte g % 8 of lane g / 8 of every Z plane: one
-        // 8 by 8 byte transpose per eight planes.
+        // 8 by 8 byte transpose per eight planes, gathered into one 128-byte
+        // run per group before it is written.
+        let mut runs = [[0u8; 128]; ROWS / 8];
         for (chunk, planes) in planes[0].chunks_exact(8).enumerate() {
             let mut tiles: [Plane; 8] = planes.try_into().unwrap();
             transpose_bytes(&mut tiles);
-            for group in 0..live.div_ceil(8) {
-                let offset = (start / 8 + group) * k + word * 128 + chunk * 8;
-                stripe[offset..offset + 8].copy_from_slice(&tiles[group % 8][group / 8].to_le_bytes());
+            for (group, run) in runs.iter_mut().enumerate() {
+                run[chunk * 8..chunk * 8 + 8].copy_from_slice(&tiles[group % 8][group / 8].to_le_bytes());
             }
+        }
+        for (group, run) in runs[..live.div_ceil(8)].iter().enumerate() {
+            let offset = (start / 8 + group) * k + word * 128;
+            stripe[offset..offset + 128].copy_from_slice(run);
         }
     }
 }
