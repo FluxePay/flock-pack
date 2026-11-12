@@ -46,10 +46,11 @@ fn joint_gt_structural_cost() {
     let baseline = gt_cost(false);
     let candidate = gt_cost(true);
     println!("EXACT_GT_FQ_PRODUCTS baseline={baseline} candidate={candidate}");
-    // Fused rows charge three integer products and are deliberately uncached.
+    // Fused rows charge three integer products. Exact-wire interning shares the
+    // Frobenius images and squares that admission already emitted.
     // The old 7098 snapshot counted the separately cached base-field graph.
-    assert_eq!((baseline, candidate), (22146, 14988), "actual variable-product inventory including lost sharing");
-    assert_eq!(baseline - candidate, 7158, "actual joint emission saving");
+    assert_eq!((baseline, candidate), (22038, 14946), "actual variable-product inventory including lost sharing");
+    assert_eq!(baseline - candidate, 7092, "actual joint emission saving");
 }
 
 fn boundary_scalars() -> Vec<Fr> {

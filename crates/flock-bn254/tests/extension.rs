@@ -111,8 +111,8 @@ fn extension_relations_match_native_and_bind_outputs() {
 }
 
 #[test]
-fn fused_fp2_constants_and_cache_contract() {
-    use flock_bn254::{extension::Fp, trace::{BigUint, OpKind}};
+fn fused_fp2_constants_and_exact_wire_sharing() {
+    use flock_bn254::{extension::Fp, trace::{BigUint, OpKind, WordKind}};
     for invalid in [false,true] {
         let b=CircuitBuilder::new(); let c=Context::new(&b);
         let x=if invalid {
@@ -129,13 +129,26 @@ fn fused_fp2_constants_and_cache_contract() {
     let b=CircuitBuilder::new(); let c=Context::new(&b);
     // Raw wires: fused output canonical status must not bless the inputs.
     let x=Fp2 { c0: Fp(BigUint::new_witness(&b,4)), c1: Fp(BigUint::new_witness(&b,4)) };
-    let y=Fp2::input(&c); let a=x.mul(&c,&y); let d=x.mul(&c,&y);
-    assert_ne!(a.wires(),d.wires());
+    let y=Fp2::input(&c); let z=Fp2::input(&c);
+    // Exact input wires identify a product in either operand order; equal values do not.
+    let a=x.mul(&c,&y); let d=x.mul(&c,&y); let e=y.mul(&c,&x); let f=x.mul(&c,&z);
+    assert_eq!(a.wires(),d.wires()); assert_eq!(a.wires(),e.wires()); assert_ne!(a.wires(),f.wires());
     c.f.assert_canonical(&b,&x.c0.0);
     c.f.assert_canonical(&b,&a.c0.0);
     let trace=b.build();
     assert_eq!(trace.ops.iter().filter(|o|o.kind==OpKind::Fp2Mul).count(),2);
-    assert_eq!(trace.ops.iter().filter(|o|o.kind==OpKind::Word(flock_bn254::trace::WordKind::RangeQ)).count(),3);
+    assert_eq!(trace.ops.iter().filter(|o|o.kind==OpKind::Word(WordKind::RangeQ)).count(),5);
+    let (u,v)=(Fq2::new(Fq::from(3u64),-Fq::from(5u64)),Fq2::new(-Fq::from(7u64),Fq::from(11u64)));
+    let mut w=trace.new_witness_filler();
+    x.populate(&mut w,u); y.populate(&mut w,v); z.populate(&mut w,v);
+    trace.populate_wire_witness(&mut w);
+    assert!(trace.satisfies(&w));
+    assert_eq!((a.read(&w),f.read(&w)),(u*v,u*v));
+    // The shared product has one producer; a forged output fails there.
+    for wire in [a.wires()[0],a.wires()[4]] {
+        let mut bad=w.clone(); bad[wire]^=1;
+        assert!(!trace.satisfies(&bad));
+    }
 }
 
 #[test]

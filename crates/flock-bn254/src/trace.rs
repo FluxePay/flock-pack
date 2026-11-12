@@ -95,17 +95,48 @@ pub struct Operation {
 }
 /// Exact wire identity is required: equal advice values do not identify inputs.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct OperationKey {
+struct OperationKey<const N: usize> {
     kind: OpKind,
-    inputs: [Wire; 8],
+    inputs: [Wire; N],
     input_arity: usize,
     output_arity: usize,
 }
-impl OperationKey {
+impl<const N: usize> OperationKey<N> {
+    /// The first `2 * swap` inputs are the two operands of a symmetric relation.
+    fn new(kind: OpKind, inputs: &[Wire], output_arity: usize, swap: usize) -> Self {
+        assert!(inputs.len() <= N && 2 * swap <= inputs.len());
+        let mut key = Self {
+            kind,
+            inputs: [0; N],
+            input_arity: inputs.len(),
+            output_arity,
+        };
+        key.inputs[..inputs.len()].copy_from_slice(inputs);
+        // Compare complete operands; limb order within each field element is semantic.
+        if swap != 0 {
+            let (a, b) = key.inputs[..2 * swap].split_at_mut(swap);
+            if a > b {
+                a.swap_with_slice(b);
+            }
+        }
+        key
+    }
+}
+/// Interned operations: outputs are determined by the inputs, or there are none.
+enum Interned {
+    Narrow(OperationKey<8>),
+    /// Fp2 products have four input field elements.
+    Fp2(OperationKey<16>),
+}
+impl Interned {
     fn new(kind: OpKind, inputs: &[Wire], output_arity: usize) -> Option<Self> {
-        let commutative_group = match kind {
+        let swap = match kind {
             OpKind::Field(_, Kind::Add | Kind::Mul) if output_arity == 4 => 4,
             OpKind::Field(_, Kind::Sub) | OpKind::InverseFq if output_arity == 4 => 0,
+            // (a+bu)(c+du) has the same integer products A, B, C in either operand order.
+            OpKind::Fp2Mul if output_arity == 8 => {
+                return Some(Self::Fp2(OperationKey::new(kind, inputs, output_arity, 8)));
+            }
             OpKind::Word(WordKind::And | WordKind::Or | WordKind::Xor | WordKind::Eq)
                 if output_arity == 1 =>
             {
@@ -114,24 +145,16 @@ impl OperationKey {
             OpKind::Word(WordKind::Not | WordKind::Shl | WordKind::Select) if output_arity == 1 => {
                 0
             }
+            OpKind::Word(WordKind::AssertEq | WordKind::AssertEqCond) if output_arity == 0 => 1,
+            OpKind::Word(WordKind::ScalarSplit) if output_arity == 8 => 0,
             _ => return None,
         };
-        assert!(inputs.len() <= 8);
-        let mut key = Self {
+        Some(Self::Narrow(OperationKey::new(
             kind,
-            inputs: [0; 8],
-            input_arity: inputs.len(),
+            inputs,
             output_arity,
-        };
-        key.inputs[..inputs.len()].copy_from_slice(inputs);
-        // Compare complete operands; limb order within each field element is semantic.
-        if commutative_group != 0 {
-            let (a, b) = key.inputs[..inputs.len()].split_at_mut(commutative_group);
-            if a > b {
-                a.swap_with_slice(b);
-            }
-        }
-        Some(key)
+            swap,
+        )))
     }
 }
 #[derive(Default)]
@@ -141,7 +164,8 @@ struct State {
     ops: Vec<Operation>,
     canonical: HashSet<([Wire; 4], [u64; 4])>,
     constants: HashMap<u64, Wire>,
-    derived: HashMap<OperationKey, usize>,
+    derived: HashMap<OperationKey<8>, usize>,
+    derived_fp2: HashMap<OperationKey<16>, usize>,
     #[cfg(test)]
     sharing_hits: HashMap<OpKind, usize>,
     #[cfg(test)]
@@ -179,8 +203,13 @@ impl CircuitBuilder {
     }
     fn emit(&self, kind: OpKind, inputs: Vec<Wire>, n: usize) -> Vec<Wire> {
         let mut s = self.state.borrow_mut();
-        let key = OperationKey::new(kind, &inputs, n);
-        if let Some(index) = key.as_ref().and_then(|key| s.derived.get(key)).copied() {
+        let key = Interned::new(kind, &inputs, n);
+        let shared = match &key {
+            Some(Interned::Narrow(key)) => s.derived.get(key),
+            Some(Interned::Fp2(key)) => s.derived_fp2.get(key),
+            None => None,
+        };
+        if let Some(index) = shared.copied() {
             #[cfg(test)]
             {
                 *s.sharing_hits.entry(kind).or_default() += 1;
@@ -198,7 +227,10 @@ impl CircuitBuilder {
             let index = s.ops.len();
             #[cfg(test)]
             s.cache_allocation.begin();
-            s.derived.insert(key, index);
+            match key {
+                Interned::Narrow(key) => s.derived.insert(key, index),
+                Interned::Fp2(key) => s.derived_fp2.insert(key, index),
+            };
             #[cfg(test)]
             {
                 s.cache_allocation = cache_allocation::Counters::end();
@@ -305,7 +337,6 @@ impl CircuitBuilder {
             .all(|x| integer(x) < integer(&BASE_MODULUS))) {
             crate::tables::Fp2MulTable::evaluate(&v).into_iter().map(|x| self.add_constant_64(x)).collect()
         } else {
-            // Deliberately uncached: OperationKey remains eight wires.
             self.emit(OpKind::Fp2Mul, inputs, 8)
         };
         for part in output.chunks_exact(4) {
@@ -328,16 +359,21 @@ impl CircuitBuilder {
         let capacity = s.derived.capacity();
         // Conservative bucket/control allocation charge, not allocator telemetry.
         // Doubling covers table slack; triple live covers overlapping growth tables.
-        let live_bound =
-            2 * capacity.next_power_of_two() * (std::mem::size_of::<(OperationKey, usize)>() + 1)
-                + 64;
+        let live_bound = 2
+            * capacity.next_power_of_two()
+            * (std::mem::size_of::<(OperationKey<8>, usize)>() + 1)
+            + 2 * s.derived_fp2.capacity().next_power_of_two()
+                * (std::mem::size_of::<(OperationKey<16>, usize)>() + 1)
+            + 64;
         let hits = s
             .sharing_hits
             .iter()
             .map(|(k, v)| (format!("{k:?}"), *v))
             .collect::<std::collections::BTreeMap<_, _>>();
         serde_json::json!({"entries":entries,"capacity":capacity,"hits":hits,
-            "key_bytes":std::mem::size_of::<OperationKey>(),
+            "fp2_entries":s.derived_fp2.len(),"fp2_capacity":s.derived_fp2.capacity(),
+            "key_bytes":std::mem::size_of::<OperationKey<8>>(),
+            "fp2_key_bytes":std::mem::size_of::<OperationKey<16>>(),
             "cache_requested_live_bytes":s.cache_allocation.live,
             "cache_requested_peak_bytes":s.cache_allocation.peak,
             "cache_requested_total_bytes":s.cache_allocation.total,
@@ -354,6 +390,7 @@ impl CircuitBuilder {
         {
             s.cache_allocation.begin();
             drop(s.derived);
+            drop(s.derived_fp2);
             assert_eq!(cache_allocation::Counters::end().live, 0);
         }
         Trace {
@@ -1000,7 +1037,7 @@ mod sharing_tests {
     use super::*;
 
     #[test]
-    fn hashes_assertions_and_independent_inputs_remain_distinct() {
+    fn hashes_stay_distinct_and_repeated_assertions_are_emitted_once() {
         let b = CircuitBuilder::new();
         let ports = BigUint::new_inout(&b, 14);
         let private = BigUint::new_witness(&b, 14);
@@ -1008,20 +1045,47 @@ mod sharing_tests {
         let first = b.compress(ports.limbs.clone());
         let second = b.compress(ports.limbs.clone());
         assert_ne!(first, second);
+        let split = BigUint {
+            limbs: private.limbs[..4].to_vec(),
+        };
+        let quotient = split.scalar_split(&b).0;
         for _ in 0..2 {
             b.assert_eq("same assertion", ports.limbs[0], private.limbs[0]);
+            b.assert_eq("operands swapped", private.limbs[0], ports.limbs[0]);
+            b.assert_eq_cond(
+                "same condition",
+                ports.limbs[1],
+                private.limbs[1],
+                ports.limbs[2],
+            );
+            b.assert_eq_cond(
+                "operands swapped",
+                private.limbs[1],
+                ports.limbs[1],
+                ports.limbs[2],
+            );
+            assert_eq!(split.scalar_split(&b).0.limbs, quotient.limbs);
         }
+        // Different wires, including a different condition, stay separate operations.
+        b.assert_eq("other wire", ports.limbs[0], private.limbs[1]);
+        b.assert_eq_cond(
+            "other condition",
+            ports.limbs[1],
+            private.limbs[1],
+            ports.limbs[3],
+        );
+        let other = BigUint {
+            limbs: private.limbs[4..8].to_vec(),
+        };
+        assert_ne!(other.scalar_split(&b).0.limbs, quotient.limbs);
         let trace = b.build();
         assert_eq!(trace.public, ports.limbs);
-        assert_eq!(trace.ops.len(), 4);
-        assert_eq!(
-            trace
-                .ops
-                .iter()
-                .filter(|op| op.kind == OpKind::Blake3)
-                .count(),
-            2
-        );
+        let count = |kind| trace.ops.iter().filter(|op| op.kind == kind).count();
+        assert_eq!(count(OpKind::Blake3), 2);
+        assert_eq!(count(OpKind::Word(WordKind::AssertEq)), 2);
+        assert_eq!(count(OpKind::Word(WordKind::AssertEqCond)), 2);
+        assert_eq!(count(OpKind::Word(WordKind::ScalarSplit)), 2);
+        assert_eq!(trace.ops.len(), 8);
     }
 }
 

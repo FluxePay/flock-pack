@@ -888,3 +888,58 @@ fn wrong_caller_fixed_key_and_srs_recompute_relation() {
         "FIXED_TRUST_NEGATIVE VK=true SRS=true recomputed_advice=true specialization_shape=true"
     );
 }
+
+#[test]
+fn identical_operations_on_identical_wires_are_emitted_once() {
+    // Length of each of the two leading operands that the relation treats symmetrically.
+    let symmetric = |kind| match kind {
+        OpKind::Field(_, Kind::Add | Kind::Mul) => Some(4),
+        OpKind::Fp2Mul => Some(8),
+        OpKind::Word(
+            WordKind::And
+            | WordKind::Or
+            | WordKind::Xor
+            | WordKind::Eq
+            | WordKind::AssertEq
+            | WordKind::AssertEqCond,
+        ) => Some(1),
+        OpKind::Field(_, Kind::Sub)
+        | OpKind::InverseFq
+        | OpKind::Word(WordKind::Not | WordKind::Shl | WordKind::Select | WordKind::ScalarSplit) => {
+            Some(0)
+        }
+        _ => None,
+    };
+    for n in [2usize, 4] {
+        let k = n.ilog2() as usize;
+        let c = Circuit::emit(&trusted(n)).unwrap();
+        print_geometry(n, &c.trace);
+        let mut seen = std::collections::HashSet::new();
+        let mut repeated = std::collections::BTreeMap::<String, usize>::new();
+        for op in &c.trace.ops {
+            let Some(group) = symmetric(op.kind) else {
+                continue;
+            };
+            let mut inputs = op.inputs.clone();
+            let (a, b) = inputs.split_at_mut(group);
+            if group != 0 && *a > b[..group] {
+                a.swap_with_slice(&mut b[..group]);
+            }
+            if !seen.insert((op.kind, inputs)) {
+                *repeated.entry(format!("{:?}", op.kind)).or_default() += 1;
+            }
+        }
+        println!("REPEATED_OPERATIONS n={n} {repeated:?}");
+        // One curve equation per distinct private point: 2k+7 G1 points with four limbs
+        // and five G2 points with eight.
+        let curve = c
+            .trace
+            .ops
+            .iter()
+            .filter(|op| op.kind == OpKind::Word(WordKind::AssertEqCond))
+            .count();
+        println!("CURVE_EQUATIONS n={n} {curve}");
+        assert!(repeated.is_empty(), "n={n} repeated {repeated:?}");
+        assert_eq!(curve, 4 * (2 * k + 7) + 8 * 5, "n={n}");
+    }
+}
