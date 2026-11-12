@@ -73,11 +73,8 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
 
     // 1,r, r^2, r^3, r^4 ...
     let r_vec: Vec<E::ScalarField> = structured_scalar_power(proofs.len(), &r);
-    // 1,r^-1, r^-2, r^-3
-    let r_inv = r_vec
-        .par_iter()
-        .map(|ri| ri.inverse().unwrap())
-        .collect::<Vec<_>>();
+    // 1,r^-1, r^-2, r^-3: powers of the single inverse r^-1
+    let r_inv = structured_scalar_power(proofs.len(), &r.inverse().unwrap());
 
     // B^{r}
     let b_r = b
