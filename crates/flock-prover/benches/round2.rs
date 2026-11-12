@@ -1,6 +1,6 @@
 //! Round-2 fused fold + message bench, on the **production** dispatch.
 //!
-//! This drives `uni_skip_fold_and_round_pair_runs_sparse` under a run-list
+//! This drives `uni_skip_fold_round23_compact_sparse` under a run-list
 //! `PaddingSpec` shaped like the real union witness, because that is the route
 //! the m=32 prove actually takes. The bench used to call the DENSE entry with
 //! `PaddingSpec::dense`, which measured a path production never executes — and
@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use flock_prover::field::F8;
 use flock_prover::zerocheck::multilinear::{
-    UniSkipFoldTable, uni_skip_fold_and_round_pair_runs_sparse,
+    UniSkipFoldTable, uni_skip_fold_round23_compact_sparse,
 };
 use flock_prover::zerocheck::{PaddingRun, PaddingSpec};
 
@@ -97,7 +97,7 @@ fn main() {
         );
 
         // Warm-up to prime caches and the scratch pool.
-        let _ = uni_skip_fold_and_round_pair_runs_sparse(
+        uni_skip_fold_round23_compact_sparse(
             &a_packed,
             &b_packed,
             m,
@@ -105,19 +105,21 @@ fn main() {
             &table,
             &mlv_challenges,
             &padding,
-        );
+        )
+        .0
+        .recycle();
 
         let n_runs = if m >= 24 { 3 } else { 1 };
         let mut best_ms = f64::INFINITY;
         let (mut cs_a, mut cs_b, mut cs_msg) = (0u64, 0u64, 0u64);
         for run in 0..n_runs {
             let label = if n_runs == 1 {
-                String::from("sparse fold + round-2 msg")
+                String::from("sparse compact round 2 + msgs")
             } else {
-                format!("sparse fold + round-2 msg (run {})", run + 1)
+                format!("sparse compact round 2 + msgs (run {})", run + 1)
             };
             let t0 = Instant::now();
-            let (a_mlv, b_mlv, m1, minf, store) = uni_skip_fold_and_round_pair_runs_sparse(
+            let (compact, groups, m1, minf, la3) = uni_skip_fold_round23_compact_sparse(
                 black_box(&a_packed),
                 black_box(&b_packed),
                 m,
@@ -129,15 +131,16 @@ fn main() {
             let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
             println!("  {:<40} {:>10.2} ms", label, elapsed);
             best_ms = best_ms.min(elapsed);
-            cs_a ^= a_mlv[0].lo;
-            cs_b ^= b_mlv[0].lo;
-            cs_msg ^= m1.lo ^ minf.lo ^ (store.len() as u64);
+            cs_a ^= compact.anchors[0].lo;
+            cs_b ^= compact.anchors[1].lo;
+            cs_msg ^= m1.lo ^ minf.lo ^ la3.c[0].lo ^ (groups.len() as u64);
+            compact.recycle();
         }
         if n_runs > 1 {
             println!("  {:<40} {:>10.2} ms", "  (best)", best_ms);
         }
         println!(
-            "  checksums: a_mlv[0].lo={cs_a:016x}  b_mlv[0].lo={cs_b:016x}  msg={cs_msg:016x}"
+            "  checksums: anchor_a[0].lo={cs_a:016x}  anchor_b[0].lo={cs_b:016x}  msg={cs_msg:016x}"
         );
     }
 }
