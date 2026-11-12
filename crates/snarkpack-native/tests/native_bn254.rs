@@ -60,7 +60,9 @@ fn fixture() -> (VerifyingKey<Bn254>, Proof<Bn254>, Vec<Fr>) {
 }
 
 fn distinct(p: &Proof<Bn254>, n: usize) -> Vec<Proof<Bn254>> {
+    use rayon::prelude::*;
     (1..=n)
+        .into_par_iter()
         .map(|i| {
             let s = Fr::from(i as u64);
             Proof {
@@ -1014,4 +1016,157 @@ fn saved_merlin_event_kat() {
     }
     let expected: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(serde_json::json!(vectors), expected);
+}
+
+// SHA-256 of the serialized aggregate and of every transcript event, captured
+// from the prover before its native arithmetic was restructured. Internal
+// rewrites of the prover must reproduce these bytes exactly.
+const CAPTURED_1024: (&str, &str) = (
+    "ab7c340819530fe31e3c8deb824f783eca59ec44ee1b88252179773fb8ac90d9",
+    "886528aaa25ce3d1f52c1e1fe419815abeadced5ad45ec954f0e973d59fce000",
+);
+const CAPTURED_FIXED_COINS_1024: (&str, &str) = (
+    "899a73285ca3faf8ce24a2609ac5f7e2c193bc2584add08259708f681cdaf867",
+    "43cd8e9857d3883dabd4269dfc4cb978ae41900a6a42ec5166ac2e2cbcff02bf",
+);
+const CAPTURED_65536: (&str, &str) = (
+    "09a02503939a47a3f7e305535a24e42f04327dd30bfcdbf27327ea302204fd5d",
+    "ed02757a74cef2493a6bc3d8506d501ccee237861d1f22f53da952477df87b83",
+);
+
+fn seeded_srs(n: usize) -> GenericSRS<Bn254> {
+    use rand_core::SeedableRng;
+    let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0x5352_5331);
+    snarkpack::srs::setup_fake_srs::<Bn254, _>(&mut rng, n)
+}
+fn aggregate_digests(
+    p: &AggregateProof<Bn254>,
+    events: &[(bool, &'static [u8], Vec<u8>)],
+) -> (String, String) {
+    let mut proof = vec![];
+    p.write(&mut proof).unwrap();
+    let mut transcript = vec![];
+    for (challenge, label, bytes) in events {
+        transcript.push(u8::from(*challenge));
+        transcript.extend((label.len() as u64).to_le_bytes());
+        transcript.extend_from_slice(label);
+        transcript.extend((bytes.len() as u64).to_le_bytes());
+        transcript.extend_from_slice(bytes);
+    }
+    (digest(&proof), digest(&transcript))
+}
+fn assert_captured(actual: (String, String), expected: (&str, &str)) {
+    println!(
+        "AGGREGATE_DIGESTS proof={} transcript={}",
+        actual.0, actual.1
+    );
+    assert_eq!((actual.0.as_str(), actual.1.as_str()), expected);
+}
+
+#[test]
+fn aggregate_matches_captured_bytes_and_transcript() {
+    let n = 1024;
+    let (vk, original, input) = fixture();
+    let (ps, vs) = seeded_srs(n).specialize(n);
+    let publics = vec![input; n];
+    let mut t = context(&vk, &vs, &publics);
+    let p = aggregate_proofs(&ps, &mut t, &distinct(&original, n)).unwrap();
+    assert!(check(&vk, &vs, &publics, &p));
+    assert_captured(aggregate_digests(&p, &t.events), CAPTURED_1024);
+}
+
+/// Every coin is 2, so a test can place exact cancellations in the folds: r = 2,
+/// and each round adds the right half scaled by 1/2 (A, C, w) or by 2 (B, v).
+struct FixedCoins(Vec<(bool, &'static [u8], Vec<u8>)>);
+impl FixedCoins {
+    fn append<S: CanonicalSerialize>(&mut self, label: &'static [u8], value: &S) {
+        self.0.push((false, label, encoded(value)));
+    }
+}
+impl Transcript<Bn254> for FixedCoins {
+    fn append_scalar(&mut self, label: &'static [u8], value: &Fr) {
+        self.append(label, value);
+    }
+    fn append_g1(&mut self, label: &'static [u8], value: &G1Affine) {
+        self.append(label, value);
+    }
+    fn append_g2(&mut self, label: &'static [u8], value: &G2Affine) {
+        self.append(label, value);
+    }
+    fn append_gt(&mut self, label: &'static [u8], value: &Fq12) {
+        self.append(label, value);
+    }
+    fn append_gt_pair(&mut self, label: &'static [u8], value: (&Fq12, &Fq12)) {
+        self.append(label, &(*value.0, *value.1));
+    }
+    fn challenge_scalar(&mut self, label: &'static [u8]) -> Fr {
+        let coin = Fr::from(2u64);
+        self.0.push((true, label, encoded(&coin)));
+        coin
+    }
+}
+
+#[test]
+fn aggregate_with_identities_and_cancelling_folds_matches_captured_bytes() {
+    let n = 1024;
+    let h = n / 2;
+    let (_, original, _) = fixture();
+    let (ps, _) = seeded_srs(n).specialize(n);
+    let mut proofs = distinct(&original, n);
+    let two = Fr::from(2u64);
+    // Input identities, including pairs whose first fold adds identity to identity
+    // and right-half identities that are scaled before the add.
+    for i in [3, 11, 11 + h, 600] {
+        proofs[i].a = G1Affine::zero();
+    }
+    for i in [5, 13, 13 + h, 700] {
+        proofs[i].b = G2Affine::zero();
+    }
+    for i in [7, 800] {
+        proofs[i].c = G1Affine::zero();
+    }
+    // First-round folds that cancel exactly, including both chunk-edge indices.
+    for i in [0, 1, 100, h - 1] {
+        proofs[i + h].a = (proofs[i].a * -two).into_affine();
+    }
+    // B is scaled by r^i = 2^i before folding with 2.
+    let b_shift = two.pow([h as u64 + 1]).inverse().unwrap();
+    for i in [0, 200, h - 1] {
+        proofs[i + h].b = (proofs[i].b * -b_shift).into_affine();
+    }
+    for i in [0, 300, h - 1] {
+        proofs[i + h].c = (proofs[i].c * -two).into_affine();
+    }
+    let mut t = FixedCoins(vec![]);
+    let p = aggregate_proofs(&ps, &mut t, &proofs).unwrap();
+    assert_captured(aggregate_digests(&p, &t.0), CAPTURED_FIXED_COINS_1024);
+}
+
+/// Native aggregate wall time on the dev host; one warmup and three samples.
+#[test]
+#[ignore = "release timing probe: cargo test --release -- --ignored --test-threads=1"]
+fn aggregate_wall_time_65536() {
+    let n = 65536;
+    let (vk, original, input) = fixture();
+    let (ps, vs) = seeded_srs(n).specialize(n);
+    let proofs = distinct(&original, n);
+    let publics = vec![input; n];
+    let mut digests = None;
+    for sample in 0..4 {
+        let mut t = context(&vk, &vs, &publics);
+        let start = std::time::Instant::now();
+        let p = aggregate_proofs(&ps, &mut t, &proofs).unwrap();
+        let seconds = start.elapsed().as_secs_f64();
+        println!(
+            "{}",
+            serde_json::json!({"n": n, "rayon_threads": rayon::current_num_threads(),
+                "sample": sample, "warmup": sample == 0, "aggregate_s": seconds})
+        );
+        let d = aggregate_digests(&p, &t.events);
+        if digests.is_none() {
+            assert!(check(&vk, &vs, &publics, &p));
+        }
+        assert_eq!(digests.get_or_insert(d.clone()), &d);
+    }
+    assert_captured(digests.unwrap(), CAPTURED_65536);
 }
