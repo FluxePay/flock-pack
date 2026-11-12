@@ -24,15 +24,16 @@ fn unpack(v: &[F128]) -> BigUint {
 }
 
 #[test]
-fn strict_profile_rejects_naive_verifier_import_geometry() {
+fn naive_verifier_import_geometry_selects_registered_fast_profile_only() {
     // Capacity for one canonical scalar multiplication per source R1CS row.
     // Linear combinations and commitment verification require additional constraints.
+    // A registered profile is not evidence that this import fits in memory.
     let source_rows = 926_115usize;
     let arithmetic = MulCircuit::new(SCALAR_MODULUS);
     let nu = source_rows.next_power_of_two().ilog2() as usize;
     let registry = Registry::new(vec![TableType::from_block_r1cs(arithmetic.r1cs())], nu);
     let union = UnionInstance::new(&registry, vec![source_rows]);
-    let params = PcsParams {
+    let mut params = PcsParams {
         m: union.dense_m(),
         log_inv_rate: 1,
         log_batch_size: 6,
@@ -40,14 +41,32 @@ fn strict_profile_rejects_naive_verifier_import_geometry() {
         num_lanes: union.commit_lanes(6),
         merkle_hash: Default::default(),
     };
-    let err = params
+    assert_eq!(params.m, 39);
+    params
         .ligerito_prover_config()
-        .err()
-        .expect("unsupported strict geometry must not silently select weaker parameters");
+        .expect("registered strict m39 Fast prover profile");
+    params
+        .ligerito_verifier_config()
+        .expect("registered strict m39 Fast verifier profile");
+    for profile in [
+        LigeritoProfile::Fast100,
+        LigeritoProfile::Slim,
+        LigeritoProfile::Slim100,
+        LigeritoProfile::Secure,
+    ] {
+        params.profile = profile;
+        let err = params
+            .ligerito_prover_config()
+            .err()
+            .expect("unregistered strict profile must not silently select weaker parameters");
+        assert!(err.contains("no security config registered"), "{err}");
+        assert!(params.ligerito_verifier_config().is_err());
+    }
     println!(
-        "NAIVE IMPORT CAPACITY ONLY source_rows={source_rows} nu={nu} k_log={} m={} useful_bits_per_mul={} error={err}",
+        "NAIVE IMPORT CAPACITY ONLY source_rows={source_rows} nu={nu} k_log={} m={} dense_words={} useful_bits_per_mul={}",
         arithmetic.r1cs().k_log,
         params.m,
+        union.dense_words(),
         arithmetic.useful_bits()
     );
 }

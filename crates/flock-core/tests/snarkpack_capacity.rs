@@ -205,6 +205,34 @@ fn m36_fast_existing_api_and_guards() {
                 .contains("no security config registered")
         );
     }
+    // m37..m44 are registered for Fast only.
+    for m in 37..=44 {
+        let log_n = m - 7;
+        assert!(embedded_security_config(m, LigeritoProfile::Fast).is_some());
+        let prover = prover_config_for(log_n, 6, LigeritoProfile::Fast).unwrap();
+        let verifier = verifier_config_for(log_n, 6, LigeritoProfile::Fast).unwrap();
+        assert_eq!(prover.initial_log_msg_cols + prover.initial_k, log_n);
+        assert_eq!(verifier.initial_log_msg_cols + verifier.initial_k, log_n);
+        for profile in [
+            LigeritoProfile::Fast100,
+            LigeritoProfile::Slim,
+            LigeritoProfile::Slim100,
+            LigeritoProfile::Secure,
+        ] {
+            assert!(embedded_security_config(m, profile).is_none());
+            assert!(
+                prover_config_for(log_n, 6, profile)
+                    .unwrap_err()
+                    .contains("no security config registered")
+            );
+            assert!(
+                verifier_config_for(log_n, 6, profile)
+                    .unwrap_err()
+                    .contains("no security config registered")
+            );
+        }
+    }
+    // m45 is above every registered dimension, for every profile.
     for profile in [
         LigeritoProfile::Fast,
         LigeritoProfile::Fast100,
@@ -212,14 +240,14 @@ fn m36_fast_existing_api_and_guards() {
         LigeritoProfile::Slim100,
         LigeritoProfile::Secure,
     ] {
-        assert!(embedded_security_config(37, profile).is_none());
+        assert!(embedded_security_config(45, profile).is_none());
         assert!(
-            prover_config_for(30, 6, profile)
+            prover_config_for(38, 6, profile)
                 .unwrap_err()
                 .contains("no security config registered")
         );
         assert!(
-            verifier_config_for(30, 6, profile)
+            verifier_config_for(38, 6, profile)
                 .unwrap_err()
                 .contains("no security config registered")
         );
