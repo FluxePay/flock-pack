@@ -9,15 +9,23 @@
 //! continues from). Every case is also compared message by message with the
 //! proof of the same witness under the dense spec, which takes the dense
 //! route, and verified.
+//!
+//! A second test proves every case from an empty scratch pool, then again on
+//! the recycled buffers of that proof with every slot overwritten by a
+//! nonzero poison pattern, so a slot the prover reads before writing changes
+//! the digest instead of reading a zero page or a stale equal value.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use flock_core::{
     challenger::{Challenger, FsChallenger},
     field::{F128, F256},
     r1cs::SparseBinaryMatrix,
     schedule::{Registry, TableClass, TableType},
+    scratch,
     union::UnionInstance,
     zerocheck::{
-        PaddingRun, PaddingSpec, ZerocheckGrinding, ZerocheckProof,
+        PaddingRun, PaddingSpec, ZerocheckClaim, ZerocheckGrinding, ZerocheckProof,
         prove_packed_padded_capture_s_hat_v_c_with_grinding, verify_with_grinding,
     },
 };
@@ -225,6 +233,49 @@ fn witness(m: usize, spec: &PaddingSpec, seed: u64) -> [Vec<u8>; 3] {
     [a, b, c]
 }
 
+/// The sparse-spec proof of a case and its fixture digest.
+struct SparseProof {
+    proof: ZerocheckProof,
+    claim: ZerocheckClaim,
+    after: F128,
+    digest: String,
+}
+
+fn prove_sparse(
+    label: &str,
+    m: usize,
+    spec: &PaddingSpec,
+    witness: &[Vec<u8>; 3],
+    grinding: ZerocheckGrinding,
+    script: &Script,
+) -> SparseProof {
+    assert!(
+        spec.as_single_run().is_none(),
+        "{label}: multi-run spec required"
+    );
+    let [a, b, c] = witness;
+    let mut ch = Scripted::new(label.as_bytes(), script);
+    let (proof, claim, s_hat_v_c) =
+        prove_packed_padded_capture_s_hat_v_c_with_grinding(a, b, c, m, spec, grinding, &mut ch);
+    let after = ch.sample_f128();
+
+    let mut h = ch.log.clone();
+    h.update(&proof_bytes(&proof));
+    h.update(format!("{claim:?}").as_bytes());
+    for &v in &s_hat_v_c {
+        h.update(&v.lo.to_le_bytes());
+        h.update(&v.hi.to_le_bytes());
+    }
+    h.update(&after.lo.to_le_bytes());
+    h.update(&after.hi.to_le_bytes());
+    SparseProof {
+        proof,
+        claim,
+        after,
+        digest: h.finalize().to_hex().to_string(),
+    }
+}
+
 fn run(
     label: &str,
     m: usize,
@@ -233,24 +284,22 @@ fn run(
     grinding: ZerocheckGrinding,
     script: &Script,
 ) -> String {
-    assert!(
-        spec.as_single_run().is_none(),
-        "{label}: multi-run spec required"
-    );
-    let [a, b, c] = witness(m, spec, seed);
+    let witness = witness(m, spec, seed);
+    let [a, b, c] = &witness;
     let domain = label.as_bytes();
-
-    let mut ch = Scripted::new(domain, script);
-    let (proof, claim, s_hat_v_c) =
-        prove_packed_padded_capture_s_hat_v_c_with_grinding(&a, &b, &c, m, spec, grinding, &mut ch);
-    let after = ch.sample_f128();
+    let SparseProof {
+        proof,
+        claim,
+        after,
+        digest,
+    } = prove_sparse(label, m, spec, &witness, grinding, script);
 
     // Message-by-message against the dense-spec proof of the same witness.
     let mut ch_dense = Scripted::new(domain, script);
     let (dense, dense_claim, _) = prove_packed_padded_capture_s_hat_v_c_with_grinding(
-        &a,
-        &b,
-        &c,
+        a,
+        b,
+        c,
         m,
         &PaddingSpec::dense(m),
         grinding,
@@ -286,17 +335,7 @@ fn run(
     } else {
         println!("{label}: verifier accepts = {}", verdict.is_ok());
     }
-
-    let mut h = ch.log.clone();
-    h.update(&proof_bytes(&proof));
-    h.update(format!("{claim:?}").as_bytes());
-    for &v in &s_hat_v_c {
-        h.update(&v.lo.to_le_bytes());
-        h.update(&v.hi.to_le_bytes());
-    }
-    h.update(&after.lo.to_le_bytes());
-    h.update(&after.hi.to_le_bytes());
-    h.finalize().to_hex().to_string()
+    digest
 }
 
 fn r(k_log: usize, useful_bits_per_block: usize, n_blocks: usize) -> PaddingRun {
@@ -468,8 +507,9 @@ const FIXTURES: &[(&str, &str)] = &[
     ),
 ];
 
-#[test]
-fn sparse_zerocheck_prover_output_matches_fixtures() {
+type Case = (&'static str, usize, PaddingSpec, ZerocheckGrinding, Script);
+
+fn cases() -> Vec<Case> {
     let grind = ZerocheckGrinding::per_challenge_128();
     let none = ZerocheckGrinding::disabled();
     let plain = Script::default();
@@ -480,7 +520,7 @@ fn sparse_zerocheck_prover_output_matches_fixtures() {
     let (zero, one) = (F128::ZERO, F128::ONE);
     let (bn_m, bn_spec) = bn254_shaped_union_spec();
 
-    let cases: Vec<(&str, usize, PaddingSpec, ZerocheckGrinding, Script)> = vec![
+    let cases: Vec<Case> = vec![
         (
             "boundaries-m20-grind",
             20,
@@ -570,17 +610,196 @@ fn sparse_zerocheck_prover_output_matches_fixtures() {
         ),
     ];
     assert_eq!(cases.len(), FIXTURES.len());
+    for ((name, ..), (fx_name, _)) in cases.iter().zip(FIXTURES) {
+        assert_eq!(name, fx_name);
+    }
+    cases
+}
 
+fn case_seed(name: &str) -> u64 {
+    blake3::hash(name.as_bytes()).as_bytes()[0] as u64 + 1
+}
+
+/// The scratch pools are process-global: tests that run proves hold this so
+/// one test's pool custody (poisoning, counting) never sees another's
+/// buffers.
+fn scratch_custody() -> MutexGuard<'static, ()> {
+    static CUSTODY: Mutex<()> = Mutex::new(());
+    CUSTODY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[test]
+fn sparse_zerocheck_prover_output_matches_fixtures() {
+    let _custody = scratch_custody();
     let mut mismatches = Vec::new();
-    for ((name, m, spec, grinding, sc), &(fx_name, fx)) in cases.iter().zip(FIXTURES) {
-        assert_eq!(*name, fx_name);
-        let seed = blake3::hash(name.as_bytes()).as_bytes()[0] as u64 + 1;
-        let got = run(name, *m, spec, seed, *grinding, sc);
+    for ((name, m, spec, grinding, sc), &(_, fx)) in cases().iter().zip(FIXTURES) {
+        let got = run(name, *m, spec, case_seed(name), *grinding, sc);
         println!("fixture {name} m={m} digest={got}");
         if got != fx {
             mismatches.push(format!("(\"{name}\", \"{got}\"),"));
         }
     }
+    assert!(
+        mismatches.is_empty(),
+        "prover output differs from the fixtures:\n{}",
+        mismatches.join("\n")
+    );
+}
+
+/// Fill for recycled scratch: nonzero in both limbs, so a slot read before
+/// it is written is neither an honest zero nor a value a previous proof of
+/// the same witness left behind.
+const POISON: F128 = F128::new(0xA5A5_5A5A_DEAD_BEEF, 0x0F1E_2D3C_4B5A_6978);
+const POISON_BYTE: u8 = 0xA5;
+
+/// Every buffer in the `F128` and byte scratch pools, taken out whole
+/// (`take(0)` hands out the smallest pooled buffer; an empty pool gives a
+/// zero-capacity vector).
+fn drain_pools() -> (Vec<Vec<F128>>, Vec<Vec<u8>>) {
+    let mut words = Vec::new();
+    loop {
+        let v = scratch::take_f128(0);
+        if v.capacity() == 0 {
+            break;
+        }
+        words.push(v);
+    }
+    let mut bytes = Vec::new();
+    loop {
+        let v = scratch::take_u8(0);
+        if v.capacity() == 0 {
+            break;
+        }
+        bytes.push(v);
+    }
+    (words, bytes)
+}
+
+/// Address and capacity of every buffer [`poison_pools`] filled.
+struct Poisoned {
+    words: Vec<(usize, usize)>,
+    bytes: Vec<(usize, usize)>,
+}
+
+/// Overwrite the whole capacity of every pooled buffer with poison and give
+/// it back, so the next proof's `take_f128`/`take_u8` calls are served
+/// poisoned recycled memory.
+fn poison_pools() -> Poisoned {
+    let (words, bytes) = drain_pools();
+    let mut ids = Poisoned {
+        words: Vec::new(),
+        bytes: Vec::new(),
+    };
+    for mut v in words {
+        v.resize(v.capacity(), POISON);
+        ids.words.push((v.as_ptr() as usize, v.capacity()));
+        scratch::give_f128(v);
+    }
+    for mut v in bytes {
+        v.resize(v.capacity(), POISON_BYTE);
+        ids.bytes.push((v.as_ptr() as usize, v.capacity()));
+        scratch::give_u8(v);
+    }
+    ids
+}
+
+/// Custody of one pool after a proof over poisoned pools: `written` counts
+/// poisoned buffers the proof took and wrote into (back in the pool, poison
+/// overwritten), `fresh` counts pooled buffers that were not poisoned, i.e.
+/// fresh allocations after a pool miss.
+#[derive(Debug)]
+struct Served {
+    written: usize,
+    fresh: usize,
+}
+
+fn served<T: Copy + PartialEq>(
+    pooled: Vec<Vec<T>>,
+    poisoned: &[(usize, usize)],
+    fill: T,
+) -> Served {
+    let mut out = Served {
+        written: 0,
+        fresh: 0,
+    };
+    for mut v in pooled {
+        if !poisoned.contains(&(v.as_ptr() as usize, v.capacity())) {
+            out.fresh += 1;
+            continue;
+        }
+        // SAFETY: a poisoned buffer had its whole capacity initialized by the
+        // poison fill, and the prover only stores initialized values.
+        unsafe { v.set_len(v.capacity()) };
+        if v.iter().any(|&x| x != fill) {
+            out.written += 1;
+        }
+    }
+    out
+}
+
+#[test]
+fn sparse_zerocheck_prover_output_matches_fixtures_on_poisoned_scratch() {
+    let _custody = scratch_custody();
+    let mut mismatches = Vec::new();
+    for ((name, m, spec, grinding, sc), &(_, fx)) in cases().iter().zip(FIXTURES) {
+        let witness = witness(*m, spec, case_seed(name));
+        // The first proof starts from an empty pool and leaves exactly the
+        // buffers it used there; all of them are then poisoned.
+        scratch::clear();
+        let cold = prove_sparse(name, *m, spec, &witness, *grinding, sc);
+        let poisoned = poison_pools();
+        let recycled = prove_sparse(name, *m, spec, &witness, *grinding, sc);
+        let (words, bytes) = drain_pools();
+        let words = served(words, &poisoned.words, POISON);
+        let bytes = served(bytes, &poisoned.bytes, POISON_BYTE);
+        println!(
+            "poisoned {name} m={m} poisoned={}+{} written={}+{} fresh={}+{} digest={}",
+            poisoned.words.len(),
+            poisoned.bytes.len(),
+            words.written,
+            bytes.written,
+            words.fresh,
+            bytes.fresh,
+            recycled.digest
+        );
+        // Every take of the recycled proof was served a poisoned buffer:
+        // none missed the pool, the compact round-2 state's delta bytes (the
+        // proof's only byte-pool take) were poisoned, and so were at least
+        // its three simultaneously live `F128` buffers (compact anchors and
+        // the quarter-level a, b).
+        assert_eq!(
+            (words.fresh, bytes.fresh),
+            (0, 0),
+            "{name}: a take missed the poisoned pool"
+        );
+        assert_eq!(bytes.written, 1, "{name}: delta bytes not served poisoned");
+        assert!(words.written >= 3, "{name}: {words:?}");
+
+        for (j, (p, c)) in recycled
+            .proof
+            .multilinear_rounds
+            .iter()
+            .zip(&cold.proof.multilinear_rounds)
+            .enumerate()
+        {
+            assert_eq!(p, c, "{name}: multilinear round {j} on poisoned scratch");
+        }
+        assert_eq!(
+            recycled.proof, cold.proof,
+            "{name}: proof on poisoned scratch"
+        );
+        assert_eq!(
+            recycled.claim, cold.claim,
+            "{name}: claim on poisoned scratch"
+        );
+        assert_eq!(recycled.after, cold.after, "{name}: transcript state");
+        for (label, got) in [("cold", &cold.digest), ("poisoned", &recycled.digest)] {
+            if got != fx {
+                mismatches.push(format!("{label} (\"{name}\", \"{got}\"),"));
+            }
+        }
+    }
+    scratch::clear();
     assert!(
         mismatches.is_empty(),
         "prover output differs from the fixtures:\n{}",
