@@ -152,6 +152,87 @@ fn fused_fp2_constants_and_exact_wire_sharing() {
 }
 
 #[test]
+fn fp2_nonresidue_is_one_exact_two_output_operation() {
+    use ark_ff::PrimeField;
+    use flock_bn254::{backend::Geometry, extension::Fp, tables::Kind, trace::{BigUint, FieldModulus, OpKind, WordKind}};
+    // Input range checks are common to both lowerings.
+    let mapped = |t: &flock_bn254::trace::Trace| t.ops.iter()
+        .filter(|o| o.kind != OpKind::Word(WordKind::RangeQ)).count();
+    let xi = Fq2::new(Fq::from(9u64), Fq::ONE);
+    let mut seed = 0x5a17_93c4_0e2b_6d81u64;
+    let mut random = || {
+        let bytes = (0..4).flat_map(|_| {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            seed.to_le_bytes()
+        }).collect::<Vec<_>>();
+        Fq::from_le_bytes_mod_order(&bytes)
+    };
+    // Quotient extremes: (p-1, 0) gives q0=9; (0, p-1) gives q0=0; (p-1, p-1) gives q1=9.
+    let mut values = vec![Fq2::ZERO, Fq2::ONE, Fq2::new(Fq::ZERO, Fq::ONE),
+        Fq2::new(-Fq::ONE, Fq::ZERO), Fq2::new(Fq::ZERO, -Fq::ONE), Fq2::new(-Fq::ONE, -Fq::ONE),
+        Fq2::new(Fq::ONE, -Fq::ONE), Fq2::new(-Fq::ONE, Fq::ONE)];
+    for _ in 0..8 { values.push(Fq2::new(random(), random())); }
+    let mut costs = Vec::new();
+    for reference in [false, true] {
+        let builder = CircuitBuilder::new();
+        let c = Context::new(&builder);
+        let cases = values.iter().map(|&x| {
+            let input = Fp2::input(&c);
+            let out = if reference {
+                // Frozen ten-operation lowering: (9a-b) + (a+9b)u.
+                let a = input.c0.double(&c).double(&c).double(&c).add(&c, &input.c0);
+                let b = input.c1.double(&c).double(&c).double(&c).add(&c, &input.c1);
+                Fp2 { c0: a.sub(&c, &input.c1), c1: b.add(&c, &input.c0) }
+            } else { input.nonresidue(&c) };
+            (input, out, x)
+        }).collect::<Vec<_>>();
+        let trace = builder.build();
+        let mut w = trace.new_witness_filler();
+        for (input, _, x) in &cases { input.populate(&mut w, *x); }
+        trace.populate_wire_witness(&mut w);
+        assert!(trace.satisfies(&w));
+        for (_, out, x) in &cases { assert_eq!(out.read(&w), *x * xi); }
+        for wire in cases[5].1.wires() {
+            let mut bad = w.clone(); bad[wire] ^= 1;
+            assert!(!trace.satisfies(&bad), "supplied output limb must be bound");
+        }
+        let linear = trace.ops.iter().filter(|o| matches!(o.kind,
+            OpKind::Field(FieldModulus::Base, Kind::Add | Kind::Sub))).count();
+        costs.push((mapped(&trace), linear, Geometry::for_trace(&trace).dense_words));
+    }
+    eprintln!("NONRESIDUE_COST calls={} shipping(ops,add_sub,D)={:?} ten_op_reference={:?}",
+        values.len(), costs[0], costs[1]);
+    assert_eq!(costs[1].0, 10 * values.len());
+    assert_eq!(costs[0].0, values.len(), "one operation per distinct map");
+    assert_eq!(costs[0].1, 0, "no separately reduced additions or subtractions");
+    assert!(costs[0].2 < costs[1].2, "actual geometry D must decrease");
+
+    // Exact wire identity shares; equal values on distinct wires do not.
+    let b = CircuitBuilder::new(); let c = Context::new(&b);
+    let x = Fp2::input(&c); let y = Fp2::input(&c);
+    let (first, again, other) = (x.nonresidue(&c), x.nonresidue(&c), y.nonresidue(&c));
+    assert_eq!(first.wires(), again.wires());
+    assert_ne!(first.wires(), other.wires());
+    let folded = Fp2::constant(&c, Fq2::new(-Fq::ONE, Fq::from(5u64))).nonresidue(&c);
+    // Raw, noncanonical input: the fused relation itself must reject it.
+    let raw = Fp2 { c0: Fp(BigUint::new_witness(&b, 4)), c1: Fp::constant(&c, Fq::ONE) };
+    let raw_out = raw.nonresidue(&c);
+    let trace = b.build();
+    assert_eq!(mapped(&trace), 3, "x, y and the raw map; constants fold");
+    let mut w = trace.new_witness_filler();
+    x.populate(&mut w, Fq2::ONE); y.populate(&mut w, Fq2::ONE);
+    raw.c0.0.populate_limbs(&mut w, &[1, 0, 0, 0]);
+    trace.populate_wire_witness(&mut w);
+    assert!(trace.satisfies(&w));
+    assert_eq!(first.read(&w), other.read(&w));
+    assert_eq!(folded.read(&w), Fq2::new(-Fq::ONE, Fq::from(5u64)) * xi);
+    assert_eq!(raw_out.read(&w), Fq2::new(Fq::ONE, Fq::ONE) * xi);
+    raw.c0.0.populate_limbs(&mut w, &flock_bn254::BASE_MODULUS);
+    trace.populate_wire_witness(&mut w);
+    assert!(!trace.satisfies(&w), "noncanonical input must be rejected");
+}
+
+#[test]
 fn fp2_square_matches_native_and_binds_components() {
     let builder = CircuitBuilder::new();
     let ctx = Context::new(&builder);

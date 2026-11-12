@@ -375,6 +375,228 @@ impl Fp2MulTable {
     }
 }
 
+/// Fq-only exact map (a+bu)(9+u) = (9a-b) + (a+9b)u.
+/// External 128-bit words: a,b in 0..8; r0,r1 in 8..16.
+/// Internal four-bit q0,q1 occupy raw Boolean bits 2048..2052 and 2052..2056.
+pub(crate) struct Fp2NonresidueTable {
+    pub table: BooleanTable,
+}
+impl Fp2NonresidueTable {
+    pub const OUTPUT_WORD: usize = 8;
+    pub const QUOTIENT_BIT: usize = 2048;
+    pub const INITIAL_BITS: usize = 2056;
+    // Canonical a,b,r and four-bit q keep both sides below 17p < 2^260.
+    const WIDTH: usize = 260;
+    fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        for word in 0..16 {
+            for bit in 64..128 { b.gates[word * 128 + bit] = Gate::Linear(vec![]); }
+        }
+        let mut v = (0..4).map(|i| (0..256)
+            .map(|bit| vec![(i * 4 + bit / 64) * 128 + bit % 64]).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        for x in &v { b.canonical(x, &crate::BASE_MODULUS); }
+        // Enforce before substituting: p < 2^254.
+        for x in &mut v {
+            for bit in &mut x[254..] { b.zero(bit.clone()); bit.clear(); }
+        }
+        let wide = |x: &[Expr]| { let mut x = x.to_vec(); x.resize(Self::WIDTH, vec![]); x };
+        let nine = |b: &mut BooleanBuilder, x: &[Expr]| {
+            let mut eight = vec![vec![]; 3];
+            eight.extend_from_slice(x);
+            b.add(&wide(&eight), &wide(x))
+        };
+        let quotient = |component: usize| (0..4)
+            .map(|bit| vec![Self::QUOTIENT_BIT + component * 4 + bit]).collect::<Vec<_>>();
+        let p = crate::trace::integer(&crate::BASE_MODULUS);
+        let pp = (0..256).map(|i| if p.bit(i) { b.one() } else { vec![] }).collect::<Vec<_>>();
+        // 9a + p = b + q0*p + r0.
+        let lhs0 = nine(&mut b, &v[0]);
+        let lhs0 = b.add(&lhs0, &wide(&pp));
+        let q0p = b.mul(&quotient(0), &pp);
+        let rhs0 = b.add(&wide(&v[1]), &q0p);
+        let rhs0 = b.add(&rhs0, &wide(&v[2]));
+        // a + 9b = q1*p + r1.
+        let lhs1 = nine(&mut b, &v[1]);
+        let lhs1 = b.add(&wide(&v[0]), &lhs1);
+        let q1p = b.mul(&quotient(1), &pp);
+        let rhs1 = b.add(&q1p, &wide(&v[3]));
+        // add() and mul() constrain every final carry; equality covers all 260 bits.
+        for (x, y) in lhs0.iter().zip(&rhs0).chain(lhs1.iter().zip(&rhs1)) {
+            let diff = b.xor(x, y);
+            b.zero(diff);
+        }
+        b
+    }
+    pub fn new() -> Self { Self { table: Self::builder().finish() } }
+    pub fn geometry() -> usize { Self::builder().gates.len() }
+    fn numerators(inputs: &[u64]) -> (BigUint, BigUint) {
+        assert_eq!(inputs.len(), 8);
+        let p = crate::trace::integer(&crate::BASE_MODULUS);
+        // Auxiliary fallback reduces malformed values; raw slots stay untouched.
+        let v = inputs.chunks_exact(4).map(|x| {
+            let x = crate::trace::integer(x); if x < p { x } else { x % &p }
+        }).collect::<Vec<_>>();
+        (&v[0] * 9u32 + &p - &v[1], &v[0] + &v[1] * 9u32)
+    }
+    pub fn evaluate(inputs: &[u64]) -> Vec<u64> {
+        let p = crate::trace::integer(&crate::BASE_MODULUS);
+        let (x, y) = Self::numerators(inputs);
+        [crate::trace::limbs(x % &p), crate::trace::limbs(y % &p)].concat()
+    }
+    /// Quotients (each at most nine) and canonical remainders of both numerators.
+    pub fn advice(inputs: &[u64]) -> ([u64; 2], Vec<u64>) {
+        let p = crate::trace::integer(&crate::BASE_MODULUS);
+        let (x, y) = Self::numerators(inputs);
+        let (q0, q1) = (&x / &p, &y / &p);
+        let r = [crate::trace::limbs(x - &q0 * &p), crate::trace::limbs(y - &q1 * &p)].concat();
+        let small = |q: BigUint| q.to_u64_digits().first().copied().unwrap_or(0);
+        ([small(q0), small(q1)], r)
+    }
+    pub fn witness(&self, inputs: &[u64], outputs: &[u64]) -> Vec<bool> {
+        assert_eq!(outputs.len(), 8);
+        let (q, r) = Self::advice(inputs);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+            for bit in 0..64 { z[j * 128 + bit] = word >> bit & 1 != 0; }
+        }
+        for (j, &value) in q.iter().enumerate() {
+            for bit in 0..4 { z[Self::QUOTIENT_BIT + j * 4 + bit] = value >> bit & 1 != 0; }
+        }
+        self.table.fill(&mut z);
+        for (j, &word) in outputs.iter().enumerate() {
+            for bit in 0..64 { z[(Self::OUTPUT_WORD + j) * 128 + bit] = word >> bit & 1 != 0; }
+        }
+        z
+    }
+}
+
+#[cfg(test)]
+mod nonresidue_tests {
+    use super::*;
+    use crate::trace::{integer, limbs};
+    fn set(z: &mut [bool], word: usize, x: &BigUint) {
+        for bit in 0..256 { z[(word + bit / 64) * 128 + bit % 64] = x.bit(bit as u64); }
+    }
+    fn set_q(z: &mut [bool], component: usize, q: u64) {
+        for bit in 0..4 { z[Fp2NonresidueTable::QUOTIENT_BIT + component * 4 + bit] = q >> bit & 1 != 0; }
+    }
+    #[test]
+    fn fused_nonresidue_exact_kernel() {
+        let table = Fp2NonresidueTable::new();
+        assert_eq!(table.table.one, Fp2NonresidueTable::INITIAL_BITS);
+        let p = integer(&crate::BASE_MODULUS);
+        let (zero, one, max) = (BigUint::ZERO, BigUint::from(1u32), &p - 1u32);
+        let mut cases = vec![[zero.clone(), zero.clone()], [one.clone(), zero.clone()],
+            [zero.clone(), one.clone()], [max.clone(), zero.clone()], [zero.clone(), max.clone()],
+            [max.clone(), max.clone()], [one.clone(), max.clone()], [max.clone(), one.clone()]];
+        for bit in [64usize, 128, 192, 253] {
+            let edge = (&one << bit) - 1u32;
+            cases.push([edge.clone(), max.clone()]);
+            cases.push([max.clone(), edge % &p]);
+        }
+        let mut seed = 0x0f1e_2d3c_4b5a_6978u64;
+        for _ in 0..16 {
+            cases.push(std::array::from_fn(|_| {
+                let words: [u64; 4] = std::array::from_fn(|_| {
+                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed
+                });
+                integer(&words) % &p
+            }));
+        }
+        let mut quotients = std::collections::BTreeSet::new();
+        for [a, b] in &cases {
+            let inputs = [limbs(a.clone()), limbs(b.clone())].concat();
+            let outputs = Fp2NonresidueTable::evaluate(&inputs);
+            let r = [integer(&outputs[..4]), integer(&outputs[4..])];
+            assert_eq!(r[0], (a * 9u32 + &p - b) % &p);
+            assert_eq!(r[1], (a + b * 9u32) % &p);
+            let z = table.witness(&inputs, &outputs);
+            assert!(table.table.satisfies(&z), "honest a={a} b={b}");
+            let (q, _) = Fp2NonresidueTable::advice(&inputs);
+            assert!(q.iter().all(|&q| q <= 9));
+            quotients.extend(q);
+            for component in 0..2 {
+                let word = Fp2NonresidueTable::OUTPUT_WORD + component * 4;
+                // Every other four-bit quotient, retained and rehinted.
+                for wrong in (0..16).filter(|&x| x != q[component]) {
+                    let mut bad = z.clone(); set_q(&mut bad, component, wrong);
+                    assert!(!table.table.satisfies(&bad), "late wrong q{component}");
+                    table.table.fill(&mut bad);
+                    assert!(!table.table.satisfies(&bad), "rehinted wrong q{component}={wrong}");
+                }
+                for supplied in [(&r[component] + 1u32) % &p, &r[component] ^ &one] {
+                    let mut bad = z.clone(); set(&mut bad, word, &supplied);
+                    table.table.fill(&mut bad);
+                    assert!(!table.table.satisfies(&bad), "rehinted wrong r{component}");
+                }
+                // Congruent aliases: (q-1, r+p) and (q+1, r-p).
+                if q[component] > 0 {
+                    let mut bad = z.clone();
+                    set_q(&mut bad, component, q[component] - 1);
+                    set(&mut bad, word, &(&r[component] + &p));
+                    table.table.fill(&mut bad);
+                    assert!(!table.table.satisfies(&bad), "q-1/r+p alias {component}");
+                }
+                let mut bad = z.clone();
+                set_q(&mut bad, component, q[component] + 1);
+                set(&mut bad, word, &((&one << 256usize) + &r[component] - &p));
+                table.table.fill(&mut bad);
+                assert!(!table.table.satisfies(&bad), "q+1/wrapped r-p alias {component}");
+            }
+            for word in [0, 4, 8, 12] {
+                for invalid in [p.clone(), &p + 1u32, (&one << 254usize) | &one, (&one << 256usize) - 1u32] {
+                    let mut bad = z.clone(); set(&mut bad, word, &invalid); table.table.fill(&mut bad);
+                    assert!(!table.table.satisfies(&bad), "noncanonical word={word}");
+                }
+            }
+            // High halves are derived zero gates: a supplied nonzero bit is retained here.
+            for word in 0..16 {
+                for bit in [64, 127] {
+                    let mut bad = z.clone(); bad[word * 128 + bit] = true;
+                    assert!(!table.table.satisfies(&bad), "high half {word}");
+                }
+            }
+            for bit in (Fp2NonresidueTable::INITIAL_BITS + 1..table.table.gates.len()).step_by(97) {
+                if !matches!(table.table.gates[bit], Gate::Product(_, _) | Gate::Linear(_)) { continue; }
+                let mut bad = z.clone(); bad[bit] ^= true;
+                // Retain the faulty producer; rehint every downstream gate.
+                for i in bit + 1..table.table.gates.len() {
+                    bad[i] = match &table.table.gates[i] {
+                        Gate::Product(a, b) => BooleanTable::eval(a, &bad) & BooleanTable::eval(b, &bad),
+                        Gate::Linear(a) => BooleanTable::eval(a, &bad),
+                        Gate::Zero(_) => false, Gate::Input => bad[i],
+                    };
+                }
+                assert!(!table.table.satisfies(&bad), "faulty producer {bit}");
+            }
+        }
+        assert_eq!(quotients.first(), Some(&0));
+        assert_eq!(quotients.last(), Some(&9));
+        // Raw noncanonical inputs keep their raw bits and are rejected.
+        for raw in [p.clone(), &p + 1u32, (&one << 256usize) - 1u32] {
+            for inputs in [[limbs(raw.clone()), limbs(one.clone())].concat(),
+                [limbs(one.clone()), limbs(raw.clone())].concat()] {
+                let out = Fp2NonresidueTable::evaluate(&inputs);
+                assert!(!table.table.satisfies(&table.witness(&inputs, &out)));
+            }
+        }
+        // Unused packed lanes: zero inputs/outputs with q0=1 are satisfiable.
+        assert_eq!(Fp2NonresidueTable::advice(&[0; 8]).0, [1, 0]);
+        assert!(table.table.satisfies(&table.witness(&[0; 8], &[0; 8])));
+        let csr = |t: &BooleanTable| [&t.r1cs.a_0, &t.r1cs.b_0, &t.r1cs.c_0].iter()
+            .map(|m| m.rows.iter().map(Vec::len).sum::<usize>()).sum::<usize>();
+        let add = ArithmeticTable::new(Kind::Add, crate::BASE_MODULUS);
+        let sub = ArithmeticTable::new(Kind::Sub, crate::BASE_MODULUS);
+        eprintln!("NONRESIDUE_KERNEL cases={} useful={} width={} words={} csr={} ports=16 \
+            ten_op_useful={} ten_op_csr={} ten_op_ports=120", cases.len(), table.table.gates.len(),
+            table.table.r1cs.k(), table.table.gates.len().div_ceil(128), csr(&table.table),
+            9 * (add.useful_bits() + 1024) + sub.useful_bits() + 1024,
+            9 * csr(&add.table) + csr(&sub.table));
+        assert!(table.table.gates.len() < 8192);
+    }
+}
+
 #[cfg(test)]
 mod fused_tests {
     use super::*;

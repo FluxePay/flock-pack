@@ -211,6 +211,16 @@ fn diagnostics(trace: &Trace, w: &WitnessFiller) -> bool {
                     && r[0] == (&v[0]*&v[2]+&p*&p-&v[1]*&v[3]) % &p
                     && r[1] == (&v[0]*&v[3]+&v[1]*&v[2]) % &p
             }
+            OpKind::Fp2Nonresidue => {
+                let integer = |v: &[u64]| num_bigint::BigUint::from_bytes_le(
+                    &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+                let p = integer(&BASE_MODULUS);
+                let v = input.chunks_exact(4).map(integer).collect::<Vec<_>>();
+                let r = output.chunks_exact(4).map(integer).collect::<Vec<_>>();
+                v.iter().chain(&r).all(|x| x < &p)
+                    && r[0] == (&v[0] * 9u32 + &p - &v[1]) % &p
+                    && r[1] == (&v[0] + &v[1] * 9u32) % &p
+            }
             OpKind::InverseFq => field(BASE_MODULUS, Kind::Mul, &input, &output, true),
             // Hash/state/word relations have separate independent full-byte
             // endpoint parity above; no Boolean-gadget coverage claimed here.

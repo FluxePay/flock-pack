@@ -204,13 +204,10 @@ impl Fp2 {
             c1: self.c1.mul(c, r),
         }
     }
+    /// (a + bu)(9 + u) = (9a - b) + (a + 9b)u as one exact two-output relation.
     pub fn nonresidue(&self, c: &Context<'_>) -> Self {
-        let a = self.c0.double(c).double(c).double(c).add(c, &self.c0);
-        let b = self.c1.double(c).double(c).double(c).add(c, &self.c1);
-        Self {
-            c0: a.sub(c, &self.c1),
-            c1: b.add(c, &self.c0),
-        }
+        let (c0, c1) = c.b.fp2_nonresidue([&self.c0.0, &self.c1.0]);
+        Self { c0: Fp(c0), c1: Fp(c1) }
     }
 }
 impl Fp6 {

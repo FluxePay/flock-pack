@@ -2,7 +2,7 @@
 use crate::transcript::{self, DOMAIN};
 use crate::weighted_scalar::ScalarTable;
 use crate::{
-    tables::{ArithmeticTable, BooleanBuilder, BooleanTable, Fp2MulTable, Gate, Kind},
+    tables::{ArithmeticTable, BooleanBuilder, BooleanTable, Fp2MulTable, Fp2NonresidueTable, Gate, Kind},
     trace::{FieldModulus, OpKind, Trace, WitnessFiller, WordKind, WordTable, integer},
 };
 use flock_core::{
@@ -28,6 +28,7 @@ enum Source {
     Bridge,
     Scalar(ScalarTable),
     Fp2Mul(Fp2MulTable),
+    Fp2Nonresidue(Fp2NonresidueTable),
 }
 struct Template {
     kind: OpKind,
@@ -129,6 +130,12 @@ impl Template {
                 let mut b = BooleanBuilder::new(source.table.one);
                 b.gates = source.table.gates.clone();
                 (Source::Fp2Mul(source), b.finish(), (0..24).collect())
+            }
+            OpKind::Fp2Nonresidue => {
+                let source = Fp2NonresidueTable::new();
+                let mut b = BooleanBuilder::new(source.table.one);
+                b.gates = source.table.gates.clone();
+                (Source::Fp2Nonresidue(source), b.finish(), (0..16).collect())
             }
             OpKind::Field(modulus, k) => {
                 let source = ArithmeticTable::new(k, modulus.limbs());
@@ -238,6 +245,10 @@ impl Template {
                 Source::Fp2Mul(table) => {
                     if op.is_some() { table.witness(&inputs, &outputs) }
                     else { table.witness(&[0;16], &[0;8]) }
+                }
+                Source::Fp2Nonresidue(table) => {
+                    if op.is_some() { table.witness(&inputs, &outputs) }
+                    else { table.witness(&[0; 8], &[0; 8]) }
                 }
                 Source::Hash => unreachable!(),
                 Source::Scalar(table) => {
@@ -395,7 +406,8 @@ impl Template {
         let mut z = vec![0u64; k];
         let mut a = vec![0u64; k];
         let mut b = vec![0u64; k];
-        let output_bits = if matches!(self.source, Source::Fp2Mul(_)) { 512 } else { 256 };
+        let output_bits =
+            if matches!(self.source, Source::Fp2Mul(_) | Source::Fp2Nonresidue(_)) { 512 } else { 256 };
         let mut outputs = vec![0u64; output_bits * self.pack];
         for start in (0..count).step_by(64) {
             z.fill(0);
@@ -425,6 +437,25 @@ impl Template {
                             }
                             for (limb,&word) in out.iter().enumerate() {
                                 insert_word(&mut outputs,lane*output_bits+limb*64,row,word);
+                            }
+                        }
+                        Source::Fp2Nonresidue(_) => {
+                            let (inputs, out) = if let Some(op) = op {
+                                (op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
+                                 op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>())
+                            } else { (vec![0; 8], vec![0; 8]) };
+                            let (q, r) = Fp2NonresidueTable::advice(&inputs);
+                            for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                                insert_word(&mut z, offset + j * 128, row, word);
+                            }
+                            for (j, &value) in q.iter().enumerate() {
+                                for bit in 0..4 {
+                                    z[offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit] |=
+                                        ((value >> bit) & 1) << row;
+                                }
+                            }
+                            for (limb, &word) in out.iter().enumerate() {
+                                insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
                             }
                         }
                         Source::Hash => unreachable!(),
@@ -508,7 +539,10 @@ impl Template {
                     z[i] = left & right;
                 }
             }
-            if matches!(self.source, Source::Arithmetic(_) | Source::Scalar(_) | Source::Fp2Mul(_)) {
+            if matches!(
+                self.source,
+                Source::Arithmetic(_) | Source::Scalar(_) | Source::Fp2Mul(_) | Source::Fp2Nonresidue(_)
+            ) {
                 // Auxiliary bits follow the computed remainder; IO follows the
                 // supplied trace. Invalid IO must still receive its exact A/B.
                 let mut changed = false;
@@ -516,6 +550,8 @@ impl Template {
                     for bit in 0..output_bits {
                         let position = if matches!(self.source, Source::Fp2Mul(_)) {
                             Fp2MulTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
+                        } else if matches!(self.source, Source::Fp2Nonresidue(_)) {
+                            Fp2NonresidueTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
                         } else if matches!(self.source, Source::Scalar(_)) {
                             2048 + (bit / 64) * 128 + bit % 64
                         } else {
@@ -609,6 +645,7 @@ impl Geometry {
             let pack = count.div_ceil(capacity).next_power_of_two();
             let (base_useful, ports) = match kind {
                 OpKind::Fp2Mul => (Fp2MulTable::geometry(), 24),
+                OpKind::Fp2Nonresidue => (Fp2NonresidueTable::geometry(), 16),
                 OpKind::Field(modulus, k) => {
                     (ArithmeticTable::geometry(k, modulus.limbs()) + 1024, 12)
                 }
@@ -1166,7 +1203,7 @@ mod tests {
             assert_eq!(forged[wire], retained, "forgery retained {label}");
             assert!(!local.table.satisfies(&local.row(trace, &forged, 0)), "producer rejects {label}");
             let consumer = checked.ops.iter().enumerate().skip(producer + 1)
-                .find(|(_, op)| matches!(op.kind, OpKind::Field(_, _) | OpKind::Fp2Mul) && op.inputs.contains(&wire))
+                .find(|(_, op)| matches!(op.kind, OpKind::Field(_, _) | OpKind::Fp2Mul | OpKind::Fp2Nonresidue) && op.inputs.contains(&wire))
                 .map(|(i, _)| i);
             if let Some(consumer) = consumer {
                 let local = Template::new(trace.ops[consumer].kind, vec![consumer], 1);
@@ -2625,6 +2662,170 @@ mod tests {
         assert_ne!(wrong.circuit.digest(),c.circuit.digest());
         assert!(!wrong.verify(&saved,&public));
         println!("FUSED_REGISTERED proof_bytes={} public_mutations={} root_rebuild=true coefficient_root_reject=true save_read=true",saved.len(),public.len());
+    }
+
+    #[test]
+    fn fused_nonresidue_packed_matrix_oracle() {
+        use crate::extension::{Context, Element, Fp2};
+        use ark_bn254::{Fq, Fq2};
+        use ark_ff::{AdditiveGroup, Field};
+        for (count, capacity) in [(1usize, 16usize), (63, 128), (64, 128), (65, 128), (65, 16)] {
+            let builder = CircuitBuilder::new();
+            let ctx = Context::new(&builder);
+            let maps = (0..count).map(|_| {
+                let x = Fp2::input(&ctx);
+                let out = x.nonresidue(&ctx);
+                (x, out)
+            }).collect::<Vec<_>>();
+            let trace = builder.build();
+            let mut w = trace.new_witness_filler();
+            for (i, (x, _)) in maps.iter().enumerate() {
+                // Covers both quotient extremes, (p-1, 0) and (0, p-1).
+                let i = i as u64;
+                x.populate(&mut w, match i % 3 {
+                    0 => Fq2::new(-Fq::from(i + 1), Fq::ZERO),
+                    1 => Fq2::new(Fq::ZERO, -Fq::from(i)),
+                    _ => Fq2::new(-Fq::ONE, -Fq::from(i)),
+                });
+            }
+            trace.populate_wire_witness(&mut w);
+            let ids = trace.ops.iter().enumerate()
+                .filter_map(|(i, o)| (o.kind == OpKind::Fp2Nonresidue).then_some(i)).collect::<Vec<_>>();
+            assert_eq!(ids.len(), count);
+            let t = Template::new(OpKind::Fp2Nonresidue, ids, capacity);
+            for row in 0..count.div_ceil(t.pack) {
+                assert!(t.table.satisfies(&t.row(&trace, &w, row)));
+            }
+            let nu = capacity.ilog2() as usize;
+            compare_fill_mode(&t, &trace, &w, nu, false, false, 1);
+            compare_fill_mode(&t, &trace, &w, nu, true, true, 2);
+            // Supplied malformed outputs reach Z/A/B unrepaired in both witness paths.
+            let out = &maps[count - 1].1;
+            let r0 = integer(&out.c0.0.limbs.iter().map(|&i| w[i]).collect::<Vec<_>>());
+            let mut alias = w.clone();
+            for (&wire, limb) in out.c0.0.limbs.iter().zip(crate::trace::limbs(r0 + integer(&BASE_MODULUS))) {
+                alias[wire] = limb;
+            }
+            let mut flipped = vec![];
+            for wire in [out.wires()[0], out.wires()[7]] {
+                let mut bad = w.clone();
+                bad[wire] ^= 1;
+                flipped.push(bad);
+            }
+            for bad in flipped.iter().chain([&alias]) {
+                compare_fill_mode(&t, &trace, bad, nu, false, false, 2);
+                assert!(!t.table.satisfies(&t.row(&trace, bad, (count - 1) / t.pack)));
+            }
+            println!("NONRESIDUE_PACKED count={count} pack={} capacity={capacity} scalar_ZAB=true \
+                supplied_bad_output_ZAB=true noncanonical_alias_ZAB=true poisoned_destinations=true", t.pack);
+        }
+    }
+
+    #[test]
+    fn fused_nonresidue_registered_proof_reload() {
+        use crate::extension::{Context, Element, Fp2};
+        use crate::tables::Fp2NonresidueTable;
+        use ark_bn254::{Fq, Fq2};
+        use ark_ff::Field;
+        // Seventeen chained maps at the minimum capacity 16 pack two lanes per row
+        // and leave one unused lane. The fixed product keeps the registered m=22 profile.
+        let build = |coefficient: u64| {
+            let b = CircuitBuilder::new();
+            let ctx = Context::new(&b);
+            let x = Fp2::input(&ctx);
+            let fixed = Fp2::constant(&ctx, Fq2::new(Fq::from(coefficient), Fq::from(3u64)));
+            let mut y = x.mul(&ctx, &fixed);
+            let mut maps = vec![];
+            for _ in 0..17 {
+                y = y.nonresidue(&ctx);
+                maps.push(y.clone());
+            }
+            let expected = Fp2::input(&ctx);
+            y.assert_equal(&ctx, &expected);
+            (CompiledTrace::new(b.build()), x, expected, maps)
+        };
+        let (c, x, expected, maps) = build(7);
+        let ty = c.templates.iter().position(|t| t.kind == OpKind::Fp2Nonresidue).unwrap();
+        assert_eq!((c.templates[ty].pack, c.counts[ty]), (2, 9));
+        let xi = Fq2::new(Fq::from(9u64), Fq::ONE);
+        let fv = Fq2::new(Fq::from(7u64), Fq::from(3u64));
+        let image = |v: Fq2| (0..17).fold(v * fv, |y, _| y * xi);
+        let xv = Fq2::new(-Fq::from(1u64), Fq::from(5u64));
+        let w = c.populate_witness(|w| { x.populate(w, xv); expected.populate(w, image(xv)); });
+        assert!(c.check(&w));
+        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let expanded = c.expanded_witness(&w);
+        let mut rows = c.templates.iter().map(|t| (0..t.operations.len().div_ceil(t.pack))
+            .map(|r| t.row(&c.trace, &expanded, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert!(wiring_ok(&c, &rows, &public));
+        // Copy binding: a locally valid row from another witness.
+        let changed = c.populate_witness(|w| { x.populate(w, xv + xv); expected.populate(w, image(xv + xv)); });
+        let original = rows[ty][0].clone();
+        rows[ty][0] = c.templates[ty].row(&c.trace, &c.expanded_witness(&changed), 0);
+        assert!(c.templates[ty].table.satisfies(&rows[ty][0]));
+        assert!(!wiring_ok(&c, &rows, &public));
+        // Packed lanes: exchanging two valid lanes keeps the row valid but breaks copy binding.
+        let k = c.templates[ty].base_k;
+        let mut swapped = original.clone();
+        let (left, right) = swapped.split_at_mut(k);
+        left.swap_with_slice(&mut right[..k]);
+        assert!(c.templates[ty].table.satisfies(&swapped));
+        rows[ty][0] = swapped;
+        assert!(!wiring_ok(&c, &rows, &public));
+        rows[ty][0] = original;
+        assert!(wiring_ok(&c, &rows, &public));
+        // Forged producer outputs are retained; only descendants are rehinted.
+        let producer = c.trace.ops.iter().position(|o| o.outputs == maps[0].wires()).unwrap();
+        let p = integer(&BASE_MODULUS);
+        let r0 = integer(&maps[0].c0.0.limbs.iter().map(|&i| w[i]).collect::<Vec<_>>());
+        for (name, forged) in [("wrong", (&r0 + 1u32) % &p), ("alias", &r0 + &p)] {
+            let mut bad = w.clone();
+            for (&wire, limb) in maps[0].c0.0.limbs.iter().zip(crate::trace::limbs(forged)) {
+                bad[wire] = limb;
+            }
+            for op in &c.trace.ops[producer + 1..] {
+                if op.kind == OpKind::Fp2Nonresidue {
+                    let v = op.inputs.iter().map(|&i| bad[i]).collect::<Vec<_>>();
+                    for (&wire, value) in op.outputs.iter().zip(Fp2NonresidueTable::evaluate(&v)) {
+                        bad[wire] = value;
+                    }
+                } else {
+                    assert!(op.outputs.is_empty(), "every descendant is rehinted");
+                }
+            }
+            for (&wire, &value) in expected.wires().iter().zip(&maps[16].wires()) { bad[wire] = bad[value]; }
+            assert!(!c.check(&bad), "{name}");
+            let bad = c.expanded_witness(&bad);
+            let t = &c.templates[ty];
+            assert!(!t.table.satisfies(&t.row(&c.trace, &bad, 0)), "{name} producer row");
+            let valid_rows = (1..c.counts[ty]).filter(|&r| t.table.satisfies(&t.row(&c.trace, &bad, r))).count();
+            assert_eq!(valid_rows, c.counts[ty] - 1, "{name}: only the producer row fails");
+        }
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        let artifacts = SplitArtifacts::new("fused-nonresidue");
+        std::fs::write(artifacts.path.join("fused-nonresidue-proof.bin"), &proof).unwrap();
+        std::fs::write(artifacts.path.join("fused-nonresidue-root.bin"), c.circuit.digest()).unwrap();
+        drop(c);
+        let (c, _, _, _) = build(7);
+        let root = std::fs::read(artifacts.path.join("fused-nonresidue-root.bin")).unwrap();
+        assert_eq!(root.as_slice(), c.circuit.digest().as_slice());
+        let saved = std::fs::read(artifacts.path.join("fused-nonresidue-proof.bin")).unwrap();
+        assert!(c.verify(&saved, &public));
+        for i in 0..public.len() {
+            let mut bad = public.clone();
+            bad[i] ^= 1;
+            assert!(!c.verify(&saved, &bad));
+        }
+        let mut corrupt = saved.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 1;
+        assert!(!c.verify(&corrupt, &public));
+        let (wrong, _, _, _) = build(13);
+        assert_ne!(wrong.circuit.digest(), c.circuit.digest());
+        assert!(!wrong.verify(&saved, &public));
+        println!("NONRESIDUE_REGISTERED proof_bytes={} public_mutations={} pack=2 lane_swap_reject=true \
+            forged_producer_retained=true root_rebuild=true coefficient_root_reject=true", saved.len(), public.len());
     }
 
     struct SplitArtifacts { path: std::path::PathBuf, owned: bool }

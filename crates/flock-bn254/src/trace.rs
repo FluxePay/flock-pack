@@ -81,6 +81,8 @@ pub enum OpKind {
     Field(FieldModulus, Kind),
     /// Fq-only: four canonical components in, two canonical components out.
     Fp2Mul,
+    /// Fq-only (a+bu)(9+u): two canonical components in, two canonical components out.
+    Fp2Nonresidue,
     InverseFq,
     Blake3,
     Bridge,
@@ -137,6 +139,7 @@ impl Interned {
             OpKind::Fp2Mul if output_arity == 8 => {
                 return Some(Self::Fp2(OperationKey::new(kind, inputs, output_arity, 8)));
             }
+            OpKind::Fp2Nonresidue if output_arity == 8 => 0,
             OpKind::Word(WordKind::And | WordKind::Or | WordKind::Xor | WordKind::Eq)
                 if output_arity == 1 =>
             {
@@ -338,6 +341,21 @@ impl CircuitBuilder {
             crate::tables::Fp2MulTable::evaluate(&v).into_iter().map(|x| self.add_constant_64(x)).collect()
         } else {
             self.emit(OpKind::Fp2Mul, inputs, 8)
+        };
+        for part in output.chunks_exact(4) {
+            self.state.borrow_mut().canonical.insert((part.try_into().unwrap(), BASE_MODULUS));
+        }
+        (BigUint { limbs: output[..4].to_vec() }, BigUint { limbs: output[4..].to_vec() })
+    }
+    pub(crate) fn fp2_nonresidue(&self, values: [&BigUint; 2]) -> (BigUint, BigUint) {
+        for v in values { assert_eq!(v.limbs.len(), 4); }
+        let inputs = values.iter().flat_map(|v| v.limbs.iter().copied()).collect::<Vec<_>>();
+        let constants = inputs.iter().map(|&i| self.state.borrow().values[i]).collect::<Option<Vec<_>>>();
+        let output = if let Some(v) = constants.filter(|v| v.chunks_exact(4)
+            .all(|x| integer(x) < integer(&BASE_MODULUS))) {
+            crate::tables::Fp2NonresidueTable::evaluate(&v).into_iter().map(|x| self.add_constant_64(x)).collect()
+        } else {
+            self.emit(OpKind::Fp2Nonresidue, inputs, 8)
         };
         for part in output.chunks_exact(4) {
             self.state.borrow_mut().canonical.insert((part.try_into().unwrap(), BASE_MODULUS));
@@ -614,6 +632,7 @@ impl Trace {
                 OpKind::Bridge => vec![],
                 OpKind::WeightedMac => limbs(crate::weighted_scalar::ScalarTable::advice(&v).1),
                 OpKind::Fp2Mul => crate::tables::Fp2MulTable::evaluate(&v),
+                OpKind::Fp2Nonresidue => crate::tables::Fp2NonresidueTable::evaluate(&v),
                 k => field_eval(k, &v),
             };
             for (&i, &v) in op.outputs.iter().zip(&out) {
@@ -634,6 +653,7 @@ impl Trace {
         }
         let mut scalar = None;
         let mut fused = None;
+        let mut nonresidue = None;
         let mut hash = None;
         let mut fields = HashMap::new();
         let mut words = HashMap::new();
@@ -667,6 +687,10 @@ impl Trace {
             let valid = match op.kind {
                 OpKind::Fp2Mul => {
                     let table = fused.get_or_insert_with(crate::tables::Fp2MulTable::new);
+                    table.table.satisfies(&table.witness(&inputs, &outputs))
+                }
+                OpKind::Fp2Nonresidue => {
+                    let table = nonresidue.get_or_insert_with(crate::tables::Fp2NonresidueTable::new);
                     table.table.satisfies(&table.witness(&inputs, &outputs))
                 }
                 OpKind::WeightedMac => {
