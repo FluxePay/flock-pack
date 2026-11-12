@@ -253,6 +253,8 @@ impl CircuitBuilder {
         }
     }
     pub fn shl(&self, a: Wire, n: u32) -> Wire {
+        // The constrained Shl table admits amounts 0..=63 only; constants obey the same bound.
+        assert!(n < 64, "shift amount above 63");
         let amount = self.add_constant_64(n as u64);
         self.word(WordKind::Shl, &[a, amount])
     }

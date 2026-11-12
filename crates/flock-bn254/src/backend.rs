@@ -947,6 +947,10 @@ impl CompiledTrace {
         w
     }
     pub fn check(&self, w: &WitnessFiller) -> bool {
+        // The caller's witness excludes the appended fixed one/zero words.
+        if w.len() + 2 != self.trace.values.len() {
+            return false;
+        }
         let w = self.expanded_witness(w);
         if self
             .trace

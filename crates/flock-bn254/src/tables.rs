@@ -588,6 +588,7 @@ impl ArithmeticTable {
         }
     }
     pub fn witness(&self, a: &BigUint, b: &BigUint) -> Vec<bool> {
+        assert!(a.bits() <= 256 && b.bits() <= 256);
         let (q, r) = self.advice(a, b);
         let mut z = vec![false; self.table.r1cs.k()];
         for (j, v) in [a, b, &q, &r].iter().enumerate() {
