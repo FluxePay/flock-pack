@@ -112,6 +112,41 @@ impl Drop for Scratch {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
+fn trusted(n: usize) -> TrustedBundle {
+    let (vk, _, _) = fixture(include_str!("../testdata/ordinary-1.json"));
+    let r16 = include_bytes!("../testdata/snarkpack/aggregate-srs-r16.bin");
+    let pin: [u8; 32] = oracle::hash(b"srs", &[r16.to_vec()], 32)
+        .try_into()
+        .unwrap();
+    let srs = trust::decode_srs(r16, 16, pin).unwrap();
+    TrustedBundle::new(&vk, &srs, 16, n, pin).unwrap()
+}
+/// Prints emitted operations, rows, useful bits and dense words by table.
+fn print_geometry(n: usize, trace: &Trace) -> Geometry {
+    let g = Geometry::for_trace(trace);
+    let mut tables = g.tables.iter().collect::<Vec<_>>();
+    tables.sort_by_key(|t| format!("{:?}", t.kind));
+    for t in tables {
+        println!(
+            "RELATION_TABLE n={n} kind={:?} operations={} pack={} rows={} useful_bits={} words={}",
+            t.kind,
+            t.operations,
+            t.pack,
+            t.rows,
+            t.useful_bits,
+            t.rows * t.useful_bits.div_ceil(128)
+        );
+    }
+    println!(
+        "RELATION_GEOMETRY n={n} operations={} dense_words={} committed_words={} capacity={} width_sum={}",
+        trace.ops.len(),
+        g.dense_words,
+        g.committed_words,
+        g.capacity,
+        g.width_sum
+    );
+    g
+}
 // Native arithmetic and production assertion diagnostics only. This never
 // constructs Boolean rows and cannot establish table, bridge, copy or PCS soundness.
 fn diagnostics(trace: &Trace, w: &WitnessFiller) -> bool {
@@ -628,6 +663,16 @@ fn whole_b4_trace() {
 #[test]
 fn whole_mixed_b4_trace() {
     whole(4, true);
+}
+
+#[test]
+fn emitted_relation_geometry_by_table() {
+    for n in [2, 4] {
+        let c = Circuit::emit(&trusted(n)).unwrap();
+        print_geometry(n, &c.trace);
+        assert_eq!(c.trace.public.len(), 4 * n);
+        assert_eq!(c.endpoints.terminal_lhs.len(), 10);
+    }
 }
 
 #[test]
