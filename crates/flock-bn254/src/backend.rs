@@ -38,6 +38,7 @@ struct Template {
     base_k: usize,
     ports: Vec<usize>,
     operations: Vec<usize>,
+    program: GateProgram,
     #[cfg(test)]
     task_rows: Mutex<Vec<usize>>,
     #[cfg(test)]
@@ -103,6 +104,217 @@ fn transpose_bytes(tiles: &mut [[u64; 4]; 8]) {
     }
 }
 
+/// Ring of recent expression values kept after the bit planes.
+const RING: usize = 1024;
+/// Recent expressions remembered per term when choosing a base.
+const RECENT: usize = 4;
+
+#[derive(Clone, Copy)]
+enum Step {
+    Input,
+    Linear,
+    Product,
+    Zero,
+}
+
+/// `Gate` evaluation flattened into one source list per operand expression,
+/// in gate order. A source is a bit plane (below `planes`) or ring slot
+/// `planes + e % RING`, which holds expression `e` once evaluated. An
+/// expression starts from the recent expression with the smallest symmetric
+/// difference and XORs that difference, which equals XORing its own terms.
+struct GateProgram {
+    steps: Vec<Step>,
+    ends: Vec<u32>,
+    sources: Vec<u32>,
+    planes: usize,
+}
+
+impl GateProgram {
+    fn new(gates: &[Gate], planes: usize) -> Self {
+        let mut program = Self {
+            steps: Vec::with_capacity(gates.len()),
+            ends: vec![0],
+            sources: Vec::new(),
+            planes,
+        };
+        let mut window = vec![Vec::new(); RING];
+        let mut recent = vec![[u32::MAX; RECENT]; planes];
+        let mut terms = Vec::new();
+        for (i, gate) in gates.iter().enumerate() {
+            let mut compile = |x: &[usize]| program.push(x, i, &mut window, &mut recent, &mut terms);
+            let step = match gate {
+                Gate::Input => Step::Input,
+                Gate::Linear(x) => {
+                    compile(&x[..]);
+                    Step::Linear
+                }
+                Gate::Product(x, y) => {
+                    compile(&x[..]);
+                    compile(&y[..]);
+                    Step::Product
+                }
+                Gate::Zero(x) => {
+                    compile(&x[..]);
+                    Step::Zero
+                }
+            };
+            program.steps.push(step);
+        }
+        program
+    }
+
+    fn push(
+        &mut self,
+        expr: &[usize],
+        gate: usize,
+        window: &mut [Vec<u32>],
+        recent: &mut [[u32; RECENT]],
+        terms: &mut Vec<u32>,
+    ) {
+        let e = self.ends.len() - 1;
+        // Equal terms cancel under XOR.
+        terms.clear();
+        terms.extend(expr.iter().map(|&t| {
+            assert!(t < gate, "gate operands must read earlier gates");
+            t as u32
+        }));
+        terms.sort_unstable();
+        let mut kept = 0;
+        for j in 0..terms.len() {
+            if kept > 0 && terms[kept - 1] == terms[j] {
+                kept -= 1;
+            } else {
+                terms[kept] = terms[j];
+                kept += 1;
+            }
+        }
+        terms.truncate(kept);
+        let mut base = None;
+        let mut cost = terms.len();
+        if terms.len() > 1 {
+            for anchor in [terms[terms.len() - 1], terms[terms.len() - 2], terms[0]] {
+                for &c in &recent[anchor as usize] {
+                    if c == u32::MAX || e - c as usize >= RING || cost < 2 {
+                        continue;
+                    }
+                    if let Some(d) = difference_len(terms, &window[c as usize % RING], cost - 2) {
+                        cost = d + 1;
+                        base = Some(c as usize);
+                    }
+                }
+            }
+        }
+        match base {
+            Some(c) => {
+                self.sources.push((self.planes + c % RING) as u32);
+                push_difference(terms, &window[c % RING], &mut self.sources);
+            }
+            None => self.sources.extend_from_slice(terms),
+        }
+        self.ends.push(self.sources.len() as u32);
+        for &t in terms.iter() {
+            let r = &mut recent[t as usize];
+            r.rotate_right(1);
+            r[0] = e as u32;
+        }
+        let slot = &mut window[e % RING];
+        slot.clear();
+        slot.extend_from_slice(terms);
+    }
+
+    /// Evaluates `gates` over 64-row bit planes; `next` is the first
+    /// expression of `gates.start`. `v` holds the planes, then the ring.
+    fn run(
+        &self,
+        gates: std::ops::Range<usize>,
+        next: &mut usize,
+        mask: u64,
+        v: &mut [u64],
+        a: &mut [u64],
+        b: &mut [u64],
+    ) {
+        for i in gates {
+            match self.steps[i] {
+                Step::Input => {
+                    a[i] = v[i];
+                    b[i] = v[i];
+                }
+                Step::Linear => {
+                    let x = self.eval(next, v);
+                    a[i] = x;
+                    b[i] = mask;
+                    v[i] = x & mask;
+                }
+                Step::Product => {
+                    let x = self.eval(next, v);
+                    let y = self.eval(next, v);
+                    a[i] = x;
+                    b[i] = y;
+                    v[i] = x & y;
+                }
+                Step::Zero => {
+                    let x = self.eval(next, v);
+                    a[i] = mask;
+                    b[i] = x;
+                }
+            }
+        }
+    }
+
+    fn eval(&self, next: &mut usize, v: &mut [u64]) -> u64 {
+        let e = *next;
+        *next += 1;
+        let sources = &self.sources[self.ends[e] as usize..self.ends[e + 1] as usize];
+        let x = sources.iter().fold(0, |x, &s| x ^ v[s as usize]);
+        v[self.planes + e % RING] = x;
+        x
+    }
+}
+
+/// Size of the symmetric difference of two sorted sets, if at most `max`.
+fn difference_len(a: &[u32], b: &[u32], max: usize) -> Option<usize> {
+    let (mut i, mut j, mut d) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+                continue;
+            }
+        }
+        d += 1;
+        if d > max {
+            return None;
+        }
+    }
+    d += a.len() - i + b.len() - j;
+    (d <= max).then_some(d)
+}
+
+fn push_difference(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+}
+
 fn insert_word(planes: &mut [u64], offset: usize, row: usize, word: u64) {
     for bit in 0..64 {
         planes[offset + bit] |= ((word >> bit) & 1) << row;
@@ -137,6 +349,7 @@ impl Template {
                 base_k: hash::K,
                 ports: hash::io_schema().iter().map(|p| p.word_col).collect(),
                 operations,
+                program: GateProgram::new(&[], 0),
                 #[cfg(test)]
                 task_rows: Mutex::new(Vec::new()),
                 #[cfg(test)]
@@ -213,6 +426,7 @@ impl Template {
             }
         }
         let table = b.finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
         let template = Self {
             kind,
             source,
@@ -221,6 +435,7 @@ impl Template {
             base_k,
             ports,
             operations,
+            program,
             #[cfg(test)]
             task_rows: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -438,7 +653,8 @@ impl Template {
         if count == 0 {
             return;
         }
-        let mut z = vec![0u64; k];
+        // Bit planes, then the program's expression ring.
+        let mut z = vec![0u64; k + RING];
         let mut a = vec![0u64; k];
         let mut b = vec![0u64; k];
         let output_bits =
@@ -572,21 +788,10 @@ impl Template {
                 });
             let gates = self.table.gates.len();
             let pairs = (k / 128).div_ceil(2);
+            let mut next = 0;
             for pair in 0..pairs {
-                for i in (pair * 256).min(gates)..((pair + 1) * 256).min(gates) {
-                    let gate = &self.table.gates[i];
-                    let (left, right) = match gate {
-                        Gate::Input => (z[i], z[i]),
-                        Gate::Linear(x) => (eval_planes(x, &z), mask),
-                        Gate::Product(x, y) => (eval_planes(x, &z), eval_planes(y, &z)),
-                        Gate::Zero(x) => (mask, eval_planes(x, &z)),
-                    };
-                    a[i] = left;
-                    b[i] = right;
-                    if !matches!(gate, Gate::Input | Gate::Zero(_)) {
-                        z[i] = left & right;
-                    }
-                }
+                let range = (pair * 256).min(gates)..((pair + 1) * 256).min(gates);
+                self.program.run(range, &mut next, mask, &mut z, &mut a, &mut b);
                 // Gates only read earlier gates: these two words are final.
                 if !changed {
                     self.store_words(pair, start, live, [&z, &a, &b], &mut columns, stripe);
@@ -608,6 +813,12 @@ impl Template {
                 }
             }
         }
+    }
+
+    /// Plane words XORed per 64-row block to evaluate the gate operands.
+    #[cfg(test)]
+    fn plane_reads(&self) -> usize {
+        self.program.sources.len()
     }
 
     fn restores_outputs(&self) -> bool {
@@ -2768,6 +2979,19 @@ mod tests {
         let rows = t.operations.len().div_ceil(t.pack);
         hasher.update(&stripe[..rows.div_ceil(8) * k]);
         hasher.finalize().to_hex().to_string()
+    }
+
+    #[test]
+    fn fp2_gate_evaluation_reuses_recent_expressions() {
+        let t = Template::new(OpKind::Fp2Mul, vec![0], 16);
+        let terms = t.table.gates.iter().map(|g| match g {
+            Gate::Input => 0,
+            Gate::Linear(x) | Gate::Zero(x) => x.len(),
+            Gate::Product(x, y) => x.len() + y.len(),
+        }).sum::<usize>();
+        let reads = t.plane_reads();
+        println!("FP2_PLANE_READS per_block={reads} expression_terms={terms}");
+        assert!(3 * reads < terms, "operands must start from recent expressions instead of rereading every term");
     }
 
     #[test]
