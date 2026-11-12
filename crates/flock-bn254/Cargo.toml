@@ -23,6 +23,7 @@ blake3.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
+mimalloc = "0.1"
 serde_json.workspace = true
 
 [lints]

@@ -1,6 +1,10 @@
 #[path = "support/snarkpack_run/mod.rs"]
 mod run;
 
+// The timed producer and its protected children allocate through mimalloc with default settings.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_bn254::snarkpack::circuit::{EnforcedAttempt, profile_preflight};
 
 #[test]
@@ -190,6 +194,19 @@ fn timing_rejects_overlap_and_overflow() {
     assert_eq!(value["unattributed_ns"], 2);
     assert!(run::timing(11, 13, &b, 38).is_err());
     assert!(run::timing(11, u128::MAX, &b, u128::MAX).is_err());
+}
+
+#[test]
+fn producer_executable_allocates_through_mimalloc() {
+    // Verbose output is a probe-only option; the measured children never set it.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "timing_rejects_overlap_and_overflow", "--nocapture", "--test-threads=1"])
+        .env("MIMALLOC_VERBOSE", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("mimalloc: process init"), "{stderr}");
 }
 
 #[test]
