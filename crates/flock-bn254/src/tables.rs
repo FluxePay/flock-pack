@@ -65,6 +65,9 @@ impl BooleanBuilder {
             self.push(Gate::Zero(e));
         }
     }
+    /// maj(a, b, c) = ((x⊕z)·(y⊕z)) ⊕ z for every ordering x, y, z of the
+    /// operands. The shortest operand is z, so a carry is one product plus a
+    /// short term and does not grow along a ripple chain.
     fn majority(&mut self, a: &Expr, b: &Expr, c: &Expr) -> Expr {
         if a == b || a == c {
             return a.clone();
@@ -81,10 +84,13 @@ impl BooleanBuilder {
         if c.is_empty() {
             return self.and(a, b);
         }
-        let ac = self.xor(a, c);
-        let bc = self.xor(b, c);
-        let product = self.and(&ac, &bc);
-        self.xor(&product, c)
+        let mut operands = [a, b, c];
+        operands.sort_by_key(|e| std::cmp::Reverse(e.len()));
+        let [x, y, z] = operands;
+        let xz = self.xor(x, z);
+        let yz = self.xor(y, z);
+        let product = self.and(&xz, &yz);
+        self.xor(&product, z)
     }
     pub fn add(&mut self, a: &[Expr], b: &[Expr]) -> Vec<Expr> {
         assert_eq!(a.len(), b.len());
@@ -1656,6 +1662,69 @@ mod attacks {
             terms, 2,
             "constant carry input must not duplicate dependency terms"
         );
+    }
+    #[test]
+    fn carries_keep_short_free_terms() {
+        // XOR materialisations (`Linear` with terms; empty ones pin port high halves).
+        let count = |gates: &[Gate]| {
+            gates.iter().fold([0usize; 3], |mut n, g| {
+                match g {
+                    Gate::Product(_, _) => n[0] += 1,
+                    Gate::Linear(e) if !e.is_empty() => n[1] += 1,
+                    Gate::Zero(_) => n[2] += 1,
+                    Gate::Linear(_) | Gate::Input => {}
+                }
+                n
+            })
+        };
+        // A ripple addition costs one product per bit and materialises nothing.
+        let mut builder = BooleanBuilder::new(512);
+        let a = (0..256).map(|i| vec![i]).collect::<Vec<_>>();
+        let b = (256..512).map(|i| vec![i]).collect::<Vec<_>>();
+        let sum = builder.add(&a, &b);
+        assert!(sum.iter().all(|e| e.len() <= 4));
+        assert_eq!(count(&builder.gates), [256, 0, 1]);
+        // Long operands: the value is the majority whichever operand is free.
+        let mut builder = BooleanBuilder::new(6);
+        let carry = builder.majority(&vec![0, 1, 2], &vec![3], &vec![4, 5]);
+        let table = builder.finish();
+        for bits in 0..64u32 {
+            let mut z = vec![false; table.r1cs.k()];
+            for (i, v) in z.iter_mut().enumerate().take(6) {
+                *v = bits >> i & 1 != 0;
+            }
+            table.fill(&mut z);
+            let (x, y, w) = (z[0] ^ z[1] ^ z[2], z[3], z[4] ^ z[5]);
+            assert_eq!(BooleanTable::eval(&carry, &z), (x & y) | (x & w) | (y & w));
+            assert!(table.satisfies(&z));
+        }
+        // Per table: the products and zero checks of the relation, and the
+        // XOR materialisations (`Linear`) that remain.
+        let p = crate::BASE_MODULUS;
+        let r = crate::SCALAR_MODULUS;
+        let tables: [(&str, BooleanBuilder, [usize; 4]); 8] = [
+            ("fp2_mul", Fp2MulTable::builder(), [233_393, 208_806, 19_380, 1_622]),
+            ("base_mul", ArithmeticTable::builder(Kind::Mul, p), [85_020, 75_859, 7_396, 740]),
+            ("base_add", ArithmeticTable::builder(Kind::Add, p), [2_817, 1_277, 0, 515]),
+            ("base_sub", ArithmeticTable::builder(Kind::Sub, p), [2_817, 1_277, 0, 515]),
+            ("scalar_mul", ArithmeticTable::builder(Kind::Mul, r), [84_587, 75_565, 7_262, 735]),
+            ("fp2_nonresidue", Fp2NonresidueTable::builder(), [6_036, 3_448, 0, 531]),
+            ("fp6_evaluation", LinearTable::builder(6, &FP6_EVALUATION), [18_260, 10_527, 0, 1_576]),
+            ("fp6_interpolation", LinearTable::builder(10, &FP6_INTERPOLATION), [33_443, 23_423, 187, 1_608]),
+        ];
+        for (name, builder, want) in tables {
+            let [products, linear, zero] = count(&builder.gates);
+            let table = builder.finish();
+            let csr = [&table.r1cs.a_0, &table.r1cs.b_0]
+                .iter()
+                .map(|m| m.rows.iter().map(Vec::len).sum::<usize>())
+                .sum::<usize>();
+            println!(
+                "BUILDER_TABLE {name} useful={} products={products} linear={linear} zero={zero} ab_nonzeros={csr}",
+                table.gates.len()
+            );
+            assert_eq!([table.gates.len(), products, linear, zero], want, "{name}");
+        }
     }
     #[test]
     fn coordinated_quotient_and_result_alias_is_rejected() {
