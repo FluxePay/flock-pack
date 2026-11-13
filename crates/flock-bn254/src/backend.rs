@@ -394,7 +394,7 @@ impl Template {
                 b.gates = source.table.gates.clone();
                 (Source::Fp2Nonresidue(source), b.finish(), (0..16).collect())
             }
-            OpKind::Fp6Evaluate | OpKind::Fp6Interpolate => {
+            kind if kind.linear().is_some() => {
                 let (inputs, outputs) = kind.linear().unwrap();
                 let source = LinearTable::new(inputs, outputs);
                 let mut b = BooleanBuilder::new(source.table.one);
@@ -1015,7 +1015,7 @@ impl Geometry {
             let (base_useful, ports) = match kind {
                 OpKind::Fp2Mul => (Fp2MulTable::geometry(), 24),
                 OpKind::Fp2Nonresidue => (Fp2NonresidueTable::geometry(), 16),
-                OpKind::Fp6Evaluate | OpKind::Fp6Interpolate => {
+                kind if kind.linear().is_some() => {
                     let (inputs, outputs) = kind.linear().unwrap();
                     (LinearTable::geometry(inputs, outputs), 4 * (inputs + outputs.len()))
                 }
@@ -1576,8 +1576,8 @@ mod tests {
             assert_eq!(forged[wire], retained, "forgery retained {label}");
             assert!(!local.table.satisfies(&local.row(trace, &forged, 0)), "producer rejects {label}");
             let consumer = checked.ops.iter().enumerate().skip(producer + 1)
-                .find(|(_, op)| matches!(op.kind, OpKind::Field(_, _) | OpKind::Fp2Mul | OpKind::Fp2Nonresidue
-                    | OpKind::Fp6Evaluate | OpKind::Fp6Interpolate) && op.inputs.contains(&wire))
+                .find(|(_, op)| (matches!(op.kind, OpKind::Field(_, _) | OpKind::Fp2Mul | OpKind::Fp2Nonresidue)
+                    || op.kind.linear().is_some()) && op.inputs.contains(&wire))
                 .map(|(i, _)| i);
             if let Some(consumer) = consumer {
                 let local = Template::new(trace.ops[consumer].kind, vec![consumer], 1);
@@ -3656,6 +3656,177 @@ mod tests {
         assert!(!wrong.verify(&saved, &public));
         println!("TOOM_REGISTERED proof_bytes={} public_mutations={} m={} forged_producer_retained=true \
             root_rebuild=true coefficient_root_reject=true", saved.len(), public.len(), c.params.m);
+    }
+
+    #[test]
+    fn cyclotomic_linear_packed_matrix_oracle() {
+        use crate::extension::{Context, Element, Fp12};
+        use ark_bn254::{Fq, Fq2, Fq6, Fq12};
+        use ark_ff::Field;
+        // Squares per kind: three sum rows, two output rows, one ξ output row.
+        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        for (count, capacity) in [(1usize, 16usize), (85, 128), (86, 64), (255, 256), (256, 256), (257, 512), (257, 128)] {
+            let builder = CircuitBuilder::new();
+            let ctx = Context::new(&builder);
+            let inputs = (0..count).map(|_| {
+                let x = Fp12::input(&ctx);
+                crate::pairing::cyclotomic_square(&ctx, &x);
+                x
+            }).collect::<Vec<_>>();
+            let trace = builder.build();
+            let mut w = trace.new_witness_filler();
+            let m = -Fq::ONE;
+            for (i, x) in inputs.iter().enumerate() {
+                let i = i as u64;
+                let (a, b, d) = (Fq2::new(-Fq::from(i + 1), Fq::from(i)), Fq2::new(m, Fq::from(3 * i)), Fq2::new(Fq::from(i * i), m));
+                x.populate(&mut w, Fq12::new(Fq6::new(a, b, d), Fq6::new(d, a, b)));
+            }
+            trace.populate_wire_witness(&mut w);
+            for (kind, per) in [(OpKind::CyclotomicSums, 3), (OpKind::CyclotomicOutputs, 2), (OpKind::CyclotomicOutputsXi, 1)] {
+                let ids = trace.ops.iter().enumerate()
+                    .filter_map(|(i, o)| (o.kind == kind).then_some(i)).collect::<Vec<_>>();
+                assert_eq!(ids.len(), per * count);
+                let t = Template::new(kind, ids.clone(), capacity);
+                let rows = ids.len().div_ceil(t.pack);
+                for row in 0..rows {
+                    assert!(t.table.satisfies(&t.row(&trace, &w, row)));
+                }
+                let nu = capacity.ilog2() as usize;
+                let compare = |w: &WitnessFiller, elide: bool, poison: usize| {
+                    compare_fill_mode(&t, &trace, w, nu, elide, elide, poison);
+                    single.install(|| compare_fill_mode(&t, &trace, w, nu, elide, elide, poison));
+                    assert_eq!(t.task_rows.lock().unwrap().as_slice(), [rows], "one task covers every row");
+                };
+                compare(&w, false, 1);
+                compare(&w, true, 2);
+                // Supplied malformed outputs of the last operation reach Z/A/B unrepaired.
+                let last = &trace.ops[*ids.last().unwrap()];
+                let r0 = integer(&last.outputs[..4].iter().map(|&i| w[i]).collect::<Vec<_>>());
+                let mut alias = w.clone();
+                for (&wire, limb) in last.outputs[..4].iter().zip(crate::trace::limbs(r0 + integer(&BASE_MODULUS))) {
+                    alias[wire] = limb;
+                }
+                let mut forged = vec![alias];
+                for wire in [last.outputs[0], last.outputs[15]] {
+                    let mut bad = w.clone();
+                    bad[wire] ^= 1;
+                    forged.push(bad);
+                }
+                for bad in &forged {
+                    compare(bad, false, 2);
+                    assert!(!t.table.satisfies(&t.row(&trace, bad, (ids.len() - 1) / t.pack)));
+                }
+                println!("CYCLOTOMIC_PACKED kind={kind:?} count={} pack={} rows={rows} capacity={capacity} scalar_ZAB=true \
+                    single_task_ZAB=true supplied_bad_output_ZAB=true noncanonical_alias_ZAB=true \
+                    poisoned_destinations=true", ids.len(), t.pack);
+            }
+        }
+    }
+
+    #[test]
+    fn cyclotomic_square_registered_proof_reload() {
+        use crate::extension::{Context, Element, Fp12};
+        use ark_bn254::{Fq, Fq2, Fq6, Fq12};
+        use ark_ff::Field;
+        // Chained Granger–Scott squares of an unconstrained input; the relations
+        // are exact for any canonical input, so no membership check is needed here.
+        let build = |squares: usize| {
+            let b = CircuitBuilder::new();
+            let ctx = Context::new(&b);
+            let x = Fp12::input(&ctx);
+            let mut values = vec![x.clone()];
+            for _ in 0..squares {
+                values.push(crate::pairing::cyclotomic_square(&ctx, values.last().unwrap()));
+            }
+            let expected = Fp12::input(&ctx);
+            values.last().unwrap().assert_equal(&ctx, &expected);
+            (CompiledTrace::new(b.build()), x, expected, values)
+        };
+        let (c, x, expected, values) = build(2);
+        let kinds = [OpKind::CyclotomicSums, OpKind::CyclotomicOutputs, OpKind::CyclotomicOutputsXi];
+        let at = |kind| c.templates.iter().position(|t| t.kind == kind).unwrap();
+        assert_eq!(kinds.map(|k| c.counts[at(k)]), [6, 4, 2]);
+        // A unitary element g^(q^6 - 1) times its q^2 Frobenius lies in the cyclotomic subgroup.
+        let q = |a: u64, b: u64| Fq2::new(-Fq::from(a), Fq::from(b));
+        let g = Fq12::new(Fq6::new(q(1, 2), q(3, 4), q(5, 6)), Fq6::new(q(7, 8), q(9, 10), q(11, 12)));
+        let unitary = { let mut h = g; h.conjugate_in_place(); h * g.inverse().unwrap() };
+        let xv = unitary.frobenius_map(2) * unitary;
+        let w = c.populate_witness(|w| { x.populate(w, xv); expected.populate(w, xv.square().square()); });
+        assert!(c.check(&w));
+        assert_eq!(values[1].read(&w), xv.square());
+        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let expanded = c.expanded_witness(&w);
+        let mut rows = c.templates.iter().map(|t| (0..t.operations.len().div_ceil(t.pack))
+            .map(|r| t.row(&c.trace, &expanded, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert!(wiring_ok(&c, &rows, &public));
+        // Copy binding: a locally valid row from another witness.
+        let changed = c.populate_witness(|w| { x.populate(w, xv.square()); expected.populate(w, xv.square().square().square()); });
+        for t in kinds.map(at) {
+            let original = rows[t][0].clone();
+            rows[t][0] = c.templates[t].row(&c.trace, &c.expanded_witness(&changed), 0);
+            assert!(c.templates[t].table.satisfies(&rows[t][0]));
+            assert!(!wiring_ok(&c, &rows, &public));
+            rows[t][0] = original;
+            assert!(wiring_ok(&c, &rows, &public));
+        }
+        // Forged producer outputs are retained; only descendants are rehinted.
+        let first = &values[1].c0.c0.c0.0.limbs;
+        let producer = c.trace.ops.iter().position(|o| o.outputs.starts_with(first)).unwrap();
+        assert_eq!(c.trace.ops[producer].kind, OpKind::CyclotomicOutputs);
+        let p = integer(&BASE_MODULUS);
+        let r0 = integer(&first.iter().map(|&i| w[i]).collect::<Vec<_>>());
+        let (to, ts) = (at(OpKind::CyclotomicOutputs), at(OpKind::CyclotomicSums));
+        for (name, forged) in [("wrong", (&r0 + 1u32) % &p), ("alias", &r0 + &p)] {
+            let mut bad = w.clone();
+            for (&wire, limb) in first.iter().zip(crate::trace::limbs(forged)) {
+                bad[wire] = limb;
+            }
+            let retained = bad[first[0]];
+            let suffix = Trace { values: vec![], public: vec![], ops: c.trace.ops[producer + 1..].to_vec() };
+            suffix.populate_wire_witness(&mut bad);
+            assert_eq!(bad[first[0]], retained, "{name}: forgery retained");
+            for (&wire, &value) in expected.wires().iter().zip(&values[2].wires()) { bad[wire] = bad[value]; }
+            assert!(!c.check(&bad), "{name}");
+            let bad = c.expanded_witness(&bad);
+            let t = &c.templates[to];
+            assert!(!t.table.satisfies(&t.row(&c.trace, &bad, 0)), "{name} producer row");
+            for r in 1..c.counts[to] {
+                // Rehinted rows hold; a direct consumer still rejects the non-canonical alias.
+                let consumes = c.trace.ops[t.operations[r]].inputs.contains(&first[0]);
+                assert_eq!(t.table.satisfies(&t.row(&c.trace, &bad, r)), !(consumes && name == "alias"), "{name} output row {r}");
+            }
+            // The sum row consuming the forgery accepts a canonical value and rejects the alias.
+            let s = &c.templates[ts];
+            let consumer = s.operations.iter().position(|&i| c.trace.ops[i].inputs[..4] == first[..]).unwrap();
+            let valid = (0..c.counts[ts]).filter(|&r| s.table.satisfies(&s.row(&c.trace, &bad, r))).count();
+            assert_eq!(valid, c.counts[ts] - usize::from(name == "alias"), "{name} sum rows");
+            assert_eq!(s.table.satisfies(&s.row(&c.trace, &bad, consumer / s.pack)), name == "wrong");
+        }
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        let artifacts = SplitArtifacts::new("cyclotomic-square");
+        std::fs::write(artifacts.path.join("cyclotomic-square-proof.bin"), &proof).unwrap();
+        std::fs::write(artifacts.path.join("cyclotomic-square-root.bin"), c.circuit.digest()).unwrap();
+        drop(c);
+        let (c, _, _, _) = build(2);
+        let root = std::fs::read(artifacts.path.join("cyclotomic-square-root.bin")).unwrap();
+        assert_eq!(root.as_slice(), c.circuit.digest().as_slice());
+        let saved = std::fs::read(artifacts.path.join("cyclotomic-square-proof.bin")).unwrap();
+        assert!(c.verify(&saved, &public));
+        for i in 0..public.len() {
+            let mut bad = public.clone();
+            bad[i] ^= 1;
+            assert!(!c.verify(&saved, &bad));
+        }
+        let mut corrupt = saved.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 1;
+        assert!(!c.verify(&corrupt, &public));
+        let (wrong, _, _, _) = build(3);
+        assert_ne!(wrong.circuit.digest(), c.circuit.digest());
+        assert!(!wrong.verify(&saved, &public));
+        println!("CYCLOTOMIC_REGISTERED proof_bytes={} public_mutations={} m={} forged_producer_retained=true \
+            root_rebuild=true shape_root_reject=true", saved.len(), public.len(), c.params.m);
     }
 
     struct SplitArtifacts { path: std::path::PathBuf, owned: bool }

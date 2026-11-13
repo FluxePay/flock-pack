@@ -1,5 +1,5 @@
 //! BN254 optimal Ate Miller loop and final exponentiation as field constraints.
-use crate::trace::Wire;
+use crate::trace::{BigUint, OpKind, Wire};
 use crate::{
     extension::{Context, Element, Fp, Fp2, Fp6, Fp12},
     group::Point,
@@ -147,30 +147,42 @@ pub fn miller_loop(c: &Context<'_>, pairs: &[(&Point<Fp>, &Prepared)]) -> Fp12 {
 
 /// Granger–Scott squaring. Callers must enforce membership in the subgroup of
 /// order q⁴−q²+1, either by the easy exponent or explicit field equations.
+/// Each pair (a, b) squares a + b·s in Fp4 with t = ab, w = (a+b)(a+ξb), so
+/// a² + ξb² = w − t − ξt; one exact relation forms the sums and one the two
+/// output components 3(a² + ξb²) − 2x and 3·2ab + 2y (·ξ for c1.c0).
 pub(crate) fn cyclotomic_square(c: &Context<'_>, f: &Fp12) -> Fp12 {
-    fn pair(c: &Context<'_>, a: &Fp2, b: &Fp2) -> (Fp2, Fp2) {
-        let tmp = a.mul(c, b);
-        (
-            a.add(c, b)
-                .mul(c, &b.nonresidue(c).add(c, a))
-                .sub(c, &tmp)
-                .sub(c, &tmp.nonresidue(c)),
-            tmp.double(c),
-        )
+    fn fp2(v: &[BigUint]) -> Fp2 {
+        Fp2 {
+            c0: Fp(v[0].clone()),
+            c1: Fp(v[1].clone()),
+        }
     }
-    let (t0, t1) = pair(c, &f.c0.c0, &f.c1.c1);
-    let (t2, t3) = pair(c, &f.c1.c0, &f.c0.c2);
-    let (t4, t5) = pair(c, &f.c0.c1, &f.c1.c2);
+    fn pair(c: &Context<'_>, a: &Fp2, b: &Fp2, x: &Fp2, y: &Fp2, outputs: OpKind) -> (Fp2, Fp2) {
+        let t = a.mul(c, b);
+        let s = c.b.linear(OpKind::CyclotomicSums, &[&a.c0.0, &a.c1.0, &b.c0.0, &b.c1.0]);
+        let w = fp2(&s[..2]).mul(c, &fp2(&s[2..]));
+        let r = c.b.linear(
+            outputs,
+            &[
+                &w.c0.0, &w.c1.0, &t.c0.0, &t.c1.0, &x.c0.0, &x.c1.0, &y.c0.0, &y.c1.0,
+            ],
+        );
+        (fp2(&r[..2]), fp2(&r[2..]))
+    }
+    let (g, h) = (&f.c0, &f.c1);
+    let (c0c0, c1c1) = pair(c, &g.c0, &h.c1, &g.c0, &h.c1, OpKind::CyclotomicOutputs);
+    let (c0c1, c1c2) = pair(c, &h.c0, &g.c2, &g.c1, &h.c2, OpKind::CyclotomicOutputs);
+    let (c0c2, c1c0) = pair(c, &g.c1, &h.c2, &g.c2, &h.c0, OpKind::CyclotomicOutputsXi);
     Fp12 {
         c0: Fp6 {
-            c0: t0.triple(c).sub(c, &f.c0.c0.double(c)),
-            c1: t2.triple(c).sub(c, &f.c0.c1.double(c)),
-            c2: t4.triple(c).sub(c, &f.c0.c2.double(c)),
+            c0: c0c0,
+            c1: c0c1,
+            c2: c0c2,
         },
         c1: Fp6 {
-            c0: t5.nonresidue(c).triple(c).add(c, &f.c1.c0.double(c)),
-            c1: t1.triple(c).add(c, &f.c1.c1.double(c)),
-            c2: t3.triple(c).add(c, &f.c1.c2.double(c)),
+            c0: c1c0,
+            c1: c1c1,
+            c2: c1c2,
         },
     }
 }
@@ -229,4 +241,32 @@ pub(crate) fn final_exponentiations() -> usize {
 #[cfg(test)]
 pub(crate) fn miller_pairs() -> Vec<usize> {
     MILLER_PAIRS.with(|calls| calls.borrow().clone())
+}
+
+#[cfg(test)]
+mod cyclotomic_cost_tests {
+    use super::*;
+    use crate::tables::Kind;
+    use crate::trace::{CircuitBuilder, FieldModulus, OpKind};
+
+    #[test]
+    fn cyclotomic_square_is_six_products_and_six_linear_rows() {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let x = Fp12::witness(&c);
+        let before = b.operation_counts();
+        cyclotomic_square(&c, &x);
+        let after = b.operation_counts();
+        let delta = |k: OpKind| after.get(&k).copied().unwrap_or(0) - before.get(&k).copied().unwrap_or(0);
+        let total = after.values().sum::<usize>() - before.values().sum::<usize>();
+        let add = OpKind::Field(FieldModulus::Base, Kind::Add);
+        let sub = OpKind::Field(FieldModulus::Base, Kind::Sub);
+        println!(
+            "CYCLOTOMIC_SQUARE_OPS total={total} fp2_mul={} add={} sub={} nonresidue={}",
+            delta(OpKind::Fp2Mul), delta(add), delta(sub), delta(OpKind::Fp2Nonresidue)
+        );
+        assert_eq!(delta(OpKind::Fp2Mul), 6);
+        assert_eq!([delta(add), delta(sub), delta(OpKind::Fp2Nonresidue)], [0, 0, 0]);
+        assert_eq!(total, 12, "six Fp2 products, three sum rows and three output rows");
+    }
 }

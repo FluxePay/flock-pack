@@ -88,6 +88,13 @@ pub enum OpKind {
     /// Fq-only Fp6 product from the Fp2 products at 0, 1, -1, u and ∞: ten canonical
     /// components in, six canonical components out.
     Fp6Interpolate,
+    /// Fq-only Granger–Scott pair sums a + b, a + ξb: four canonical components in and out.
+    CyclotomicSums,
+    /// Fq-only Granger–Scott pair outputs 3(w - t - ξt) - 2x and 6t + 2y from
+    /// w, t, x, y: eight canonical components in, four out.
+    CyclotomicOutputs,
+    /// As `CyclotomicOutputs` with the second output 6ξt + 2y.
+    CyclotomicOutputsXi,
     InverseFq,
     Blake3,
     Bridge,
@@ -100,6 +107,9 @@ impl OpKind {
         match self {
             Self::Fp6Evaluate => Some((6, &crate::tables::FP6_EVALUATION)),
             Self::Fp6Interpolate => Some((10, &crate::tables::FP6_INTERPOLATION)),
+            Self::CyclotomicSums => Some((4, &crate::tables::CYCLOTOMIC_SUMS)),
+            Self::CyclotomicOutputs => Some((8, &crate::tables::CYCLOTOMIC_OUTPUTS)),
+            Self::CyclotomicOutputsXi => Some((8, &crate::tables::CYCLOTOMIC_OUTPUTS_XI)),
             _ => None,
         }
     }
@@ -157,7 +167,7 @@ impl Interned {
                 return Some(Self::Fp2(OperationKey::new(kind, inputs, output_arity, 8)));
             }
             OpKind::Fp2Nonresidue if output_arity == 8 => 0,
-            OpKind::Fp6Evaluate | OpKind::Fp6Interpolate if output_arity == 24 => {
+            k if k.linear().is_some_and(|(_, outputs)| output_arity == 4 * outputs.len()) => {
                 return Some(Self::Wide(OperationKey::new(kind, inputs, output_arity, 0)));
             }
             OpKind::Word(WordKind::And | WordKind::Or | WordKind::Xor | WordKind::Eq)
@@ -678,7 +688,7 @@ impl Trace {
                 OpKind::WeightedMac => limbs(crate::weighted_scalar::ScalarTable::advice(&v).1),
                 OpKind::Fp2Mul => crate::tables::Fp2MulTable::evaluate(&v),
                 OpKind::Fp2Nonresidue => crate::tables::Fp2NonresidueTable::evaluate(&v),
-                k @ (OpKind::Fp6Evaluate | OpKind::Fp6Interpolate) => {
+                k if k.linear().is_some() => {
                     let (count, outputs) = k.linear().unwrap();
                     LinearTable::evaluate(count, outputs, &v)
                 }
@@ -743,7 +753,7 @@ impl Trace {
                     let table = nonresidue.get_or_insert_with(crate::tables::Fp2NonresidueTable::new);
                     table.table.satisfies(&table.witness(&inputs, &outputs))
                 }
-                k @ (OpKind::Fp6Evaluate | OpKind::Fp6Interpolate) => {
+                k if k.linear().is_some() => {
                     let table = linear.entry(k).or_insert_with(|| {
                         let (count, outputs) = k.linear().unwrap();
                         LinearTable::new(count, outputs)

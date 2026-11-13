@@ -632,6 +632,33 @@ pub(crate) static FP6_INTERPOLATION: [Combination; 6] = [
     Combination { divisor: 2, terms: &[(1, -2), (3, 1), (5, 1), (9, -2)] },
 ];
 
+/// Granger–Scott pair (a, b) of a cyclotomic square, ξ = 9 + u: a + b and
+/// a + ξb. Inputs a.c0, a.c1, b.c0, b.c1.
+pub(crate) static CYCLOTOMIC_SUMS: [Combination; 4] = [
+    Combination { divisor: 1, terms: &[(0, 1), (2, 1)] },
+    Combination { divisor: 1, terms: &[(1, 1), (3, 1)] },
+    Combination { divisor: 1, terms: &[(0, 1), (2, 9), (3, -1)] },
+    Combination { divisor: 1, terms: &[(1, 1), (2, 1), (3, 9)] },
+];
+
+/// Granger–Scott outputs of one pair from w = (a+b)(a+ξb), t = ab and the
+/// components x, y the square doubles: 3(w - t - ξt) - 2x = 3(a² + ξb²) - 2x
+/// and 3·2t + 2y. Inputs w, t, x, y (c0, c1 each).
+pub(crate) static CYCLOTOMIC_OUTPUTS: [Combination; 4] = [
+    Combination { divisor: 1, terms: &[(0, 3), (2, -30), (3, 3), (4, -2)] },
+    Combination { divisor: 1, terms: &[(1, 3), (2, -3), (3, -30), (5, -2)] },
+    Combination { divisor: 1, terms: &[(2, 6), (6, 2)] },
+    Combination { divisor: 1, terms: &[(3, 6), (7, 2)] },
+];
+
+/// As `CYCLOTOMIC_OUTPUTS` with the second output 3·2ξt + 2y.
+pub(crate) static CYCLOTOMIC_OUTPUTS_XI: [Combination; 4] = [
+    Combination { divisor: 1, terms: &[(0, 3), (2, -30), (3, 3), (4, -2)] },
+    Combination { divisor: 1, terms: &[(1, 3), (2, -3), (3, -30), (5, -2)] },
+    Combination { divisor: 1, terms: &[(2, 54), (3, -6), (6, 2)] },
+    Combination { divisor: 1, terms: &[(2, 6), (3, 54), (7, 2)] },
+];
+
 /// Exact Fq linear map with small divisors, one integer relation per output.
 /// External 128-bit words: the inputs, then the outputs, four per element;
 /// each output's quotient bits follow in output order. Output j satisfies
@@ -777,7 +804,7 @@ impl LinearTable {
 #[cfg(test)]
 mod linear_tests {
     use super::*;
-    use ark_bn254::{Fq2, Fq6};
+    use ark_bn254::{Fq12, Fq2, Fq6};
 
     fn element(seed: &mut u64) -> Fq {
         let bytes = (0..4).flat_map(|_| {
@@ -824,24 +851,10 @@ mod linear_tests {
         Combination { divisor: 1, terms: &[(0, 1), (4, 1)] },
         Combination { divisor: 1, terms: &[(1, 1), (5, 1)] },
     ];
-    /// Granger–Scott pair (a, b): a + b and a + ξb.
-    static CYCLOTOMIC_SUMS: [Combination; 4] = [
-        Combination { divisor: 1, terms: &[(0, 1), (2, 1)] },
-        Combination { divisor: 1, terms: &[(1, 1), (3, 1)] },
-        Combination { divisor: 1, terms: &[(0, 1), (2, 9), (3, -1)] },
-        Combination { divisor: 1, terms: &[(1, 1), (2, 1), (3, 9)] },
-    ];
-    /// Pair outputs from w = (a+b)(a+ξb), t = ab, a, b: 3(w - t - ξt) - 2a and 6t + 2b.
-    static CYCLOTOMIC_OUTPUTS: [Combination; 4] = [
-        Combination { divisor: 1, terms: &[(0, 3), (2, -30), (3, 3), (4, -2)] },
-        Combination { divisor: 1, terms: &[(1, 3), (2, -3), (3, -30), (5, -2)] },
-        Combination { divisor: 1, terms: &[(2, 6), (6, 2)] },
-        Combination { divisor: 1, terms: &[(3, 6), (7, 2)] },
-    ];
 
     #[test]
     fn linear_relation_kernel_costs() {
-        let kernels: [(&str, usize, &'static [Combination]); 7] = [
+        let kernels: [(&str, usize, &'static [Combination]); 8] = [
             ("fp6_evaluation", 6, &FP6_EVALUATION),
             ("fp6_interpolation", 10, &FP6_INTERPOLATION),
             ("toom_two_interpolation", 10, &TOOM_TWO_INTERPOLATION),
@@ -849,6 +862,7 @@ mod linear_tests {
             ("karatsuba_sums", 6, &KARATSUBA_SUMS),
             ("cyclotomic_sums", 4, &CYCLOTOMIC_SUMS),
             ("cyclotomic_outputs", 8, &CYCLOTOMIC_OUTPUTS),
+            ("cyclotomic_outputs_xi", 8, &CYCLOTOMIC_OUTPUTS_XI),
         ];
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         for (name, inputs, outputs) in kernels {
@@ -918,6 +932,37 @@ mod linear_tests {
         }
     }
 
+    #[test]
+    fn cyclotomic_relations_match_native_square() {
+        use ark_ff::CyclotomicMultSubgroup;
+        let mut seed = 0x6a09_e667_f3bc_c909u64;
+        for case in 0..32 {
+            let mut fp2 = || Fq2::new(element(&mut seed), element(&mut seed));
+            let g = Fq12::new(Fq6::new(fp2(), fp2(), fp2()), Fq6::new(fp2(), fp2(), fp2()));
+            // Easy part of the final exponent: g^((q^6 - 1)(q^2 + 1)).
+            let mut f = g;
+            f.conjugate_in_place();
+            f *= g.inverse().unwrap();
+            f = f.frobenius_map(2) * f;
+            if case == 0 { f = Fq12::ONE; }
+            let fq2 = |w: &[u64], i: usize| Fq2::new(fq(&w[8 * i..8 * i + 4]), fq(&w[8 * i + 4..8 * i + 8]));
+            let pair = |a: Fq2, b: Fq2, x: Fq2, y: Fq2, outputs: &'static [Combination]| {
+                let s = LinearTable::evaluate(4, &CYCLOTOMIC_SUMS, &words(&[a.c0, a.c1, b.c0, b.c1]));
+                assert_eq!([fq2(&s, 0), fq2(&s, 1)], [a + b, a + b * Fq2::new(Fq::from(9u64), Fq::ONE)]);
+                let (w, t) = (fq2(&s, 0) * fq2(&s, 1), a * b);
+                let r = LinearTable::evaluate(8, outputs, &words(&[w.c0, w.c1, t.c0, t.c1, x.c0, x.c1, y.c0, y.c1]));
+                (fq2(&r, 0), fq2(&r, 1))
+            };
+            let (c, d) = (f.c0, f.c1);
+            let (c0c0, c1c1) = pair(c.c0, d.c1, c.c0, d.c1, &CYCLOTOMIC_OUTPUTS[..]);
+            let (c0c1, c1c2) = pair(d.c0, c.c2, c.c1, d.c2, &CYCLOTOMIC_OUTPUTS[..]);
+            let (c0c2, c1c0) = pair(c.c1, d.c2, c.c2, d.c0, &CYCLOTOMIC_OUTPUTS_XI[..]);
+            let square = Fq12::new(Fq6::new(c0c0, c0c1, c0c2), Fq6::new(c1c0, c1c1, c1c2));
+            assert_eq!(square, f.cyclotomic_square(), "case {case}");
+            assert_eq!(square, f.square(), "case {case}");
+        }
+    }
+
     /// Recomputes every gate after `from` from the current inputs and earlier gates.
     fn rehint_after(t: &BooleanTable, z: &mut [bool], from: usize) {
         for i in from..t.gates.len() {
@@ -931,11 +976,17 @@ mod linear_tests {
     }
 
     #[test]
-    fn toom_relations_reject_forged_rows() {
+    fn linear_relations_reject_forged_rows() {
         let p = crate::trace::integer(&crate::BASE_MODULUS);
         let one = BigUint::from(1u32);
         let mut seed = 0x51f1_5eed_c0de_4b1du64;
-        for (inputs, outputs) in [(6usize, &FP6_EVALUATION[..]), (10, &FP6_INTERPOLATION[..])] {
+        for (inputs, outputs) in [
+            (6usize, &FP6_EVALUATION[..]),
+            (10, &FP6_INTERPOLATION[..]),
+            (4, &CYCLOTOMIC_SUMS[..]),
+            (8, &CYCLOTOMIC_OUTPUTS[..]),
+            (8, &CYCLOTOMIC_OUTPUTS_XI[..]),
+        ] {
             let table = LinearTable::new(inputs, outputs);
             let mut cases = vec![vec![Fq::from(0u64); inputs], vec![-Fq::from(1u64); inputs]];
             for pattern in 0..4 {

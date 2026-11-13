@@ -247,6 +247,29 @@ fn diagnostics(trace: &Trace, w: &WitnessFiller) -> bool {
                     _ => false,
                 }
             }
+            OpKind::CyclotomicSums | OpKind::CyclotomicOutputs | OpKind::CyclotomicOutputsXi => {
+                let fq = |v: &[u64]| Fq::from_bigint(ark_ff::BigInt(v.try_into().unwrap()));
+                match (
+                    input.chunks_exact(4).map(fq).collect::<Option<Vec<_>>>(),
+                    output.chunks_exact(4).map(fq).collect::<Option<Vec<_>>>(),
+                ) {
+                    (Some(v), Some(r)) => {
+                        let e = |x: &[Fq], i: usize| Fq2::new(x[2 * i], x[2 * i + 1]);
+                        let xi = Fq2::new(Fq::from(9u64), Fq::ONE);
+                        let want = if op.kind == OpKind::CyclotomicSums {
+                            vec![e(&v, 0) + e(&v, 1), e(&v, 0) + xi * e(&v, 1)]
+                        } else {
+                            // Inputs w, t, x, y: 3(w - t - ξt) - 2x and 6t + 2y (6ξt for the ξ kind).
+                            let (w, t, x, y) = (e(&v, 0), e(&v, 1), e(&v, 2), e(&v, 3));
+                            let six = Fq2::from(6u64);
+                            let t6 = if op.kind == OpKind::CyclotomicOutputsXi { six * xi * t } else { six * t };
+                            vec![Fq2::from(3u64) * (w - t - xi * t) - x.double(), t6 + y.double()]
+                        };
+                        want == [e(&r, 0), e(&r, 1)]
+                    }
+                    _ => false,
+                }
+            }
             // Hash/state/word relations have separate independent full-byte
             // endpoint parity above; no Boolean-gadget coverage claimed here.
             _ => true,
