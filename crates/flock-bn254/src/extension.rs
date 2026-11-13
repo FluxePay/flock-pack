@@ -1,6 +1,6 @@
 //! Constrained BN254 extension tower: u²=-1, v³=9+u, w²=v.
 use crate::trace::{BigUint, select};
-use crate::trace::{CircuitBuilder, Wire, WitnessFiller};
+use crate::trace::{CircuitBuilder, OpKind, Wire, WitnessFiller};
 use crate::{BASE_MODULUS, PrimeField};
 use ark_bn254::{Fq, Fq2, Fq6, Fq6Config, Fq12, Fq12Config};
 use ark_ff::{AdditiveGroup, Field, Fp6Config, Fp12Config, PrimeField as NativePrime};
@@ -211,34 +211,54 @@ impl Fp2 {
     }
 }
 impl Fp6 {
-    fn product(&self, c: &Context<'_>, r: &Self) -> Self {
-        let a = self.c0.mul(c, &r.c0);
-        let b = self.c1.mul(c, &r.c1);
-        let d = self.c2.mul(c, &r.c2);
+    /// Toom-3 values at 1, -1 and u (u² = -1) as one exact relation.
+    fn evaluations(&self, c: &Context<'_>) -> [Fp2; 3] {
+        let v = c.b.linear(
+            OpKind::Fp6Evaluate,
+            &[
+                &self.c0.c0.0,
+                &self.c0.c1.0,
+                &self.c1.c0.0,
+                &self.c1.c1.0,
+                &self.c2.c0.0,
+                &self.c2.c1.0,
+            ],
+        );
+        std::array::from_fn(|i| Fp2 {
+            c0: Fp(v[2 * i].clone()),
+            c1: Fp(v[2 * i + 1].clone()),
+        })
+    }
+    /// Product from its Fp2 products at 0, 1, -1, u and ∞ as one exact relation.
+    fn interpolate(c: &Context<'_>, products: [&Fp2; 5]) -> Self {
+        let inputs = products
+            .iter()
+            .flat_map(|p| [&p.c0.0, &p.c1.0])
+            .collect::<Vec<_>>();
+        let v = c.b.linear(OpKind::Fp6Interpolate, &inputs);
+        let fp2 = |i: usize| Fp2 {
+            c0: Fp(v[2 * i].clone()),
+            c1: Fp(v[2 * i + 1].clone()),
+        };
         Self {
-            c0: self
-                .c1
-                .add(c, &self.c2)
-                .mul(c, &r.c1.add(c, &r.c2))
-                .sub(c, &b)
-                .sub(c, &d)
-                .nonresidue(c)
-                .add(c, &a),
-            c1: self
-                .c0
-                .add(c, &self.c1)
-                .mul(c, &r.c0.add(c, &r.c1))
-                .sub(c, &a)
-                .sub(c, &b)
-                .add(c, &d.nonresidue(c)),
-            c2: self
-                .c0
-                .add(c, &self.c2)
-                .mul(c, &r.c0.add(c, &r.c2))
-                .sub(c, &a)
-                .add(c, &b)
-                .sub(c, &d),
+            c0: fp2(0),
+            c1: fp2(1),
+            c2: fp2(2),
         }
+    }
+    /// Toom-3 at 0, 1, -1, u, ∞: five Fp2 products.
+    fn product(&self, c: &Context<'_>, r: &Self) -> Self {
+        let (a, b) = (self.evaluations(c), r.evaluations(c));
+        Self::interpolate(
+            c,
+            [
+                &self.c0.mul(c, &r.c0),
+                &a[0].mul(c, &b[0]),
+                &a[1].mul(c, &b[1]),
+                &a[2].mul(c, &b[2]),
+                &self.c2.mul(c, &r.c2),
+            ],
+        )
     }
     fn inv(&self, c: &Context<'_>) -> Self {
         let a = self
@@ -292,19 +312,26 @@ impl Fp6 {
             ),
         }
     }
+    /// Product with x + y·v: Toom-3 with a zero top coefficient, P∞ = 0.
     pub fn mul_01(&self, c: &Context<'_>, x: &Fp2, y: &Fp2) -> Self {
-        let a = self.c0.mul(c, x);
-        let b = self.c1.mul(c, y);
-        Self {
-            c0: self.c2.mul(c, y).nonresidue(c).add(c, &a),
-            c1: self
-                .c0
-                .add(c, &self.c1)
-                .mul(c, &x.add(c, y))
-                .sub(c, &a)
-                .sub(c, &b),
-            c2: self.c2.mul(c, x).add(c, &b),
+        let zero = Fp2::zero(c);
+        let a = self.evaluations(c);
+        let b = Self {
+            c0: x.clone(),
+            c1: y.clone(),
+            c2: zero.clone(),
         }
+        .evaluations(c);
+        Self::interpolate(
+            c,
+            [
+                &self.c0.mul(c, x),
+                &a[0].mul(c, &b[0]),
+                &a[1].mul(c, &b[1]),
+                &a[2].mul(c, &b[2]),
+                &zero,
+            ],
+        )
     }
 }
 impl Fp12 {

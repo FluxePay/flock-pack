@@ -2,7 +2,10 @@
 use crate::transcript::{self, DOMAIN};
 use crate::weighted_scalar::ScalarTable;
 use crate::{
-    tables::{ArithmeticTable, BooleanBuilder, BooleanTable, Fp2MulTable, Fp2NonresidueTable, Gate, Kind},
+    tables::{
+        ArithmeticTable, BooleanBuilder, BooleanTable, Fp2MulTable, Fp2NonresidueTable, Gate, Kind,
+        LinearTable,
+    },
     trace::{FieldModulus, OpKind, Trace, WitnessFiller, WordKind, WordTable, integer},
 };
 use flock_core::{
@@ -29,6 +32,7 @@ enum Source {
     Scalar(ScalarTable),
     Fp2Mul(Fp2MulTable),
     Fp2Nonresidue(Fp2NonresidueTable),
+    Linear(LinearTable),
 }
 struct Template {
     kind: OpKind,
@@ -390,6 +394,14 @@ impl Template {
                 b.gates = source.table.gates.clone();
                 (Source::Fp2Nonresidue(source), b.finish(), (0..16).collect())
             }
+            OpKind::Fp6Evaluate | OpKind::Fp6Interpolate => {
+                let (inputs, outputs) = kind.linear().unwrap();
+                let source = LinearTable::new(inputs, outputs);
+                let mut b = BooleanBuilder::new(source.table.one);
+                b.gates = source.table.gates.clone();
+                let ports = (0..4 * (inputs + outputs.len())).collect();
+                (Source::Linear(source), b.finish(), ports)
+            }
             OpKind::Field(modulus, k) => {
                 let source = ArithmeticTable::new(k, modulus.limbs());
                 let old = &source.table;
@@ -462,8 +474,7 @@ impl Template {
             stored_words: std::sync::atomic::AtomicUsize::new(0),
         };
         if template.restores_outputs() {
-            let bits =
-                if matches!(template.source, Source::Fp2Mul(_) | Source::Fp2Nonresidue(_)) { 512 } else { 256 };
+            let bits = template.output_bits();
             for lane in 0..pack {
                 for bit in 0..bits {
                     assert!(
@@ -517,6 +528,10 @@ impl Template {
                 Source::Fp2Nonresidue(table) => {
                     if op.is_some() { table.witness(&inputs, &outputs) }
                     else { table.witness(&[0; 8], &[0; 8]) }
+                }
+                Source::Linear(table) => {
+                    if op.is_some() { table.witness(&inputs, &outputs) }
+                    else { table.witness(&vec![0; 4 * table.inputs], &vec![0; 4 * table.outputs.len()]) }
                 }
                 Source::Hash => unreachable!(),
                 Source::Scalar(table) => {
@@ -673,8 +688,7 @@ impl Template {
         }
         // Bit planes, then the program's expression ring.
         let mut z = vec![[0u64; LANES]; k + RING];
-        let output_bits =
-            if matches!(self.source, Source::Fp2Mul(_) | Source::Fp2Nonresidue(_)) { 512 } else { 256 };
+        let output_bits = self.output_bits();
         let mut outputs = vec![[0u64; LANES]; output_bits * self.pack];
         for start in (0..count).step_by(ROWS) {
             z.fill([0; LANES]);
@@ -724,6 +738,26 @@ impl Template {
                                     z[offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit][row / 64] |=
                                         ((value >> bit) & 1) << (row % 64);
                                 }
+                            }
+                            for (limb, &word) in out.iter().enumerate() {
+                                insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
+                            }
+                        }
+                        Source::Linear(table) => {
+                            let (inputs, out) = if let Some(op) = op {
+                                (op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
+                                 op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>())
+                            } else { (vec![0; 4 * table.inputs], vec![0; 4 * table.outputs.len()]) };
+                            let (q, r) = LinearTable::advice(table.inputs, table.outputs, &inputs);
+                            for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                                insert_word(&mut z, offset + j * 128, row, word);
+                            }
+                            let mut at = offset + table.quotient_bit();
+                            for (combination, &value) in table.outputs.iter().zip(&q) {
+                                for bit in 0..combination.quotient_bits() {
+                                    z[at + bit][row / 64] |= ((value >> bit) & 1) << (row % 64);
+                                }
+                                at += combination.quotient_bits();
                             }
                             for (limb, &word) in out.iter().enumerate() {
                                 insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
@@ -854,8 +888,21 @@ impl Template {
     fn restores_outputs(&self) -> bool {
         matches!(
             self.source,
-            Source::Arithmetic(_) | Source::Scalar(_) | Source::Fp2Mul(_) | Source::Fp2Nonresidue(_)
+            Source::Arithmetic(_)
+                | Source::Scalar(_)
+                | Source::Fp2Mul(_)
+                | Source::Fp2Nonresidue(_)
+                | Source::Linear(_)
         )
+    }
+
+    /// Supplied output bits per lane.
+    fn output_bits(&self) -> usize {
+        match &self.source {
+            Source::Fp2Mul(_) | Source::Fp2Nonresidue(_) => 512,
+            Source::Linear(table) => 256 * table.outputs.len(),
+            _ => 256,
+        }
     }
 
     /// Plane of supplied output `bit` in `lane`; always an input gate.
@@ -866,6 +913,7 @@ impl Template {
                 Source::Fp2Nonresidue(_) => {
                     Fp2NonresidueTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
                 }
+                Source::Linear(ref table) => table.output_word() * 128 + (bit / 64) * 128 + bit % 64,
                 Source::Scalar(_) => 2048 + (bit / 64) * 128 + bit % 64,
                 _ => expanded(768 + bit),
             }
@@ -967,6 +1015,10 @@ impl Geometry {
             let (base_useful, ports) = match kind {
                 OpKind::Fp2Mul => (Fp2MulTable::geometry(), 24),
                 OpKind::Fp2Nonresidue => (Fp2NonresidueTable::geometry(), 16),
+                OpKind::Fp6Evaluate | OpKind::Fp6Interpolate => {
+                    let (inputs, outputs) = kind.linear().unwrap();
+                    (LinearTable::geometry(inputs, outputs), 4 * (inputs + outputs.len()))
+                }
                 OpKind::Field(modulus, k) => {
                     (ArithmeticTable::geometry(k, modulus.limbs()) + 1024, 12)
                 }
@@ -1524,7 +1576,8 @@ mod tests {
             assert_eq!(forged[wire], retained, "forgery retained {label}");
             assert!(!local.table.satisfies(&local.row(trace, &forged, 0)), "producer rejects {label}");
             let consumer = checked.ops.iter().enumerate().skip(producer + 1)
-                .find(|(_, op)| matches!(op.kind, OpKind::Field(_, _) | OpKind::Fp2Mul | OpKind::Fp2Nonresidue) && op.inputs.contains(&wire))
+                .find(|(_, op)| matches!(op.kind, OpKind::Field(_, _) | OpKind::Fp2Mul | OpKind::Fp2Nonresidue
+                    | OpKind::Fp6Evaluate | OpKind::Fp6Interpolate) && op.inputs.contains(&wire))
                 .map(|(i, _)| i);
             if let Some(consumer) = consumer {
                 let local = Template::new(trace.ops[consumer].kind, vec![consumer], 1);
@@ -3428,6 +3481,180 @@ mod tests {
         assert!(!wrong.verify(&saved, &public));
         println!("NONRESIDUE_REGISTERED proof_bytes={} public_mutations={} pack=2 lane_swap_reject=true \
             forged_producer_retained=true root_rebuild=true coefficient_root_reject=true", saved.len(), public.len());
+    }
+
+    #[test]
+    fn toom_linear_packed_matrix_oracle() {
+        use crate::extension::{Context, Element, Fp6};
+        use ark_bn254::{Fq, Fq2, Fq6};
+        use ark_ff::Field;
+        // A one-thread pool fills every row in one task: 256-row passes,
+        // partial final passes and unused lanes in a later pass.
+        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        for (count, capacity) in [
+            (1usize, 16usize),
+            (63, 128),
+            (64, 128),
+            (65, 128),
+            (65, 16),
+            (255, 256),
+            (256, 256),
+            (257, 512),
+            (513, 512),
+        ] {
+            let builder = CircuitBuilder::new();
+            let ctx = Context::new(&builder);
+            let fixed = Fp6::input(&ctx);
+            let products = (0..count).map(|_| {
+                let x = Fp6::input(&ctx);
+                let out = x.mul(&ctx, &fixed);
+                (x, out)
+            }).collect::<Vec<_>>();
+            let trace = builder.build();
+            let mut w = trace.new_witness_filler();
+            let m = -Fq::ONE;
+            fixed.populate(&mut w, Fq6::new(Fq2::new(m, m), Fq2::new(m, m), Fq2::new(m, m)));
+            for (i, (x, _)) in products.iter().enumerate() {
+                let i = i as u64;
+                x.populate(&mut w, Fq6::new(Fq2::new(-Fq::from(i + 1), Fq::from(i)),
+                    Fq2::new(m, Fq::from(3 * i)), Fq2::new(Fq::from(i * i), m)));
+            }
+            trace.populate_wire_witness(&mut w);
+            for kind in [OpKind::Fp6Evaluate, OpKind::Fp6Interpolate] {
+                let ids = trace.ops.iter().enumerate()
+                    .filter_map(|(i, o)| (o.kind == kind).then_some(i)).collect::<Vec<_>>();
+                assert_eq!(ids.len(), count + usize::from(kind == OpKind::Fp6Evaluate));
+                let t = Template::new(kind, ids.clone(), capacity);
+                let rows = ids.len().div_ceil(t.pack);
+                for row in 0..rows {
+                    assert!(t.table.satisfies(&t.row(&trace, &w, row)));
+                }
+                let nu = capacity.ilog2() as usize;
+                let compare = |w: &WitnessFiller, elide: bool, poison: usize| {
+                    compare_fill_mode(&t, &trace, w, nu, elide, elide, poison);
+                    single.install(|| compare_fill_mode(&t, &trace, w, nu, elide, elide, poison));
+                    assert_eq!(t.task_rows.lock().unwrap().as_slice(), [rows], "one task covers every row");
+                };
+                compare(&w, false, 1);
+                compare(&w, true, 2);
+                // Supplied malformed outputs of the last operation reach Z/A/B unrepaired.
+                let last = &trace.ops[*ids.last().unwrap()];
+                let r0 = integer(&last.outputs[..4].iter().map(|&i| w[i]).collect::<Vec<_>>());
+                let mut alias = w.clone();
+                for (&wire, limb) in last.outputs[..4].iter().zip(crate::trace::limbs(r0 + integer(&BASE_MODULUS))) {
+                    alias[wire] = limb;
+                }
+                let mut forged = vec![alias];
+                for wire in [last.outputs[0], last.outputs[23]] {
+                    let mut bad = w.clone();
+                    bad[wire] ^= 1;
+                    forged.push(bad);
+                }
+                for bad in &forged {
+                    compare(bad, false, 2);
+                    assert!(!t.table.satisfies(&t.row(&trace, bad, (ids.len() - 1) / t.pack)));
+                }
+                println!("TOOM_PACKED kind={kind:?} count={} pack={} rows={rows} capacity={capacity} scalar_ZAB=true \
+                    single_task_ZAB=true supplied_bad_output_ZAB=true noncanonical_alias_ZAB=true \
+                    poisoned_destinations=true", ids.len(), t.pack);
+            }
+        }
+    }
+
+    #[test]
+    fn toom_product_registered_proof_reload() {
+        use crate::extension::{Context, Element, Fp6};
+        use ark_bn254::{Fq, Fq2, Fq6};
+        use ark_ff::Field;
+        let factor = |coefficient: u64| Fq6::new(Fq2::new(Fq::from(coefficient), Fq::from(3u64)),
+            Fq2::ONE, Fq2::new(Fq::from(5u64), -Fq::ONE));
+        // Two chained Fp6 products; the fixed factor keeps the registered m=22 profile.
+        let build = |coefficient: u64| {
+            let b = CircuitBuilder::new();
+            let ctx = Context::new(&b);
+            let x = Fp6::input(&ctx);
+            let y = Fp6::input(&ctx);
+            let first = x.mul(&ctx, &y);
+            let out = first.mul(&ctx, &Fp6::constant(&ctx, factor(coefficient)));
+            let expected = Fp6::input(&ctx);
+            out.assert_equal(&ctx, &expected);
+            (CompiledTrace::new(b.build()), x, y, expected, first, out)
+        };
+        let (c, x, y, expected, first, out) = build(7);
+        let ty = c.templates.iter().position(|t| t.kind == OpKind::Fp6Interpolate).unwrap();
+        let te = c.templates.iter().position(|t| t.kind == OpKind::Fp6Evaluate).unwrap();
+        assert_eq!((c.counts[ty], c.counts[te]), (2, 3));
+        let q = |a: u64, b: u64| Fq2::new(-Fq::from(a), Fq::from(b));
+        let (xv, yv) = (Fq6::new(q(1, 2), q(3, 4), q(5, 6)), Fq6::new(q(7, 8), q(9, 10), q(11, 12)));
+        let w = c.populate_witness(|w| { x.populate(w, xv); y.populate(w, yv); expected.populate(w, xv * yv * factor(7)); });
+        assert!(c.check(&w));
+        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let expanded = c.expanded_witness(&w);
+        let mut rows = c.templates.iter().map(|t| (0..t.operations.len().div_ceil(t.pack))
+            .map(|r| t.row(&c.trace, &expanded, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert!(wiring_ok(&c, &rows, &public));
+        // Copy binding: a locally valid row from another witness.
+        let changed = c.populate_witness(|w| { x.populate(w, xv + xv); y.populate(w, yv); expected.populate(w, (xv + xv) * yv * factor(7)); });
+        for t in [ty, te] {
+            let original = rows[t][0].clone();
+            rows[t][0] = c.templates[t].row(&c.trace, &c.expanded_witness(&changed), 0);
+            assert!(c.templates[t].table.satisfies(&rows[t][0]));
+            assert!(!wiring_ok(&c, &rows, &public));
+            rows[t][0] = original;
+            assert!(wiring_ok(&c, &rows, &public));
+        }
+        // Forged producer outputs are retained; only descendants are rehinted.
+        let producer = c.trace.ops.iter().position(|o| o.outputs == first.wires()).unwrap();
+        assert_eq!(c.trace.ops[producer].kind, OpKind::Fp6Interpolate);
+        let p = integer(&BASE_MODULUS);
+        let r0 = integer(&first.c0.c0.0.limbs.iter().map(|&i| w[i]).collect::<Vec<_>>());
+        for (name, forged) in [("wrong", (&r0 + 1u32) % &p), ("alias", &r0 + &p)] {
+            let mut bad = w.clone();
+            for (&wire, limb) in first.c0.c0.0.limbs.iter().zip(crate::trace::limbs(forged)) {
+                bad[wire] = limb;
+            }
+            let retained = bad[first.c0.c0.0.limbs[0]];
+            let suffix = Trace { values: vec![], public: vec![], ops: c.trace.ops[producer + 1..].to_vec() };
+            suffix.populate_wire_witness(&mut bad);
+            assert_eq!(bad[first.c0.c0.0.limbs[0]], retained, "{name}: forgery retained");
+            for (&wire, &value) in expected.wires().iter().zip(&out.wires()) { bad[wire] = bad[value]; }
+            assert!(!c.check(&bad), "{name}");
+            let bad = c.expanded_witness(&bad);
+            let t = &c.templates[ty];
+            assert!(!t.table.satisfies(&t.row(&c.trace, &bad, 0)), "{name} producer row");
+            assert!(t.table.satisfies(&t.row(&c.trace, &bad, 1)), "{name} rehinted product row");
+            // The evaluation consuming the forgery accepts a canonical value and rejects the alias.
+            let e = &c.templates[te];
+            let consumer = e.operations.iter().position(|&i| c.trace.ops[i].inputs[..4] == first.c0.c0.0.limbs[..]).unwrap();
+            let valid = (0..c.counts[te]).filter(|&r| e.table.satisfies(&e.row(&c.trace, &bad, r))).count();
+            assert_eq!(valid, c.counts[te] - usize::from(name == "alias"), "{name} evaluation rows");
+            assert_eq!(e.table.satisfies(&e.row(&c.trace, &bad, consumer / e.pack)), name == "wrong");
+        }
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        let artifacts = SplitArtifacts::new("toom-fp6");
+        std::fs::write(artifacts.path.join("toom-fp6-proof.bin"), &proof).unwrap();
+        std::fs::write(artifacts.path.join("toom-fp6-root.bin"), c.circuit.digest()).unwrap();
+        drop(c);
+        let (c, _, _, _, _, _) = build(7);
+        let root = std::fs::read(artifacts.path.join("toom-fp6-root.bin")).unwrap();
+        assert_eq!(root.as_slice(), c.circuit.digest().as_slice());
+        let saved = std::fs::read(artifacts.path.join("toom-fp6-proof.bin")).unwrap();
+        assert!(c.verify(&saved, &public));
+        for i in 0..public.len() {
+            let mut bad = public.clone();
+            bad[i] ^= 1;
+            assert!(!c.verify(&saved, &bad));
+        }
+        let mut corrupt = saved.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 1;
+        assert!(!c.verify(&corrupt, &public));
+        let (wrong, _, _, _, _, _) = build(13);
+        assert_ne!(wrong.circuit.digest(), c.circuit.digest());
+        assert!(!wrong.verify(&saved, &public));
+        println!("TOOM_REGISTERED proof_bytes={} public_mutations={} m={} forged_producer_retained=true \
+            root_rebuild=true coefficient_root_reject=true", saved.len(), public.len(), c.params.m);
     }
 
     struct SplitArtifacts { path: std::path::PathBuf, owned: bool }

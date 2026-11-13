@@ -1,7 +1,7 @@
 //! Fixed operation trace. Native evaluation supplies advice; bounded tables check it.
 use crate::{
     BASE_MODULUS, SCALAR_MODULUS,
-    tables::{ArithmeticTable, BooleanBuilder, BooleanTable, Expr, Gate, Kind},
+    tables::{ArithmeticTable, BooleanBuilder, BooleanTable, Combination, Expr, Gate, Kind, LinearTable},
 };
 use num_bigint::BigUint as Integer;
 use std::{
@@ -83,11 +83,26 @@ pub enum OpKind {
     Fp2Mul,
     /// Fq-only (a+bu)(9+u): two canonical components in, two canonical components out.
     Fp2Nonresidue,
+    /// Fq-only Toom-3 values of an Fp6 element at 1, -1 and u: six canonical components in and out.
+    Fp6Evaluate,
+    /// Fq-only Fp6 product from the Fp2 products at 0, 1, -1, u and ∞: ten canonical
+    /// components in, six canonical components out.
+    Fp6Interpolate,
     InverseFq,
     Blake3,
     Bridge,
     WeightedMac,
     Word(WordKind),
+}
+impl OpKind {
+    /// Input element count and outputs of an exact linear-relation kind.
+    pub(crate) fn linear(self) -> Option<(usize, &'static [Combination])> {
+        match self {
+            Self::Fp6Evaluate => Some((6, &crate::tables::FP6_EVALUATION)),
+            Self::Fp6Interpolate => Some((10, &crate::tables::FP6_INTERPOLATION)),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Operation {
@@ -129,6 +144,8 @@ enum Interned {
     Narrow(OperationKey<8>),
     /// Fp2 products have four input field elements.
     Fp2(OperationKey<16>),
+    /// Fp6 linear relations have up to ten input field elements.
+    Wide(OperationKey<40>),
 }
 impl Interned {
     fn new(kind: OpKind, inputs: &[Wire], output_arity: usize) -> Option<Self> {
@@ -140,6 +157,9 @@ impl Interned {
                 return Some(Self::Fp2(OperationKey::new(kind, inputs, output_arity, 8)));
             }
             OpKind::Fp2Nonresidue if output_arity == 8 => 0,
+            OpKind::Fp6Evaluate | OpKind::Fp6Interpolate if output_arity == 24 => {
+                return Some(Self::Wide(OperationKey::new(kind, inputs, output_arity, 0)));
+            }
             OpKind::Word(WordKind::And | WordKind::Or | WordKind::Xor | WordKind::Eq)
                 if output_arity == 1 =>
             {
@@ -169,6 +189,7 @@ struct State {
     constants: HashMap<u64, Wire>,
     derived: HashMap<OperationKey<8>, usize>,
     derived_fp2: HashMap<OperationKey<16>, usize>,
+    derived_wide: HashMap<OperationKey<40>, usize>,
     #[cfg(test)]
     sharing_hits: HashMap<OpKind, usize>,
     #[cfg(test)]
@@ -210,6 +231,7 @@ impl CircuitBuilder {
         let shared = match &key {
             Some(Interned::Narrow(key)) => s.derived.get(key),
             Some(Interned::Fp2(key)) => s.derived_fp2.get(key),
+            Some(Interned::Wide(key)) => s.derived_wide.get(key),
             None => None,
         };
         if let Some(index) = shared.copied() {
@@ -233,6 +255,7 @@ impl CircuitBuilder {
             match key {
                 Interned::Narrow(key) => s.derived.insert(key, index),
                 Interned::Fp2(key) => s.derived_fp2.insert(key, index),
+                Interned::Wide(key) => s.derived_wide.insert(key, index),
             };
             #[cfg(test)]
             {
@@ -362,6 +385,25 @@ impl CircuitBuilder {
         }
         (BigUint { limbs: output[..4].to_vec() }, BigUint { limbs: output[4..].to_vec() })
     }
+    /// Exact linear relation of `kind` over canonical Fq elements; canonical
+    /// constants fold natively.
+    pub(crate) fn linear(&self, kind: OpKind, values: &[&BigUint]) -> Vec<BigUint> {
+        let (count, outputs) = kind.linear().expect("linear relation kind");
+        assert_eq!(values.len(), count);
+        for v in values { assert_eq!(v.limbs.len(), 4); }
+        let inputs = values.iter().flat_map(|v| v.limbs.iter().copied()).collect::<Vec<_>>();
+        let constants = inputs.iter().map(|&i| self.state.borrow().values[i]).collect::<Option<Vec<_>>>();
+        let output = if let Some(v) = constants.filter(|v| v.chunks_exact(4)
+            .all(|x| integer(x) < integer(&BASE_MODULUS))) {
+            LinearTable::evaluate(count, outputs, &v).into_iter().map(|x| self.add_constant_64(x)).collect()
+        } else {
+            self.emit(kind, inputs, 4 * outputs.len())
+        };
+        output.chunks_exact(4).map(|part| {
+            self.state.borrow_mut().canonical.insert((part.try_into().unwrap(), BASE_MODULUS));
+            BigUint { limbs: part.to_vec() }
+        }).collect()
+    }
     #[cfg(test)]
     pub(crate) fn operation_counts(&self) -> HashMap<OpKind, usize> {
         let mut counts = HashMap::new();
@@ -382,6 +424,8 @@ impl CircuitBuilder {
             * (std::mem::size_of::<(OperationKey<8>, usize)>() + 1)
             + 2 * s.derived_fp2.capacity().next_power_of_two()
                 * (std::mem::size_of::<(OperationKey<16>, usize)>() + 1)
+            + 2 * s.derived_wide.capacity().next_power_of_two()
+                * (std::mem::size_of::<(OperationKey<40>, usize)>() + 1)
             + 64;
         let hits = s
             .sharing_hits
@@ -409,6 +453,7 @@ impl CircuitBuilder {
             s.cache_allocation.begin();
             drop(s.derived);
             drop(s.derived_fp2);
+            drop(s.derived_wide);
             assert_eq!(cache_allocation::Counters::end().live, 0);
         }
         Trace {
@@ -633,6 +678,10 @@ impl Trace {
                 OpKind::WeightedMac => limbs(crate::weighted_scalar::ScalarTable::advice(&v).1),
                 OpKind::Fp2Mul => crate::tables::Fp2MulTable::evaluate(&v),
                 OpKind::Fp2Nonresidue => crate::tables::Fp2NonresidueTable::evaluate(&v),
+                k @ (OpKind::Fp6Evaluate | OpKind::Fp6Interpolate) => {
+                    let (count, outputs) = k.linear().unwrap();
+                    LinearTable::evaluate(count, outputs, &v)
+                }
                 k => field_eval(k, &v),
             };
             for (&i, &v) in op.outputs.iter().zip(&out) {
@@ -654,6 +703,7 @@ impl Trace {
         let mut scalar = None;
         let mut fused = None;
         let mut nonresidue = None;
+        let mut linear = HashMap::new();
         let mut hash = None;
         let mut fields = HashMap::new();
         let mut words = HashMap::new();
@@ -691,6 +741,13 @@ impl Trace {
                 }
                 OpKind::Fp2Nonresidue => {
                     let table = nonresidue.get_or_insert_with(crate::tables::Fp2NonresidueTable::new);
+                    table.table.satisfies(&table.witness(&inputs, &outputs))
+                }
+                k @ (OpKind::Fp6Evaluate | OpKind::Fp6Interpolate) => {
+                    let table = linear.entry(k).or_insert_with(|| {
+                        let (count, outputs) = k.linear().unwrap();
+                        LinearTable::new(count, outputs)
+                    });
                     table.table.satisfies(&table.witness(&inputs, &outputs))
                 }
                 OpKind::WeightedMac => {

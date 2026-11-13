@@ -1,6 +1,6 @@
 //! Bounded integer arithmetic with linear expressions folded into sparse rows.
 use ark_bn254::Fq;
-use ark_ff::{BigInt, PrimeField};
+use ark_ff::{BigInt, Field, PrimeField};
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
 use num_bigint::BigUint;
 use std::sync::OnceLock;
@@ -188,6 +188,36 @@ impl BooleanBuilder {
             };
         }
         self.zero(carry);
+    }
+    /// Constrains Σ columns[i]·2^i ≡ 0 modulo 2^columns.len(): full adders
+    /// reduce every column to two entries, then a ripple sum must be zero.
+    /// Carries out of the top column do not affect the residue.
+    pub fn zero_sum(&mut self, mut columns: Vec<Vec<Expr>>) {
+        let width = columns.len();
+        for i in 0..width {
+            while columns[i].len() > 2 {
+                let a = columns[i].pop().unwrap();
+                let b = columns[i].pop().unwrap();
+                let c = columns[i].pop().unwrap();
+                let ab = self.xor(&a, &b);
+                columns[i].push(self.xor(&ab, &c));
+                if i + 1 < width {
+                    let carry = self.majority(&a, &b, &c);
+                    columns[i + 1].push(carry);
+                }
+            }
+        }
+        let mut carry = vec![];
+        for (i, column) in columns.iter().enumerate() {
+            let a = column.first().cloned().unwrap_or_default();
+            let b = column.get(1).cloned().unwrap_or_default();
+            let ab = self.xor(&a, &b);
+            let sum = self.xor(&ab, &carry);
+            if i + 1 < width {
+                carry = self.majority(&a, &b, &carry);
+            }
+            self.zero(sum);
+        }
     }
     pub fn finish(self) -> BooleanTable {
         let useful = self.gates.len();
@@ -531,6 +561,442 @@ impl Fp2NonresidueTable {
             for bit in 0..64 { z[(Self::OUTPUT_WORD + j) * 128 + bit] = word >> bit & 1 != 0; }
         }
         z
+    }
+}
+
+/// One canonical output r of an exact Fq linear relation over canonical inputs x:
+/// divisor·r ≡ Σ coefficient·x (mod p).
+pub(crate) struct Combination {
+    pub divisor: u64,
+    pub terms: &'static [(usize, i64)],
+}
+impl Combination {
+    /// Magnitude sums of the negative and of the positive coefficients.
+    fn sums(&self) -> (u64, u64) {
+        self.terms.iter().fold((0, 0), |(n, s), &(_, c)| {
+            if c < 0 { (n + c.unsigned_abs(), s) } else { (n, s + c as u64) }
+        })
+    }
+    /// K = Σ|negative| + divisor: honest quotients lie in [0, Σpositive + K).
+    fn offset(&self) -> u64 {
+        self.sums().0 + self.divisor
+    }
+    pub(crate) fn quotient_bits(&self) -> usize {
+        (u64::BITS - (self.sums().1 + self.offset() - 1).leading_zeros()) as usize
+    }
+}
+
+/// Signed powers of two (exponent, negative) summing to c, non-adjacent form.
+fn signed_digits(mut c: u64) -> Vec<(usize, bool)> {
+    let mut digits = Vec::new();
+    let mut e = 0;
+    while c != 0 {
+        if c & 1 == 1 {
+            let negative = c & 3 == 3;
+            digits.push((e, negative));
+            c = if negative { c + 1 } else { c - 1 };
+        }
+        c >>= 1;
+        e += 1;
+    }
+    digits
+}
+
+/// Toom-3 evaluations of a0 + a1·v + a2·v² at 1, -1 and u, u² = -1.
+/// Inputs a0.c0, a0.c1, a1.c0, a1.c1, a2.c0, a2.c1; A(u) = (a0 - a2) + u·a1.
+pub(crate) static FP6_EVALUATION: [Combination; 6] = [
+    Combination { divisor: 1, terms: &[(0, 1), (2, 1), (4, 1)] },
+    Combination { divisor: 1, terms: &[(1, 1), (3, 1), (5, 1)] },
+    Combination { divisor: 1, terms: &[(0, 1), (2, -1), (4, 1)] },
+    Combination { divisor: 1, terms: &[(1, 1), (3, -1), (5, 1)] },
+    Combination { divisor: 1, terms: &[(0, 1), (3, -1), (4, -1)] },
+    Combination { divisor: 1, terms: &[(1, 1), (2, 1), (5, -1)] },
+];
+
+/// Fp6 product (v³ = 9+u) from the Fp2 products of the evaluations at
+/// 0, 1, -1, u and ∞: inputs P0, P1, P-1, Pu, P∞ (c0, c1 each), outputs r0, r1, r2.
+/// With c(x) the degree-4 product, c2 = (P1+P-1)/2 - P0 - P∞, c1 + c3 = (P1-P-1)/2,
+/// c1 - c3 = -u(Pu - c0 + c2 - c4), then r0 = c0 + ξc3, r1 = c1 + ξc4, r2 = c2.
+pub(crate) static FP6_INTERPOLATION: [Combination; 6] = [
+    Combination { divisor: 2, terms: &[(0, 4), (1, 18), (2, 4), (3, -5), (4, -5), (5, -4), (6, -1), (7, -9), (8, 2), (9, 18)] },
+    Combination { divisor: 2, terms: &[(0, -18), (1, 4), (2, 5), (3, 4), (4, 4), (5, -5), (6, 9), (7, -1), (8, -18), (9, 2)] },
+    Combination { divisor: 4, terms: &[(1, -4), (2, 1), (3, 1), (4, -1), (5, 1), (7, 2), (8, 36), (9, -8)] },
+    Combination { divisor: 4, terms: &[(0, 4), (2, -1), (3, 1), (4, -1), (5, -1), (6, -2), (8, 8), (9, 36)] },
+    Combination { divisor: 2, terms: &[(0, -2), (2, 1), (4, 1), (8, -2)] },
+    Combination { divisor: 2, terms: &[(1, -2), (3, 1), (5, 1), (9, -2)] },
+];
+
+/// Exact Fq linear map with small divisors, one integer relation per output.
+/// External 128-bit words: the inputs, then the outputs, four per element;
+/// each output's quotient bits follow in output order. Output j satisfies
+/// divisor·r + q·p + N = P + K·p with N, P its negative and positive terms.
+/// Both sides stay below 2^width, so equality modulo 2^width is exact.
+pub(crate) struct LinearTable {
+    pub table: BooleanTable,
+    pub inputs: usize,
+    pub outputs: &'static [Combination],
+}
+impl LinearTable {
+    pub fn new(inputs: usize, outputs: &'static [Combination]) -> Self {
+        Self { table: Self::builder(inputs, outputs).finish(), inputs, outputs }
+    }
+    pub fn geometry(inputs: usize, outputs: &[Combination]) -> usize {
+        Self::builder(inputs, outputs).gates.len()
+    }
+    pub fn output_word(&self) -> usize {
+        4 * self.inputs
+    }
+    pub fn quotient_bit(&self) -> usize {
+        512 * (self.inputs + self.outputs.len())
+    }
+    fn builder(inputs: usize, outputs: &[Combination]) -> BooleanBuilder {
+        let elements = inputs + outputs.len();
+        let quotient_bit = 512 * elements;
+        let mut b = BooleanBuilder::new(
+            quotient_bit + outputs.iter().map(Combination::quotient_bits).sum::<usize>(),
+        );
+        for word in 0..4 * elements {
+            for bit in 64..128 { b.gates[word * 128 + bit] = Gate::Linear(vec![]); }
+        }
+        let mut v = (0..elements).map(|i| (0..256)
+            .map(|bit| vec![(i * 4 + bit / 64) * 128 + bit % 64]).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        for x in &v { b.canonical(x, &crate::BASE_MODULUS); }
+        // Enforce before dropping: p < 2^254.
+        for x in &mut v {
+            for bit in x.drain(254..) { b.zero(bit); }
+        }
+        let p = crate::trace::integer(&crate::BASE_MODULUS);
+        let max = (BigUint::from(1u32) << 254usize) - 1u32;
+        let mut q_at = quotient_bit;
+        for (j, out) in outputs.iter().enumerate() {
+            let bits = out.quotient_bits();
+            let q = (q_at..q_at + bits).map(|i| vec![i]).collect::<Vec<_>>();
+            q_at += bits;
+            // (element, shift, left side); negative coefficients join the remainder.
+            let mut terms = signed_digits(out.divisor).into_iter()
+                .map(|(e, negative)| (inputs + j, e, !negative)).collect::<Vec<_>>();
+            for &(i, c) in out.terms {
+                for (e, negative) in signed_digits(c.unsigned_abs()) {
+                    terms.push((i, e, (c < 0) != negative));
+                }
+            }
+            let offset = BigUint::from(out.offset()) * &p;
+            let side = |left: bool| terms.iter().filter(|t| t.2 == left)
+                .map(|t| &max << t.1).sum::<BigUint>();
+            let left = side(true) + ((BigUint::from(1u32) << bits) - 1u32) * &p;
+            let width = left.bits().max((side(false) + &offset).bits()) as usize;
+            let modulus = BigUint::from(1u32) << width;
+            // Left minus right modulo 2^width. A right term enters complemented:
+            // -x·2^e = (2^254-1-x)·2^e - (2^254-1)·2^e; constants collect in `fixed`.
+            let mut fixed = &modulus - &offset;
+            let one = b.one();
+            let mut columns = vec![Vec::new(); width];
+            for &(i, e, left) in &terms {
+                for (bit, x) in v[i].iter().enumerate() {
+                    if e + bit < width {
+                        columns[e + bit].push(if left { x.clone() } else { b.xor(x, &one) });
+                    }
+                }
+                if !left {
+                    fixed = (fixed + &modulus - (&max << e)) % &modulus;
+                }
+            }
+            for t in (0..256).filter(|&t| p.bit(t as u64)) {
+                for (k, x) in q.iter().enumerate() {
+                    if t + k < width { columns[t + k].push(x.clone()); }
+                }
+            }
+            for (t, column) in columns.iter_mut().enumerate() {
+                if fixed.bit(t as u64) { column.push(one.clone()); }
+            }
+            b.zero_sum(columns);
+        }
+        b
+    }
+    /// Quotients and canonical remainders. Malformed inputs are reduced for the
+    /// auxiliary values only; the relation itself reads the raw words.
+    pub fn advice(inputs: usize, outputs: &[Combination], words: &[u64]) -> (Vec<u64>, Vec<u64>) {
+        assert_eq!(words.len(), 4 * inputs);
+        static INVERSES: OnceLock<Vec<Fq>> = OnceLock::new();
+        let inverses = INVERSES.get_or_init(|| (0..16u64)
+            .map(|d| Fq::from(d).inverse().unwrap_or_default()).collect());
+        let x = words.chunks_exact(4).map(|w| {
+            let mut w: [u64; 4] = w.try_into().unwrap();
+            while w.iter().rev().cmp(crate::BASE_MODULUS.iter().rev()).is_ge() {
+                w = wrapping_sub(w, crate::BASE_MODULUS);
+            }
+            Fq::from_bigint(BigInt::new(w)).expect("reduced below p")
+        }).collect::<Vec<_>>();
+        let mut q = Vec::with_capacity(outputs.len());
+        let mut r = Vec::with_capacity(4 * outputs.len());
+        for out in outputs {
+            let sum = out.terms.iter().map(|&(i, c)| x[i] * Fq::from(c)).sum::<Fq>();
+            let value = (sum * inverses[out.divisor as usize]).into_bigint().0;
+            // q·p = P + K·p - N - divisor·r exactly and q < 2^64, so the low
+            // limbs and p^-1 mod 2^64 determine q.
+            let mut low = out.offset().wrapping_mul(crate::BASE_MODULUS[0])
+                .wrapping_sub(out.divisor.wrapping_mul(value[0]));
+            for &(i, c) in out.terms {
+                low = low.wrapping_add((c as u64).wrapping_mul(words[4 * i]));
+            }
+            q.push(low.wrapping_mul(P_INVERSE[0]));
+            r.extend(value);
+        }
+        (q, r)
+    }
+    pub fn evaluate(inputs: usize, outputs: &[Combination], words: &[u64]) -> Vec<u64> {
+        Self::advice(inputs, outputs, words).1
+    }
+    pub fn witness(&self, inputs: &[u64], outputs: &[u64]) -> Vec<bool> {
+        assert_eq!(outputs.len(), 4 * self.outputs.len());
+        let (q, r) = Self::advice(self.inputs, self.outputs, inputs);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+            for bit in 0..64 { z[j * 128 + bit] = word >> bit & 1 != 0; }
+        }
+        let mut at = self.quotient_bit();
+        for (out, &value) in self.outputs.iter().zip(&q) {
+            for bit in 0..out.quotient_bits() { z[at + bit] = value >> bit & 1 != 0; }
+            at += out.quotient_bits();
+        }
+        self.table.fill(&mut z);
+        for (j, &word) in outputs.iter().enumerate() {
+            for bit in 0..64 { z[(self.output_word() + j) * 128 + bit] = word >> bit & 1 != 0; }
+        }
+        z
+    }
+}
+
+#[cfg(test)]
+mod linear_tests {
+    use super::*;
+    use ark_bn254::{Fq2, Fq6};
+
+    fn element(seed: &mut u64) -> Fq {
+        let bytes = (0..4).flat_map(|_| {
+            *seed ^= *seed << 13; *seed ^= *seed >> 7; *seed ^= *seed << 17;
+            seed.to_le_bytes()
+        }).collect::<Vec<_>>();
+        Fq::from_le_bytes_mod_order(&bytes)
+    }
+    fn words(x: &[Fq]) -> Vec<u64> {
+        x.iter().flat_map(|v| v.into_bigint().0).collect()
+    }
+    fn fq(w: &[u64]) -> Fq {
+        Fq::from_bigint(BigInt::new(w.try_into().unwrap())).unwrap()
+    }
+    fn csr(t: &BooleanTable) -> usize {
+        [&t.r1cs.a_0, &t.r1cs.b_0, &t.r1cs.c_0].iter()
+            .map(|m| m.rows.iter().map(Vec::len).sum::<usize>()).sum()
+    }
+
+    /// Alternative Toom-3 points 0, 1, -1, 2, ∞: P0, P1, P-1, P2, P∞.
+    static TOOM_TWO_INTERPOLATION: [Combination; 6] = [
+        Combination { divisor: 6, terms: &[(0, 33), (1, -3), (2, -27), (3, 3), (4, -9), (5, 1), (6, 9), (7, -1), (8, -108), (9, 12)] },
+        Combination { divisor: 6, terms: &[(0, 3), (1, 33), (2, -3), (3, -27), (4, -1), (5, -9), (6, 1), (7, 9), (8, -12), (9, -108)] },
+        Combination { divisor: 6, terms: &[(0, -3), (2, 6), (4, -2), (6, -1), (8, 66), (9, -6)] },
+        Combination { divisor: 6, terms: &[(1, -3), (3, 6), (5, -2), (7, -1), (8, 6), (9, 66)] },
+        Combination { divisor: 2, terms: &[(0, -2), (2, 1), (4, 1), (8, -2)] },
+        Combination { divisor: 2, terms: &[(1, -2), (3, 1), (5, 1), (9, -2)] },
+    ];
+    /// Current six-product schedule fused: a=c0d0, b=c1d1, d=c2d2,
+    /// e=(c1+c2)(d1+d2), f=(c0+c1)(d0+d1), g=(c0+c2)(d0+d2).
+    static KARATSUBA_COMBINATION: [Combination; 6] = [
+        Combination { divisor: 1, terms: &[(0, 1), (6, 9), (2, -9), (4, -9), (7, -1), (3, 1), (5, 1)] },
+        Combination { divisor: 1, terms: &[(1, 1), (6, 1), (2, -1), (4, -1), (7, 9), (3, -9), (5, -9)] },
+        Combination { divisor: 1, terms: &[(8, 1), (0, -1), (2, -1), (4, 9), (5, -1)] },
+        Combination { divisor: 1, terms: &[(9, 1), (1, -1), (3, -1), (4, 1), (5, 9)] },
+        Combination { divisor: 1, terms: &[(10, 1), (0, -1), (2, 1), (4, -1)] },
+        Combination { divisor: 1, terms: &[(11, 1), (1, -1), (3, 1), (5, -1)] },
+    ];
+    static KARATSUBA_SUMS: [Combination; 6] = [
+        Combination { divisor: 1, terms: &[(2, 1), (4, 1)] },
+        Combination { divisor: 1, terms: &[(3, 1), (5, 1)] },
+        Combination { divisor: 1, terms: &[(0, 1), (2, 1)] },
+        Combination { divisor: 1, terms: &[(1, 1), (3, 1)] },
+        Combination { divisor: 1, terms: &[(0, 1), (4, 1)] },
+        Combination { divisor: 1, terms: &[(1, 1), (5, 1)] },
+    ];
+    /// Granger–Scott pair (a, b): a + b and a + ξb.
+    static CYCLOTOMIC_SUMS: [Combination; 4] = [
+        Combination { divisor: 1, terms: &[(0, 1), (2, 1)] },
+        Combination { divisor: 1, terms: &[(1, 1), (3, 1)] },
+        Combination { divisor: 1, terms: &[(0, 1), (2, 9), (3, -1)] },
+        Combination { divisor: 1, terms: &[(1, 1), (2, 1), (3, 9)] },
+    ];
+    /// Pair outputs from w = (a+b)(a+ξb), t = ab, a, b: 3(w - t - ξt) - 2a and 6t + 2b.
+    static CYCLOTOMIC_OUTPUTS: [Combination; 4] = [
+        Combination { divisor: 1, terms: &[(0, 3), (2, -30), (3, 3), (4, -2)] },
+        Combination { divisor: 1, terms: &[(1, 3), (2, -3), (3, -30), (5, -2)] },
+        Combination { divisor: 1, terms: &[(2, 6), (6, 2)] },
+        Combination { divisor: 1, terms: &[(3, 6), (7, 2)] },
+    ];
+
+    #[test]
+    fn linear_relation_kernel_costs() {
+        let kernels: [(&str, usize, &'static [Combination]); 7] = [
+            ("fp6_evaluation", 6, &FP6_EVALUATION),
+            ("fp6_interpolation", 10, &FP6_INTERPOLATION),
+            ("toom_two_interpolation", 10, &TOOM_TWO_INTERPOLATION),
+            ("karatsuba_combination", 12, &KARATSUBA_COMBINATION),
+            ("karatsuba_sums", 6, &KARATSUBA_SUMS),
+            ("cyclotomic_sums", 4, &CYCLOTOMIC_SUMS),
+            ("cyclotomic_outputs", 8, &CYCLOTOMIC_OUTPUTS),
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for (name, inputs, outputs) in kernels {
+            let table = LinearTable::new(inputs, outputs);
+            assert_eq!(table.table.gates.len(), LinearTable::geometry(inputs, outputs));
+            let zero = vec![0; 4 * inputs];
+            assert!(table.table.satisfies(&table.witness(&zero, &vec![0; 4 * outputs.len()])));
+            for case in 0..48 {
+                let x = (0..inputs).map(|i| match case {
+                    0 => Fq::from(-1i64),
+                    1 => if i % 2 == 0 { Fq::from(-1i64) } else { Fq::from(0u64) },
+                    _ => element(&mut seed),
+                }).collect::<Vec<_>>();
+                let w = words(&x);
+                let out = LinearTable::evaluate(inputs, outputs, &w);
+                for (j, o) in outputs.iter().enumerate() {
+                    let want = o.terms.iter().map(|&(i, c)| x[i] * Fq::from(c)).sum::<Fq>()
+                        * Fq::from(o.divisor).inverse().unwrap();
+                    assert_eq!(fq(&out[4 * j..4 * j + 4]), want, "{name} output {j}");
+                }
+                assert!(table.table.satisfies(&table.witness(&w, &out)), "{name} honest {case}");
+                let mut bad = out.clone();
+                bad[0] ^= 1;
+                assert!(!table.table.satisfies(&table.witness(&w, &bad)), "{name} flipped output");
+            }
+            let qbits = outputs.iter().map(Combination::quotient_bits).collect::<Vec<_>>();
+            println!(
+                "LINEAR_KERNEL {name} inputs={inputs} outputs={} useful={} width={} words={} csr={} ports={} quotient_bits={qbits:?}",
+                outputs.len(), table.table.gates.len(), table.table.r1cs.k(),
+                table.table.gates.len().div_ceil(128), csr(&table.table), 4 * (inputs + outputs.len()),
+            );
+        }
+        let add = ArithmeticTable::geometry(Kind::Add, crate::BASE_MODULUS) + 1024;
+        let sub = ArithmeticTable::geometry(Kind::Sub, crate::BASE_MODULUS) + 1024;
+        println!(
+            "INCUMBENT_KERNEL fp2_mul={} base_add={add} base_sub={sub} fp2_nonresidue={}",
+            Fp2MulTable::geometry(), Fp2NonresidueTable::geometry()
+        );
+    }
+
+    #[test]
+    fn toom_fp6_product_matches_native_multiplication() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for case in 0..64 {
+            let mut fp2 = || Fq2::new(element(&mut seed), element(&mut seed));
+            let (a, b) = if case == 0 {
+                (Fq6::new(Fq2::from(-1i64), Fq2::from(-1i64), Fq2::from(-1i64)), Fq6::new(fp2(), fp2(), fp2()))
+            } else {
+                (Fq6::new(fp2(), fp2(), fp2()), Fq6::new(fp2(), fp2(), fp2()))
+            };
+            let eval = |x: &Fq6| {
+                let w = words(&[x.c0.c0, x.c0.c1, x.c1.c0, x.c1.c1, x.c2.c0, x.c2.c1]);
+                let out = LinearTable::evaluate(6, &FP6_EVALUATION, &w);
+                (0..3).map(|i| Fq2::new(fq(&out[8 * i..8 * i + 4]), fq(&out[8 * i + 4..8 * i + 8])))
+                    .collect::<Vec<_>>()
+            };
+            let (ea, eb) = (eval(&a), eval(&b));
+            let u = Fq2::new(Fq::from(0u64), Fq::from(1u64));
+            assert_eq!(ea[0], a.c0 + a.c1 + a.c2);
+            assert_eq!(ea[1], a.c0 - a.c1 + a.c2);
+            assert_eq!(ea[2], a.c0 + a.c1 * u - a.c2);
+            let products = [a.c0 * b.c0, ea[0] * eb[0], ea[1] * eb[1], ea[2] * eb[2], a.c2 * b.c2];
+            let w = words(&products.iter().flat_map(|x| [x.c0, x.c1]).collect::<Vec<_>>());
+            let r = LinearTable::evaluate(10, &FP6_INTERPOLATION, &w);
+            let c = a * b;
+            assert_eq!(r, words(&[c.c0.c0, c.c0.c1, c.c1.c0, c.c1.c1, c.c2.c0, c.c2.c1]), "case {case}");
+        }
+    }
+
+    /// Recomputes every gate after `from` from the current inputs and earlier gates.
+    fn rehint_after(t: &BooleanTable, z: &mut [bool], from: usize) {
+        for i in from..t.gates.len() {
+            z[i] = match &t.gates[i] {
+                Gate::Input => continue,
+                Gate::Product(a, b) => BooleanTable::eval(a, z) & BooleanTable::eval(b, z),
+                Gate::Linear(a) => BooleanTable::eval(a, z),
+                Gate::Zero(_) => false,
+            };
+        }
+    }
+
+    #[test]
+    fn toom_relations_reject_forged_rows() {
+        let p = crate::trace::integer(&crate::BASE_MODULUS);
+        let one = BigUint::from(1u32);
+        let mut seed = 0x51f1_5eed_c0de_4b1du64;
+        for (inputs, outputs) in [(6usize, &FP6_EVALUATION[..]), (10, &FP6_INTERPOLATION[..])] {
+            let table = LinearTable::new(inputs, outputs);
+            let mut cases = vec![vec![Fq::from(0u64); inputs], vec![-Fq::from(1u64); inputs]];
+            for pattern in 0..4 {
+                cases.push((0..inputs).map(|i| if (i + pattern) % 2 == 0 { -Fq::from(1u64) } else { Fq::from(0u64) }).collect());
+            }
+            for _ in 0..10 {
+                cases.push((0..inputs).map(|_| element(&mut seed)).collect());
+            }
+            let mut extremes = vec![(u64::MAX, 0u64); outputs.len()];
+            for (case, x) in cases.iter().enumerate() {
+                let w = words(x);
+                let (q, r) = LinearTable::advice(inputs, outputs, &w);
+                for (j, o) in outputs.iter().enumerate() {
+                    assert!(q[j] < 1 << o.quotient_bits());
+                    extremes[j] = (extremes[j].0.min(q[j]), extremes[j].1.max(q[j]));
+                }
+                let honest = table.witness(&w, &r);
+                assert!(table.table.satisfies(&honest), "honest {inputs} {case}");
+                // Every other quotient, retained with all later gates rehinted.
+                let mut at = table.quotient_bit();
+                for (j, o) in outputs.iter().enumerate() {
+                    for wrong in (0..1u64 << o.quotient_bits()).filter(|&v| v != q[j]) {
+                        let mut z = honest.clone();
+                        for bit in 0..o.quotient_bits() { z[at + bit] = wrong >> bit & 1 != 0; }
+                        rehint_after(&table.table, &mut z, table.table.one + 1);
+                        assert!(!table.table.satisfies(&z), "quotient {j}={wrong}");
+                    }
+                    at += o.quotient_bits();
+                }
+                // Wrong, congruent-alias and noncanonical supplied outputs.
+                for j in 0..outputs.len() {
+                    let value = crate::trace::integer(&r[4 * j..4 * j + 4]);
+                    let mut forged = vec![(&value + 1u32) % &p, &value + &p, p.clone(), (&one << 254usize) + 1u32];
+                    forged.push((&one << 256usize) - 1u32);
+                    for f in forged.into_iter().filter(|f| f.bits() <= 256) {
+                        let mut out = r.clone();
+                        out[4 * j..4 * j + 4].copy_from_slice(&crate::trace::limbs(f));
+                        assert!(!table.table.satisfies(&table.witness(&w, &out)), "output {j}");
+                    }
+                }
+                if case > 2 { continue; }
+                // Noncanonical raw inputs with outputs of the reduced value.
+                for i in 0..inputs {
+                    for raw in [p.clone(), &p + 1u32, (&one << 254usize) + 1u32, (&one << 256usize) - 1u32] {
+                        let mut bad = w.clone();
+                        bad[4 * i..4 * i + 4].copy_from_slice(&crate::trace::limbs(raw));
+                        let out = LinearTable::evaluate(inputs, outputs, &bad);
+                        assert!(!table.table.satisfies(&table.witness(&bad, &out)), "raw input {i}");
+                    }
+                }
+                // Nonzero high halves on every external word.
+                for word in 0..4 * (inputs + outputs.len()) {
+                    let mut z = honest.clone();
+                    z[word * 128 + 64] = true;
+                    assert!(!table.table.satisfies(&z), "high half {word}");
+                }
+                // Faulty internal producers, every later gate rehinted.
+                for gate in (table.table.one + 1..table.table.gates.len()).step_by(89) {
+                    if !matches!(table.table.gates[gate], Gate::Product(_, _) | Gate::Linear(_)) { continue; }
+                    let mut z = honest.clone();
+                    z[gate] ^= true;
+                    rehint_after(&table.table, &mut z, gate + 1);
+                    assert!(!table.table.satisfies(&z), "faulty gate {gate}");
+                }
+            }
+            println!("TOOM_KERNEL_ATTACKS inputs={inputs} cases={} quotient_ranges={extremes:?}", cases.len());
+        }
     }
 }
 

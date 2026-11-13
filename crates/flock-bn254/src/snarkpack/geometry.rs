@@ -812,3 +812,87 @@ fn terminal_native_equation_oracle() {
         "NATIVE_ORACLE contributions=10 pairs=18 distinct_full_width_weights=9 valid=1 single_invalid=10 cancellation_rejected=1"
     );
 }
+
+type Counts = std::collections::HashMap<OpKind, usize>;
+fn census(site: &str, b: &CircuitBuilder, before: &Counts) {
+    let counts = b
+        .operation_counts()
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let d = v - before.get(&k).copied().unwrap_or(0);
+            (d > 0).then(|| (format!("{k:?}"), d))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    println!("CENSUS {site} {}", serde_json::json!(counts));
+}
+fn census_site<T>(site: &str, setup: impl FnOnce(&Context<'_>) -> T, run: impl FnOnce(&Context<'_>, T)) {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let inputs = setup(&c);
+    let before = b.operation_counts();
+    run(&c, inputs);
+    census(site, &b, &before);
+}
+
+/// Operations emitted per extension call site by the shipping gadgets. One fold
+/// round shares wires as the circuit does: its ten admitted values feed five
+/// joint powers with the round's two scalars, folded into admitted accumulators.
+#[test]
+fn extension_call_site_census() {
+    let two = |c: &Context<'_>| (Fp12::witness(c), Fp12::witness(c));
+    census_site("fp6_product", two, |c, (x, y)| {
+        x.c0.mul(c, &y.c0);
+    });
+    census_site("fp12_product", two, |c, (x, y)| {
+        x.mul(c, &y);
+    });
+    census_site("fp12_square", two, |c, (x, _)| {
+        x.square(c);
+    });
+    census_site("cyclotomic_square", two, |c, (x, _)| {
+        pairing::cyclotomic_square(c, &x);
+    });
+    census_site("fp12_frobenius_1", two, |c, (x, _)| {
+        x.frobenius(c, 1);
+    });
+    census_site(
+        "fp12_mul_034",
+        |c| (Fp12::witness(c), [Fp2::witness(c), Fp2::witness(c), Fp2::witness(c)]),
+        |c, (x, [a, b, d])| {
+            x.mul_034(c, &a, &b, &d);
+        },
+    );
+    census_site("gt_admission", |c| Fp12::witness(c), |c, x| {
+        Gt::checked(c, &x);
+    });
+    census_site("final_exponentiation", |c| Fp12::witness(c), |c, x| {
+        final_exponentiation(c, &x);
+    });
+    let g2 = |c: &Context<'_>| Point { x: Fp2::witness(c), y: Fp2::witness(c) };
+    let g1 = |c: &Context<'_>| Point { x: Fp::witness(c), y: Fp::witness(c) };
+    census_site("prepared_variable", g2, |c, q| {
+        Prepared::variable(c, &q);
+    });
+    for pairs in [1usize, 2] {
+        census_site(
+            &format!("miller_loop_{pairs}"),
+            |c| (0..pairs).map(|_| (g1(c), Prepared::variable(c, &g2(c)))).collect::<Vec<_>>(),
+            |c, v| {
+                let refs = v.iter().map(|(p, q)| (p, q)).collect::<Vec<_>>();
+                miller_loop(c, &refs);
+            },
+        );
+    }
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let accumulators = (0..5).map(|_| Gt::checked(&c, &Fp12::witness(&c))).collect::<Vec<_>>();
+    let (inverse, challenge) = (BigUint::new_witness(&b, 4), BigUint::new_witness(&b, 4));
+    let before = b.operation_counts();
+    let values = (0..10).map(|_| Gt::checked(&c, &Fp12::witness(&c))).collect::<Vec<_>>();
+    census("round_admissions", &b, &before);
+    let before = b.operation_counts();
+    for (i, acc) in accumulators.iter().enumerate() {
+        acc.mul(&c, &Gt::pow_product2(&c, &values[2 * i], &inverse, &values[2 * i + 1], &challenge));
+    }
+    census("round_folds", &b, &before);
+}

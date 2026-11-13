@@ -222,6 +222,31 @@ fn diagnostics(trace: &Trace, w: &WitnessFiller) -> bool {
                     && r[1] == (&v[0] + &v[1] * 9u32) % &p
             }
             OpKind::InverseFq => field(BASE_MODULUS, Kind::Mul, &input, &output, true),
+            OpKind::Fp6Evaluate | OpKind::Fp6Interpolate => {
+                let fq = |v: &[u64]| Fq::from_bigint(ark_ff::BigInt(v.try_into().unwrap()));
+                match (
+                    input.chunks_exact(4).map(fq).collect::<Option<Vec<_>>>(),
+                    output.chunks_exact(4).map(fq).collect::<Option<Vec<_>>>(),
+                ) {
+                    (Some(v), Some(r)) => {
+                        let e = |x: &[Fq], i: usize| Fq2::new(x[2 * i], x[2 * i + 1]);
+                        let u = Fq2::new(Fq::ZERO, Fq::ONE);
+                        if op.kind == OpKind::Fp6Evaluate {
+                            let (a0, a1, a2) = (e(&v, 0), e(&v, 1), e(&v, 2));
+                            [a0 + a1 + a2, a0 - a1 + a2, a0 + u * a1 - a2] == [e(&r, 0), e(&r, 1), e(&r, 2)]
+                        } else {
+                            // r = c mod (v³ - ξ) for the degree-4 c with c(0) = P0 and top
+                            // coefficient P∞; c must also take the values P1, P-1, Pu at 1, -1, u.
+                            let xi = Fq2::new(Fq::from(9u64), Fq::ONE);
+                            let (p0, pi) = (e(&v, 0), e(&v, 4));
+                            let c = [p0, e(&r, 1) - xi * pi, e(&r, 2), (e(&r, 0) - p0) * xi.inverse().unwrap(), pi];
+                            let at = |t: Fq2| c.iter().rev().fold(Fq2::ZERO, |acc, &k| acc * t + k);
+                            at(Fq2::ONE) == e(&v, 1) && at(-Fq2::ONE) == e(&v, 2) && at(u) == e(&v, 3)
+                        }
+                    }
+                    _ => false,
+                }
+            }
             // Hash/state/word relations have separate independent full-byte
             // endpoint parity above; no Boolean-gadget coverage claimed here.
             _ => true,
