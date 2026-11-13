@@ -654,6 +654,9 @@ fn emit_whole_b2(mode: TerminalMode) {
         pairing::miller_pairs()
     );
     let geometry = Geometry::for_trace(&trace);
+    // This exercise builds its own trace (241 compressions, separate GT powers, generic G2
+    // scalar multiplication), so its operation counts and totals differ from those of
+    // `Circuit::emit`; every table both traces use has the same row shape (useful bits, pack).
     if mode == TerminalMode::Exact {
         assert_eq!(
             (
@@ -662,8 +665,8 @@ fn emit_whole_b2(mode: TerminalMode) {
                 geometry.capacity,
                 geometry.width_sum
             ),
-            (366728865, 536870912, 524288, 317952),
-            "accepted exact control geometry"
+            (221912977, 268435456, 131072, 758272),
+            "exact-terminal exercise geometry"
         );
     }
     let m = geometry.committed_words.ilog2() as usize + 7;
