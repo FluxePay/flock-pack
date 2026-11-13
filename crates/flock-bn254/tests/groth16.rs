@@ -707,13 +707,34 @@ fn batch_rejects_nonfinal_subgroup_infinity_and_scalar_aliases() {
 
 #[test]
 fn weighted_geometry_before_matrices() {
+    use flock_bn254::trace::{FieldModulus, OpKind};
     let (vk, _, _) = fixture();
     let b = CircuitBuilder::new();
     BatchVerifierCircuit::synthesize(&b, &vk, 2);
     let geometry = flock_bn254::backend::Geometry::for_trace(&b.build());
-    assert!(
-        geometry.padded_bits / geometry.capacity <= 262144,
+    // The scalar lowering (bounded multiply-accumulate rows and Fr additions) must not move
+    // the padded width to the next power of two, which would double the padded domain.
+    let scalar_width = geometry
+        .tables
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.kind,
+                OpKind::WeightedMac | OpKind::Field(FieldModulus::Scalar, _)
+            )
+        })
+        .map(|t| t.width)
+        .sum::<usize>();
+    assert_eq!(
+        geometry.width_sum.next_power_of_two(),
+        (geometry.width_sum - scalar_width).next_power_of_two(),
         "scalar lowering crosses padded table boundary"
+    );
+    // Capacity of 2^14 rows by a padded width of 2^20 bits.
+    assert!(
+        geometry.padded_bits <= 1 << 34,
+        "weighted B2 padded domain {} exceeds 2^34 bits",
+        geometry.padded_bits
     );
 }
 
