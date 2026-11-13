@@ -300,9 +300,15 @@ fn sp_small_reload() {
 
 #[test]
 fn actual_os_finite_process_cap_positive_negative_and_supervisor_survives() {
-    for (bytes, success) in [(64 << 20, true), (512 << 20, false)] {
+    const CAP: u64 = 128 << 20;
+    // Each case must be decided by its own request: the positive one fits under the cap with
+    // this much to spare and the negative one exceeds it by at least as much, measured from
+    // the address space the child holds just before it allocates.
+    const MARGIN: u64 = 16 << 20;
+    for (bytes, success) in [(64u64 << 20, true), (512 << 20, false)] {
         let output = std::process::Command::new("prlimit")
-            .args(["--as=134217728:134217728", "--"])
+            .arg(format!("--as={CAP}:{CAP}"))
+            .arg("--")
             .arg(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -312,22 +318,43 @@ fn actual_os_finite_process_cap_positive_negative_and_supervisor_survives() {
                 "--test-threads=1",
             ])
             .env("SP_TEST_ALLOCATE_BYTES", bytes.to_string())
+            // glibc gives the test thread its own malloc arena. Under this cap it keeps the
+            // arena's 64 MiB reservation only when the kernel places it on a 64 MiB boundary,
+            // so the child would start from either about 18 or about 82 MiB of address space.
+            .env("GLIBC_TUNABLES", "glibc.malloc.arena_max=1")
             .output()
             .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let before = text
+            .split("ADDRESS_SPACE_BEFORE=")
+            .nth(1)
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("child reports its address space before allocating");
+        if success {
+            assert!(
+                before + bytes + MARGIN <= CAP,
+                "positive case not under the cap: {before}"
+            );
+        } else {
+            assert!(
+                before + bytes >= CAP + MARGIN,
+                "negative case not over the cap: {before}"
+            );
+        }
         assert_eq!(
             output.status.success(),
             success,
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let text = String::from_utf8_lossy(&output.stdout);
         assert!(text.contains(if success {
             "TOUCHED"
         } else {
             "CAP_ALLOCATION_DENIED"
         }));
         println!(
-            "ACTUAL_RLIMIT_AS cap=134217728 requested={bytes} success={success} supervisor_alive=true"
+            "ACTUAL_RLIMIT_AS cap={CAP} before={before} requested={bytes} success={success} supervisor_alive=true"
         );
     }
 }
@@ -342,6 +369,14 @@ fn sp_os_allocate() {
         bytes > 0 && bytes <= 512 << 20,
         "tiny OS fixture allocation only"
     );
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let before_kib = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmSize:"))
+        .and_then(|v| v.trim().strip_suffix(" kB"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap();
+    println!("ADDRESS_SPACE_BEFORE={}", before_kib * 1024);
     let mut data = Vec::<u8>::new();
     if data.try_reserve_exact(bytes).is_err() {
         println!("CAP_ALLOCATION_DENIED");
