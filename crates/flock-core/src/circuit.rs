@@ -357,6 +357,17 @@ pub struct Circuit {
     fixed_public: Vec<Option<F128>>,
     wires: Vec<Vec<usize>>,
     sigma: Vec<u32>,
+    /// Per gate cell-slot: no wire touches it, so it is left out of the
+    /// wiring's grand product ([`Self::with_unwired_pruned`]). Empty when
+    /// pruning is off.
+    pruned: Vec<bool>,
+    /// Per gate cell-slot: every live cell is wired to a public word, so the
+    /// opening checks the column directly ([`Self::with_public_columns_opened`]).
+    /// `Some(p)` holds the public word index of each live row. Empty when off.
+    public_columns: Vec<Option<Vec<u32>>>,
+    /// Each cell-slot's position in the wiring's grand product
+    /// ([`Self::with_live_slots_packed`]). Empty means enumeration order.
+    gkr_slot: Vec<usize>,
     digest_cache: OnceLock<[u8; 32]>,
 }
 
@@ -536,6 +547,9 @@ impl Circuit {
             fixed_public,
             wires: classes,
             sigma,
+            pruned: Vec::new(),
+            public_columns: Vec::new(),
+            gkr_slot: Vec::new(),
             digest_cache: OnceLock::new(),
         };
         // Warm the digest here, at statement-construction time: it is a pure
@@ -561,10 +575,209 @@ impl Circuit {
     /// verifier, the in-circuit transcription's checker, and the sigma
     /// discharge, so the mask cannot drift between them.
     pub fn live_mask(&self) -> LiveMask {
+        let mut counts = self.cells.live_counts(&self.counts, self.num_public);
+        for (count, &pruned) in counts.iter_mut().zip(&self.pruned) {
+            if pruned {
+                *count = 0;
+            }
+        }
+        for (count, column) in counts.iter_mut().zip(&self.public_columns) {
+            if column.is_some() {
+                *count = 0;
+            }
+        }
+        if !self.gkr_slot.is_empty() {
+            let mut packed = vec![0; counts.len()];
+            for (iota, &q) in self.gkr_slot.iter().enumerate() {
+                packed[q] = counts[iota];
+            }
+            counts = packed;
+        }
         LiveMask {
             nu: self.cells.nu(),
-            counts: self.cells.live_counts(&self.counts, self.num_public),
+            counts,
         }
+    }
+
+    /// Leave every gate cell-slot that no wire touches out of the wiring
+    /// argument. Such a slot's cells are σ-fixed, so each contributes the
+    /// same factor `w + α·x + β` to both grand products: dropping them keeps
+    /// the identity, and they need no gather claim. Digest-bound.
+    pub fn with_unwired_pruned(mut self) -> Self {
+        assert!(self.gkr_slot.is_empty(), "pack the live slots last");
+        let nu = self.cells.nu();
+        let mut wired = vec![false; self.cells.num_gate_slots()];
+        for &idx in self.wires.iter().flatten() {
+            if let Some(w) = wired.get_mut(idx >> nu) {
+                *w = true;
+            }
+        }
+        if wired.iter().all(|&w| w) {
+            return self;
+        }
+        self.pruned = wired.iter().map(|&w| !w).collect();
+        self.digest_cache = OnceLock::new();
+        self.digest();
+        self
+    }
+
+    /// Take every gate cell-slot whose live cells are all wired to public
+    /// words out of the wiring's grand product. The verifier knows such a
+    /// column, so it keeps its gather claim, but the verifier computes the
+    /// value from the public words instead of reading it from the proof: the
+    /// opening checks the column directly. Its cells leave their classes (σ
+    /// rotates what remains of each) and the grand product skips them.
+    /// Digest-bound.
+    pub fn with_public_columns_opened(mut self) -> Self {
+        assert!(self.gkr_slot.is_empty(), "pack the live slots last");
+        let (nu, ng) = (self.cells.nu(), self.cells.num_gate_slots());
+        let rows = 1usize << nu;
+        let row_mask = rows - 1;
+        // Count how many distinct live cells in each gate slot sit in a wire
+        // class containing a public cell; classes are disjoint and live.
+        let mut pub_hits = vec![0usize; ng];
+        for class in &self.wires {
+            if !class.iter().any(|&x| (x >> nu) >= ng) {
+                continue;
+            }
+            for &x in class {
+                let slot = x >> nu;
+                if slot < ng {
+                    pub_hits[slot] += 1;
+                }
+            }
+        }
+        let mut columns: Vec<Option<Vec<u32>>> = vec![None; ng];
+        for iota in self.gathered_slots() {
+            let CellSlot::Gate { ty, .. } = self.cells.slots()[iota] else {
+                unreachable!("the first num_gate_slots cell-slots are gate slots")
+            };
+            let live = self.counts[ty].min(rows);
+            if live > 0 && pub_hits[iota] == live {
+                columns[iota] = Some(vec![u32::MAX; live]);
+            }
+        }
+        if columns.iter().all(Option::is_none) {
+            return self;
+        }
+        // Public slots follow gate slots in ascending canonical class order, so
+        // the first index past the gate slots is the class's public word.
+        for class in &self.wires {
+            let Some(&p) = class.iter().find(|&&x| (x >> nu) >= ng) else {
+                continue;
+            };
+            let CellSlot::Public { s } = self.cells.slots()[p >> nu] else {
+                unreachable!("wired cells past the gate slots are public cells")
+            };
+            let word = ((s << nu) | (p & row_mask)) as u32;
+            for &x in class {
+                let slot = x >> nu;
+                if let Some(Some(words)) = columns.get_mut(slot) {
+                    words[x & row_mask] = word;
+                }
+            }
+        }
+        debug_assert!(
+            columns
+                .iter()
+                .flatten()
+                .all(|words| words.iter().all(|&w| w != u32::MAX)),
+            "every live row of an opened public column must have a public word"
+        );
+        let out = |x: usize| columns.get(x >> nu).is_some_and(Option::is_some);
+        let n_cells = 1usize << self.cells.mu();
+        let mut sigma: Vec<u32> = (0..n_cells as u32).collect();
+        for class in &self.wires {
+            let kept: Vec<usize> = class.iter().copied().filter(|&x| !out(x)).collect();
+            for (k, &x) in kept.iter().enumerate() {
+                sigma[x] = kept[(k + 1) % kept.len()] as u32;
+            }
+        }
+        self.sigma = sigma;
+        self.public_columns = columns;
+        self.digest_cache = OnceLock::new();
+        self.digest();
+        self
+    }
+
+    /// Lay the grand product's cell-slots out so that live slots meet early
+    /// in its product tree. The tree merges slot `q` with `q + 2^(c-1)` first,
+    /// then with `q + 2^(c-2)`, and so on, and a merged layer is as long as
+    /// its longer input: sorting slots by descending live count and placing
+    /// them at bit-reversed positions makes slots of similar size merge first.
+    /// Gather and public columns remain indexed by enumeration slot; σ and
+    /// the live mask use the grand product's positions. Call after pruning and
+    /// opening public columns. Digest-bound.
+    pub fn with_live_slots_packed(mut self) -> Self {
+        assert!(self.gkr_slot.is_empty(), "the slots are already packed");
+        let (nu, c) = (self.cells.nu(), self.cells.c_bits());
+        if c == 0 {
+            return self;
+        }
+        let counts = self.live_mask().counts;
+        let mut order: Vec<usize> = (0..counts.len()).collect();
+        order.sort_by_key(|&iota| std::cmp::Reverse(counts[iota]));
+        let mut gkr_slot = vec![0usize; counts.len()];
+        for (k, &iota) in order.iter().enumerate() {
+            gkr_slot[iota] = k.reverse_bits() >> (usize::BITS as usize - c);
+        }
+        if gkr_slot.iter().enumerate().all(|(iota, &q)| iota == q) {
+            return self;
+        }
+        let rows = 1usize << nu;
+        let row_mask = rows - 1;
+        let at = |x: usize| (gkr_slot[x >> nu] << nu) | (x & row_mask);
+        let mut owner = vec![0usize; counts.len()];
+        for (iota, &q) in gkr_slot.iter().enumerate() {
+            owner[q] = iota;
+        }
+        let mut sigma = vec![0u32; self.sigma.len()];
+        sigma
+            .par_chunks_mut(rows)
+            .enumerate()
+            .for_each(|(q, dst)| {
+                let src_base = owner[q] << nu;
+                let src = &self.sigma[src_base..src_base + rows];
+                for (o, &s) in dst.iter_mut().zip(src) {
+                    *o = at(s as usize) as u32;
+                }
+            });
+        self.sigma = sigma;
+        self.gkr_slot = gkr_slot;
+        self.digest_cache = OnceLock::new();
+        self.digest();
+        self
+    }
+
+    /// Cell-slot `iota`'s position in the grand product
+    /// ([`Self::with_live_slots_packed`]).
+    pub fn gkr_slot(&self, iota: usize) -> usize {
+        self.gkr_slot.get(iota).copied().unwrap_or(iota)
+    }
+
+    /// Whether [`Self::with_live_slots_packed`] moved any cell-slot.
+    pub fn live_slots_packed(&self) -> bool {
+        !self.gkr_slot.is_empty()
+    }
+
+    /// The gate cell-slots the wiring's grand product gathers, ascending:
+    /// every one unless [`Self::with_unwired_pruned`] dropped it or
+    /// [`Self::with_public_columns_opened`] took it out.
+    pub fn gathered_slots(&self) -> Vec<usize> {
+        (0..self.cells.num_gate_slots())
+            .filter(|&iota| !self.pruned.get(iota).copied().unwrap_or(false))
+            .filter(|&iota| self.public_columns.get(iota).is_none_or(Option::is_none))
+            .collect()
+    }
+
+    /// The gate cell-slots [`Self::with_public_columns_opened`] took out of
+    /// the grand product, ascending, each with the public word index of every
+    /// live row.
+    pub fn public_columns(&self) -> impl Iterator<Item = (usize, &[u32])> {
+        self.public_columns
+            .iter()
+            .enumerate()
+            .filter_map(|(iota, words)| words.as_deref().map(|w| (iota, w)))
     }
     /// Number of public words.
     pub fn num_public(&self) -> usize {
@@ -661,6 +874,23 @@ impl Circuit {
                     buf.extend_from_slice(&(idx as u64).to_le_bytes());
                 }
             }
+            // Pruning, public columns, and slot packing are appended after the
+            // wiring so circuits without them keep identical digests.
+            if !self.pruned.is_empty() {
+                buf.extend_from_slice(b"pruned-unwired");
+                buf.extend(self.pruned.iter().map(|&p| p as u8));
+            }
+            // Each public column's words follow from the wiring above.
+            if !self.public_columns.is_empty() {
+                buf.extend_from_slice(b"public-columns");
+                buf.extend(self.public_columns.iter().map(|c| c.is_some() as u8));
+            }
+            if !self.gkr_slot.is_empty() {
+                buf.extend_from_slice(b"gkr-slot-order");
+                for &q in &self.gkr_slot {
+                    buf.extend_from_slice(&(q as u32).to_le_bytes());
+                }
+            }
             *hash(&buf).as_bytes()
         })
     }
@@ -713,7 +943,8 @@ impl Circuit {
 // ---------------------------------------------------------------------------
 
 /// The wiring half of a circuit proof: the product-GKR transcript over the cell
-/// space, and the gather values (one per GATE cell-slot, in enumeration order).
+/// space, and the gather values (one per gathered gate cell-slot, in
+/// enumeration order; [`Circuit::gathered_slots`]).
 /// The gather claims' POINTS are transcript-derived, so only the values ride.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WiringProof {
@@ -832,15 +1063,16 @@ where
     // cells take the statement words; dummy cells are semantically zero and
     // unread by the grouped GKR.
     let mask = circuit.live_mask();
+    // The grand product's slot `q` holds cell-slot `owner[q]`
+    // ([`Circuit::with_live_slots_packed`]).
+    let mut owner: Vec<usize> = (0..mask.counts.len()).collect();
+    for iota in 0..owner.len() {
+        owner[circuit.gkr_slot(iota)] = iota;
+    }
     let n_cells = 1usize << mu;
-    let live_total: usize = mask.counts.iter().sum();
-    let mut w = if live_total * 2 <= n_cells {
-        take_f128(n_cells)
-    } else {
-        take_f128(n_cells)
-    };
-    w.par_chunks_mut(rows).enumerate().for_each(|(iota, dst)| {
-        let live = mask.counts[iota];
+    let mut w = take_f128(n_cells);
+    w.par_chunks_mut(rows).enumerate().for_each(|(q, dst)| {
+        let (iota, live) = (owner[q], mask.counts[q]);
         match cells.slots()[iota] {
             CellSlot::Gate { .. } => {
                 dst[..live].copy_from_slice(gate_slice(iota, live));
@@ -872,51 +1104,60 @@ where
         );
     }
 
-    // ---- The gather: one eq-weighted row fold per gate cell-slot, O(2^ν)
-    // each, producing packed-direct claims in parallel across slots (and in
-    // chunks within large live prefixes; F128 XOR reduction is exact).
+    // ---- The gather: one eq-weighted row fold per gathered gate cell-slot,
+    // followed by the public columns' claims (whose values the verifier
+    // computes from `public`, so they stay out of `proof.gather`).
     let t = Instant::now();
     let eq_row = build_eq(&claim.rho[..nu]);
-    let (gather, claims): (Vec<F128>, Vec<PackedDirectClaim>) = (0..cells.num_gate_slots())
-        .into_par_iter()
-        .map(|iota| {
-            let CellSlot::Gate { ty, .. } = cells.slots()[iota] else {
-                unreachable!("the first num_gate_slots cell-slots are gate slots")
-            };
-            let live = circuit.counts()[ty].min(rows);
-            let src = gate_slice(iota, live);
-            const CH: usize = 1 << 14;
-            let v = if live >= (1 << 16) {
-                src.par_chunks(CH)
-                    .zip(eq_row[..live].par_chunks(CH))
-                    .map(|(sc, ec)| {
-                        let mut acc = F128::ZERO;
-                        for (&s, &e) in sc.iter().zip(ec) {
-                            acc += e * s;
-                        }
-                        acc
-                    })
-                    .reduce(|| F128::ZERO, |a, b| a + b)
-            } else {
-                let mut acc = F128::ZERO;
-                for (&s, &e) in src.iter().zip(&eq_row[..live]) {
-                    acc += e * s;
-                }
-                acc
-            };
-            let point = cells.gate_claim_point(iota, &claim.rho[..nu]);
-            let pd = PackedDirectClaim {
-                value: v,
-                eq_ind: DirectEqInd::EqPoint(point.clone()),
-                point,
-            };
-            (v, pd)
-        })
-        .unzip();
+    let gather_claim = |iota: usize| -> (F128, PackedDirectClaim) {
+        let CellSlot::Gate { ty, .. } = cells.slots()[iota] else {
+            unreachable!("the first num_gate_slots cell-slots are gate slots")
+        };
+        let live = circuit.counts()[ty].min(rows);
+        let src = gate_slice(iota, live);
+        const CH: usize = 1 << 14;
+        let v = if live >= (1 << 16) {
+            src.par_chunks(CH)
+                .zip(eq_row[..live].par_chunks(CH))
+                .map(|(sc, ec)| {
+                    let mut acc = F128::ZERO;
+                    for (&s, &e) in sc.iter().zip(ec) {
+                        acc += e * s;
+                    }
+                    acc
+                })
+                .reduce(|| F128::ZERO, |a, b| a + b)
+        } else {
+            let mut acc = F128::ZERO;
+            for (&s, &e) in src.iter().zip(&eq_row[..live]) {
+                acc += e * s;
+            }
+            acc
+        };
+        let point = cells.gate_claim_point(iota, &claim.rho[..nu]);
+        let pd = PackedDirectClaim {
+            value: v,
+            eq_ind: DirectEqInd::EqPoint(point.clone()),
+            point,
+        };
+        (v, pd)
+    };
+    let gathered = circuit.gathered_slots();
+    let public_cols: Vec<usize> = circuit.public_columns().map(|(iota, _)| iota).collect();
+    let (gather, mut claims): (Vec<F128>, Vec<PackedDirectClaim>) =
+        gathered.into_par_iter().map(gather_claim).unzip();
+    if !public_cols.is_empty() {
+        let pub_claims: Vec<PackedDirectClaim> = public_cols
+            .into_par_iter()
+            .map(|iota| gather_claim(iota).1)
+            .collect();
+        claims.extend(pub_claims);
+    }
     if trace {
         eprintln!(
-            "  [wiring] gather ({} claims × 2^{nu}): {:7.2} ms",
+            "  [wiring] gather ({} claims, {} public columns, × 2^{nu}): {:7.2} ms",
             claims.len(),
+            claims.len() - gather.len(),
             t.elapsed().as_secs_f64() * 1e3
         );
     }
@@ -1243,9 +1484,20 @@ fn verify_wiring_core<C: Challenger>(
     }
     let cells = circuit.cells();
     let (nu, mu) = (cells.nu(), cells.mu());
-    if proof.gather.len() != cells.num_gate_slots() {
+    let gathered = circuit.gathered_slots();
+    if proof.gather.len() != gathered.len() {
         return Err(WiringError::MalformedProof);
     }
+    // The recursion's in-circuit verifier does not compute public columns'
+    // values, and its recombination is in enumeration order.
+    assert!(
+        !defer_sigma || circuit.public_columns().next().is_none(),
+        "deferred-sigma wiring does not support public columns"
+    );
+    assert!(
+        !defer_sigma || !circuit.live_slots_packed(),
+        "deferred-sigma wiring does not support packed slots"
+    );
 
     let mask = circuit.live_mask();
     let claim = if defer_sigma {
@@ -1263,16 +1515,21 @@ fn verify_wiring_core<C: Challenger>(
     .map_err(WiringError::Gkr)?;
 
     // ---- Recombination:
-    // ŵ(ρ) = Σ_{gate ι} eq(ρ_ι, ι)·v_ι + Σ_{public ι} eq(ρ_ι, ι)·v̂_ι(ρ_row).
-    // Dummy cell-slots contribute nothing (w = 0 there).
+    // ŵ(ρ) = Σ_{gate ι} eq(ρ_ι, gkr_slot(ι))·v_ι + Σ_{public ι} eq(ρ_ι, gkr_slot(ι))·v̂_ι(ρ_row).
+    // Dummy, pruned, and public-column slots are dead in the mask.
     let eq_row = build_eq(&claim.rho[..nu]);
     let eq_slot = build_eq(&claim.rho[nu..]);
     let mut acc = F128::ZERO;
+    for (&iota, &v) in gathered.iter().zip(&proof.gather) {
+        acc += eq_slot[circuit.gkr_slot(iota)] * v;
+    }
     for (iota, slot) in cells.slots().iter().enumerate() {
         match *slot {
-            CellSlot::Gate { .. } => acc += eq_slot[iota] * proof.gather[iota],
+            // Gathered above; pruned and public-column slots are dead in the mask.
+            CellSlot::Gate { .. } => {}
             CellSlot::Public { s } => {
-                acc += eq_slot[iota] * circuit.public_slot_eval(s, &eq_row, public)
+                acc +=
+                    eq_slot[circuit.gkr_slot(iota)] * circuit.public_slot_eval(s, &eq_row, public)
             }
             CellSlot::Pad => {}
         }
@@ -1299,17 +1556,21 @@ fn verify_wiring_core<C: Challenger>(
         boolean_pins: Vec::new(),
         element_constants: None,
     };
-    Ok((
-        (0..cells.num_gate_slots())
-            .map(|iota| {
-                (
-                    cells.gate_claim_point(iota, &claim.rho[..nu]),
-                    proof.gather[iota],
-                )
-            })
-            .collect(),
-        assertion,
-    ))
+    let mut gather_out: Vec<(Vec<F128>, F128)> = gathered
+        .iter()
+        .zip(&proof.gather)
+        .map(|(&iota, &v)| (cells.gate_claim_point(iota, &claim.rho[..nu]), v))
+        .collect();
+    // Public columns' claims follow in the prover's order, valued from the
+    // public words; the PCS opening checks each committed column against them.
+    gather_out.extend(circuit.public_columns().map(|(iota, words)| {
+        let v = words
+            .iter()
+            .zip(&eq_row)
+            .fold(F128::ZERO, |acc, (&p, &e)| acc + e * public[p as usize]);
+        (cells.gate_claim_point(iota, &claim.rho[..nu]), v)
+    }));
+    Ok((gather_out, assertion))
 }
 
 #[cfg(test)]
@@ -2038,5 +2299,297 @@ mod tests {
             Err(WiringError::Gkr(ProductGkrError::ZeroProduct)),
             "a dead word of 1 zeroes both products"
         );
+    }
+
+    /// Pruning drops the unwired cell-slots from the wiring argument and its
+    /// gather; equalities it keeps are still enforced, and the digest moves.
+    #[test]
+    fn pruned_wiring_roundtrip() {
+        let nu = 3;
+        let reg = mixed_registry(nu);
+        let full = Circuit::new(
+            &reg,
+            vec![5, 4, 6],
+            9,
+            vec![
+                vec![Cell::new(2, 0), Cell::new(0, 1), Cell::new(3, 2)],
+                vec![Cell::new(5, 1), Cell::new(1, 2)],
+            ],
+        )
+        .unwrap();
+        let pruned = full.clone().with_unwired_pruned();
+        assert_ne!(full.digest(), pruned.digest());
+        assert_eq!(pruned.gathered_slots(), vec![0, 1, 2, 3, 5]);
+        let mut rng = Rng::new(0xC1C0_0004);
+        let (packed, public) = buffer_for(&reg, &pruned, &mut rng);
+        roundtrip(&pruned, &packed, &public).expect("pruned wiring verifies");
+        let mut bad = packed.clone();
+        bad[pruned.cells().gate_word_addr(1, 2)] += F128::ONE;
+        assert_eq!(
+            roundtrip(&pruned, &bad, &public),
+            Err(WiringError::Gkr(ProductGkrError::ProductMismatch))
+        );
+        // A full proof does not verify against the pruned circuit.
+        let mut ch = FsChallenger::new(b"circuit-unit");
+        let (proof, _) = prove_wiring(&full, &packed, &public, &mut ch);
+        let mut ch = FsChallenger::new(b"circuit-unit");
+        assert!(verify_wiring(&pruned, &public, &proof, &mut ch).is_err());
+    }
+
+    /// A column whose live cells are all wired to public words leaves the
+    /// grand product. Its claim is valued from the public words, so a wrong
+    /// cell in it, or a wrong public word only it reads, moves the verifier's
+    /// value off the committed column's (which the opening rejects), while
+    /// the rest of each class stays tied to its public word.
+    #[test]
+    fn public_columns_leave_the_grand_product() {
+        let nu = 3;
+        let reg = mixed_registry(nu);
+        // Cell-slot 0 is the boolean type's first input (5 live rows); 8 is
+        // the public slot.
+        let pub_cell = |p: usize| Cell::new(8, p);
+        let full = Circuit::new(
+            &reg,
+            vec![5, 4, 6],
+            9,
+            vec![
+                vec![pub_cell(0), Cell::new(0, 0), Cell::new(0, 1)],
+                // Also read by a column that stays in the grand product.
+                vec![pub_cell(1), Cell::new(0, 2), Cell::new(4, 3)],
+                vec![pub_cell(2), Cell::new(0, 3)],
+                vec![pub_cell(3), Cell::new(0, 4)],
+                vec![Cell::new(2, 0), Cell::new(1, 1)],
+            ],
+        )
+        .unwrap();
+        let opened = full.clone().with_public_columns_opened();
+        assert_ne!(full.digest(), opened.digest());
+        let columns: Vec<(usize, Vec<u32>)> = opened
+            .public_columns()
+            .map(|(i, w)| (i, w.to_vec()))
+            .collect();
+        assert_eq!(columns, vec![(0, vec![0, 0, 1, 2, 3])]);
+        assert_eq!(opened.gathered_slots(), (1..8).collect::<Vec<_>>());
+        assert_eq!(opened.live_mask().counts[0], 0);
+
+        let mut rng = Rng::new(0xC1C0_0005);
+        let (packed, public) = buffer_for(&reg, &opened, &mut rng);
+        roundtrip(&opened, &packed, &public).expect("honest wiring verifies");
+        let mut ch = FsChallenger::new(b"circuit-unit");
+        let (proof, claims) = prove_wiring(&opened, &packed, &public, &mut ch);
+        assert_eq!(proof.gather.len(), 7);
+        assert_eq!(claims.len(), 8);
+        let last = claims.last().unwrap();
+        let mle = crate::zerocheck::univariate_skip::build_eq(&last.point)
+            .iter()
+            .zip(&packed)
+            .fold(F128::ZERO, |acc, (&e, &w)| acc + e * w);
+        assert_eq!(mle, last.value);
+
+        let column_value = |packed: &[F128], public: &[F128]| {
+            let mut ch = FsChallenger::new(b"circuit-unit");
+            let (proof, claims) = prove_wiring(&opened, packed, public, &mut ch);
+            let mut ch = FsChallenger::new(b"circuit-unit");
+            let out = verify_wiring(&opened, public, &proof, &mut ch).expect("grand product");
+            (claims.last().unwrap().value, out.last().unwrap().1)
+        };
+        let (prover, verifier) = column_value(&packed, &public);
+        assert_eq!(prover, verifier);
+        let mut bad = packed.clone();
+        bad[opened.cells().gate_word_addr(0, 3)] += F128::ONE;
+        let (prover, verifier) = column_value(&bad, &public);
+        assert_ne!(prover, verifier, "a wrong public-column cell");
+        let mut bad_public = public.clone();
+        bad_public[2] += F128::ONE;
+        let (prover, verifier) = column_value(&packed, &bad_public);
+        assert_ne!(
+            prover, verifier,
+            "a wrong public word only the column reads"
+        );
+
+        // The other cell of public word 1's class is still wired to it.
+        let mut bad = packed.clone();
+        bad[opened.cells().gate_word_addr(4, 3)] += F128::ONE;
+        assert_eq!(
+            roundtrip(&opened, &bad, &public),
+            Err(WiringError::Gkr(ProductGkrError::ProductMismatch))
+        );
+        let mut bad_public = public.clone();
+        bad_public[1] += F128::ONE;
+        assert_eq!(
+            roundtrip(&opened, &packed, &bad_public),
+            Err(WiringError::Gkr(ProductGkrError::ProductMismatch))
+        );
+
+        // A column with an unwired live cell, or one wired to a gate, stays.
+        let partial = Circuit::new(
+            &reg,
+            vec![5, 4, 6],
+            9,
+            vec![
+                vec![pub_cell(0), Cell::new(0, 0), Cell::new(0, 1)],
+                vec![Cell::new(2, 0), Cell::new(1, 1)],
+            ],
+        )
+        .unwrap()
+        .with_public_columns_opened();
+        assert_eq!(partial.public_columns().count(), 0);
+        assert_eq!(
+            partial.digest(),
+            Circuit::new(
+                &reg,
+                vec![5, 4, 6],
+                9,
+                vec![
+                    vec![pub_cell(0), Cell::new(0, 0), Cell::new(0, 1)],
+                    vec![Cell::new(2, 0), Cell::new(1, 1)],
+                ],
+            )
+            .unwrap()
+            .digest()
+        );
+    }
+
+    /// Packing moves the grand product's cell-slots so live ones merge first:
+    /// the live mask and σ move with them (σ stays a permutation that maps
+    /// live cells to live cells), the wiring still verifies and rejects a
+    /// broken equality, dense and padded provers agree bit-identically, and
+    /// the digest moves.
+    #[test]
+    fn packed_slots_roundtrip() {
+        let nu = 3;
+        let reg = mixed_registry(nu);
+        let wires = vec![
+            vec![Cell::new(2, 0), Cell::new(0, 1), Cell::new(8, 2)],
+            vec![Cell::new(5, 1), Cell::new(7, 2)],
+            vec![Cell::new(8, 0), Cell::new(6, 3)],
+        ];
+        let base = Circuit::new(&reg, vec![5, 4, 6], 9, wires)
+            .unwrap()
+            .with_unwired_pruned();
+        let packed = base.clone().with_live_slots_packed();
+        assert!(packed.live_slots_packed());
+        assert_ne!(base.digest(), packed.digest());
+
+        let (before, after) = (base.live_mask().counts, packed.live_mask().counts);
+        let mut seen = vec![false; before.len()];
+        for (iota, &count) in before.iter().enumerate() {
+            let q = packed.gkr_slot(iota);
+            assert!(!seen[q], "the slot order is a permutation");
+            seen[q] = true;
+            assert_eq!(after[q], count);
+        }
+        // The first merge pairs q with q + half: live with live.
+        let half = after.len() / 2;
+        let merged = |c: &[usize]| (0..half).map(|q| c[q].max(c[q + half])).sum::<usize>();
+        assert!(merged(&after) < merged(&before));
+        let mask = packed.live_mask();
+        let sigma = packed.sigma();
+        let mut hit = vec![false; sigma.len()];
+        for (x, &s) in sigma.iter().enumerate() {
+            let su = s as usize;
+            assert!(!hit[su]);
+            hit[su] = true;
+            assert_eq!(mask.is_live(x), mask.is_live(su), "σ keeps liveness");
+        }
+
+        let mut rng = Rng::new(0xC1C0_0007);
+        let (buf, public) = buffer_for(&reg, &packed, &mut rng);
+        roundtrip(&packed, &buf, &public).expect("packed wiring verifies");
+
+        // Dense-stack prover matches padded prover bit-identically under packing.
+        let union = UnionInstance::new(&reg, vec![5, 4, 6]);
+        let dense_q = union.compact_witness(&buf);
+        let mut ch1 = FsChallenger::new(b"circuit-unit");
+        let (p_pad, claims) = prove_wiring(&packed, &buf, &public, &mut ch1);
+        let mut ch2 = FsChallenger::new(b"circuit-unit");
+        let (p_dense, c_dense) = crate::circuit::prove_wiring_from_dense_with_grinding(
+            &packed,
+            &union,
+            &dense_q,
+            &public,
+            crate::product_gkr::BatchedGrinding::disabled(),
+            &mut ch2,
+        );
+        assert_eq!(p_dense, p_pad);
+        assert_eq!(c_dense.len(), claims.len());
+        for (c, cd) in claims.iter().zip(&c_dense) {
+            assert_eq!(c.point, cd.point);
+            assert_eq!(c.value, cd.value);
+            let mle = crate::zerocheck::univariate_skip::build_eq(&c.point)
+                .iter()
+                .zip(&buf)
+                .fold(F128::ZERO, |acc, (&e, &w)| acc + e * w);
+            assert_eq!(mle, c.value);
+        }
+
+        for (cell, err) in [
+            (Cell::new(0, 1), "a gate cell"),
+            (Cell::new(7, 2), "another"),
+        ] {
+            let mut bad = buf.clone();
+            bad[packed.cells().gate_word_addr(cell.slot, cell.row)] += F128::ONE;
+            assert_eq!(
+                roundtrip(&packed, &bad, &public),
+                Err(WiringError::Gkr(ProductGkrError::ProductMismatch)),
+                "{err}"
+            );
+        }
+        let mut bad_public = public.clone();
+        bad_public[0] += F128::ONE;
+        assert_eq!(
+            roundtrip(&packed, &buf, &bad_public),
+            Err(WiringError::Gkr(ProductGkrError::ProductMismatch))
+        );
+        // An unpacked proof does not verify against the packed circuit.
+        let mut ch = FsChallenger::new(b"circuit-unit");
+        let (proof, _) = prove_wiring(&base, &buf, &public, &mut ch);
+        let mut ch = FsChallenger::new(b"circuit-unit");
+        assert!(verify_wiring(&packed, &public, &proof, &mut ch).is_err());
+    }
+
+    /// The recursion's deferred-σ verifier does not compute public columns.
+    #[test]
+    #[should_panic(expected = "deferred-sigma wiring does not support public columns")]
+    fn deferred_wiring_refuses_public_columns() {
+        let nu = 3;
+        let reg = mixed_registry(nu);
+        let circuit = Circuit::new(
+            &reg,
+            vec![1, 4, 6],
+            1,
+            vec![vec![Cell::new(8, 0), Cell::new(0, 0)]],
+        )
+        .unwrap()
+        .with_public_columns_opened();
+        let mut rng = Rng::new(0xC1C0_0006);
+        let (packed, public) = buffer_for(&reg, &circuit, &mut rng);
+        let mut ch = FsChallenger::new(b"circuit-unit");
+        let (proof, _) = prove_wiring(&circuit, &packed, &public, &mut ch);
+        let mut ch = FsChallenger::new(b"circuit-unit");
+        let _ = verify_wiring_deferred(&circuit, &public, &proof, &mut ch);
+    }
+
+    /// The recursion's deferred-σ verifier does not support packed slots.
+    #[test]
+    #[should_panic(expected = "deferred-sigma wiring does not support packed slots")]
+    fn deferred_wiring_refuses_packed_slots() {
+        let nu = 3;
+        let reg = mixed_registry(nu);
+        let circuit = Circuit::new(
+            &reg,
+            vec![5, 4, 6],
+            9,
+            vec![vec![Cell::new(2, 0), Cell::new(0, 1)]],
+        )
+        .unwrap()
+        .with_unwired_pruned()
+        .with_live_slots_packed();
+        let mut rng = Rng::new(0xC1C0_0008);
+        let (packed, public) = buffer_for(&reg, &circuit, &mut rng);
+        let mut ch = FsChallenger::new(b"circuit-unit");
+        let (proof, _) = prove_wiring(&circuit, &packed, &public, &mut ch);
+        let mut ch = FsChallenger::new(b"circuit-unit");
+        let _ = verify_wiring_deferred(&circuit, &public, &proof, &mut ch);
     }
 }

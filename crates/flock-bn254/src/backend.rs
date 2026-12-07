@@ -1462,7 +1462,10 @@ impl CompiledTrace {
             publics.into_iter().map(|(_, v)| v).collect(),
             wires.into_iter().filter(|v| !v.is_empty()).collect(),
         )
-        .unwrap();
+        .unwrap()
+        .with_unwired_pruned()
+        .with_public_columns_opened()
+        .with_live_slots_packed();
         let union = UnionInstance::new(&registry, counts.clone());
         assert_eq!(union.dense_words(), geometry.dense_words);
         assert_eq!(union.committed_words(), geometry.committed_words);
