@@ -1,8 +1,13 @@
 //! Fixed operation trace. Native evaluation supplies advice; bounded tables check it.
 use crate::{
     BASE_MODULUS, SCALAR_MODULUS,
-    tables::{ArithmeticTable, BooleanBuilder, BooleanTable, Combination, Expr, Gate, Kind, LinearTable},
+    tables::{
+        ArithmeticTable, BooleanBuilder, BooleanTable, Combination, Expr, Gate, Kind, LinearTable,
+        reduce_limbs,
+    },
 };
+use ark_bn254::{Fq, Fr};
+use ark_ff::{BigInt, Field, PrimeField as _};
 use num_bigint::BigUint as Integer;
 use std::{
     cell::RefCell,
@@ -597,32 +602,58 @@ fn sub_limbs(a: &[u64; 4], b: &[u64; 4]) -> ([u64; 4], bool) {
     }
     (out, borrow)
 }
+#[inline]
+fn field_eval_limbs(k: OpKind, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    match k {
+        OpKind::Field(modulus, Kind::Add) => {
+            let p = modulus.limbs();
+            let a = reduce_limbs(a, p);
+            let b = reduce_limbs(b, p);
+            // Both registered p < 2^254: a+b < 2p < 2^255, no lost carry.
+            let sum = add_limbs(&a, &b);
+            let (reduced, borrow) = sub_limbs(&sum, &p);
+            if borrow { sum } else { reduced }
+        }
+        OpKind::Field(modulus, Kind::Sub) => {
+            let p = modulus.limbs();
+            let a = reduce_limbs(a, p);
+            let b = reduce_limbs(b, p);
+            let (difference, borrow) = sub_limbs(&a, &b);
+            // If a<b, (2^256+a-b+p) mod 2^256 = a-b+p in [0,p).
+            if borrow { add_limbs(&difference, &p) } else { difference }
+        }
+        OpKind::Field(FieldModulus::Base, Kind::Mul) => {
+            let fa = Fq::from_bigint(BigInt::new(reduce_limbs(a, BASE_MODULUS))).expect("reduced");
+            let fb = Fq::from_bigint(BigInt::new(reduce_limbs(b, BASE_MODULUS))).expect("reduced");
+            (fa * fb).into_bigint().0
+        }
+        OpKind::Field(FieldModulus::Scalar, Kind::Mul) => {
+            let fa = Fr::from_bigint(BigInt::new(reduce_limbs(a, SCALAR_MODULUS))).expect("reduced");
+            let fb = Fr::from_bigint(BigInt::new(reduce_limbs(b, SCALAR_MODULUS))).expect("reduced");
+            (fa * fb).into_bigint().0
+        }
+        OpKind::InverseFq => {
+            let fa = Fq::from_bigint(BigInt::new(reduce_limbs(a, BASE_MODULUS))).expect("reduced");
+            fa.inverse().map_or([0; 4], |x| x.into_bigint().0)
+        }
+        _ => unreachable!(),
+    }
+}
 fn field_eval(k: OpKind, v: &[u64]) -> Vec<u64> {
+    if v.len() == 8 || (k == OpKind::InverseFq && v.len() == 4) {
+        let a: [u64; 4] = v[..4].try_into().unwrap();
+        let b: [u64; 4] = if v.len() == 8 {
+            v[4..8].try_into().unwrap()
+        } else {
+            [0; 4]
+        };
+        return field_eval_limbs(k, a, b).to_vec();
+    }
     let modulus = match k {
         OpKind::Field(modulus, _) => modulus,
         OpKind::InverseFq => FieldModulus::Base,
         _ => unreachable!(),
     };
-    if matches!(k, OpKind::Field(_, Kind::Add | Kind::Sub)) && v.len() == 8 {
-        let p = modulus.limbs();
-        let a: &[u64; 4] = v[..4].try_into().unwrap();
-        let b: &[u64; 4] = v[4..].try_into().unwrap();
-        if a.iter().rev().cmp(p.iter().rev()).is_lt()
-            && b.iter().rev().cmp(p.iter().rev()).is_lt()
-        {
-            let out = if matches!(k, OpKind::Field(_, Kind::Add)) {
-                // Both registered p < 2^254: a+b < 2p < 2^255, no lost carry.
-                let sum = add_limbs(a, b);
-                let (reduced, borrow) = sub_limbs(&sum, &p);
-                if borrow { sum } else { reduced }
-            } else {
-                let (difference, borrow) = sub_limbs(a, b);
-                // If a<b, (2^256+a-b+p) mod 2^256 = a-b+p in [0,p).
-                if borrow { add_limbs(&difference, &p) } else { difference }
-            };
-            return out.to_vec();
-        }
-    }
     let p = integer(&modulus.limbs());
     let a = integer(&v[..4]);
     let b = if v.len() > 4 {
@@ -673,29 +704,117 @@ impl Trace {
     }
     pub fn populate_wire_witness(&self, w: &mut WitnessFiller) {
         for op in &self.ops {
-            let v = op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
-            let out = match op.kind {
+            let ins = &op.inputs;
+            let outs = &op.outputs;
+            match op.kind {
+                OpKind::Word(WordKind::Select) => {
+                    let cond = w[ins[0]];
+                    w[outs[0]] = if cond >> 63 == 1 { w[ins[1]] } else { w[ins[2]] };
+                }
+                OpKind::Word(WordKind::Xor) => {
+                    w[outs[0]] = w[ins[0]] ^ w[ins[1]];
+                }
+                OpKind::Word(WordKind::And) => {
+                    w[outs[0]] = w[ins[0]] & w[ins[1]];
+                }
+                OpKind::Word(WordKind::Or) => {
+                    w[outs[0]] = w[ins[0]] | w[ins[1]];
+                }
+                OpKind::Word(WordKind::Not) => {
+                    w[outs[0]] = !w[ins[0]];
+                }
+                OpKind::Word(WordKind::Eq) => {
+                    w[outs[0]] = if w[ins[0]] == w[ins[1]] { u64::MAX } else { 0 };
+                }
+                OpKind::Word(WordKind::Shl) => {
+                    w[outs[0]] = w[ins[0]].wrapping_shl(w[ins[1]] as u32);
+                }
+                OpKind::Word(
+                    WordKind::AssertEq
+                    | WordKind::AssertEqCond
+                    | WordKind::RangeQ
+                    | WordKind::RangeR,
+                )
+                | OpKind::Bridge => {}
                 OpKind::Word(WordKind::ScalarSplit) => {
+                    let v: [u64; 4] = std::array::from_fn(|j| w[ins[j]]);
                     let a = integer(&v);
                     let d = Integer::from(SCALAR_SPLIT_D);
-                    let mut out = limbs(&a / &d);
-                    out.extend(limbs(a % d));
-                    out
+                    let q = &a / &d;
+                    let r = a - &q * &d;
+                    for j in 0..4 {
+                        w[outs[j]] = 0;
+                        w[outs[4 + j]] = 0;
+                    }
+                    for (j, word) in q.iter_u64_digits().take(4).enumerate() {
+                        w[outs[j]] = word;
+                    }
+                    for (j, word) in r.iter_u64_digits().take(4).enumerate() {
+                        w[outs[4 + j]] = word;
+                    }
                 }
-                OpKind::Word(k) => vec![word_eval(k, &v)],
-                OpKind::Blake3 => crate::transcript::evaluate(&v),
-                OpKind::Bridge => vec![],
-                OpKind::WeightedMac => limbs(crate::weighted_scalar::ScalarTable::advice(&v).1),
-                OpKind::Fp2Mul => crate::tables::Fp2MulTable::evaluate(&v),
-                OpKind::Fp2Nonresidue => crate::tables::Fp2NonresidueTable::evaluate(&v),
-                k if k.linear().is_some() => {
-                    let (count, outputs) = k.linear().unwrap();
-                    LinearTable::evaluate(count, outputs, &v)
+                OpKind::Field(_, _) => {
+                    let a: [u64; 4] = std::array::from_fn(|j| w[ins[j]]);
+                    let b: [u64; 4] = std::array::from_fn(|j| w[ins[4 + j]]);
+                    let out = field_eval_limbs(op.kind, a, b);
+                    for j in 0..4 {
+                        w[outs[j]] = out[j];
+                    }
                 }
-                k => field_eval(k, &v),
-            };
-            for (&i, &v) in op.outputs.iter().zip(&out) {
-                w[i] = v;
+                OpKind::InverseFq => {
+                    let a: [u64; 4] = std::array::from_fn(|j| w[ins[j]]);
+                    let out = field_eval_limbs(OpKind::InverseFq, a, [0; 4]);
+                    for j in 0..4 {
+                        w[outs[j]] = out[j];
+                    }
+                }
+                OpKind::Fp2Mul => {
+                    let v: [u64; 16] = std::array::from_fn(|j| w[ins[j]]);
+                    let out = crate::tables::Fp2MulTable::evaluate_fixed(&v);
+                    for j in 0..8 {
+                        w[outs[j]] = out[j];
+                    }
+                }
+                OpKind::Fp2Nonresidue => {
+                    let v: [u64; 8] = std::array::from_fn(|j| w[ins[j]]);
+                    let out = crate::tables::Fp2NonresidueTable::evaluate_fixed(&v);
+                    for j in 0..8 {
+                        w[outs[j]] = out[j];
+                    }
+                }
+                OpKind::WeightedMac => {
+                    let rho = reduce_limbs(std::array::from_fn(|j| w[ins[j]]), SCALAR_MODULUS);
+                    let x = reduce_limbs(std::array::from_fn(|j| w[ins[4 + j]]), SCALAR_MODULUS);
+                    let t = reduce_limbs(std::array::from_fn(|j| w[ins[8 + j]]), SCALAR_MODULUS);
+                    let fr_rho = Fr::from_bigint(BigInt::new(rho)).expect("reduced");
+                    let fr_x = Fr::from_bigint(BigInt::new(x)).expect("reduced");
+                    let fr_t = Fr::from_bigint(BigInt::new(t)).expect("reduced");
+                    let out = (fr_rho * fr_x + fr_t).into_bigint().0;
+                    for j in 0..4 {
+                        w[outs[j]] = out[j];
+                    }
+                }
+                OpKind::Blake3 => {
+                    let v: [u64; 14] = std::array::from_fn(|j| w[ins[j]]);
+                    let out = crate::transcript::evaluate(&v);
+                    for (&i, &val) in outs.iter().zip(&out) {
+                        w[i] = val;
+                    }
+                }
+                k => {
+                    let (count, outputs) = k.linear().expect("linear relation kind");
+                    let mut in_buf = [0u64; 64];
+                    let n_in = 4 * count;
+                    for j in 0..n_in {
+                        in_buf[j] = w[ins[j]];
+                    }
+                    let mut out_buf = [0u64; 64];
+                    let n_out = 4 * outputs.len();
+                    LinearTable::evaluate_into(count, outputs, &in_buf[..n_in], &mut out_buf[..n_out]);
+                    for j in 0..n_out {
+                        w[outs[j]] = out_buf[j];
+                    }
+                }
             }
         }
     }
@@ -978,6 +1097,89 @@ mod arithmetic_oracle_tests {
         let mut words = out.to_u64_digits();
         words.resize(4, 0);
         words
+    }
+
+    #[test]
+    fn populate_wire_witness_zero_alloc_on_hot_ops() {
+        use cache_allocation::Counters;
+        use std::hint::black_box;
+        use crate::extension::{Context, Element, Fp2, Fp6};
+        use ark_bn254::{Fq2, Fq6};
+
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let fq = PrimeField::new(&b, BASE_MODULUS);
+        let fr = PrimeField::new(&b, SCALAR_MODULUS);
+        let w0 = BigUint::new_witness(&b, 1).limbs[0];
+        let w1 = BigUint::new_witness(&b, 1).limbs[0];
+        let w2 = BigUint::new_witness(&b, 1).limbs[0];
+        let s = b.select(w0, w1, w2);
+        let x = b.bxor(s, w1);
+        let a = b.band(x, w2);
+        let o = b.bor(a, w0);
+        let n = b.bnot(o);
+        let eq = b.icmp_eq(n, w1);
+        let sh = b.shl(eq, 7);
+        b.assert_eq("eq", sh, sh);
+        let fa = BigUint::new_witness(&b, 4);
+        let fb = BigUint::new_witness(&b, 4);
+        fq.assert_canonical(&b, &fa);
+        let _ = fq.mul(&b, &fa, &fb);
+        let _ = fq.add(&b, &fa, &fb);
+        let _ = fq.sub(&b, &fa, &fb);
+        let _ = fq.inverse(&b, &fa);
+        let ra = BigUint::new_witness(&b, 4);
+        let rb = BigUint::new_witness(&b, 4);
+        let rc = BigUint::new_witness(&b, 4);
+        fr.assert_canonical(&b, &ra);
+        let _ = fr.mul(&b, &ra, &rb);
+        let _ = fr.add(&b, &ra, &rb);
+        let _ = fr.sub(&b, &ra, &rb);
+        let mac = b.weighted_mac(&ra, &rb, &rc);
+        let fp2a = Fp2::input(&ctx);
+        let fp2b = Fp2::input(&ctx);
+        let fp2m = fp2a.mul(&ctx, &fp2b);
+        let _ = fp2m.nonresidue(&ctx);
+        let fp6a = Fp6::input(&ctx);
+        let fp6b = Fp6::input(&ctx);
+        let _ = fp6a.mul(&ctx, &fp6b);
+        let trace = b.build();
+
+        let mut init = trace.new_witness_filler();
+        init[w0] = 1u64 << 63;
+        init[w1] = 0x1234_5678_9abc_def0;
+        init[w2] = 0xfedc_ba98_7654_3210;
+        fa.populate_limbs(&mut init, &[7, 1, 2, 3]);
+        fb.populate_limbs(&mut init, &[13, 4, 5, 6]);
+        ra.populate_limbs(&mut init, &[11, 0, 0, 0]);
+        rb.populate_limbs(&mut init, &[17, 2, 3, 4]);
+        rc.populate_limbs(&mut init, &[19, 5, 6, 7]);
+        fp2a.populate(&mut init, Fq2::new(Fq::from(3u64), Fq::from(5u64)));
+        fp2b.populate(&mut init, Fq2::new(Fq::from(19u64), Fq::from(23u64)));
+        fp6a.populate(&mut init, Fq6::new(
+            Fq2::new(Fq::from(2u64), Fq::from(3u64)),
+            Fq2::new(Fq::from(5u64), Fq::from(7u64)),
+            Fq2::new(Fq::from(11u64), Fq::from(13u64)),
+        ));
+        fp6b.populate(&mut init, Fq6::new(
+            Fq2::new(Fq::from(17u64), Fq::from(19u64)),
+            Fq2::new(Fq::from(23u64), Fq::from(29u64)),
+            Fq2::new(Fq::from(31u64), Fq::from(37u64)),
+        ));
+        // Warm up OnceLock caches before measuring allocations.
+        let mut warmup = init.clone();
+        trace.populate_wire_witness(&mut warmup);
+        assert!(trace.satisfies(&warmup));
+        let mac_in: Vec<u64> = ra.limbs.iter().chain(&rb.limbs).chain(&rc.limbs).map(|&i| warmup[i]).collect();
+        let mac_out: Vec<u64> = mac.limbs.iter().map(|&i| warmup[i]).collect();
+        assert_eq!(mac_out, limbs(crate::weighted_scalar::ScalarTable::advice(&mac_in).1));
+
+        let mut w = init;
+        Counters::default().begin();
+        black_box(&trace).populate_wire_witness(black_box(&mut w));
+        let counts = Counters::end();
+        assert_eq!(counts.calls, 0, "hot populate_wire_witness ops must not allocate");
+        assert_eq!(w, warmup);
     }
 
     #[test]

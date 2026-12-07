@@ -1,6 +1,6 @@
 //! Bounded integer arithmetic with linear expressions folded into sparse rows.
-use ark_bn254::Fq;
-use ark_ff::{BigInt, Field, PrimeField};
+use ark_bn254::{Fq, Fr};
+use ark_ff::{AdditiveGroup, BigInt, Field, PrimeField};
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
 use num_bigint::BigUint;
 use std::sync::OnceLock;
@@ -305,7 +305,69 @@ pub enum Kind {
 pub struct ArithmeticTable {
     kind: Kind,
     modulus: BigUint,
+    modulus_limbs: [u64; 4],
     pub(crate) table: BooleanTable,
+}
+
+#[inline]
+const fn limbs_lt(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] {
+        return a[3] < b[3];
+    }
+    if a[2] != b[2] {
+        return a[2] < b[2];
+    }
+    if a[1] != b[1] {
+        return a[1] < b[1];
+    }
+    a[0] < b[0]
+}
+
+#[inline]
+const fn add_with_carry(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    let mut i = 0;
+    while i < 4 {
+        let t = a[i] as u128 + b[i] as u128 + carry;
+        out[i] = t as u64;
+        carry = t >> 64;
+        i += 1;
+    }
+    (out, carry as u64)
+}
+
+#[inline]
+const fn sub_with_borrow(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u64;
+    let mut i = 0;
+    while i < 4 {
+        let (t, first) = a[i].overflowing_sub(b[i]);
+        let (t, second) = t.overflowing_sub(borrow);
+        out[i] = t;
+        borrow = (first | second) as u64;
+        i += 1;
+    }
+    (out, borrow != 0)
+}
+
+#[inline]
+pub(crate) fn reduce_limbs(mut x: [u64; 4], p: [u64; 4]) -> [u64; 4] {
+    while !limbs_lt(x, p) {
+        x = wrapping_sub(x, p);
+    }
+    x
+}
+
+const fn inv_mod_2_256(m: [u64; 4]) -> [u64; 4] {
+    let mut x = m;
+    let mut i = 0;
+    while i < 7 {
+        x = mul_low(x, wrapping_sub([2, 0, 0, 0], mul_low(m, x)));
+        i += 1;
+    }
+    x
 }
 
 /// Low 256 bits of a 256-bit product.
@@ -355,17 +417,10 @@ const fn wrapping_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
 
 /// p² modulo 2^256 for the base field modulus p.
 const P_SQUARED_LOW: [u64; 4] = mul_low(crate::BASE_MODULUS, crate::BASE_MODULUS);
-/// p^-1 modulo 2^256: Newton steps from p, which is its own inverse modulo 8,
-/// each doubling the correct low bits (3 -> 384).
-const P_INVERSE: [u64; 4] = {
-    let mut x = crate::BASE_MODULUS;
-    let mut i = 0;
-    while i < 7 {
-        x = mul_low(x, wrapping_sub([2, 0, 0, 0], mul_low(crate::BASE_MODULUS, x)));
-        i += 1;
-    }
-    x
-};
+/// p^-1 modulo 2^256 for BASE_MODULUS.
+const P_INVERSE: [u64; 4] = inv_mod_2_256(crate::BASE_MODULUS);
+/// r^-1 modulo 2^256 for SCALAR_MODULUS.
+const R_INVERSE: [u64; 4] = inv_mod_2_256(crate::SCALAR_MODULUS);
 
 /// Fq-only exact joint reduction for (a+bu)(c+du), u²=-1.
 /// External 128-bit words: a,b,c,d in 0..16; r0,r1 in 16..24.
@@ -430,27 +485,45 @@ impl Fp2MulTable {
     }
     pub fn new() -> Self { Self { table: Self::builder().finish() } }
     pub fn geometry() -> usize { Self::builder().gates.len() }
+    pub fn evaluate_fixed(inputs: &[u64; 16]) -> [u64; 8] {
+        let f: [Fq; 4] = std::array::from_fn(|i| {
+            let x = reduce_limbs(inputs[4 * i..4 * i + 4].try_into().unwrap(), crate::BASE_MODULUS);
+            Fq::from_bigint(BigInt::new(x)).expect("reduced below p")
+        });
+        let ac = f[0] * f[2];
+        let bd = f[1] * f[3];
+        let r0 = (ac - bd).into_bigint().0;
+        let r1 = ((f[0] + f[1]) * (f[2] + f[3]) - ac - bd).into_bigint().0;
+        std::array::from_fn(|i| if i < 4 { r0[i] } else { r1[i - 4] })
+    }
     pub fn evaluate(inputs: &[u64]) -> Vec<u64> {
-        Self::advice(inputs).1.to_vec()
+        assert_eq!(inputs.len(), 16);
+        Self::evaluate_fixed(inputs.try_into().unwrap()).to_vec()
     }
     /// Quotients and remainders modulo p of x = p² + ac - bd and y = ad + bc.
     pub fn advice(inputs: &[u64]) -> ([u64; 8], [u64; 8]) {
         assert_eq!(inputs.len(),16);
         // Auxiliary fallback reduces malformed values; raw slots stay untouched.
         let v: [[u64; 4]; 4] = std::array::from_fn(|i| {
-            let mut x: [u64; 4] = inputs[4 * i..4 * i + 4].try_into().unwrap();
-            while x.iter().rev().cmp(crate::BASE_MODULUS.iter().rev()).is_ge() {
-                x = wrapping_sub(x, crate::BASE_MODULUS);
-            }
-            x
+            reduce_limbs(inputs[4 * i..4 * i + 4].try_into().unwrap(), crate::BASE_MODULUS)
         });
         let f = v.map(|x| Fq::from_bigint(BigInt::new(x)).expect("reduced below p"));
-        let r0 = (f[0] * f[2] - f[1] * f[3]).into_bigint().0;
-        let r1 = (f[0] * f[3] + f[1] * f[2]).into_bigint().0;
+        let ac = f[0] * f[2];
+        let bd = f[1] * f[3];
+        let r0 = (ac - bd).into_bigint().0;
+        let r1 = ((f[0] + f[1]) * (f[2] + f[3]) - ac - bd).into_bigint().0;
         // x - r0 and y - r1 are multiples of the odd p with quotients below
         // 2p < 2^256, so the low 256 bits and p^-1 mod 2^256 determine them.
-        let x = wrapping_sub(wrapping_add(P_SQUARED_LOW, mul_low(v[0], v[2])), mul_low(v[1], v[3]));
-        let y = wrapping_add(mul_low(v[0], v[3]), mul_low(v[1], v[2]));
+        let x_ac = mul_low(v[0], v[2]);
+        let x_bd = mul_low(v[1], v[3]);
+        let x = wrapping_sub(wrapping_add(P_SQUARED_LOW, x_ac), x_bd);
+        let y = wrapping_sub(
+            wrapping_sub(
+                mul_low(wrapping_add(v[0], v[1]), wrapping_add(v[2], v[3])),
+                x_ac,
+            ),
+            x_bd,
+        );
         let q0 = mul_low(wrapping_sub(x, r0), P_INVERSE);
         let q1 = mul_low(wrapping_sub(y, r1), P_INVERSE);
         let join = |a: [u64; 4], b: [u64; 4]| std::array::from_fn(|i| if i < 4 { a[i] } else { b[i - 4] });
@@ -529,28 +602,46 @@ impl Fp2NonresidueTable {
     }
     pub fn new() -> Self { Self { table: Self::builder().finish() } }
     pub fn geometry() -> usize { Self::builder().gates.len() }
-    fn numerators(inputs: &[u64]) -> (BigUint, BigUint) {
-        assert_eq!(inputs.len(), 8);
-        let p = crate::trace::integer(&crate::BASE_MODULUS);
-        // Auxiliary fallback reduces malformed values; raw slots stay untouched.
-        let v = inputs.chunks_exact(4).map(|x| {
-            let x = crate::trace::integer(x); if x < p { x } else { x % &p }
-        }).collect::<Vec<_>>();
-        (&v[0] * 9u32 + &p - &v[1], &v[0] + &v[1] * 9u32)
+    pub fn evaluate_fixed(inputs: &[u64; 8]) -> [u64; 8] {
+        let v0 = reduce_limbs(inputs[..4].try_into().unwrap(), crate::BASE_MODULUS);
+        let v1 = reduce_limbs(inputs[4..8].try_into().unwrap(), crate::BASE_MODULUS);
+        let f0 = Fq::from_bigint(BigInt::new(v0)).expect("reduced below p");
+        let f1 = Fq::from_bigint(BigInt::new(v1)).expect("reduced below p");
+        let nine_f0 = f0.double().double().double() + f0;
+        let nine_f1 = f1.double().double().double() + f1;
+        let r0 = (nine_f0 - f1).into_bigint().0;
+        let r1 = (f0 + nine_f1).into_bigint().0;
+        std::array::from_fn(|i| if i < 4 { r0[i] } else { r1[i - 4] })
     }
     pub fn evaluate(inputs: &[u64]) -> Vec<u64> {
-        let p = crate::trace::integer(&crate::BASE_MODULUS);
-        let (x, y) = Self::numerators(inputs);
-        [crate::trace::limbs(x % &p), crate::trace::limbs(y % &p)].concat()
+        Self::advice(inputs).1.to_vec()
     }
     /// Quotients (each at most nine) and canonical remainders of both numerators.
-    pub fn advice(inputs: &[u64]) -> ([u64; 2], Vec<u64>) {
-        let p = crate::trace::integer(&crate::BASE_MODULUS);
-        let (x, y) = Self::numerators(inputs);
-        let (q0, q1) = (&x / &p, &y / &p);
-        let r = [crate::trace::limbs(x - &q0 * &p), crate::trace::limbs(y - &q1 * &p)].concat();
-        let small = |q: BigUint| q.to_u64_digits().first().copied().unwrap_or(0);
-        ([small(q0), small(q1)], r)
+    /// Auxiliary fallback reduces malformed values; raw slots stay untouched.
+    pub fn advice(inputs: &[u64]) -> ([u64; 2], [u64; 8]) {
+        assert_eq!(inputs.len(), 8);
+        let v0 = reduce_limbs(inputs[..4].try_into().unwrap(), crate::BASE_MODULUS);
+        let v1 = reduce_limbs(inputs[4..8].try_into().unwrap(), crate::BASE_MODULUS);
+        let f0 = Fq::from_bigint(BigInt::new(v0)).expect("reduced below p");
+        let f1 = Fq::from_bigint(BigInt::new(v1)).expect("reduced below p");
+        let nine_f0 = f0.double().double().double() + f0;
+        let nine_f1 = f1.double().double().double() + f1;
+        let r0 = (nine_f0 - f1).into_bigint().0;
+        let r1 = (f0 + nine_f1).into_bigint().0;
+        // 9·v0 + p - v1 - r0 = q0·p and v0 + 9·v1 - r1 = q1·p with q0, q1 <= 9 < 2^64,
+        // so the low 64 bits and p^-1 mod 2^64 determine both quotients exactly.
+        let q0 = v0[0]
+            .wrapping_mul(9)
+            .wrapping_add(crate::BASE_MODULUS[0])
+            .wrapping_sub(v1[0])
+            .wrapping_sub(r0[0])
+            .wrapping_mul(P_INVERSE[0]);
+        let q1 = v0[0]
+            .wrapping_add(v1[0].wrapping_mul(9))
+            .wrapping_sub(r1[0])
+            .wrapping_mul(P_INVERSE[0]);
+        let r = std::array::from_fn(|i| if i < 4 { r0[i] } else { r1[i - 4] });
+        ([q0, q1], r)
     }
     pub fn witness(&self, inputs: &[u64], outputs: &[u64]) -> Vec<bool> {
         assert_eq!(outputs.len(), 8);
@@ -747,36 +838,101 @@ impl LinearTable {
         }
         b
     }
-    /// Quotients and canonical remainders. Malformed inputs are reduced for the
-    /// auxiliary values only; the relation itself reads the raw words.
-    pub fn advice(inputs: usize, outputs: &[Combination], words: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    #[inline]
+    fn add_scaled(acc: &mut Fq, x: Fq, c: i64) {
+        match c {
+            1 => *acc += x,
+            -1 => *acc -= x,
+            2 => *acc += x.double(),
+            -2 => *acc -= x.double(),
+            3 => *acc += x.double() + x,
+            -3 => *acc -= x.double() + x,
+            4 => *acc += x.double().double(),
+            -4 => *acc -= x.double().double(),
+            9 => *acc += x.double().double().double() + x,
+            -9 => *acc -= x.double().double().double() + x,
+            _ => *acc += x * Fq::from(c),
+        }
+    }
+    /// Writes quotients and canonical remainders into caller-provided slices
+    /// without heap allocations. Malformed inputs are reduced for the auxiliary
+    /// values only; the relation itself reads the raw words.
+    pub fn advice_into(
+        inputs: usize,
+        outputs: &[Combination],
+        words: &[u64],
+        q_out: &mut [u64],
+        r_out: &mut [u64],
+    ) {
         assert_eq!(words.len(), 4 * inputs);
-        static INVERSES: OnceLock<Vec<Fq>> = OnceLock::new();
-        let inverses = INVERSES.get_or_init(|| (0..16u64)
-            .map(|d| Fq::from(d).inverse().unwrap_or_default()).collect());
-        let x = words.chunks_exact(4).map(|w| {
-            let mut w: [u64; 4] = w.try_into().unwrap();
-            while w.iter().rev().cmp(crate::BASE_MODULUS.iter().rev()).is_ge() {
-                w = wrapping_sub(w, crate::BASE_MODULUS);
+        assert_eq!(q_out.len(), outputs.len());
+        assert_eq!(r_out.len(), 4 * outputs.len());
+        assert!(inputs <= 16, "stack buffer covers up to 16 field inputs");
+        static INVERSES: OnceLock<[Fq; 16]> = OnceLock::new();
+        let inverses = INVERSES.get_or_init(|| {
+            std::array::from_fn(|d| Fq::from(d as u64).inverse().unwrap_or_default())
+        });
+        let mut x = [Fq::ZERO; 16];
+        for (dst, w) in x[..inputs].iter_mut().zip(words.chunks_exact(4)) {
+            let w = reduce_limbs(w.try_into().unwrap(), crate::BASE_MODULUS);
+            *dst = Fq::from_bigint(BigInt::new(w)).expect("reduced below p");
+        }
+        for (j, out) in outputs.iter().enumerate() {
+            let mut sum = Fq::ZERO;
+            for &(i, c) in out.terms {
+                Self::add_scaled(&mut sum, x[i], c);
             }
-            Fq::from_bigint(BigInt::new(w)).expect("reduced below p")
-        }).collect::<Vec<_>>();
-        let mut q = Vec::with_capacity(outputs.len());
-        let mut r = Vec::with_capacity(4 * outputs.len());
-        for out in outputs {
-            let sum = out.terms.iter().map(|&(i, c)| x[i] * Fq::from(c)).sum::<Fq>();
-            let value = (sum * inverses[out.divisor as usize]).into_bigint().0;
+            let value = if out.divisor == 1 {
+                sum.into_bigint().0
+            } else {
+                (sum * inverses[out.divisor as usize]).into_bigint().0
+            };
             // q·p = P + K·p - N - divisor·r exactly and q < 2^64, so the low
             // limbs and p^-1 mod 2^64 determine q.
-            let mut low = out.offset().wrapping_mul(crate::BASE_MODULUS[0])
+            let mut low = out
+                .offset()
+                .wrapping_mul(crate::BASE_MODULUS[0])
                 .wrapping_sub(out.divisor.wrapping_mul(value[0]));
             for &(i, c) in out.terms {
                 low = low.wrapping_add((c as u64).wrapping_mul(words[4 * i]));
             }
-            q.push(low.wrapping_mul(P_INVERSE[0]));
-            r.extend(value);
+            q_out[j] = low.wrapping_mul(P_INVERSE[0]);
+            r_out[4 * j..4 * j + 4].copy_from_slice(&value);
         }
+    }
+    /// Quotients and canonical remainders. Malformed inputs are reduced for the
+    /// auxiliary values only; the relation itself reads the raw words.
+    pub fn advice(inputs: usize, outputs: &[Combination], words: &[u64]) -> (Vec<u64>, Vec<u64>) {
+        let mut q = vec![0u64; outputs.len()];
+        let mut r = vec![0u64; 4 * outputs.len()];
+        Self::advice_into(inputs, outputs, words, &mut q, &mut r);
         (q, r)
+    }
+    pub fn evaluate_into(inputs: usize, outputs: &[Combination], words: &[u64], r_out: &mut [u64]) {
+        assert_eq!(words.len(), 4 * inputs);
+        assert_eq!(r_out.len(), 4 * outputs.len());
+        assert!(inputs <= 16, "stack buffer covers up to 16 field inputs");
+        static INVERSES: OnceLock<[Fq; 16]> = OnceLock::new();
+        let inverses = INVERSES.get_or_init(|| {
+            std::array::from_fn(|d| Fq::from(d as u64).inverse().unwrap_or_default())
+        });
+        let mut x = [Fq::ZERO; 16];
+        for (dst, w) in x[..inputs].iter_mut().zip(words.chunks_exact(4)) {
+            let w = reduce_limbs(w.try_into().unwrap(), crate::BASE_MODULUS);
+            *dst = Fq::from_bigint(BigInt::new(w)).expect("reduced below p");
+        }
+        for (j, out) in outputs.iter().enumerate() {
+            let mut sum = Fq::ZERO;
+            for &(i, c) in out.terms {
+                Self::add_scaled(&mut sum, x[i], c);
+            }
+            let value = if out.divisor == 1 {
+                sum.into_bigint().0
+            } else {
+                (sum * inverses[out.divisor as usize]).into_bigint().0
+            };
+            r_out[4 * j..4 * j + 4].copy_from_slice(&value);
+        }
     }
     pub fn evaluate(inputs: usize, outputs: &[Combination], words: &[u64]) -> Vec<u64> {
         Self::advice(inputs, outputs, words).1
@@ -1067,6 +1223,47 @@ mod nonresidue_tests {
     fn set_q(z: &mut [bool], component: usize, q: u64) {
         for bit in 0..4 { z[Fp2NonresidueTable::QUOTIENT_BIT + component * 4 + bit] = q >> bit & 1 != 0; }
     }
+    #[test]
+    fn nonresidue_advice_matches_biguint_without_allocating() {
+        use crate::trace::cache_allocation::Counters;
+        use std::hint::black_box;
+        let p = integer(&crate::BASE_MODULUS);
+        let one = BigUint::from(1u32);
+        let oracle = |inputs: &[u64]| {
+            let v0 = integer(&inputs[..4]) % &p;
+            let v1 = integer(&inputs[4..8]) % &p;
+            let x = &v0 * 9u32 + &p - &v1;
+            let y = &v0 + &v1 * 9u32;
+            let q0 = (&x / &p).to_u64_digits().first().copied().unwrap_or(0);
+            let q1 = (&y / &p).to_u64_digits().first().copied().unwrap_or(0);
+            ([q0, q1], [limbs(x % &p), limbs(y % &p)].concat())
+        };
+        let values = [
+            BigUint::ZERO,
+            one.clone(),
+            &p - 1u32,
+            p.clone(),
+            &p + 1u32,
+            &p * 2u32 - 1u32,
+            &p * 5u32,
+            (&one << 256usize) - 1u32,
+        ];
+        let mut allocations = 0;
+        for a in &values {
+            for b in &values {
+                let inputs: [u64; 8] = [limbs(a.clone()), limbs(b.clone())]
+                    .concat()
+                    .try_into()
+                    .unwrap();
+                Counters::default().begin();
+                let (q, r) = black_box(Fp2NonresidueTable::advice(black_box(&inputs)));
+                allocations += Counters::end().calls;
+                assert_eq!((q, r.to_vec()), oracle(&inputs), "a={a} b={b}");
+            }
+        }
+        assert_eq!(allocations, 0, "Fp2NonresidueTable::advice must not allocate");
+    }
+
     #[test]
     fn fused_nonresidue_exact_kernel() {
         let table = Fp2NonresidueTable::new();
@@ -1395,7 +1592,65 @@ impl ArithmeticTable {
             modulus: BigUint::from_bytes_le(
                 &p.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>(),
             ),
+            modulus_limbs: p,
             table: b.finish(),
+        }
+    }
+    /// Fixed-width zero-allocation quotient (low 256 bits) and canonical
+    /// remainder for registered 256-bit moduli (BASE_MODULUS, SCALAR_MODULUS).
+    pub(crate) fn advice_limbs(&self, a: [u64; 4], b: [u64; 4]) -> ([u64; 4], [u64; 4]) {
+        let p = self.modulus_limbs;
+        match self.kind {
+            Kind::Mul => {
+                let a_red = reduce_limbs(a, p);
+                let b_red = reduce_limbs(b, p);
+                let (r, p_inv) = if p == crate::BASE_MODULUS {
+                    let fa = Fq::from_bigint(BigInt::new(a_red)).expect("reduced below p");
+                    let fb = Fq::from_bigint(BigInt::new(b_red)).expect("reduced below p");
+                    ((fa * fb).into_bigint().0, P_INVERSE)
+                } else {
+                    let fa = Fr::from_bigint(BigInt::new(a_red)).expect("reduced below r");
+                    let fb = Fr::from_bigint(BigInt::new(b_red)).expect("reduced below r");
+                    ((fa * fb).into_bigint().0, R_INVERSE)
+                };
+                // a·b - r = q·p in Z with p odd, so the low 256 bits of q are
+                // determined by (a·b - r) * p^-1 mod 2^256 (exact for canonical
+                // operands where q < p < 2^254, and matches the low 4 limbs of
+                // the full quotient on raw noncanonical operands).
+                let q = mul_low(wrapping_sub(mul_low(a, b), r), p_inv);
+                (q, r)
+            }
+            Kind::Add => {
+                if limbs_lt(a, p) && limbs_lt(b, p) {
+                    let sum = wrapping_add(a, b);
+                    if limbs_lt(sum, p) {
+                        ([0; 4], sum)
+                    } else {
+                        ([1, 0, 0, 0], wrapping_sub(sum, p))
+                    }
+                } else {
+                    let (mut sum, mut carry) = add_with_carry(a, b);
+                    let mut q0 = 0u64;
+                    while carry != 0 || !limbs_lt(sum, p) {
+                        let (next, borrow) = sub_with_borrow(sum, p);
+                        sum = next;
+                        carry -= u64::from(borrow);
+                        q0 += 1;
+                    }
+                    ([q0, 0, 0, 0], sum)
+                }
+            }
+            Kind::Sub => {
+                let q = if limbs_lt(a, b) { [1, 0, 0, 0] } else { [0; 4] };
+                let (a_red, b_red) = if limbs_lt(a, p) && limbs_lt(b, p) {
+                    (a, b)
+                } else {
+                    (reduce_limbs(a, p), reduce_limbs(b, p))
+                };
+                let (diff, borrow) = sub_with_borrow(a_red, b_red);
+                let r = if borrow { wrapping_add(diff, p) } else { diff };
+                (q, r)
+            }
         }
     }
     pub(crate) fn advice(&self, a: &BigUint, b: &BigUint) -> (BigUint, BigUint) {
@@ -1499,6 +1754,39 @@ mod arithmetic_oracle_tests {
             values.extend([&carry - 1u32, carry]);
         }
         values
+    }
+
+    #[test]
+    fn advice_limbs_matches_old_biguint_without_allocating() {
+        assert_eq!(mul_low(crate::BASE_MODULUS, P_INVERSE), [1, 0, 0, 0]);
+        assert_eq!(mul_low(crate::SCALAR_MODULUS, R_INVERSE), [1, 0, 0, 0]);
+        let to_limbs4 = |v: &BigUint| -> [u64; 4] {
+            let mut out = [0u64; 4];
+            for (dst, word) in out.iter_mut().zip(v.iter_u64_digits().take(4)) {
+                *dst = word;
+            }
+            out
+        };
+        let mut allocations = 0usize;
+        for modulus in [crate::BASE_MODULUS, crate::SCALAR_MODULUS] {
+            for kind in [Kind::Mul, Kind::Add, Kind::Sub] {
+                let table = ArithmeticTable::new(kind, modulus);
+                let values = boundaries(&table.modulus);
+                for a in &values {
+                    let al = to_limbs4(a);
+                    for b in &values {
+                        let bl = to_limbs4(b);
+                        let (oq, or) = old_advice(kind, &table.modulus, a, b);
+                        Counters::default().begin();
+                        let (q, r) = black_box(black_box(&table).advice_limbs(black_box(al), black_box(bl)));
+                        allocations += Counters::end().calls;
+                        assert_eq!(q, to_limbs4(&oq), "kind={kind:?} p={modulus:?} a={a} b={b}");
+                        assert_eq!(r, to_limbs4(&or), "kind={kind:?} p={modulus:?} a={a} b={b}");
+                    }
+                }
+            }
+        }
+        assert_eq!(allocations, 0, "ArithmeticTable::advice_limbs must not allocate");
     }
 
     #[test]

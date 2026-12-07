@@ -810,10 +810,15 @@ impl Template {
                             }
                         }
                         Source::Fp2Nonresidue(_) => {
-                            let (inputs, out) = if let Some(op) = op {
-                                (op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
-                                 op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>())
-                            } else { (vec![0; 8], vec![0; 8]) };
+                            let (inputs, out): ([u64; 8], [u64; 8]) = if let Some(op) = op {
+                                assert_eq!((op.inputs.len(), op.outputs.len()), (8, 8));
+                                (
+                                    std::array::from_fn(|j| w[op.inputs[j]]),
+                                    std::array::from_fn(|j| w[op.outputs[j]]),
+                                )
+                            } else {
+                                ([0; 8], [0; 8])
+                            };
                             let (q, r) = Fp2NonresidueTable::advice(&inputs);
                             for (j, &word) in inputs.iter().chain(&r).enumerate() {
                                 insert_word(&mut z, offset + j * 128, row, word);
@@ -829,12 +834,28 @@ impl Template {
                             }
                         }
                         Source::Linear(table) => {
-                            let (inputs, out) = if let Some(op) = op {
-                                (op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
-                                 op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>())
-                            } else { (vec![0; 4 * table.inputs], vec![0; 4 * table.outputs.len()]) };
-                            let (q, r) = LinearTable::advice(table.inputs, table.outputs, &inputs);
-                            for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                            let n_in = 4 * table.inputs;
+                            let n_out = 4 * table.outputs.len();
+                            let mut inputs = [0u64; 64];
+                            let mut out = [0u64; 64];
+                            if let Some(op) = op {
+                                for (j, &wire) in op.inputs.iter().enumerate() {
+                                    inputs[j] = w[wire];
+                                }
+                                for (j, &wire) in op.outputs.iter().enumerate() {
+                                    out[j] = w[wire];
+                                }
+                            }
+                            let mut q = [0u64; 16];
+                            let mut r = [0u64; 64];
+                            LinearTable::advice_into(
+                                table.inputs,
+                                table.outputs,
+                                &inputs[..n_in],
+                                &mut q[..table.outputs.len()],
+                                &mut r[..n_out],
+                            );
+                            for (j, &word) in inputs[..n_in].iter().chain(&r[..n_out]).enumerate() {
                                 insert_word(&mut z, offset + j * 128, row, word);
                             }
                             let mut at = offset + table.quotient_bit();
@@ -844,7 +865,7 @@ impl Template {
                                 }
                                 at += combination.quotient_bits();
                             }
-                            for (limb, &word) in out.iter().enumerate() {
+                            for (limb, &word) in out[..n_out].iter().enumerate() {
                                 insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
                             }
                         }
@@ -880,24 +901,30 @@ impl Template {
                             }
                         }
                         Source::Arithmetic(table) => {
-                            let (left, right, result) = if let Some(op) = op {
-                                let ins = op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
-                                let out = op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>();
+                            let (left, right, result): ([u64; 4], [u64; 4], [u64; 4]) = if let Some(op) = op {
                                 if op.kind == OpKind::InverseFq {
-                                    (integer(&ins), integer(&out), 1u32.into())
+                                    (
+                                        std::array::from_fn(|j| w[op.inputs[j]]),
+                                        std::array::from_fn(|j| w[op.outputs[j]]),
+                                        [1, 0, 0, 0],
+                                    )
                                 } else {
-                                    (integer(&ins[..4]), integer(&ins[4..]), integer(&out))
+                                    (
+                                        std::array::from_fn(|j| w[op.inputs[j]]),
+                                        std::array::from_fn(|j| w[op.inputs[4 + j]]),
+                                        std::array::from_fn(|j| w[op.outputs[j]]),
+                                    )
                                 }
                             } else {
-                                (0u32.into(), 0u32.into(), 0u32.into())
+                                ([0; 4], [0; 4], [0; 4])
                             };
-                            let (q, r) = table.advice(&left, &right);
-                            for (j, value) in [&left, &right, &q, &r].iter().enumerate() {
-                                for (limb, word) in value.iter_u64_digits().take(4).enumerate() {
+                            let (q, r) = table.advice_limbs(left, right);
+                            for (j, value) in [left, right, q, r].iter().enumerate() {
+                                for (limb, &word) in value.iter().enumerate() {
                                     insert_word(&mut z, offset + (j * 4 + limb) * 128, row, word);
                                 }
                             }
-                            for (limb, word) in result.iter_u64_digits().take(4).enumerate() {
+                            for (limb, &word) in result.iter().enumerate() {
                                 insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
                             }
                         }
