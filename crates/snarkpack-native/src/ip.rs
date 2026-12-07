@@ -31,6 +31,31 @@ pub(crate) fn pairing_products<E: Pairing>(
     g2: &[&[E::G2Affine]],
     products: &[Terms<'_, E::G1Affine>],
 ) -> Result<Vec<E::TargetField>, Error> {
+    if std::any::TypeId::of::<E>() == std::any::TypeId::of::<ark_bn254::Bn254>() {
+        let g2_bn: Vec<&[ark_bn254::G2Affine]> = g2
+            .iter()
+            .map(|s| crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(s).unwrap())
+            .collect();
+        let prod_storage: Vec<Vec<(&[ark_bn254::G1Affine], usize)>> = products
+            .iter()
+            .map(|terms| {
+                terms
+                    .iter()
+                    .map(|(g1, j)| {
+                        (
+                            crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(g1)
+                                .unwrap(),
+                            *j,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let prod_refs: Vec<&[(&[ark_bn254::G1Affine], usize)]> =
+            prod_storage.iter().map(|v| v.as_slice()).collect();
+        let out = crate::bn254::pairing::pairing_products_bn254(&g2_bn, &prod_refs)?;
+        return Ok(crate::bn254::cast_vec::<ark_bn254::Fq12, E::TargetField>(out).unwrap());
+    }
     let len = g2.first().map_or(0, |v| v.len());
     if g2.iter().any(|v| v.len() != len)
         || products

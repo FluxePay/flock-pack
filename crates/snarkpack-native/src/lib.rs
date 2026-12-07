@@ -1,6 +1,7 @@
 #[macro_use]
 mod macros;
 
+mod bn254;
 mod commitment;
 mod errors;
 mod ip;
