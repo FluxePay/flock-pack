@@ -24,9 +24,10 @@
 use core::arch::aarch64::{veorq_u8, vextq_u8, vld1q_u8, vst1q_u8};
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{
-    __m128i, __m512i, _mm_loadu_si128, _mm_shuffle_epi32, _mm_storeu_si128, _mm_xor_si128,
-    _mm512_loadu_si512, _mm512_shuffle_epi32, _mm512_shuffle_i64x2, _mm512_storeu_si512,
-    _mm512_xor_si512,
+    __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_shuffle_epi32, _mm_storeu_si128, _mm_xor_si128,
+    _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_shuffle_epi32, _mm256_storeu_si256,
+    _mm256_xor_si256, _mm512_loadu_si512, _mm512_shuffle_epi32, _mm512_shuffle_i64x2,
+    _mm512_storeu_si512, _mm512_xor_si512,
 };
 
 use crate::{bits::lowest_one, field::F8, ntt::AdditiveNttGf8};
@@ -172,6 +173,16 @@ impl InvNttTableByteSingleGf8 {
         if self.ell == 64 {
             // SAFETY: feature-gated avx512f; ell == 64 as required.
             unsafe { self.apply_x86_avx512_unchecked(bytes, out) };
+            return;
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "avx512f")
+        ))]
+        if self.ell == 64 && self.n_chunks == 8 {
+            // SAFETY: feature-gated avx2; ell == 64 and n_chunks == 8.
+            unsafe { self.apply_x86_avx2_unchecked(bytes, out) };
             return;
         }
         #[cfg(target_arch = "x86_64")]
@@ -373,6 +384,104 @@ impl InvNttTableByteSingleGf8 {
         }
     }
 
+    /// Register-returning AVX2 inverse-NTT apply for the production `ell = 64`,
+    /// `n_chunks = 8` case. Returns `(lo, hi)` holding all 64 `F8` outputs in
+    /// two YMM registers, factoring the commuting 128-bit lane swap and 64-bit
+    /// half-swap across pairs of rows.
+    ///
+    /// # Safety
+    /// Caller must have `avx2`, `self.ell == 64`, `self.n_chunks == 8`, and
+    /// `bytes` must point to eight readable bytes.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn apply_x86_avx2_register_unchecked(
+        &self,
+        bytes: *const u8,
+    ) -> (__m256i, __m256i) {
+        debug_assert_eq!(self.ell, 64, "avx2 apply is specialized for ell = 64");
+        debug_assert_eq!(self.n_chunks, 8, "avx2 apply expects eight input bytes");
+        let base = self.data_ptr();
+        // SAFETY: caller guarantees 8 readable input bytes and 64-byte table rows.
+        unsafe {
+            let r0 = base.add(*bytes as usize * 64);
+            let r1 = base.add(*bytes.add(1) as usize * 64);
+            let r2 = base.add(*bytes.add(2) as usize * 64);
+            let r3 = base.add(*bytes.add(3) as usize * 64);
+            let r4 = base.add(*bytes.add(4) as usize * 64);
+            let r5 = base.add(*bytes.add(5) as usize * 64);
+            let r6 = base.add(*bytes.add(6) as usize * 64);
+            let r7 = base.add(*bytes.add(7) as usize * 64);
+
+            // Rows 4..7 swap lo<->hi halves for free via load offsets.
+            let e0_lo = _mm256_xor_si256(
+                _mm256_loadu_si256(r0 as *const __m256i),
+                _mm256_loadu_si256(r4.add(32) as *const __m256i),
+            );
+            let e0_hi = _mm256_xor_si256(
+                _mm256_loadu_si256(r0.add(32) as *const __m256i),
+                _mm256_loadu_si256(r4 as *const __m256i),
+            );
+
+            let e1_lo = _mm256_xor_si256(
+                _mm256_loadu_si256(r1 as *const __m256i),
+                _mm256_loadu_si256(r5.add(32) as *const __m256i),
+            );
+            let e1_hi = _mm256_xor_si256(
+                _mm256_loadu_si256(r1.add(32) as *const __m256i),
+                _mm256_loadu_si256(r5 as *const __m256i),
+            );
+
+            let e2_lo = _mm256_xor_si256(
+                _mm256_loadu_si256(r2 as *const __m256i),
+                _mm256_loadu_si256(r6.add(32) as *const __m256i),
+            );
+            let e2_hi = _mm256_xor_si256(
+                _mm256_loadu_si256(r2.add(32) as *const __m256i),
+                _mm256_loadu_si256(r6 as *const __m256i),
+            );
+
+            let e3_lo = _mm256_xor_si256(
+                _mm256_loadu_si256(r3 as *const __m256i),
+                _mm256_loadu_si256(r7.add(32) as *const __m256i),
+            );
+            let e3_hi = _mm256_xor_si256(
+                _mm256_loadu_si256(r3.add(32) as *const __m256i),
+                _mm256_loadu_si256(r7 as *const __m256i),
+            );
+
+            let even_lo = _mm256_xor_si256(e0_lo, _mm256_permute2x128_si256::<0x01>(e2_lo, e2_lo));
+            let even_hi = _mm256_xor_si256(e0_hi, _mm256_permute2x128_si256::<0x01>(e2_hi, e2_hi));
+
+            let odd_lo = _mm256_xor_si256(e1_lo, _mm256_permute2x128_si256::<0x01>(e3_lo, e3_lo));
+            let odd_hi = _mm256_xor_si256(e1_hi, _mm256_permute2x128_si256::<0x01>(e3_hi, e3_hi));
+
+            let lo = _mm256_xor_si256(even_lo, _mm256_shuffle_epi32::<0x4E>(odd_lo));
+            let hi = _mm256_xor_si256(even_hi, _mm256_shuffle_epi32::<0x4E>(odd_hi));
+            (lo, hi)
+        }
+    }
+
+    /// AVX2 inverse-NTT apply for `ell = 64, n_chunks = 8`.
+    ///
+    /// # Safety
+    /// Caller must have `avx2`, `self.ell == 64`, and `self.n_chunks == 8`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn apply_x86_avx2_unchecked(&self, bytes: &[u8], out: &mut [F8]) {
+        assert_eq!(bytes.len(), self.n_chunks);
+        assert_eq!(out.len(), self.ell);
+        debug_assert_eq!(self.ell, 64, "avx2 apply is specialized for ell = 64");
+        debug_assert_eq!(self.n_chunks, 8, "avx2 apply expects eight input bytes");
+        // SAFETY: slice lengths validated above; avx2 enabled by target_feature.
+        unsafe {
+            let (lo, hi) = self.apply_x86_avx2_register_unchecked(bytes.as_ptr());
+            let ptr = out.as_mut_ptr() as *mut u8;
+            _mm256_storeu_si256(ptr as *mut __m256i, lo);
+            _mm256_storeu_si256(ptr.add(32) as *mut __m256i, hi);
+        }
+    }
+
     /// Apply M to three byte-packed rows (a, b, c) — matches the C++ hot-path
     /// signature. Identical math to three `apply` calls; kept separate so the
     /// future NEON port can batch loads across the three rows.
@@ -539,6 +648,18 @@ mod tests {
                     "scalar/x86 apply disagree at k={k}, bytes={:02x?}",
                     bytes
                 );
+                // AVX2 path is specialized for ell == 64, n_chunks == 8 (k = 6).
+                #[cfg(target_feature = "avx2")]
+                if ell == 64 && n_chunks == 8 {
+                    let mut out_avx2 = vec![F8::ZERO; ell];
+                    // SAFETY: build carries avx2; ell == 64 and n_chunks == 8.
+                    unsafe { table.apply_x86_avx2_unchecked(&bytes, &mut out_avx2) };
+                    assert_eq!(
+                        out_scalar, out_avx2,
+                        "scalar/avx2 apply disagree at k={k}, bytes={:02x?}",
+                        bytes
+                    );
+                }
                 // AVX-512 path is specialized for ell == 64 (k = 6).
                 #[cfg(target_feature = "avx512f")]
                 if ell == 64 {

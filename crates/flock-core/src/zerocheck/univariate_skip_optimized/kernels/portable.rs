@@ -1,4 +1,15 @@
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        )
+    ))
+))]
 use crate::zerocheck::univariate_skip_optimized::F128;
 use crate::{
     field::gf2_8::gf8_reduce,

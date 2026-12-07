@@ -122,9 +122,9 @@ pub(crate) unsafe fn shift_reduce_inner_ab_x86_sse2(
 
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
 use core::arch::x86_64::{
-    __m256i, _mm256_add_epi8, _mm256_and_si256, _mm256_cmpgt_epi8, _mm256_loadu_si256,
-    _mm256_set1_epi8, _mm256_setzero_si256, _mm256_srli_epi16, _mm256_storeu_si256,
-    _mm256_sub_epi8, _mm256_xor_si256,
+    __m256i, _mm256_add_epi8, _mm256_adds_epi8, _mm256_and_si256, _mm256_cmpgt_epi8,
+    _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_xor_si256,
 };
 
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
@@ -139,25 +139,150 @@ unsafe fn xtime_avx2(a: __m256i) -> __m256i {
     }
 }
 
+/// Tower-field `GF(2^8) ≅ GF((2^4)^2)` `vpshufb` lookup tables for AES-basis
+/// `GF(2^8)` (`x^8 + x^4 + x^3 + x + 1`). Subfield `GF(2^4) = F_2[t]/(t^4+t+1)`
+/// embedded via `w = 0x5c`, quadratic extension `Y^2 + Y + ν = 0` with `ν = 8`,
+/// `Y = 0xa2`. Every 16-byte table is duplicated across both 128-bit lanes.
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
-#[inline]
-unsafe fn mul_gf8_avx2(mut a: __m256i, mut b: __m256i) -> __m256i {
-    unsafe {
-        let zero = _mm256_setzero_si256();
-        let one = _mm256_set1_epi8(1);
-        let low_seven = _mm256_set1_epi8(0x7f);
-        let mut product = zero;
-        for _ in 0..8 {
-            let select = _mm256_sub_epi8(zero, _mm256_and_si256(b, one));
-            product = _mm256_xor_si256(product, _mm256_and_si256(a, select));
-            a = xtime_avx2(a);
-            b = _mm256_and_si256(_mm256_srli_epi16::<1>(b), low_seven);
+struct Gf8TowerTablesAvx2 {
+    fwd_lo: __m256i,
+    fwd_hi: __m256i,
+    inv_lo: __m256i,
+    inv_hi: __m256i,
+    log: __m256i,
+    exp: __m256i,
+    exp_nu: __m256i,
+    mask_0f: __m256i,
+    c14: __m256i,
+    c15: __m256i,
+}
+
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+impl Gf8TowerTablesAvx2 {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn load() -> Self {
+        #[rustfmt::skip]
+        const FWD_LO: [u8; 32] = [
+            0x00, 0x01, 0x20, 0x21, 0x46, 0x47, 0x66, 0x67, 0x4c, 0x4d, 0x6c, 0x6d, 0x0a, 0x0b, 0x2a, 0x2b,
+            0x00, 0x01, 0x20, 0x21, 0x46, 0x47, 0x66, 0x67, 0x4c, 0x4d, 0x6c, 0x6d, 0x0a, 0x0b, 0x2a, 0x2b,
+        ];
+        #[rustfmt::skip]
+        const FWD_HI: [u8; 32] = [
+            0x00, 0x3c, 0xd5, 0xe9, 0x34, 0x08, 0xe1, 0xdd, 0xe5, 0xd9, 0x30, 0x0c, 0xd1, 0xed, 0x04, 0x38,
+            0x00, 0x3c, 0xd5, 0xe9, 0x34, 0x08, 0xe1, 0xdd, 0xe5, 0xd9, 0x30, 0x0c, 0xd1, 0xed, 0x04, 0x38,
+        ];
+        #[rustfmt::skip]
+        const INV_LO: [u8; 32] = [
+            0x00, 0x01, 0x5c, 0x5d, 0xe0, 0xe1, 0xbc, 0xbd, 0x50, 0x51, 0x0c, 0x0d, 0xb0, 0xb1, 0xec, 0xed,
+            0x00, 0x01, 0x5c, 0x5d, 0xe0, 0xe1, 0xbc, 0xbd, 0x50, 0x51, 0x0c, 0x0d, 0xb0, 0xb1, 0xec, 0xed,
+        ];
+        #[rustfmt::skip]
+        const INV_HI: [u8; 32] = [
+            0x00, 0xa2, 0x02, 0xa0, 0xb8, 0x1a, 0xba, 0x18, 0xdb, 0x79, 0xd9, 0x7b, 0x63, 0xc1, 0x61, 0xc3,
+            0x00, 0xa2, 0x02, 0xa0, 0xb8, 0x1a, 0xba, 0x18, 0xdb, 0x79, 0xd9, 0x7b, 0x63, 0xc1, 0x61, 0xc3,
+        ];
+        #[rustfmt::skip]
+        const LOG: [u8; 32] = [
+            0x80, 0x00, 0x01, 0x04, 0x02, 0x08, 0x05, 0x0a, 0x03, 0x0e, 0x09, 0x07, 0x06, 0x0d, 0x0b, 0x0c,
+            0x80, 0x00, 0x01, 0x04, 0x02, 0x08, 0x05, 0x0a, 0x03, 0x0e, 0x09, 0x07, 0x06, 0x0d, 0x0b, 0x0c,
+        ];
+        #[rustfmt::skip]
+        const EXP: [u8; 32] = [
+            0x01, 0x02, 0x04, 0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d, 0x09, 0x00,
+            0x01, 0x02, 0x04, 0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d, 0x09, 0x00,
+        ];
+        #[rustfmt::skip]
+        const EXP_NU: [u8; 32] = [
+            0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d, 0x09, 0x01, 0x02, 0x04, 0x00,
+            0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d, 0x09, 0x01, 0x02, 0x04, 0x00,
+        ];
+        // SAFETY: constant 32-byte arrays; AVX2 enabled by target_feature.
+        unsafe {
+            Self {
+                fwd_lo: _mm256_loadu_si256(FWD_LO.as_ptr().cast()),
+                fwd_hi: _mm256_loadu_si256(FWD_HI.as_ptr().cast()),
+                inv_lo: _mm256_loadu_si256(INV_LO.as_ptr().cast()),
+                inv_hi: _mm256_loadu_si256(INV_HI.as_ptr().cast()),
+                log: _mm256_loadu_si256(LOG.as_ptr().cast()),
+                exp: _mm256_loadu_si256(EXP.as_ptr().cast()),
+                exp_nu: _mm256_loadu_si256(EXP_NU.as_ptr().cast()),
+                mask_0f: _mm256_set1_epi8(0x0f),
+                c14: _mm256_set1_epi8(14),
+                c15: _mm256_set1_epi8(15),
+            }
         }
-        product
+    }
+
+    /// 32-wide parallel `GF(2^8)` multiplication via `GF((2^4)^2)` tower field
+    /// and `vpshufb` discrete log/exp tables in `GF(2^4)`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mul(&self, a: __m256i, b: __m256i) -> __m256i {
+        // Forward isomorphism: AES basis -> packed tower (hi << 4 | lo).
+        let a_lo_n = _mm256_and_si256(a, self.mask_0f);
+        let a_hi_n = _mm256_and_si256(_mm256_srli_epi16::<4>(a), self.mask_0f);
+        let at = _mm256_xor_si256(
+            _mm256_shuffle_epi8(self.fwd_lo, a_lo_n),
+            _mm256_shuffle_epi8(self.fwd_hi, a_hi_n),
+        );
+
+        let b_lo_n = _mm256_and_si256(b, self.mask_0f);
+        let b_hi_n = _mm256_and_si256(_mm256_srli_epi16::<4>(b), self.mask_0f);
+        let bt = _mm256_xor_si256(
+            _mm256_shuffle_epi8(self.fwd_lo, b_lo_n),
+            _mm256_shuffle_epi8(self.fwd_hi, b_hi_n),
+        );
+
+        let a0 = _mm256_and_si256(at, self.mask_0f);
+        let a1 = _mm256_and_si256(_mm256_srli_epi16::<4>(at), self.mask_0f);
+        let am = _mm256_xor_si256(a0, a1);
+
+        let b0 = _mm256_and_si256(bt, self.mask_0f);
+        let b1 = _mm256_and_si256(_mm256_srli_epi16::<4>(bt), self.mask_0f);
+        let bm = _mm256_xor_si256(b0, b1);
+
+        // GF(2^4) logs: 0 -> -128 (0x80), nonzero -> 0..=14.
+        let la0 = _mm256_shuffle_epi8(self.log, a0);
+        let la1 = _mm256_shuffle_epi8(self.log, a1);
+        let lam = _mm256_shuffle_epi8(self.log, am);
+        let lb0 = _mm256_shuffle_epi8(self.log, b0);
+        let lb1 = _mm256_shuffle_epi8(self.log, b1);
+        let lbm = _mm256_shuffle_epi8(self.log, bm);
+
+        // Signed saturating add keeps any zero-operand sum negative (bit 7 = 1),
+        // which `vpshufb` maps to 0; nonzero sums in 15..=28 wrap mod 15.
+        let reduce_mod15 = |s: __m256i| {
+            let wrap = _mm256_cmpgt_epi8(s, self.c14);
+            _mm256_sub_epi8(s, _mm256_and_si256(wrap, self.c15))
+        };
+
+        let p0 = _mm256_shuffle_epi8(self.exp, reduce_mod15(_mm256_adds_epi8(la0, lb0)));
+        let p1_nu = _mm256_shuffle_epi8(self.exp_nu, reduce_mod15(_mm256_adds_epi8(la1, lb1)));
+        let pm = _mm256_shuffle_epi8(self.exp, reduce_mod15(_mm256_adds_epi8(lam, lbm)));
+
+        let r0 = _mm256_xor_si256(p0, p1_nu);
+        let r1 = _mm256_xor_si256(pm, p0);
+
+        // Inverse isomorphism directly from separate nibbles (r0, r1).
+        _mm256_xor_si256(
+            _mm256_shuffle_epi8(self.inv_lo, r0),
+            _mm256_shuffle_epi8(self.inv_hi, r1),
+        )
     }
 }
 
+#[cfg(all(test, target_feature = "avx2", not(target_feature = "gfni")))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn mul_gf8_avx2(a: __m256i, b: __m256i) -> __m256i {
+    // SAFETY: AVX2 enabled by target_feature.
+    unsafe { Gf8TowerTablesAvx2::load().mul(a, b) }
+}
+
 /// Thirty-two parallel byte-field products, accumulated by Horner evaluation at x.
+/// Uses register-resident AVX2 inverse-NTT apply and `vpshufb` tower-field GF(2^8)
+/// multiplication.
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -172,26 +297,25 @@ pub(crate) unsafe fn shift_reduce_inner_ab_x86_avx2(
     a_col: &mut [F8],
     b_col: &mut [F8],
 ) {
-    assert_eq!(a_col.len(), 64);
-    assert_eq!(b_col.len(), 64);
+    let _ = (a_col, b_col);
     let base = chunk_byte_base + b_med * N_CHUNKS * 8;
-    // SAFETY: AVX2 is enabled; the checked columns and fixed output contain
-    // both 32-byte loads/stores. Packed input accesses use checked slices.
+    let end = base + 8 * N_CHUNKS;
+    assert!(end <= a_packed.len() && end <= b_packed.len());
+    // SAFETY: AVX2 is enabled; bounds for all 8 k-rows are checked above, and
+    // `out` covers two 32-byte stores.
     unsafe {
-        let mut acc = [_mm256_setzero_si256(); 2];
+        let tables = Gf8TowerTablesAvx2::load();
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
         for k in (0..8).rev() {
             let offset = base + k * N_CHUNKS;
-            inv_table.apply(&a_packed[offset..offset + N_CHUNKS], a_col);
-            inv_table.apply(&b_packed[offset..offset + N_CHUNKS], b_col);
-            for (chunk, acc) in acc.iter_mut().enumerate() {
-                let a = _mm256_loadu_si256(a_col.as_ptr().add(chunk * 32).cast());
-                let b = _mm256_loadu_si256(b_col.as_ptr().add(chunk * 32).cast());
-                *acc = _mm256_xor_si256(xtime_avx2(*acc), mul_gf8_avx2(a, b));
-            }
+            let (a0, a1) = inv_table.apply_x86_avx2_register_unchecked(a_packed.as_ptr().add(offset));
+            let (b0, b1) = inv_table.apply_x86_avx2_register_unchecked(b_packed.as_ptr().add(offset));
+            acc0 = _mm256_xor_si256(xtime_avx2(acc0), tables.mul(a0, b0));
+            acc1 = _mm256_xor_si256(xtime_avx2(acc1), tables.mul(a1, b1));
         }
-        for (chunk, acc) in acc.into_iter().enumerate() {
-            _mm256_storeu_si256(out.as_mut_ptr().add(chunk * 32).cast(), acc);
-        }
+        _mm256_storeu_si256(out.as_mut_ptr().cast(), acc0);
+        _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), acc1);
     }
 }
 
