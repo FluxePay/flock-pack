@@ -157,6 +157,102 @@ mod tests {
             "production transpose must use word operations"
         );
     }
+
+    #[test]
+    fn dispatched_accumulate_convert_matches_portable() {
+        let mut seed = 0x55AA_1234_9876_FEDC_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let convert: Vec<F128> = (0..16 * 256).map(|_| F128::new(next(), next())).collect();
+        for n_b_med in [0usize, 1, 2, 7, 15, 16] {
+            let mut chunk_ab = [[0u8; 64]; 16];
+            let mut chunk_c = [[0u8; 64]; 16];
+            for m in 0..16 {
+                for j in 0..64 {
+                    chunk_ab[m][j] = next() as u8;
+                    chunk_c[m][j] = next() as u8;
+                }
+            }
+            for eq_lo in [
+                F128::ZERO,
+                F128::ONE,
+                F128::new(u64::MAX, u64::MAX),
+                F128::new(next(), next()),
+            ] {
+                let init_ab: [F128; 64] = std::array::from_fn(|_| F128::new(next(), next()));
+                let init_c0: [F128; 64] = std::array::from_fn(|_| F128::new(next(), next()));
+                let init_c1: [F128; 64] = std::array::from_fn(|_| F128::new(next(), next()));
+
+                // 1. accumulate_convert
+                let (mut ref_ab, mut ref_c) = (init_ab, init_c0);
+                let (mut got_ab, mut got_c) = (init_ab, init_c0);
+                accumulate_convert(
+                    &chunk_ab,
+                    &chunk_c,
+                    n_b_med,
+                    &convert,
+                    eq_lo,
+                    &mut ref_ab,
+                    &mut ref_c,
+                );
+                super::super::accumulate_convert(
+                    &chunk_ab,
+                    &chunk_c,
+                    n_b_med,
+                    &convert,
+                    eq_lo,
+                    &mut got_ab,
+                    &mut got_c,
+                );
+                assert_eq!(got_ab, ref_ab, "accumulate_convert ab n_b_med={n_b_med}");
+                assert_eq!(got_c, ref_c, "accumulate_convert c n_b_med={n_b_med}");
+
+                // 2. accumulate_convert_ab_only
+                let mut ref_only = init_ab;
+                let mut got_only = init_ab;
+                accumulate_convert_ab_only(&chunk_ab, n_b_med, &convert, eq_lo, &mut ref_only);
+                super::super::accumulate_convert_ab_only(
+                    &chunk_ab,
+                    n_b_med,
+                    &convert,
+                    eq_lo,
+                    &mut got_only,
+                );
+                assert_eq!(got_only, ref_only, "ab_only n_b_med={n_b_med}");
+
+                // 3. accumulate_convert_with_s_hat_v
+                let (mut r_ab, mut r_c0, mut r_c1) = (init_ab, init_c0, init_c1);
+                let (mut g_ab, mut g_c0, mut g_c1) = (init_ab, init_c0, init_c1);
+                accumulate_convert_with_s_hat_v(
+                    &chunk_ab,
+                    &chunk_c,
+                    n_b_med,
+                    &convert,
+                    eq_lo,
+                    &mut r_ab,
+                    &mut r_c0,
+                    &mut r_c1,
+                );
+                super::super::accumulate_convert_with_s_hat_v(
+                    &chunk_ab,
+                    &chunk_c,
+                    n_b_med,
+                    &convert,
+                    eq_lo,
+                    &mut g_ab,
+                    &mut g_c0,
+                    &mut g_c1,
+                );
+                assert_eq!(g_ab, r_ab, "s_hat_v ab n_b_med={n_b_med}");
+                assert_eq!(g_c0, r_c0, "s_hat_v c0 n_b_med={n_b_med}");
+                assert_eq!(g_c1, r_c1, "s_hat_v c1 n_b_med={n_b_med}");
+            }
+        }
+    }
 }
 
 /// Scalar shift-reduce kernel and oracle for the architecture backends.
@@ -191,7 +287,18 @@ pub(in super::super) fn shift_reduce_inner_ab_scalar(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        )
+    ))
+))]
 pub(super) fn accumulate_convert(
     chunk_ab_bytes: &[[u8; 64]; 16],
     chunk_c_bytes: &[[u8; 64]; 16],
@@ -217,7 +324,18 @@ pub(super) fn accumulate_convert(
 #[allow(clippy::too_many_arguments)]
 /// AB-only drain: used when the C banks come from the lincheck-stripe fold,
 /// so the C transpose and gathers are skipped entirely.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        )
+    ))
+))]
 pub(super) fn accumulate_convert_ab_only(
     chunk_ab_bytes: &[[u8; 64]; 16],
     n_b_med: usize,
@@ -234,14 +352,17 @@ pub(super) fn accumulate_convert_ab_only(
     }
 }
 
-#[cfg(not(any(
-    target_arch = "aarch64",
-    all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
-    )
-)))]
+#[cfg(any(
+    test,
+    not(any(
+        target_arch = "aarch64",
+        all(
+            target_arch = "x86_64",
+            target_feature = "vpclmulqdq",
+            any(target_feature = "avx512f", target_feature = "avx2")
+        )
+    ))
+))]
 pub(super) fn accumulate_convert_with_s_hat_v(
     chunk_ab_bytes: &[[u8; 64]; 16],
     chunk_c_bytes: &[[u8; 64]; 16],

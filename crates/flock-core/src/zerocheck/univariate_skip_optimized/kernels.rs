@@ -15,14 +15,25 @@ use crate::zerocheck::univariate_skip_optimized::kernels::aarch64::{
     accumulate_convert_with_s_hat_v as accumulate_convert_with_s_hat_v_aarch64,
     bit_transpose_64bytes_neon, shift_reduce_inner_ab_fused_neon,
 };
-#[cfg(not(target_arch = "aarch64"))]
-use crate::zerocheck::univariate_skip_optimized::kernels::portable::accumulate_convert as accumulate_convert_portable;
 #[cfg(not(any(
     target_arch = "aarch64",
     all(
         target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    )
+)))]
+use crate::zerocheck::univariate_skip_optimized::kernels::portable::{
+    accumulate_convert as accumulate_convert_portable,
+    accumulate_convert_ab_only as accumulate_convert_ab_only_portable,
+};
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(
+        target_arch = "x86_64",
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
     )
 )))]
 use crate::zerocheck::univariate_skip_optimized::kernels::portable::accumulate_convert_with_s_hat_v as accumulate_convert_with_s_hat_v_portable;
@@ -33,17 +44,38 @@ use crate::zerocheck::univariate_skip_optimized::kernels::portable::accumulate_c
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "avx512vbmi"
-    )
+    ),
+    all(target_arch = "x86_64", target_feature = "avx2")
 )))]
 use crate::zerocheck::univariate_skip_optimized::kernels::portable::bit_transpose_64bytes_word;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 use crate::zerocheck::univariate_skip_optimized::kernels::portable::shift_reduce_inner_ab_scalar;
 #[cfg(all(
     target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+use crate::zerocheck::univariate_skip_optimized::kernels::x86_64::{
+    accumulate_convert_ab_only_x86_avx2, accumulate_convert_with_s_hat_v_x86_avx2,
+    accumulate_convert_x86_avx2,
+};
+#[cfg(all(
+    target_arch = "x86_64",
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
 use crate::zerocheck::univariate_skip_optimized::kernels::x86_64::accumulate_convert_with_s_hat_v_x86_avx512;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi"
+    ))
+))]
+use crate::zerocheck::univariate_skip_optimized::kernels::x86_64::bit_transpose_64bytes_avx2;
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -104,6 +136,20 @@ pub(super) fn bit_transpose_64bytes(input: &[u8; 64], output: &mut [u8; 64]) {
         bit_transpose_64bytes_avx512(input, output);
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi"
+        ))
+    ))]
+    // SAFETY: AVX2 is enabled at compile time.
+    unsafe {
+        bit_transpose_64bytes_avx2(input, output);
+    }
+
     #[cfg(not(any(
         target_arch = "aarch64",
         all(
@@ -111,7 +157,8 @@ pub(super) fn bit_transpose_64bytes(input: &[u8; 64], output: &mut [u8; 64]) {
             target_feature = "avx512f",
             target_feature = "avx512bw",
             target_feature = "avx512vbmi"
-        )
+        ),
+        all(target_arch = "x86_64", target_feature = "avx2")
     )))]
     bit_transpose_64bytes_word(input, output);
 }
@@ -257,7 +304,34 @@ pub(super) fn accumulate_convert(
         );
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ))]
+    // SAFETY: avx2+vpclmulqdq enabled at compile time; fixed arrays cover all 2-lane loads/stores.
+    unsafe {
+        accumulate_convert_x86_avx2(
+            chunk_ab_bytes,
+            chunk_c_bytes,
+            n_b_med,
+            convert,
+            eq_lo_val,
+            partial_ab,
+            partial_c,
+        );
+    }
+
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        )
+    )))]
     accumulate_convert_portable(
         chunk_ab_bytes,
         chunk_c_bytes,
@@ -291,8 +365,33 @@ pub(super) fn accumulate_convert_ab_only(
         );
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
-    portable::accumulate_convert_ab_only(chunk_ab_bytes, n_b_med, convert, eq_lo_val, partial_ab);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ))]
+    // SAFETY: avx2+vpclmulqdq enabled at compile time; fixed arrays cover all 2-lane loads/stores.
+    unsafe {
+        accumulate_convert_ab_only_x86_avx2(
+            chunk_ab_bytes,
+            n_b_med,
+            convert,
+            eq_lo_val,
+            partial_ab,
+        );
+    }
+
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        )
+    )))]
+    accumulate_convert_ab_only_portable(chunk_ab_bytes, n_b_med, convert, eq_lo_val, partial_ab);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -343,12 +442,33 @@ pub(super) fn accumulate_convert_with_s_hat_v(
         );
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ))]
+    // SAFETY: the cfg gate guarantees avx2+vpclmulqdq and the fixed arrays
+    // cover every two-lane load/store.
+    unsafe {
+        accumulate_convert_with_s_hat_v_x86_avx2(
+            chunk_ab_bytes,
+            chunk_c_bytes,
+            n_b_med,
+            convert,
+            eq_lo_val,
+            partial_ab,
+            partial_c_0,
+            partial_c_1,
+        );
+    }
+
     #[cfg(not(any(
         target_arch = "aarch64",
         all(
             target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "vpclmulqdq"
+            target_feature = "vpclmulqdq",
+            any(target_feature = "avx512f", target_feature = "avx2")
         )
     )))]
     accumulate_convert_with_s_hat_v_portable(

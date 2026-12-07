@@ -130,8 +130,8 @@ pub(super) fn butterfly_fused_4layer(values: &mut [F128; 16], twiddles: &[F128; 
 /// concurrent calls use disjoint row groups.
 #[cfg(not(all(
     target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
+    target_feature = "vpclmulqdq",
+    any(target_feature = "avx512f", target_feature = "avx2")
 )))]
 pub(super) unsafe fn butterfly_fused_4layer_row(
     ptr: *mut F128,

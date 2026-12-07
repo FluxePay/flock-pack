@@ -8,8 +8,8 @@ use crate::f128_slice::aarch64::fold_pairs as fold_pairs_aarch64;
     not(any(
         all(
             target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "vpclmulqdq"
+            target_feature = "vpclmulqdq",
+            any(target_feature = "avx512f", target_feature = "avx2")
         ),
         all(target_arch = "aarch64", target_feature = "aes")
     ))
@@ -17,8 +17,8 @@ use crate::f128_slice::aarch64::fold_pairs as fold_pairs_aarch64;
 use crate::f128_slice::portable::fold_pairs as fold_pairs_portable;
 #[cfg(all(
     target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
+    target_feature = "vpclmulqdq",
+    any(target_feature = "avx512f", target_feature = "avx2")
 ))]
 use crate::f128_slice::x86_64::fold_pairs as fold_pairs_x86_64;
 
@@ -27,8 +27,8 @@ use crate::f128_slice::x86_64::fold_pairs as fold_pairs_x86_64;
     not(any(
         all(
             target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "vpclmulqdq"
+            target_feature = "vpclmulqdq",
+            any(target_feature = "avx512f", target_feature = "avx2")
         ),
         all(target_arch = "aarch64", target_feature = "aes")
     ))
@@ -40,8 +40,8 @@ mod aarch64;
 
 #[cfg(all(
     target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
+    target_feature = "vpclmulqdq",
+    any(target_feature = "avx512f", target_feature = "avx2")
 ))]
 mod x86_64;
 
@@ -58,8 +58,8 @@ pub fn fold_pairs(src: &[F128], base: usize, dst: &mut [F128], r: F128) {
 
     #[cfg(all(
         target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
     ))]
     // SAFETY: the cfg gate guarantees the required target features and the
     // bounds check above guarantees both source elements for every output.
@@ -77,8 +77,8 @@ pub fn fold_pairs(src: &[F128], base: usize, dst: &mut [F128], r: F128) {
     #[cfg(not(any(
         all(
             target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "vpclmulqdq"
+            target_feature = "vpclmulqdq",
+            any(target_feature = "avx512f", target_feature = "avx2")
         ),
         all(target_arch = "aarch64", target_feature = "aes")
     )))]
@@ -98,22 +98,30 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let src: Vec<F128> = (0..30)
+        let src: Vec<F128> = (0..128)
             .map(|_| F128 {
                 lo: next(),
                 hi: next(),
             })
             .collect();
-        let r = F128 {
-            lo: next(),
-            hi: next(),
-        };
-        let mut expected = vec![F128::ZERO; 9];
-        let mut actual = vec![F128::ZERO; 9];
-
-        fold_pairs_portable(&src, 3, &mut expected, r);
-        fold_pairs(&src, 3, &mut actual, r);
-
-        assert_eq!(actual, expected);
+        for r in [
+            F128::ZERO,
+            F128::ONE,
+            F128::new(u64::MAX, u64::MAX),
+            F128 {
+                lo: next(),
+                hi: next(),
+            },
+        ] {
+            for base in [0usize, 1, 2, 3, 5] {
+                for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33] {
+                    let mut expected = vec![F128::ZERO; len];
+                    let mut actual = vec![F128::ZERO; len];
+                    fold_pairs_portable(&src, base, &mut expected, r);
+                    fold_pairs(&src, base, &mut actual, r);
+                    assert_eq!(actual, expected, "base={base} len={len}");
+                }
+            }
+        }
     }
 }

@@ -26,7 +26,18 @@ use core::arch::x86_64::{
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 use crate::field::gf2_128::x86_64::{f128x4_set, ghash_mul_x4};
-#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[cfg(all(
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+use crate::field::gf2_128::x86_64::{
+    f128x2_broadcast, f128x2_loadu, f128x2_set, f128x2_storeu, ghash_mul_x2,
+};
+#[cfg(all(
+    target_feature = "vpclmulqdq",
+    any(target_feature = "avx512f", target_feature = "avx2")
+))]
 use crate::zerocheck::univariate_skip_optimized::{ELL, F128, N_MEDIUM};
 use crate::zerocheck::univariate_skip_optimized::{F8, InvNttTableByteSingleGf8, N_CHUNKS};
 
@@ -236,6 +247,76 @@ mod sse2_tests {
     }
 }
 
+/// AVX2 64-byte bit-transpose: in-register 8×8 byte transpose across two
+/// `__m256i` vectors followed by three parallel 64-bit delta-swap rounds
+/// (distances 7, 14, 28).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi"
+    ))
+))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn bit_transpose_64bytes_avx2(input: &[u8; 64], output: &mut [u8; 64]) {
+    use core::arch::x86_64::{
+        __m128i, _mm_storeu_si128, _mm256_and_si256, _mm256_castsi256_si128,
+        _mm256_extracti128_si256, _mm256_loadu2_m128i, _mm256_permute2x128_si256,
+        _mm256_set1_epi64x, _mm256_slli_epi64, _mm256_srli_epi64, _mm256_unpackhi_epi8,
+        _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi8,
+        _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm256_xor_si256,
+    };
+    // SAFETY: AVX2 is enabled; input/output are 64-byte arrays covering four 16-byte chunks.
+    unsafe {
+        let inp = input.as_ptr();
+        // Load [r0, r1 | r4, r5] and [r2, r3 | r6, r7] directly, avoiding initial cross-lane permutes.
+        let a = _mm256_loadu2_m128i(inp.add(32) as *const __m128i, inp as *const __m128i);
+        let b = _mm256_loadu2_m128i(inp.add(48) as *const __m128i, inp.add(16) as *const __m128i);
+
+        // Stage 1: 8×8 byte transpose into eight 64-bit column lanes across (y0, y1).
+        let p0 = _mm256_unpacklo_epi64(a, b); // [r0, r2 | r4, r6]
+        let p1 = _mm256_unpackhi_epi64(a, b); // [r1, r3 | r5, r7]
+        let q0 = _mm256_unpacklo_epi8(p0, p1);
+        let q1 = _mm256_unpackhi_epi8(p0, p1);
+        let w0 = _mm256_unpacklo_epi16(q0, q1); // cols 0..3: [r0..3 | r4..7]
+        let w1 = _mm256_unpackhi_epi16(q0, q1); // cols 4..7: [r0..3 | r4..7]
+        let c_lo = _mm256_permute2x128_si256::<0x20>(w0, w1); // [c0..3(r0..3) | c4..7(r0..3)]
+        let c_hi = _mm256_permute2x128_si256::<0x31>(w0, w1); // [c0..3(r4..7) | c4..7(r4..7)]
+        let mut y0 = _mm256_unpacklo_epi32(c_lo, c_hi); // [col0, col1 | col4, col5]
+        let mut y1 = _mm256_unpackhi_epi32(c_lo, c_hi); // [col2, col3 | col6, col7]
+
+        // Stage 2: 8×8 bit transpose inside every 64-bit lane.
+        let mask1 = _mm256_set1_epi64x(0x00AA_00AA_00AA_00AAu64 as i64);
+        let mask2 = _mm256_set1_epi64x(0x0000_CCCC_0000_CCCCu64 as i64);
+        let mask3 = _mm256_set1_epi64x(0x0000_0000_F0F0_F0F0u64 as i64);
+
+        let t0 = _mm256_and_si256(_mm256_xor_si256(y0, _mm256_srli_epi64::<7>(y0)), mask1);
+        y0 = _mm256_xor_si256(y0, _mm256_xor_si256(t0, _mm256_slli_epi64::<7>(t0)));
+        let t1 = _mm256_and_si256(_mm256_xor_si256(y1, _mm256_srli_epi64::<7>(y1)), mask1);
+        y1 = _mm256_xor_si256(y1, _mm256_xor_si256(t1, _mm256_slli_epi64::<7>(t1)));
+
+        let t0 = _mm256_and_si256(_mm256_xor_si256(y0, _mm256_srli_epi64::<14>(y0)), mask2);
+        y0 = _mm256_xor_si256(y0, _mm256_xor_si256(t0, _mm256_slli_epi64::<14>(t0)));
+        let t1 = _mm256_and_si256(_mm256_xor_si256(y1, _mm256_srli_epi64::<14>(y1)), mask2);
+        y1 = _mm256_xor_si256(y1, _mm256_xor_si256(t1, _mm256_slli_epi64::<14>(t1)));
+
+        let t0 = _mm256_and_si256(_mm256_xor_si256(y0, _mm256_srli_epi64::<28>(y0)), mask3);
+        y0 = _mm256_xor_si256(y0, _mm256_xor_si256(t0, _mm256_slli_epi64::<28>(t0)));
+        let t1 = _mm256_and_si256(_mm256_xor_si256(y1, _mm256_srli_epi64::<28>(y1)), mask3);
+        y1 = _mm256_xor_si256(y1, _mm256_xor_si256(t1, _mm256_slli_epi64::<28>(t1)));
+
+        // Store the four 128-bit lane pairs directly in column order.
+        let out = output.as_mut_ptr();
+        _mm_storeu_si128(out as *mut __m128i, _mm256_castsi256_si128(y0));
+        _mm_storeu_si128(out.add(16) as *mut __m128i, _mm256_castsi256_si128(y1));
+        _mm_storeu_si128(out.add(32) as *mut __m128i, _mm256_extracti128_si256::<1>(y0));
+        _mm_storeu_si128(out.add(48) as *mut __m128i, _mm256_extracti128_si256::<1>(y1));
+    }
+}
+
 /// AVX-512 (VBMI) 64-byte bit-transpose — direct port of the NEON two-stage
 /// algorithm. `_mm512_permutexvar_epi8` does the byte-gather (NEON `vqtbl4q`)
 /// in one instruction; the three masked bit-swap rounds (distances 7/14/28)
@@ -432,6 +513,142 @@ pub(crate) unsafe fn accumulate_convert_with_s_hat_v_x86_avx512(
                 c1_ptr,
                 _mm512_xor_si512(_mm512_loadu_si512(c1_ptr), scaled_c_1),
             );
+        }
+    }
+}
+
+/// x86 AVX2+VPCLMULQDQ convert-table fold (standard AB + C path).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub(crate) unsafe fn accumulate_convert_x86_avx2(
+    chunk_ab_bytes: &[[u8; ELL]; 1 << N_MEDIUM],
+    chunk_c_bytes: &[[u8; ELL]; 1 << N_MEDIUM],
+    n_b_med: usize,
+    convert: &[F128],
+    eq_lo_val: F128,
+    partial_ab: &mut [F128; ELL],
+    partial_c: &mut [F128; ELL],
+) {
+    debug_assert!(n_b_med <= 1 << N_MEDIUM);
+    debug_assert_eq!(ELL % 2, 0);
+    // SAFETY: fixed-size arrays cover all 2-lane loads/stores; cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        let eq = f128x2_broadcast(eq_lo_val);
+        for lane in (0..ELL).step_by(2) {
+            let mut cf_ab0 = F128::ZERO;
+            let mut cf_ab1 = F128::ZERO;
+            let mut cf_c0 = F128::ZERO;
+            let mut cf_c1 = F128::ZERO;
+            for b_med in 0..n_b_med {
+                let table_base = b_med * 256;
+                cf_ab0 += convert[table_base + chunk_ab_bytes[b_med][lane] as usize];
+                cf_ab1 += convert[table_base + chunk_ab_bytes[b_med][lane + 1] as usize];
+                cf_c0 += convert[table_base + chunk_c_bytes[b_med][lane] as usize];
+                cf_c1 += convert[table_base + chunk_c_bytes[b_med][lane + 1] as usize];
+            }
+            let scaled_ab = ghash_mul_x2(f128x2_set(cf_ab0, cf_ab1), eq);
+            let scaled_c = ghash_mul_x2(f128x2_set(cf_c0, cf_c1), eq);
+            let ab_ptr = partial_ab.as_mut_ptr().add(lane);
+            let c_ptr = partial_c.as_mut_ptr().add(lane);
+            f128x2_storeu(ab_ptr, _mm256_xor_si256(f128x2_loadu(ab_ptr), scaled_ab));
+            f128x2_storeu(c_ptr, _mm256_xor_si256(f128x2_loadu(c_ptr), scaled_c));
+        }
+    }
+}
+
+/// x86 AVX2+VPCLMULQDQ convert-table fold (AB-only drain).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub(crate) unsafe fn accumulate_convert_ab_only_x86_avx2(
+    chunk_ab_bytes: &[[u8; ELL]; 1 << N_MEDIUM],
+    n_b_med: usize,
+    convert: &[F128],
+    eq_lo_val: F128,
+    partial_ab: &mut [F128; ELL],
+) {
+    debug_assert!(n_b_med <= 1 << N_MEDIUM);
+    debug_assert_eq!(ELL % 2, 0);
+    // SAFETY: fixed-size arrays cover all 2-lane loads/stores; cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        let eq = f128x2_broadcast(eq_lo_val);
+        for lane in (0..ELL).step_by(2) {
+            let mut cf_ab0 = F128::ZERO;
+            let mut cf_ab1 = F128::ZERO;
+            for b_med in 0..n_b_med {
+                let table_base = b_med * 256;
+                cf_ab0 += convert[table_base + chunk_ab_bytes[b_med][lane] as usize];
+                cf_ab1 += convert[table_base + chunk_ab_bytes[b_med][lane + 1] as usize];
+            }
+            let scaled_ab = ghash_mul_x2(f128x2_set(cf_ab0, cf_ab1), eq);
+            let ab_ptr = partial_ab.as_mut_ptr().add(lane);
+            f128x2_storeu(ab_ptr, _mm256_xor_si256(f128x2_loadu(ab_ptr), scaled_ab));
+        }
+    }
+}
+
+/// x86 AVX2+VPCLMULQDQ convert-table fold for the two-bank C path.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub(crate) unsafe fn accumulate_convert_with_s_hat_v_x86_avx2(
+    chunk_ab_bytes: &[[u8; ELL]; 1 << N_MEDIUM],
+    chunk_c_bytes: &[[u8; ELL]; 1 << N_MEDIUM],
+    n_b_med: usize,
+    convert: &[F128],
+    eq_lo_val: F128,
+    partial_ab: &mut [F128; ELL],
+    partial_c_0: &mut [F128; ELL],
+    partial_c_1: &mut [F128; ELL],
+) {
+    debug_assert!(n_b_med <= 1 << N_MEDIUM);
+    debug_assert_eq!(ELL % 2, 0);
+    // SAFETY: fixed-size arrays cover all 2-lane loads/stores; cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        let eq = f128x2_broadcast(eq_lo_val);
+        for lane in (0..ELL).step_by(2) {
+            let mut cf_ab0 = F128::ZERO;
+            let mut cf_ab1 = F128::ZERO;
+            let mut cf_c0_0 = F128::ZERO;
+            let mut cf_c0_1 = F128::ZERO;
+            let mut cf_c1_0 = F128::ZERO;
+            let mut cf_c1_1 = F128::ZERO;
+            for b_med in 0..n_b_med {
+                let table_base = b_med * 256;
+                let v_ab0 = chunk_ab_bytes[b_med][lane] as usize;
+                let v_ab1 = chunk_ab_bytes[b_med][lane + 1] as usize;
+                let v_c0 = chunk_c_bytes[b_med][lane] as usize;
+                let v_c1 = chunk_c_bytes[b_med][lane + 1] as usize;
+                cf_ab0 += convert[table_base + v_ab0];
+                cf_ab1 += convert[table_base + v_ab1];
+                cf_c0_0 += convert[table_base + (v_c0 & 0x55)];
+                cf_c0_1 += convert[table_base + (v_c1 & 0x55)];
+                cf_c1_0 += convert[table_base + (v_c0 & 0xAA)];
+                cf_c1_1 += convert[table_base + (v_c1 & 0xAA)];
+            }
+            let scaled_ab = ghash_mul_x2(f128x2_set(cf_ab0, cf_ab1), eq);
+            let scaled_c_0 = ghash_mul_x2(f128x2_set(cf_c0_0, cf_c0_1), eq);
+            let scaled_c_1 = ghash_mul_x2(f128x2_set(cf_c1_0, cf_c1_1), eq);
+
+            let ab_ptr = partial_ab.as_mut_ptr().add(lane);
+            let c0_ptr = partial_c_0.as_mut_ptr().add(lane);
+            let c1_ptr = partial_c_1.as_mut_ptr().add(lane);
+            f128x2_storeu(ab_ptr, _mm256_xor_si256(f128x2_loadu(ab_ptr), scaled_ab));
+            f128x2_storeu(c0_ptr, _mm256_xor_si256(f128x2_loadu(c0_ptr), scaled_c_0));
+            f128x2_storeu(c1_ptr, _mm256_xor_si256(f128x2_loadu(c1_ptr), scaled_c_1));
         }
     }
 }

@@ -1,6 +1,12 @@
 use core::arch::x86_64::{
     __m128i, _mm_bslli_si128, _mm_bsrli_si128, _mm_clmulepi64_si128, _mm_set_epi64x, _mm_xor_si128,
 };
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+use core::arch::x86_64::{
+    __m256i, _mm256_broadcastsi128_si256, _mm256_bslli_epi128, _mm256_bsrli_epi128,
+    _mm256_clmulepi64_epi128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set_epi64x,
+    _mm256_setzero_si256, _mm256_storeu_si256, _mm256_xor_si256,
+};
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 use core::arch::x86_64::{
     __m512i, _mm_extract_epi64, _mm512_bslli_epi128, _mm512_clmulepi64_epi128,
@@ -162,6 +168,194 @@ pub unsafe fn ghash_mul_unreduced_x86(a: F128, b: F128) -> F256Unreduced {
         r1: lo.hi,
         r2: hi.lo,
         r3: hi.hi,
+    }
+}
+
+// -----------------------------------------------------------------------
+// AVX2 + VPCLMULQDQ: 2 independent GF(2^128) multiplies per instruction.
+//
+// Each 128-bit lane of a `__m256i` holds one `F128` (`{ lo, hi }`), matching
+// contiguous `[F128; 2]` in memory with zero shuffling. Uses Karatsuba
+// (3 CLMULs) + 2-stage `0x87` reduction (2 CLMULs) = 5 VPCLMULQDQ for two
+// independent field products.
+// -----------------------------------------------------------------------
+
+/// Per-lane reduction-poly low word: each 128-bit lane = `{ lo: 0x87, hi: 0 }`.
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn ghash_poly_x2() -> __m256i {
+    _mm256_set_epi64x(0, 0x87, 0, 0x87)
+}
+
+/// Per-128-bit-lane reduce: returns `t0 + x^64 · t1 (mod x^128 + 0x87)` in each lane.
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+unsafe fn gf2_128_reduce_x2(t0: __m256i, t1: __m256i, poly: __m256i) -> __m256i {
+    let shifted = _mm256_bslli_epi128::<8>(t1);
+    let red = _mm256_clmulepi64_epi128::<0x01>(t1, poly);
+    _mm256_xor_si256(_mm256_xor_si256(t0, shifted), red)
+}
+
+/// 2 independent GF(2^128) products. `x` and `y` each hold 2 contiguous `F128`;
+/// the result holds the 2 reduced products. Bit-identical to scalar `F128::mul`.
+///
+/// # Safety
+/// Caller must ensure `avx2` and `vpclmulqdq` are available.
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub unsafe fn ghash_mul_x2(x: __m256i, y: __m256i) -> __m256i {
+    // SAFETY: caller carries avx2+vpclmulqdq.
+    unsafe {
+        let poly = ghash_poly_x2();
+        let d0 = _mm256_clmulepi64_epi128::<0x00>(x, y);
+        let d2 = _mm256_clmulepi64_epi128::<0x11>(x, y);
+        let x_xor = _mm256_xor_si256(x, _mm256_bsrli_epi128::<8>(x));
+        let y_xor = _mm256_xor_si256(y, _mm256_bsrli_epi128::<8>(y));
+        let dm = _mm256_clmulepi64_epi128::<0x00>(x_xor, y_xor);
+
+        let d2_red = _mm256_xor_si256(
+            _mm256_xor_si256(d2, _mm256_bslli_epi128::<8>(d2)),
+            _mm256_clmulepi64_epi128::<0x01>(d2, poly),
+        );
+        let t1 = _mm256_xor_si256(_mm256_xor_si256(dm, d0), d2_red);
+        gf2_128_reduce_x2(d0, t1, poly)
+    }
+}
+
+/// 2 independent GF(2^128) products where both lanes of `y` have `hi == 0`
+/// (degree <= 63). Uses 3 VPCLMULQDQ instead of 5.
+///
+/// # Safety
+/// Caller must ensure `avx2` and `vpclmulqdq` are available, and that the high
+/// 64-bit word of each 128-bit lane in `y` is zero.
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub unsafe fn ghash_mul_small_x2(x: __m256i, y: __m256i) -> __m256i {
+    // SAFETY: caller carries avx2+vpclmulqdq.
+    unsafe {
+        let poly = ghash_poly_x2();
+        let d0 = _mm256_clmulepi64_epi128::<0x00>(x, y);
+        let d1 = _mm256_clmulepi64_epi128::<0x01>(x, y);
+        gf2_128_reduce_x2(d0, d1, poly)
+    }
+}
+
+/// Load 2 contiguous `F128` (lane i = `p[i]`) into a `__m256i`.
+///
+/// # Safety
+/// `p` must point to 2 readable `F128`; `avx2` available.
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub unsafe fn f128x2_loadu(p: *const F128) -> __m256i {
+    // SAFETY: caller guarantees 2 readable F128 at p.
+    unsafe { _mm256_loadu_si256(p as *const __m256i) }
+}
+
+/// Store 2 contiguous `F128` from a `__m256i` to `p`.
+///
+/// # Safety
+/// `p` must point to 2 writable `F128`; `avx2` available.
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub unsafe fn f128x2_storeu(p: *mut F128, v: __m256i) {
+    // SAFETY: caller guarantees 2 writable F128 at p.
+    unsafe { _mm256_storeu_si256(p as *mut __m256i, v) }
+}
+
+/// Pack 2 `F128` scalars into a `__m256i` (lane 0 = `a`, lane 1 = `b`).
+///
+/// # Safety
+/// Requires `avx2`.
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub unsafe fn f128x2_set(a: F128, b: F128) -> __m256i {
+    _mm256_set_epi64x(b.hi as i64, b.lo as i64, a.hi as i64, a.lo as i64)
+}
+
+/// Broadcast one `F128` into both 128-bit lanes of a `__m256i`.
+///
+/// # Safety
+/// Requires `avx2`.
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub unsafe fn f128x2_broadcast(v: F128) -> __m256i {
+    _mm256_broadcastsi128_si256(f128_to_m128i(v))
+}
+
+/// 2-lane unreduced GF(2^128) product accumulator (deferred reduction).
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[derive(Clone, Copy)]
+pub struct WideGhashX2 {
+    lo: __m256i,
+    hi: __m256i,
+    mid: __m256i,
+}
+
+#[cfg(all(target_feature = "avx2", target_feature = "vpclmulqdq"))]
+impl WideGhashX2 {
+    /// Empty accumulator.
+    ///
+    /// # Safety
+    /// Requires `avx2`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn zero() -> Self {
+        let z = _mm256_setzero_si256();
+        Self {
+            lo: z,
+            hi: z,
+            mid: z,
+        }
+    }
+
+    /// XOR-accumulate the 2 unreduced products `x[i]·y[i]` into self.
+    ///
+    /// # Safety
+    /// Requires `avx2` + `vpclmulqdq`.
+    #[inline]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub unsafe fn mul_acc(&mut self, x: __m256i, y: __m256i) {
+        let d0 = _mm256_clmulepi64_epi128::<0x00>(x, y);
+        let d2 = _mm256_clmulepi64_epi128::<0x11>(x, y);
+        let x_xor = _mm256_xor_si256(x, _mm256_bsrli_epi128::<8>(x));
+        let y_xor = _mm256_xor_si256(y, _mm256_bsrli_epi128::<8>(y));
+        let dm = _mm256_clmulepi64_epi128::<0x00>(x_xor, y_xor);
+        let d1 = _mm256_xor_si256(_mm256_xor_si256(dm, d0), d2);
+        self.lo = _mm256_xor_si256(self.lo, d0);
+        self.hi = _mm256_xor_si256(self.hi, d2);
+        self.mid = _mm256_xor_si256(self.mid, d1);
+    }
+
+    /// Horizontally XOR the 2 lanes into a scalar `F256Unreduced`.
+    ///
+    /// # Safety
+    /// Requires `avx2`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn fold(self) -> F256Unreduced {
+        let xor2 = |v: __m256i| {
+            _mm_xor_si128(
+                _mm256_extracti128_si256::<0>(v),
+                _mm256_extracti128_si256::<1>(v),
+            )
+        };
+        let lo = m128i_to_f128(xor2(self.lo));
+        let hi = m128i_to_f128(xor2(self.hi));
+        let mid = m128i_to_f128(xor2(self.mid));
+        F256Unreduced {
+            r0: lo.lo,
+            r1: lo.hi ^ mid.lo,
+            r2: hi.lo ^ mid.hi,
+            r3: hi.hi,
+        }
     }
 }
 

@@ -815,6 +815,85 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn ghash_mul_x2_matches_scalar() {
+        use crate::gf2_128::x86_64::{
+            WideGhashX2, f128x2_broadcast, f128x2_loadu, f128x2_set, f128x2_storeu,
+            ghash_mul_small_x2, ghash_mul_x2,
+        };
+        let edge_vals = [
+            F128::ZERO,
+            F128::ONE,
+            F128::generator(),
+            F128::new(1u64 << 63, 0),
+            F128::new(0, 1),
+            F128::new(0, 1u64 << 63),
+            F128::new(u64::MAX, 0),
+            F128::new(0, u64::MAX),
+            F128::new(u64::MAX, u64::MAX),
+            F128::new(0x87, 0),
+        ];
+        let mut rng = Rng::new(0x2A2_C0DE);
+        let mut xs_all: Vec<F128> = edge_vals.to_vec();
+        let mut ys_all: Vec<F128> = edge_vals.to_vec();
+        for _ in 0..512 {
+            xs_all.push(rng.f128());
+            ys_all.push(rng.f128());
+        }
+        for chunk in 0..(xs_all.len() / 2) {
+            let xs = [xs_all[2 * chunk], xs_all[2 * chunk + 1]];
+            let ys = [ys_all[2 * chunk], ys_all[2 * chunk + 1]];
+            let mut got = [F128::ZERO; 2];
+            // SAFETY: avx2+vpclmulqdq enabled at compile time (cfg gate).
+            unsafe {
+                let x = f128x2_loadu(xs.as_ptr());
+                let y = f128x2_loadu(ys.as_ptr());
+                f128x2_storeu(got.as_mut_ptr(), ghash_mul_x2(x, y));
+            }
+            for lane in 0..2 {
+                assert_eq!(got[lane], xs[lane] * ys[lane], "x2 lane {lane}");
+            }
+
+            // Half-width (hi == 0) multiplier test.
+            let t_small = F128::new(ys[0].lo, 0);
+            let mut got_small = [F128::ZERO; 2];
+            unsafe {
+                let x = f128x2_loadu(xs.as_ptr());
+                let t = f128x2_broadcast(t_small);
+                f128x2_storeu(got_small.as_mut_ptr(), ghash_mul_small_x2(x, t));
+            }
+            for lane in 0..2 {
+                assert_eq!(got_small[lane], xs[lane] * t_small, "small x2 lane {lane}");
+            }
+        }
+
+        // Deferred accumulator parity.
+        for _ in 0..128 {
+            let mut wide = unsafe { WideGhashX2::zero() };
+            let mut scalar = F256Unreduced::ZERO;
+            for _ in 0..5 {
+                let xs = [rng.f128(), rng.f128()];
+                let ys = [rng.f128(), rng.f128()];
+                unsafe {
+                    let xv = f128x2_loadu(xs.as_ptr());
+                    let yv = f128x2_set(ys[0], ys[1]);
+                    wide.mul_acc(xv, yv);
+                }
+                for i in 0..2 {
+                    scalar ^= xs[i].mul_unreduced(ys[i]);
+                }
+            }
+            let folded = unsafe { wide.fold() };
+            assert_eq!(folded, scalar, "wide x2 fold != scalar");
+            assert_eq!(folded.reduce(), scalar.reduce(), "wide x2 reduced differs");
+        }
+    }
+
     #[test]
     fn square_matches_self_mul() {
         let mut rng = Rng::new(0x5147);

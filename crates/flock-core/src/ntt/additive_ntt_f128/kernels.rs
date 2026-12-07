@@ -7,28 +7,39 @@
 use crate::ntt::additive_ntt_f128::kernels::aarch64::{butterfly_block, butterfly_block_pair};
 #[cfg(not(all(
     target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
+    target_feature = "vpclmulqdq",
+    any(target_feature = "avx512f", target_feature = "avx2")
 )))]
 use crate::ntt::additive_ntt_f128::kernels::portable::{
     butterfly_fused_2layer as butterfly_fused_2layer_portable,
     butterfly_fused_4layer_row as butterfly_fused_4layer_row_portable,
     butterfly_row_pair as butterfly_row_pair_portable,
 };
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+)))]
+use crate::ntt::additive_ntt_f128::kernels::portable::butterfly_fused_3layer as butterfly_fused_3layer_portable;
 #[cfg(all(
     target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+use crate::ntt::additive_ntt_f128::kernels::x86_64::butterfly_fused_3layer as butterfly_fused_3layer_x86_64;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "vpclmulqdq",
+    any(target_feature = "avx512f", target_feature = "avx2")
 ))]
 use crate::ntt::additive_ntt_f128::kernels::x86_64::{
     butterfly_fused_2layer as butterfly_fused_2layer_x86_64,
     butterfly_fused_4layer_row as butterfly_fused_4layer_row_x86_64,
     butterfly_row_pair as butterfly_row_pair_x86_64,
 };
-use crate::{
-    field::F128,
-    ntt::additive_ntt_f128::kernels::portable::butterfly_fused_3layer as butterfly_fused_3layer_portable,
-};
+use crate::field::F128;
 mod portable;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
@@ -36,8 +47,8 @@ mod aarch64;
 
 #[cfg(all(
     target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
+    target_feature = "vpclmulqdq",
+    any(target_feature = "avx512f", target_feature = "avx2")
 ))]
 mod x86_64;
 
@@ -47,8 +58,8 @@ pub(super) fn butterfly_row_pair(top: &mut [F128], bot: &mut [F128], twiddle: F1
 
     #[cfg(all(
         target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
     ))]
     // SAFETY: the cfg gate guarantees the required target features.
     unsafe {
@@ -57,8 +68,8 @@ pub(super) fn butterfly_row_pair(top: &mut [F128], bot: &mut [F128], twiddle: F1
 
     #[cfg(not(all(
         target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
     )))]
     butterfly_row_pair_portable(top, bot, twiddle);
 }
@@ -80,8 +91,8 @@ pub(super) fn butterfly_fused_2layer(
 
     #[cfg(all(
         target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
     ))]
     // SAFETY: the cfg gate guarantees the required target features.
     unsafe {
@@ -90,16 +101,15 @@ pub(super) fn butterfly_fused_2layer(
 
     #[cfg(not(all(
         target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
     )))]
     butterfly_fused_2layer_portable(a, b, c, d, t_outer, t_inner_a, t_inner_b);
 }
 
-/// Fused three-layer (8-point) butterfly over one row group. Portable on
-/// every target: the kernel is deliberately scalar-per-lane (compiler ILP —
-/// see the fused-2 lane-batching regression note) and the x86 AVX-512 path
-/// prefers fused-4, so this branch fires there only on remnant block sizes.
+/// Fused three-layer (8-point) butterfly over one row group. Uses 2-wide
+/// AVX2+VPCLMULQDQ on Zen-class x86_64 without AVX-512, and portable scalar
+/// elsewhere (AVX-512 prefers fused-4; aarch64 uses compiler ILP across lanes).
 #[inline]
 pub(super) fn butterfly_fused_3layer(
     rows: [&mut [F128]; 8],
@@ -107,6 +117,23 @@ pub(super) fn butterfly_fused_3layer(
     t1: &[F128; 2],
     t2: &[F128; 4],
 ) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ))]
+    // SAFETY: the cfg gate guarantees avx2 and vpclmulqdq.
+    unsafe {
+        butterfly_fused_3layer_x86_64(rows, t0, t1, t2);
+    }
+
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    )))]
     butterfly_fused_3layer_portable(rows, t0, t1, t2);
 }
 
@@ -125,8 +152,8 @@ pub(super) unsafe fn butterfly_fused_4layer_row(
 ) {
     #[cfg(all(
         target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
     ))]
     // SAFETY: target features are guaranteed by cfg; the caller owns the row
     // geometry and disjointness contract.
@@ -136,8 +163,8 @@ pub(super) unsafe fn butterfly_fused_4layer_row(
 
     #[cfg(not(all(
         target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
     )))]
     // SAFETY: forwarded caller contract.
     unsafe {

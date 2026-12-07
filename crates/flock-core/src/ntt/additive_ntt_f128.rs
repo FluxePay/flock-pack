@@ -1340,15 +1340,13 @@ fn fused_2layer_row_op(
             let a = row_a[lane];
             let b = row_b[lane];
             // Layer L with t_outer=0: a,b unchanged; c += a; d += b.
-            let c = row_c[lane] + a;
-            let d = row_d[lane] + b;
+            row_c[lane] += a;
+            row_d[lane] += b;
             // Layer L+1: (a,b) with t_inner_a=0: a unchanged; b += a.
             row_b[lane] = b + a;
-            // (c,d) with the real t_inner_b.
-            let new_c2 = c + d * t_inner_b;
-            row_c[lane] = new_c2;
-            row_d[lane] = d + new_c2;
         }
+        // (c,d) with the real t_inner_b via the arch-dispatched butterfly.
+        butterfly_row_pair(row_c, row_d, t_inner_b);
         return;
     }
     butterfly_fused_2layer(row_a, row_b, row_c, row_d, t_outer, t_inner_a, t_inner_b);
@@ -2029,6 +2027,66 @@ mod tests {
         // At layer log_d - 1 = 3, there are 2^3 = 8 blocks. twiddle(3, b) for b ∈ 0..8.
         for b in 0..8 {
             let _t = ntt.twiddle(log_d - 1, b);
+        }
+    }
+
+    #[test]
+    fn fused_4layer_row_matches_scalar_odd_and_even_lanes() {
+        use crate::ntt::additive_ntt_f128::kernels::butterfly_fused_4layer_row;
+        let mut rng = Rng::new(0x41A7_E400);
+        for num_ntts in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32] {
+            let sixteenth = 3;
+            let orig = rand_vec(&mut rng, 16 * sixteenth * num_ntts);
+            let tw: [F128; 15] = std::array::from_fn(|i| {
+                if i == 0 {
+                    F128::ZERO
+                } else {
+                    rng.f128()
+                }
+            });
+            let mut got = orig.clone();
+            let mut expect = orig.clone();
+            for r in 0..sixteenth {
+                // SAFETY: disjoint row groups inside `got`.
+                unsafe {
+                    butterfly_fused_4layer_row(got.as_mut_ptr(), sixteenth, num_ntts, r, &tw);
+                }
+                for lane in 0..num_ntts {
+                    let mut v = [F128::ZERO; 16];
+                    for i in 0..16 {
+                        v[i] = expect[(i * sixteenth + r) * num_ntts + lane];
+                    }
+                    // 4 layers sequentially
+                    for i in 0..8 {
+                        let nu = v[i] + v[i + 8] * tw[0];
+                        v[i + 8] += nu;
+                        v[i] = nu;
+                    }
+                    for s in 0..2 {
+                        for i in 0..4 {
+                            let nu = v[8 * s + i] + v[8 * s + i + 4] * tw[1 + s];
+                            v[8 * s + i + 4] += nu;
+                            v[8 * s + i] = nu;
+                        }
+                    }
+                    for s in 0..4 {
+                        for i in 0..2 {
+                            let nu = v[4 * s + i] + v[4 * s + i + 2] * tw[3 + s];
+                            v[4 * s + i + 2] += nu;
+                            v[4 * s + i] = nu;
+                        }
+                    }
+                    for s in 0..8 {
+                        let nu = v[2 * s] + v[2 * s + 1] * tw[7 + s];
+                        v[2 * s + 1] += nu;
+                        v[2 * s] = nu;
+                    }
+                    for i in 0..16 {
+                        expect[(i * sixteenth + r) * num_ntts + lane] = v[i];
+                    }
+                }
+            }
+            assert_eq!(got, expect, "fused_4layer_row num_ntts={num_ntts}");
         }
     }
 }
