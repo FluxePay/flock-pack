@@ -66,7 +66,16 @@
 //! 3. verification uses the σ-AWARE verifier ([`product_gkr::
 //!    verify_batched_with_sigma`]), never the trusting variant;
 //! 4. the returned gather claims reach the PCS opening, which is what binds
-//!    them to the commitment (and observes their values before `γ`).
+//!    them to the commitment (and observes their values before `γ`);
+//! 5. **dead rows hold zero io words** in the committed witness: every row
+//!    `j ≥ count(ty)` of every gate slot the wiring gathers reads `0` in each
+//!    io word. A gather claim is the evaluation of the WHOLE committed column,
+//!    dead rows included, while the verifier rebuilds the leaves as if those
+//!    words were zero. A dead leaf is `w + 1`, so a dead word of `1` would
+//!    zero both products; [`product_gkr::ProductGkrError::ZeroProduct`]
+//!    rejects a zero product, and any other dead word scales both wiring
+//!    products alike. Under height-`n_t` stacking dead rows are not committed,
+//!    so the opening reads them as zeros.
 
 use std::{env::var, sync::OnceLock, time::Instant};
 
@@ -1944,5 +1953,90 @@ mod tests {
                 assert_eq!(d.value, p.value);
             }
         }
+    }
+
+    /// "What the caller owes", item 5: a committed dead io word of `1`
+    /// makes its masked leaf `w + 1 = 0` on both sides. A forger who runs
+    /// the GKR over the leaves the verifier reconstructs and sends the
+    /// gather values the opening checks (whole committed columns, dead rows
+    /// included) passes every check but the products' — here with a copy
+    /// constraint broken. The verifier rejects the zero product. The same
+    /// forger with a dead word other than `1` and the wiring intact
+    /// verifies: such a word scales both products alike.
+    #[test]
+    fn a_dead_io_word_of_one_is_rejected() {
+        let nu = 3;
+        let reg = mixed_registry(nu);
+        let circuit = Circuit::new(
+            &reg,
+            vec![5usize, 4, 6],
+            9,
+            vec![
+                vec![Cell::new(2, 0), Cell::new(0, 1), Cell::new(3, 2)],
+                vec![
+                    Cell::new(2, 1),
+                    Cell::new(4, 3),
+                    Cell::new(6, 0),
+                    Cell::new(8, 4),
+                ],
+                vec![Cell::new(5, 1), Cell::new(1, 2)],
+            ],
+        )
+        .expect("valid circuit");
+        let mut rng = Rng::new(0xC1C0_0DEA);
+        let (packed, public) = buffer_for(&reg, &circuit, &mut rng);
+        roundtrip(&circuit, &packed, &public).expect("honest wiring verifies");
+        let cells = circuit.cells();
+        let (mu, rows) = (cells.mu(), 1usize << nu);
+        let forge = |packed: &[F128]| {
+            let mut w = vec![F128::ZERO; 1 << mu];
+            for (iota, slot) in cells.slots().iter().enumerate() {
+                for row in 0..rows {
+                    w[(iota << nu) + row] = match *slot {
+                        CellSlot::Gate { .. } => packed[cells.gate_word_addr(iota, row)],
+                        CellSlot::Public { s } => {
+                            public.get((s << nu) + row).copied().unwrap_or(F128::ZERO)
+                        }
+                        CellSlot::Pad => F128::ZERO,
+                    };
+                }
+            }
+            let mut ch = FsChallenger::new(b"circuit-unit");
+            let (gkr, rho) = crate::product_gkr::forge_masked_batched_for_tests(
+                &w,
+                circuit.sigma(),
+                &circuit.live_mask(),
+                &mut ch,
+            );
+            let eq_row = crate::zerocheck::univariate_skip::build_eq(&rho[..nu]);
+            let gather = (0..cells.num_gate_slots())
+                .map(|iota| {
+                    (0..rows).fold(F128::ZERO, |acc, row| {
+                        acc + eq_row[row] * packed[cells.gate_word_addr(iota, row)]
+                    })
+                })
+                .collect();
+            let proof = super::WiringProof { gkr, gather };
+            let mut ch = FsChallenger::new(b"circuit-unit");
+            verify_wiring(&circuit, &public, &proof, &mut ch).map(|_| ())
+        };
+        // Cell-slot 0 is a wired boolean input word with 5 live rows of 8.
+        let dead = cells.gate_word_addr(0, 6);
+        let mut junk = packed.clone();
+        junk[dead] = F128::new(5, 0);
+        forge(&junk).expect("a dead word other than 1 verifies");
+
+        let mut bad = packed.clone();
+        bad[cells.gate_word_addr(0, 1)] += F128::ONE;
+        assert_eq!(
+            forge(&bad),
+            Err(WiringError::Gkr(ProductGkrError::ProductMismatch))
+        );
+        bad[dead] = F128::ONE;
+        assert_eq!(
+            forge(&bad),
+            Err(WiringError::Gkr(ProductGkrError::ZeroProduct)),
+            "a dead word of 1 zeroes both products"
+        );
     }
 }

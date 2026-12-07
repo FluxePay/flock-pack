@@ -45,7 +45,7 @@ use crate::{
     scratch::{
         give_zeroed_f128, release_zeroed_f128, take_f128, take_zeroed_f128,
     },
-    zerocheck::{K_SKIP, PaddingSpec},
+    zerocheck::{K_SKIP, PaddingSpec, univariate_skip_optimized::ROUND1_WINDOW_LOG},
 };
 
 /// Floor of the committed dense-stack size, as a bit-variable count: the
@@ -344,6 +344,16 @@ impl<'r> UnionInstance<'r> {
             cursor += used_cols * n_t;
         }
         None
+    }
+
+    /// Whether both boolean zerochecks read no declared-dead bit. The AG
+    /// zerocheck reads per block, exactly. The RS one's round 1 reads each
+    /// 8192-bit window up to its highest useful bit ([`ROUND1_WINDOW_LOG`]),
+    /// so it is exact only when no window holds a dead bit below a live one:
+    /// when a word column, `2^(7 + nu)` bits, covers whole windows (`nu >=
+    /// 6`). Below that, the witness's dead padding must be honestly zero.
+    pub fn zerocheck_reads_exact(&self) -> bool {
+        7 + self.n_log() >= ROUND1_WINDOW_LOG
     }
 
     // -----------------------------------------------------------------------

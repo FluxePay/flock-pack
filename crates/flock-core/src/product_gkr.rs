@@ -122,6 +122,13 @@ pub enum ProductGkrError {
     /// `∏ lhs ≠ ∏ rhs`: the two grand products differ, so the witnesses are
     /// not a valid permuted pair.
     ProductMismatch,
+    /// The two grand products agree but are zero. One zero leaf zeroes its
+    /// product whatever the other leaves hold, so `0 = 0` says nothing about
+    /// the multisets. A masked dead leaf is `w + 1` ([`LiveMask`]), which a
+    /// committed dead word of `1` zeroes on both sides at once. An honest
+    /// product is zero only when a fingerprint vanishes at the sampled
+    /// challenges, an event the Schwartz–Zippel bound already counts.
+    ZeroProduct,
     /// A per-layer sumcheck's final value disagreed with the product of the
     /// claimed boundary values.
     LayerCheckFailed,
@@ -1319,6 +1326,152 @@ pub(crate) fn prove_batched_dense_masked_for_tests<C: Challenger, S: SigmaIndex>
     )
 }
 
+/// A cheating prover's masked batched proof at `f = g = w` (no grinding):
+/// the GKR runs over the leaves the verifier's input check actually
+/// reconstructs, `w + α·s + β` on live cells and `w + 1` on dead ones —
+/// where the honest prover writes `1`, because it takes dead words to be
+/// zero. With every dead word zero the two agree; a dead word of `1`
+/// zeroes both products. Every input claim is the true MLE at `ρ`, so the
+/// proof passes every check except a product check. Returns the proof and
+/// `ρ`.
+#[cfg(test)]
+pub(crate) fn forge_masked_batched_for_tests<C: Challenger, S: SigmaIndex>(
+    w: &[F128],
+    sigma: &[S],
+    live: &LiveMask,
+    ch: &mut C,
+) -> (ProductGkrBatchedProof, Vec<F128>) {
+    let n = w.len();
+    let mu = n.trailing_zeros() as usize;
+    ch.observe_label(DOMAIN_BATCHED);
+    let alpha = ch.sample_f128();
+    let beta = ch.sample_f128();
+    let tag = |i: usize| F128::new(i as u64, 0);
+    let leaves = |id: &dyn Fn(usize) -> usize| -> Vec<F128> {
+        (0..n)
+            .map(|x| {
+                if live.is_live(x) {
+                    w[x] + alpha * tag(id(x)) + beta
+                } else {
+                    w[x] + F128::ONE
+                }
+            })
+            .collect()
+    };
+    let lhs = leaves(&|x| x);
+    let rhs = leaves(&|x| sigma[x].as_usize());
+
+    let mut l_layers: Vec<Vec<F128>> = vec![Vec::new(); mu + 1];
+    let mut r_layers: Vec<Vec<F128>> = vec![Vec::new(); mu + 1];
+    l_layers[mu] = lhs;
+    r_layers[mu] = rhs;
+    for k in (0..mu).rev() {
+        l_layers[k] = build_layer(&l_layers[k + 1]);
+        r_layers[k] = build_layer(&r_layers[k + 1]);
+    }
+    let top_lhs = l_layers[0][0];
+    let top_rhs = r_layers[0][0];
+    ch.observe_f128(top_lhs);
+    ch.observe_f128(top_rhs);
+
+    let mut r_pt: Vec<F128> = Vec::new();
+    let mut layers = Vec::with_capacity(mu);
+    let cap = 1usize << mu.saturating_sub(2);
+    let mut cur: [Vec<F128>; 4] = from_fn(|_| vec![F128::ZERO; cap]);
+    let mut nxt: [Vec<F128>; 4] = from_fn(|_| vec![F128::ZERO; cap]);
+    for k in 0..mu {
+        let lambda = ch.sample_f128();
+        let h = 1usize << k;
+        let mut len = 0usize;
+        let mut rounds = Vec::with_capacity(k);
+        let mut r_prime = Vec::with_capacity(k + 1);
+        let mut pending = if k > 0 {
+            let (l0s, l1s) = l_layers[k + 1].split_at(h);
+            let (r0s, r1s) = r_layers[k + 1].split_at(h);
+            let eq = SplitEqGhash::new(&r_pt[1..k]);
+            Some(batched_round_message(l0s, l1s, r0s, r1s, lambda, &eq))
+        } else {
+            None
+        };
+        for i in 0..k {
+            let (g1, g_inf) = pending.expect("round message produced");
+            ch.observe_f128(g1);
+            ch.observe_f128(g_inf);
+            let rho = ch.sample_f128();
+            rounds.push((g1, g_inf));
+            r_prime.push(rho);
+            let eq_next = (i + 1 < k).then(|| SplitEqGhash::new(&r_pt[i + 2..k]));
+            if i == 0 {
+                let (l0s, l1s) = l_layers[k + 1].split_at(h);
+                let (r0s, r1s) = r_layers[k + 1].split_at(h);
+                let [d0, d1, d2, d3] = &mut cur;
+                pending = fold_and_message(
+                    [l0s, l1s, r0s, r1s],
+                    rho,
+                    [d0, d1, d2, d3].map(|d| d.as_mut_slice()),
+                    lambda,
+                    eq_next.as_ref(),
+                );
+                len = h / 2;
+            } else {
+                let src = [
+                    &cur[0][..len],
+                    &cur[1][..len],
+                    &cur[2][..len],
+                    &cur[3][..len],
+                ];
+                let [d0, d1, d2, d3] = &mut nxt;
+                pending = fold_and_message(
+                    src,
+                    rho,
+                    [d0, d1, d2, d3].map(|d| d.as_mut_slice()),
+                    lambda,
+                    eq_next.as_ref(),
+                );
+                len /= 2;
+                swap(&mut cur, &mut nxt);
+            }
+        }
+        let (vl0, vl1, vr0, vr1) = if k == 0 {
+            (
+                l_layers[1][0],
+                l_layers[1][1],
+                r_layers[1][0],
+                r_layers[1][1],
+            )
+        } else {
+            (cur[0][0], cur[1][0], cur[2][0], cur[3][0])
+        };
+        for v in [vl0, vl1, vr0, vr1] {
+            ch.observe_f128(v);
+        }
+        layers.push(BatchedLayerProof {
+            rounds,
+            vl0,
+            vl1,
+            vr0,
+            vr1,
+        });
+        let c_k = ch.sample_f128();
+        r_prime.push(c_k);
+        r_pt = r_prime;
+    }
+
+    let w_eval = mle_eval(w, &r_pt);
+    let s_sigma_eval = sparse_sigma_eval(sigma, live, &r_pt);
+    observe_evals(ch, &[w_eval, w_eval, s_sigma_eval]);
+    let proof = ProductGkrBatchedProof {
+        top_lhs,
+        top_rhs,
+        layers,
+        f_eval: w_eval,
+        g_eval: w_eval,
+        s_sigma_eval,
+        grinding_nonces: Vec::new(),
+    };
+    (proof, r_pt)
+}
+
 /// The sparse masked σ evaluation: `Σ_live eq_lo(row)·eq_hi(slot)·tag(σ(x))`
 /// — O(live + 2^ν + 2^c), exact under XOR addition, identical to the dense
 /// masked-table MLE.
@@ -1997,6 +2150,9 @@ fn verify_batched_core<C: Challenger, S: SigmaIndex>(
     if proof.top_lhs != proof.top_rhs {
         return Err(ProductGkrError::ProductMismatch);
     }
+    if proof.top_lhs == F128::ZERO {
+        return Err(ProductGkrError::ZeroProduct);
+    }
 
     let mut claim_l = proof.top_lhs;
     let mut claim_r = proof.top_rhs;
@@ -2103,9 +2259,10 @@ mod tests {
         ntt::AdditiveNttF128,
         product_gkr::{
             BatchedGrinding, Challenger, DOMAIN_BATCHED, F128, LiveMask, ProductGkrBatchedProof,
-            ProductGkrError, build_s_id_vec, mle_eval, prove_batched,
-            prove_batched_dense_masked_for_tests, prove_batched_with_grinding, s_id_basis,
-            s_id_value, verify_batched, verify_batched_with_grinding, verify_batched_with_sigma,
+            ProductGkrError, build_s_id_vec, forge_masked_batched_for_tests, mle_eval,
+            prove_batched, prove_batched_dense_masked_for_tests, prove_batched_with_grinding,
+            s_id_basis, s_id_value, verify_batched, verify_batched_with_grinding,
+            verify_batched_with_sigma,
         },
         test_rng::Rng,
     };
@@ -2618,5 +2775,68 @@ mod tests {
         padded.resize(128, F128::ZERO);
         ntt7.forward_transform_scalar(&mut padded);
         assert_eq!(&padded[..64], &vals[..], "prefix basis: S evals reproduced");
+    }
+
+    /// A masked dead leaf is `w + 1`, so a dead word of `1` zeroes BOTH
+    /// products, and `0 = 0` hides whatever the live cells hold. A forger
+    /// whose live cells break the permutation then passes every check but a
+    /// product check; only the zero-product check rejects. The same forger
+    /// is accepted with a dead word other than `1` and an honest
+    /// permutation: that word scales both products alike.
+    #[test]
+    fn a_zero_product_is_rejected() {
+        let (nu, c) = (3usize, 2usize);
+        let mu = nu + c;
+        let n = 1usize << mu;
+        let mask = LiveMask {
+            nu,
+            counts: vec![5, 8, 0, 3],
+        };
+        let mut rng = Rng::new(0x2E80_0001);
+        let live_ix: Vec<usize> = (0..n).filter(|&x| mask.is_live(x)).collect();
+        let perm = rng.permutation(live_ix.len());
+        let mut sigma: Vec<usize> = (0..n).collect();
+        for (a, &pb) in perm.iter().enumerate() {
+            sigma[live_ix[a]] = live_ix[pb];
+        }
+        // `w` constant on σ's orbits, zero on dead cells.
+        let mut w = vec![F128::ZERO; n];
+        let mut seen = vec![false; n];
+        for &x in &live_ix {
+            let v = rng.f128();
+            let mut y = x;
+            while !seen[y] {
+                seen[y] = true;
+                w[y] = v;
+                y = sigma[y];
+            }
+        }
+        let dead = 6; // slot 0, past its 5 live rows
+        assert!(!mask.is_live(dead));
+        let moved = *live_ix.iter().find(|&&x| sigma[x] != x).unwrap();
+        let check = |w: &[F128]| {
+            let mut chp = FsChallenger::new(b"prod-gkr-zero");
+            let (proof, _) = forge_masked_batched_for_tests(w, &sigma, &mask, &mut chp);
+            let mut chv = FsChallenger::new(b"prod-gkr-zero");
+            let verdict = verify_batched_with_sigma(mu, &proof, &sigma, Some(&mask), &mut chv);
+            (proof.top_lhs, verdict)
+        };
+
+        let (top, verdict) = check(&w);
+        assert_ne!(top, F128::ZERO);
+        verdict.expect("the forger's proof of an honest w verifies");
+        let mut junk = w.clone();
+        junk[dead] = F128::new(5, 0);
+        check(&junk)
+            .1
+            .expect("a dead word other than 1 scales both products alike");
+
+        let mut broken = w.clone();
+        broken[moved] += F128::ONE;
+        assert_eq!(check(&broken).1, Err(ProductGkrError::ProductMismatch));
+        broken[dead] = F128::ONE;
+        let (top, verdict) = check(&broken);
+        assert_eq!(top, F128::ZERO, "the dead word zeroes the products");
+        assert_eq!(verdict, Err(ProductGkrError::ZeroProduct));
     }
 }
