@@ -73,7 +73,7 @@ use std::{env::var, sync::OnceLock, time::Instant};
 use blake3::hash;
 use product_gkr::{
     BatchedGrinding, LiveMask, ProductGkrBatchedProof, ProductGkrError,
-    prove_batched_with_grinding, s_id_basis, verify_batched_with_grinding,
+    prove_batched_self_owned_with_grinding, s_id_basis, verify_batched_with_grinding,
     verify_batched_with_sigma_and_grinding,
 };
 use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
@@ -86,7 +86,7 @@ use crate::{
     pcs::{DirectEqInd, PackedDirectClaim},
     product_gkr,
     schedule::{IoDirection, IoWord, Registry},
-    scratch::{give_f128, take_f128},
+    scratch::{take_f128, take_f128_nohuge},
     union::UnionInstance,
     zerocheck::univariate_skip::build_eq,
 };
@@ -750,7 +750,13 @@ pub fn prove_wiring_with_grinding<C: Challenger>(
     // rows are honest zeros; the buffer's are simply never read). This
     // makes the w materialization live-proportional.
     let mask = circuit.live_mask();
-    let mut w = take_f128(1usize << mu);
+    let n_cells = 1usize << mu;
+    let live_total: usize = mask.counts.iter().sum();
+    let mut w = if live_total * 2 <= n_cells {
+        take_f128_nohuge(n_cells)
+    } else {
+        take_f128(n_cells)
+    };
     w.par_chunks_mut(rows).enumerate().for_each(|(iota, dst)| {
         let live = mask.counts[iota];
         match cells.slots()[iota] {
@@ -773,11 +779,11 @@ pub fn prove_wiring_with_grinding<C: Challenger>(
         );
     }
 
-    // ---- One grand-product permutation check at f = g = w.
+    // ---- One grand-product permutation check at f = g = w. `w` is released
+    // immediately after L0/R0 are materialized inside the GKR prover.
     let t = Instant::now();
     let (gkr, claim) =
-        prove_batched_with_grinding(&w, &w, circuit.sigma(), Some(&mask), grinding, ch);
-    give_f128(w);
+        prove_batched_self_owned_with_grinding(w, circuit.sigma(), Some(&mask), grinding, ch);
     if trace {
         eprintln!(
             "  [wiring] product GKR (μ = {mu}): {:7.2} ms",

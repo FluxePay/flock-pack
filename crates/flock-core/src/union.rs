@@ -42,7 +42,9 @@ use crate::{
     merkle::{HashKind, hash_leaf, hash_pair},
     pcs::{Commitment, dense_lanes},
     schedule::{Instance, Registry, TableType},
-    scratch::{give_zeroed_f128, take_f128, take_zeroed_f128},
+    scratch::{
+        give_zeroed_f128, release_zeroed_f128, take_f128, take_f128_nohuge, take_zeroed_f128_nohuge,
+    },
     zerocheck::{K_SKIP, PaddingSpec},
 };
 
@@ -702,19 +704,24 @@ impl<'r> UnionInstance<'r> {
         padding_unread: bool,
     ) -> (Vec<F128>, Vec<F128>, Vec<F128>, WitnessBufMode) {
         let len = self.packed_len();
+        let sparse = self.dense_words() * 2 <= len;
         if padding_unread {
-            return (
-                take_f128(len),
-                take_f128(len),
-                take_f128(len),
-                WitnessBufMode::PooledDirty,
-            );
+            let (z, a, b) = if sparse {
+                (
+                    take_f128_nohuge(len),
+                    take_f128_nohuge(len),
+                    take_f128_nohuge(len),
+                )
+            } else {
+                (take_f128(len), take_f128(len), take_f128(len))
+            };
+            return (z, a, b, WitnessBufMode::PooledDirty);
         }
-        if self.dense_words() * 2 <= len {
+        if sparse {
             return (
-                take_zeroed_f128(len),
-                take_zeroed_f128(len),
-                take_zeroed_f128(len),
+                take_zeroed_f128_nohuge(len),
+                take_zeroed_f128_nohuge(len),
+                take_zeroed_f128_nohuge(len),
                 WitnessBufMode::FreshZeroed,
             );
         }
@@ -727,20 +734,24 @@ impl<'r> UnionInstance<'r> {
     }
 
     /// Return a [`WitnessBufMode::FreshZeroed`] witness buffer to the zero
-    /// pool, re-zeroing only the slot block areas. That dirty accounting is
-    /// STRUCTURAL, not promised: [`Self::slot_dests`] carves exactly the slot
-    /// blocks out of the buffer (borrow-checked slices), so no driver can
-    /// have written a gap or the trailing tail — those stay zero, and their
-    /// lazy pages stay untouched. Prebuilt sources that write whole blocks
-    /// (padding zeros included) are covered by the same ranges; tightening to
-    /// live words only is the recorded v2 (needs the prebuilt copy sources
-    /// switched to in-place first).
+    /// pool, re-zeroing only the slot block areas.
     pub fn give_back_witness_buffer(&self, buf: Vec<F128>) {
         debug_assert_eq!(buf.len(), self.packed_len(), "padded buffer length");
         let dirty: Vec<Range<usize>> = (0..self.registry().num_types())
             .map(|t| self.slot_word_range(t))
             .collect();
         give_zeroed_f128(buf, &dirty);
+    }
+
+    /// Release a [`WitnessBufMode::FreshZeroed`] witness buffer back to the
+    /// zero pool while discarding physical backing pages on large buffers so
+    /// peak RSS drops immediately before downstream phases allocate.
+    pub fn release_witness_buffer(&self, buf: Vec<F128>) {
+        debug_assert_eq!(buf.len(), self.packed_len(), "padded buffer length");
+        let dirty: Vec<Range<usize>> = (0..self.registry().num_types())
+            .map(|t| self.slot_word_range(t))
+            .collect();
+        release_zeroed_f128(buf, &dirty);
     }
 
     /// A fully zeroed padded union buffer from the scratch pool — resident

@@ -88,7 +88,7 @@ use crate::{
     challenger::{Challenger, grinding_bits_for_degree},
     field::F128,
     fold_min_len,
-    scratch::{give_f128, take_f128},
+    scratch::{give_f128, release_f128, take_f128, take_f128_nohuge},
     sumcheck_round_min_len,
     zerocheck::univariate_skip::{SplitEqGhash, build_eq},
 };
@@ -656,8 +656,12 @@ fn gv_build_prev(v: &GVec) -> GVec {
         let gh = v.lens.len() / 2;
         let rows = v.rows;
         let lens: Vec<usize> = (0..gh).map(|g| v.lens[g].max(v.lens[g + gh])).collect();
-        let mut buf = take_f128(gh * rows);
         let work: usize = lens.iter().sum();
+        let mut buf = if work * 2 <= gh * rows {
+            take_f128_nohuge(gh * rows)
+        } else {
+            take_f128(gh * rows)
+        };
         let body = |g: usize, out: &mut [F128]| {
             let (la, lb) = (v.lens[g], v.lens[g + gh]);
             let (lo, hi) = (la.min(lb), la.max(lb));
@@ -708,7 +712,11 @@ fn gv_build_prev(v: &GVec) -> GVec {
         let len = v.lens[0];
         let lp = len.min(h);
         let over = len.saturating_sub(h); // rows with BOTH factors real
-        let mut buf = take_f128(h);
+        let mut buf = if lp * 2 <= h {
+            take_f128_nohuge(h)
+        } else {
+            take_f128(h)
+        };
         let (head, src) = (&mut buf[..over], &v.buf);
         if over >= par_threshold() {
             const CH: usize = 1 << 14;
@@ -752,7 +760,14 @@ fn gv_fold4(vs: [&GView<'_>; 4], rho: F128) -> [GVec; 4] {
     let rows_out = rows / 2;
     let ng = vs[0].lens.len();
     let lens_out: [Vec<usize>; 4] = from_fn(|j| vs[j].lens.iter().map(|l| l.div_ceil(2)).collect());
-    let mut bufs: [Vec<F128>; 4] = from_fn(|_| take_f128(ng * rows_out));
+    let mut bufs: [Vec<F128>; 4] = from_fn(|j| {
+        let live: usize = lens_out[j].iter().sum();
+        if live * 2 <= ng * rows_out {
+            take_f128_nohuge(ng * rows_out)
+        } else {
+            take_f128(ng * rows_out)
+        }
+    });
     let body = |j: usize, g: usize, out: &mut [F128]| {
         let len = vs[j].lens[g];
         let full = len / 2;
@@ -829,8 +844,12 @@ fn gv_fold(v: &GView<'_>, rho: F128) -> GVec {
         let rows = v.rows / 2;
         let ng = v.lens.len();
         let lens: Vec<usize> = v.lens.iter().map(|l| l.div_ceil(2)).collect();
-        let mut buf = take_f128(ng * rows);
         let work: usize = lens.iter().sum();
+        let mut buf = if work * 2 <= ng * rows {
+            take_f128_nohuge(ng * rows)
+        } else {
+            take_f128(ng * rows)
+        };
         let body = |g: usize, out: &mut [F128]| {
             let len = v.lens[g];
             let full = len / 2;
@@ -1234,6 +1253,31 @@ fn batched_round_message(
     }
 }
 
+/// Input tables for [`prove_batched_impl`]: either borrowed `(f, g)` slices or
+/// an owned single table `w` (`f = g = w`) that is released back to the scratch
+/// pool immediately after the leaf layer (`L0`/`R0`) is materialized.
+enum GkrInputs<'a> {
+    Borrowed(&'a [F128], &'a [F128]),
+    OwnedSame(Vec<F128>),
+}
+
+impl<'a> GkrInputs<'a> {
+    #[inline]
+    fn slices(&self) -> (&[F128], &[F128]) {
+        match self {
+            Self::Borrowed(f, g) => (f, g),
+            Self::OwnedSame(w) => (w.as_slice(), w.as_slice()),
+        }
+    }
+
+    #[inline]
+    fn release(self) {
+        if let Self::OwnedSame(w) = self {
+            release_f128(w);
+        }
+    }
+}
+
 /// Batched prover: proves `f, g` related by `σ` with both product circuits run
 /// in lockstep, reducing to a SINGLE point `ρ`. The caller must have absorbed
 /// `f, g, σ` into `ch`.
@@ -1256,7 +1300,27 @@ pub fn prove_batched_with_grinding<C: Challenger>(
     grinding: BatchedGrinding,
     ch: &mut C,
 ) -> (ProductGkrBatchedProof, ProductGkrBatchedClaim) {
-    prove_batched_impl(f, g, sigma, live, false, grinding, ch)
+    prove_batched_impl(
+        GkrInputs::Borrowed(f, g),
+        sigma,
+        live,
+        false,
+        grinding,
+        ch,
+    )
+}
+
+/// Owned `f = g = w` twin of [`prove_batched_with_grinding`]: releases `w`
+/// immediately after materializing the leaf layer (`L0`/`R0`) rather than
+/// holding it live across all `μ` product layers and sumchecks.
+pub fn prove_batched_self_owned_with_grinding<C: Challenger>(
+    w: Vec<F128>,
+    sigma: &[usize],
+    live: Option<&LiveMask>,
+    grinding: BatchedGrinding,
+    ch: &mut C,
+) -> (ProductGkrBatchedProof, ProductGkrBatchedClaim) {
+    prove_batched_impl(GkrInputs::OwnedSame(w), sigma, live, false, grinding, ch)
 }
 
 /// The DENSE pipeline forced under a mask — the grouped pipeline's
@@ -1269,7 +1333,14 @@ pub(crate) fn prove_batched_dense_masked_for_tests<C: Challenger>(
     live: Option<&LiveMask>,
     ch: &mut C,
 ) -> (ProductGkrBatchedProof, ProductGkrBatchedClaim) {
-    prove_batched_impl(f, g, sigma, live, true, BatchedGrinding::disabled(), ch)
+    prove_batched_impl(
+        GkrInputs::Borrowed(f, g),
+        sigma,
+        live,
+        true,
+        BatchedGrinding::disabled(),
+        ch,
+    )
 }
 
 /// The sparse masked σ evaluation: `Σ_live eq_lo(row)·eq_hi(slot)·tag(σ(x))`
@@ -1298,8 +1369,7 @@ fn sparse_sigma_eval(sigma: &[usize], m: &LiveMask, rho: &[F128]) -> F128 {
 /// tails. Transcript-identical to the dense masked pipeline (the
 /// `grouped_matches_dense_masked` oracle).
 fn prove_batched_grouped<C: Challenger>(
-    f: &[F128],
-    g: &[F128],
+    inputs: GkrInputs<'_>,
     sigma: &[usize],
     m: &LiveMask,
     alpha: F128,
@@ -1308,19 +1378,23 @@ fn prove_batched_grouped<C: Challenger>(
     grinding_nonces: &mut Vec<u64>,
     ch: &mut C,
 ) -> (ProductGkrBatchedProof, ProductGkrBatchedClaim) {
+    let (f, g) = inputs.slices();
     let n = f.len();
     let mu = n.trailing_zeros() as usize;
     assert!(mu <= 64, "s_id-as-index needs μ ≤ 64");
     let tag = |i: usize| F128::new(i as u64, 0);
     let rows = 1usize << m.nu;
+    let live_total: usize = m.counts.iter().sum();
     let mut t = Instant::now();
 
     // Leaves: live prefixes only (tails are implicit 1s, never written).
     // Parallel over (group, sub-chunk): the σ gather is read-only and the
-    // writes are disjoint — this pass was the GKR's single largest line
-    // multi-threaded (~2.9M live entries, serial).
-    let mut lhs_buf = take_f128(n);
-    let mut rhs_buf = take_f128(n);
+    // writes are disjoint.
+    let (mut lhs_buf, mut rhs_buf) = if live_total * 2 <= n {
+        (take_f128_nohuge(n), take_f128_nohuge(n))
+    } else {
+        (take_f128(n), take_f128(n))
+    };
     const LEAF_CH: usize = 1 << 14;
     lhs_buf[..n]
         .par_chunks_mut(rows)
@@ -1342,6 +1416,8 @@ fn prove_batched_grouped<C: Challenger>(
                     }
                 });
         });
+    // `f` and `g` are consumed; release owned `w` before allocating layers `1..mu`.
+    inputs.release();
     let lhs = GVec {
         buf: lhs_buf,
         lens: m.counts.clone(),
@@ -1498,7 +1574,7 @@ fn prove_batched_grouped<C: Challenger>(
         r_pt = r_prime;
     }
     for v in l_layers.into_iter().chain(r_layers) {
-        give_f128(v.buf);
+        release_f128(v.buf);
     }
     if trace_on() {
         let tot = t_sc_total.elapsed();
@@ -1542,16 +1618,18 @@ fn prove_batched_grouped<C: Challenger>(
 }
 
 fn prove_batched_impl<C: Challenger>(
-    f: &[F128],
-    g: &[F128],
+    inputs: GkrInputs<'_>,
     sigma: &[usize],
     live: Option<&LiveMask>,
     force_dense: bool,
     grinding: BatchedGrinding,
     ch: &mut C,
 ) -> (ProductGkrBatchedProof, ProductGkrBatchedClaim) {
-    let n = f.len();
-    assert_eq!(g.len(), n);
+    let n = {
+        let (f, g) = inputs.slices();
+        assert_eq!(g.len(), f.len());
+        f.len()
+    };
     assert_eq!(sigma.len(), n);
     assert!(n.is_power_of_two() && n >= 2, "need N = 2^μ ≥ 2");
     let mu = n.trailing_zeros() as usize;
@@ -1578,8 +1656,7 @@ fn prove_batched_impl<C: Challenger>(
 
     if !force_dense && let Some(m) = live {
         return prove_batched_grouped(
-            f,
-            g,
+            inputs,
             sigma,
             m,
             alpha,
@@ -1618,24 +1695,29 @@ fn prove_batched_impl<C: Challenger>(
             .collect()
     };
     tp(&mut t, "  s_sigma");
-    let lhs: Vec<F128> = f
-        .par_iter()
-        .enumerate()
-        .with_min_len(par_threshold())
-        .map(|(x, fx)| match live {
-            Some(m) if !m.is_live(x) => F128::ONE,
-            _ => *fx + alpha * tag(x) + beta,
-        })
-        .collect();
-    let rhs: Vec<F128> = g
-        .par_iter()
-        .enumerate()
-        .with_min_len(par_threshold())
-        .map(|(x, gx)| match live {
-            Some(m) if !m.is_live(x) => F128::ONE,
-            _ => *gx + alpha * tag(sigma[x]) + beta,
-        })
-        .collect();
+    let (lhs, rhs) = {
+        let (f, g) = inputs.slices();
+        let lhs: Vec<F128> = f
+            .par_iter()
+            .enumerate()
+            .with_min_len(par_threshold())
+            .map(|(x, fx)| match live {
+                Some(m) if !m.is_live(x) => F128::ONE,
+                _ => *fx + alpha * tag(x) + beta,
+            })
+            .collect();
+        let rhs: Vec<F128> = g
+            .par_iter()
+            .enumerate()
+            .with_min_len(par_threshold())
+            .map(|(x, gx)| match live {
+                Some(m) if !m.is_live(x) => F128::ONE,
+                _ => *gx + alpha * tag(sigma[x]) + beta,
+            })
+            .collect();
+        (lhs, rhs)
+    };
+    inputs.release();
     tp(&mut t, "  lhs,rhs");
 
     // Build both circuits' layers (index k has 2^k entries; k = mu is input).
