@@ -79,31 +79,62 @@ pub fn export(p: &AggregateProof<Bn254>, expected_n: usize) -> Result<Aggregate>
     if g.nproofs as usize != expected_n {
         return Err("Native count mismatch");
     }
-    let rounds = (0..k)
-        .map(|i| {
-            Ok(Round {
-                zl: from_gt(g.z_ab[i].0)?,
-                zr: from_gt(g.z_ab[i].1)?,
-                ql: from_g1(g.z_c[i].0)?,
-                qr: from_g1(g.z_c[i].1)?,
-                d1l: from_gt(g.comms_ab[i].0.0)?,
-                d2l: from_gt(g.comms_ab[i].0.1)?,
-                d1r: from_gt(g.comms_ab[i].1.0)?,
-                d2r: from_gt(g.comms_ab[i].1.1)?,
-                t1l: from_gt(g.comms_c[i].0.0)?,
-                t2l: from_gt(g.comms_c[i].0.1)?,
-                t1r: from_gt(g.comms_c[i].1.0)?,
-                t2r: from_gt(g.comms_c[i].1.1)?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (rounds_res, top_gt_res) = rayon::join(
+        || {
+            (0..k)
+                .into_par_iter()
+                .map(|i| {
+                    let gts = [
+                        g.z_ab[i].0,
+                        g.z_ab[i].1,
+                        g.comms_ab[i].0.0,
+                        g.comms_ab[i].0.1,
+                        g.comms_ab[i].1.0,
+                        g.comms_ab[i].1.1,
+                        g.comms_c[i].0.0,
+                        g.comms_c[i].0.1,
+                        g.comms_c[i].1.0,
+                        g.comms_c[i].1.1,
+                    ];
+                    let checked_gt: Vec<Result<Gt>> =
+                        gts.par_iter().map(|&v| from_gt(v)).collect();
+                    let zl = checked_gt[0]?;
+                    let zr = checked_gt[1]?;
+                    let ql = from_g1(g.z_c[i].0)?;
+                    let qr = from_g1(g.z_c[i].1)?;
+                    Ok(Round {
+                        zl,
+                        zr,
+                        ql,
+                        qr,
+                        d1l: checked_gt[2]?,
+                        d2l: checked_gt[3]?,
+                        d1r: checked_gt[4]?,
+                        d2r: checked_gt[5]?,
+                        t1l: checked_gt[6]?,
+                        t2l: checked_gt[7]?,
+                        t1r: checked_gt[8]?,
+                        t2r: checked_gt[9]?,
+                    })
+                })
+                .collect::<Vec<Result<Round>>>()
+        },
+        || {
+            [p.com_ab.0, p.com_ab.1, p.com_c.0, p.com_c.1, p.ip_ab]
+                .par_iter()
+                .map(|&v| from_gt(v))
+                .collect::<Vec<Result<Gt>>>()
+        },
+    );
+    let rounds = rounds_res.into_iter().collect::<Result<Vec<_>>>()?;
+    let top_gt = top_gt_res.into_iter().collect::<Result<Vec<_>>>()?;
     Ok(Aggregate {
         n: expected_n,
-        d1: from_gt(p.com_ab.0)?,
-        d2: from_gt(p.com_ab.1)?,
-        t1: from_gt(p.com_c.0)?,
-        t2: from_gt(p.com_c.1)?,
-        z: from_gt(p.ip_ab)?,
+        d1: top_gt[0],
+        d2: top_gt[1],
+        t1: top_gt[2],
+        t2: top_gt[3],
+        z: top_gt[4],
         q: from_g1(p.agg_c)?,
         rounds,
         a: from_g1(g.final_a)?,

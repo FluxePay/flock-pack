@@ -74,13 +74,11 @@ impl Transcript<Bn254> for NativeTranscript {
         );
     }
     fn append_gt_pair(&mut self, label: &'static [u8], v: (&Fq12, &Fq12)) {
-        self.append(
-            label,
-            wire::sequence(&[
-                native::from_gt(*v.0).expect("valid native GT").encode(),
-                native::from_gt(*v.1).expect("valid native GT").encode(),
-            ]),
+        let (gt0, gt1) = rayon::join(
+            || native::from_gt(*v.0).expect("valid native GT").encode(),
+            || native::from_gt(*v.1).expect("valid native GT").encode(),
         );
+        self.append(label, wire::sequence(&[gt0, gt1]));
     }
     fn challenge_scalar(&mut self, label: &'static [u8]) -> Fr {
         let input = wire::bytes(&preimage(

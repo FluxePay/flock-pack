@@ -3,6 +3,7 @@ use ark_ff::{Field, One, PrimeField, Zero};
 use ark_serialize::{
     CanonicalDeserialize, CanonicalSerialize, Compress, SerializationError, Valid, Validate,
 };
+use rayon::prelude::*;
 use std::io::{Read, Write};
 
 use super::Error;
@@ -66,15 +67,25 @@ impl<E: Pairing> AggregateProof<E> {
                 "Proof vectors unequal sizes".to_string(),
             ));
         }
-        self.check()?;
-        for value in [
+        let top_gt = [
             &self.com_ab.0,
             &self.com_ab.1,
             &self.com_c.0,
             &self.com_c.1,
             &self.ip_ab,
-        ] {
-            check_gt::<E>(value)?;
+        ];
+        let (inner_res, top_res) = rayon::join(
+            || self.check(),
+            || {
+                top_gt
+                    .par_iter()
+                    .map(|v| check_gt::<E>(v))
+                    .collect::<Vec<_>>()
+            },
+        );
+        inner_res?;
+        for r in top_res {
+            r?;
         }
         Ok(())
     }
@@ -246,14 +257,22 @@ where
         {
             return Err(SerializationError::InvalidData);
         }
+        let mut gt_values = Vec::with_capacity(
+            4 * (self.comms_ab.len() + self.comms_c.len()) + 2 * self.z_ab.len(),
+        );
         for (l, r) in self.comms_ab.iter().chain(self.comms_c.iter()) {
-            for x in [&l.0, &l.1, &r.0, &r.1] {
-                check_gt::<E>(x)?;
-            }
+            gt_values.extend([&l.0, &l.1, &r.0, &r.1]);
         }
         for (l, r) in &self.z_ab {
-            check_gt::<E>(l)?;
-            check_gt::<E>(r)?;
+            gt_values.push(l);
+            gt_values.push(r);
+        }
+        let gt_results: Vec<Result<(), SerializationError>> = gt_values
+            .par_iter()
+            .map(|x| check_gt::<E>(x))
+            .collect();
+        for res in gt_results {
+            res?;
         }
         self.z_c.check()?;
         self.final_a.check()?;
@@ -487,6 +506,12 @@ mod tests {
 
 // Raw extension-field elements are not automatically members of GT.
 fn check_gt<E: Pairing>(value: &E::TargetField) -> Result<(), SerializationError> {
+    if let Some(v) = crate::bn254::cast_ref::<E::TargetField, ark_bn254::Fq12>(value) {
+        if !crate::bn254::gt::is_in_gt_subgroup(v) {
+            return Err(SerializationError::InvalidData);
+        }
+        return Ok(());
+    }
     if value.is_zero() || value.pow(E::ScalarField::MODULUS) != E::TargetField::one() {
         return Err(SerializationError::InvalidData);
     }

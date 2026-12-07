@@ -1,6 +1,87 @@
 //! Canonical little-endian word records for the matching contract.
-use ark_bn254::{Fq, Fq2, Fq6, Fq12, Fr, G1Affine, G2Affine};
-use ark_ff::{AdditiveGroup, Field, PrimeField};
+use ark_bn254::{Config as Bn254Config, Fq, Fq2, Fq6, Fq12, Fr, G1Affine, G2Affine, G2Projective};
+use ark_ec::{AffineRepr, bn::BnConfig};
+use ark_ff::{AdditiveGroup, CyclotomicMultSubgroup, Field, MontFp, PrimeField};
+
+/// `6 * u + 2 = 29793968203157093288 = 0x1_9d79_7039_be76_3ba8` for BN254.
+const SIX_U_PLUS_2: [u64; 2] = [0x9d79_7039_be76_3ba8, 0x1];
+
+/// Non-adjacent form (LSB to MSB) of BN254 seed `u = 4965661367192848881` (63 bits, 24 nonzeros).
+const U_NAF: [i8; 63] = [
+    1, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, -1, 0, 1, 0, 1, 0, 1, 0, 0, 1,
+    0, 0, 0, 1, 0, -1, 0, -1, 0, -1, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 1, 0, -1, 0, 0, 1, 0, 1, 0, 0,
+    0, 1,
+];
+
+/// Primitive cube root of unity in `Fq`: `psi^2(x, y) = (BETA * x, -y)` on `E'(Fq2)`.
+const BETA: Fq =
+    MontFp!("21888242871839275220042445260109153167277707414472061641714758635765020556616");
+
+/// Applies the untwist-Frobenius-twist endomorphism `psi` to a Jacobian `G2Projective` point.
+#[inline]
+fn psi_g2_proj(mut p: G2Projective) -> G2Projective {
+    p.x.frobenius_map_in_place(1);
+    p.x *= Bn254Config::TWIST_MUL_BY_Q_X;
+    p.y.frobenius_map_in_place(1);
+    p.y *= Bn254Config::TWIST_MUL_BY_Q_Y;
+    p.z.frobenius_map_in_place(1);
+    p
+}
+
+/// Applies `psi^2(X, Y, Z) = (BETA * X, -Y, Z)` to a Jacobian `G2Projective` point.
+#[inline]
+fn psi2_g2_proj(mut p: G2Projective) -> G2Projective {
+    p.x.mul_assign_by_fp(&BETA);
+    p.y = -p.y;
+    p
+}
+
+/// Exact 63-bit Dai et al. BN254 `G2` subgroup check (assuming `p` is on the twist curve):
+/// `[u + 1]Q + psi([u]Q) + psi^2([u]Q) == psi^3([2u]Q)`.
+#[inline]
+fn is_in_g2_subgroup_assuming_on_curve(q: &G2Affine) -> bool {
+    if q.infinity {
+        return true;
+    }
+    let neg_q = -*q;
+    let mut u_q = q.into_group();
+    for &d in U_NAF[..U_NAF.len() - 1].iter().rev() {
+        u_q.double_in_place();
+        if d > 0 {
+            u_q += q;
+        } else if d < 0 {
+            u_q += &neg_q;
+        }
+    }
+    let p1 = psi_g2_proj(u_q);
+    let p2 = psi2_g2_proj(u_q);
+    let rhs = psi2_g2_proj(p1).double();
+    let mut lhs = u_q;
+    lhs += q;
+    lhs += p1;
+    lhs += p2;
+    lhs == rhs
+}
+
+/// Exact BN254 prime-order `GT` membership check (`v != 0` and `v^r == 1`).
+#[inline]
+fn is_in_gt_subgroup(v: &Fq12) -> bool {
+    if *v == Fq12::ZERO {
+        return false;
+    }
+    let mut f2 = *v;
+    f2.frobenius_map_in_place(2);
+    let mut f4 = *v;
+    f4.frobenius_map_in_place(4);
+    if f4 * *v != f2 {
+        return false;
+    }
+    let mut f1 = *v;
+    f1.frobenius_map_in_place(1);
+    let mut f3 = *v;
+    f3.frobenius_map_in_place(3);
+    v.cyclotomic_exp(SIX_U_PLUS_2) * f1 * f3 == f2
+}
 
 pub type Error = &'static str;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -162,7 +243,7 @@ impl G2 {
         }
         if !zero {
             let p = G2Affine::new_unchecked(fq2(&a[1..9])?, fq2(&a[9..17])?);
-            if !p.is_on_curve() || !p.is_in_correct_subgroup_assuming_on_curve() {
+            if !p.is_on_curve() || !is_in_g2_subgroup_assuming_on_curve(&p) {
                 return Err("invalid G2");
             }
         }
@@ -208,7 +289,7 @@ impl Gt {
         }
         let out = Self(a);
         let v = out.value();
-        if v == Fq12::ZERO || v.pow(Fr::MODULUS) != Fq12::ONE {
+        if !is_in_gt_subgroup(&v) {
             return Err("not prime-order GT");
         }
         Ok(out)
@@ -405,5 +486,159 @@ impl Aggregate {
             return Err("noncanonical aggregate");
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod subgroup_tests {
+    use super::{
+        BETA, Fq, Fq2, Fq12, Fr, G1Affine, G2Affine, SIX_U_PLUS_2, U_NAF,
+        is_in_g2_subgroup_assuming_on_curve, is_in_gt_subgroup,
+    };
+    use ark_bn254::{Bn254, G1Projective, G2Projective};
+    use ark_ec::{AffineRepr, CurveGroup, pairing::Pairing};
+    use ark_ff::{AdditiveGroup, Field, PrimeField};
+
+    fn naive_gt(v: &Fq12) -> bool {
+        *v != Fq12::ZERO && v.pow(Fr::MODULUS) == Fq12::ONE
+    }
+
+    #[test]
+    fn fast_gt_check_matches_exact_r_torsion() {
+        assert_eq!(
+            (SIX_U_PLUS_2[0] as u128) | ((SIX_U_PLUS_2[1] as u128) << 64),
+            6u128 * 4_965_661_367_192_848_881u128 + 2
+        );
+        for v in [
+            Fq12::ZERO,
+            Fq12::ONE,
+            -Fq12::ONE,
+            Fq12::from(2u64),
+            Fq12::from(5u64),
+        ] {
+            assert_eq!(is_in_gt_subgroup(&v), naive_gt(&v));
+        }
+
+        let g1 = G1Projective::from(G1Affine::generator());
+        let g2 = G2Projective::from(G2Affine::generator());
+        let base_gt = Bn254::pairing(g1, g2).0;
+        assert!(is_in_gt_subgroup(&base_gt));
+
+        // Deterministic pseudo-random Fq12 elements, cyclotomic elements, and cofactor elements.
+        for i in 1u64..=24 {
+            let gt = base_gt.pow([i * 17 + 3]);
+            assert!(is_in_gt_subgroup(&gt));
+            assert!(naive_gt(&gt));
+
+            let mut x = Fq12::from(i * 13 + 7);
+            x.c0.c1.c0 = Fq::from(i * 31 + 11);
+            x.c1.c0.c1 = Fq::from(i * 47 + 19);
+            x.c1.c2.c1 = Fq::from(i * 59 + 23);
+            assert_eq!(is_in_gt_subgroup(&x), naive_gt(&x));
+
+            // Element of order dividing q^6 + 1 (not necessarily in G_{Phi_12}).
+            let mut x_q6 = x;
+            x_q6.frobenius_map_in_place(6);
+            let y = x_q6 * x.inverse().unwrap();
+            assert_eq!(is_in_gt_subgroup(&y), naive_gt(&y));
+
+            // Element in G_{Phi_12} \ GT (nontrivial cofactor).
+            let mut y_q2 = y;
+            y_q2.frobenius_map_in_place(2);
+            let cyc = y_q2 * y;
+            let cof = cyc.pow(Fr::MODULUS);
+            assert_ne!(cof, Fq12::ONE);
+            assert!(!is_in_gt_subgroup(&cof));
+            assert!(!naive_gt(&cof));
+
+            let mixed = gt * cof;
+            assert!(!is_in_gt_subgroup(&mixed));
+            assert!(!naive_gt(&mixed));
+        }
+    }
+
+    #[test]
+    fn dai_g2_subgroup_check_matches_ark_on_valid_torsion_order10069_and_mixed() {
+        // Verify U_NAF reconstructs u exactly and BETA^3 == 1.
+        let mut recon = 0i128;
+        for (i, &d) in U_NAF.iter().enumerate() {
+            recon += (d as i128) << i;
+        }
+        assert_eq!(recon, 4_965_661_367_192_848_881i128);
+        assert_eq!(BETA * BETA * BETA, Fq::ONE);
+        assert_ne!(BETA, Fq::ONE);
+
+        // Identity and valid prime-order G2 points.
+        assert!(is_in_g2_subgroup_assuming_on_curve(&G2Affine::identity()));
+        let g2_gen = G2Affine::generator();
+        for k in [1u64, 2, 3, 7, 10069, 4_965_661_367_192_848_881] {
+            let p = g2_gen.mul_bigint([k]).into_affine();
+            assert!(p.is_on_curve());
+            assert!(is_in_g2_subgroup_assuming_on_curve(&p));
+            assert!(p.is_in_correct_subgroup_assuming_on_curve());
+        }
+
+        // Collect 200 arbitrary on-curve twist points (overwhelmingly off-subgroup).
+        let mut twist_points = Vec::new();
+        let mut idx = 0u64;
+        while twist_points.len() < 200 {
+            let x = Fq2::new(Fq::from(idx), Fq::from(idx * 3 + 1));
+            if let Some(p) = G2Affine::get_point_from_x_unchecked(x, idx % 2 == 0) {
+                assert!(p.is_on_curve());
+                assert_eq!(
+                    is_in_g2_subgroup_assuming_on_curve(&p),
+                    p.is_in_correct_subgroup_assuming_on_curve(),
+                    "random twist point mismatch at idx={idx}"
+                );
+                twist_points.push(p);
+            }
+            idx += 1;
+        }
+
+        // Construct explicit cofactor-torsion ([r]P) and order-10069 twist points.
+        // h2 = 0x30644e72e131a029b85045b68181585e06ceecda572a2489345f2299c0f9fa8d, divisible by 10069.
+        let h2_div_10069: [u64; 4] = {
+            let h2: [u64; 4] = [
+                0x345f_2299_c0f9_fa8d,
+                0x06ce_ecda_572a_2489,
+                0xb850_45b6_8181_585e,
+                0x3064_4e72_e131_a029,
+            ];
+            let mut rem = 0u128;
+            let mut q = [0u64; 4];
+            for i in (0..4).rev() {
+                let cur = (rem << 64) | (h2[i] as u128);
+                q[i] = (cur / 10069) as u64;
+                rem = cur % 10069;
+            }
+            assert_eq!(rem, 0);
+            q
+        };
+
+        let mut tested_order_10069 = false;
+        for &p in &twist_points[..32] {
+            let torsion = p.mul_bigint(Fr::MODULUS).into_affine();
+            if !torsion.infinity {
+                assert!(!is_in_g2_subgroup_assuming_on_curve(&torsion));
+                assert!(!torsion.is_in_correct_subgroup_assuming_on_curve());
+
+                let mixed = (G2Projective::from(g2_gen) + torsion).into_affine();
+                assert!(!is_in_g2_subgroup_assuming_on_curve(&mixed));
+                assert!(!mixed.is_in_correct_subgroup_assuming_on_curve());
+
+                let ord10069 = torsion.mul_bigint(h2_div_10069).into_affine();
+                if !ord10069.infinity {
+                    assert!(ord10069.mul_bigint([10069]).into_affine().infinity);
+                    assert!(!is_in_g2_subgroup_assuming_on_curve(&ord10069));
+                    assert!(!ord10069.is_in_correct_subgroup_assuming_on_curve());
+
+                    let mixed_10069 = (G2Projective::from(g2_gen) + ord10069).into_affine();
+                    assert!(!is_in_g2_subgroup_assuming_on_curve(&mixed_10069));
+                    assert!(!mixed_10069.is_in_correct_subgroup_assuming_on_curve());
+                    tested_order_10069 = true;
+                }
+            }
+        }
+        assert!(tested_order_10069, "failed to construct order-10069 twist point");
     }
 }

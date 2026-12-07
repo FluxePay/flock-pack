@@ -2,10 +2,9 @@ use crate::Error;
 use ark_bn254::{
     Bn254, Config as Bn254Config, Fq, Fq12, Fq12Config, Fq2, Fq6, Fq6Config, G1Affine, G2Affine,
 };
-use ark_ec::{
-    bn::BnConfig,
-    pairing::{MillerLoopOutput, Pairing},
-};
+use ark_ec::{bn::BnConfig, pairing::Pairing};
+#[cfg(test)]
+use ark_ec::pairing::MillerLoopOutput;
 use ark_ff::{
     fields::{fp12_2over3over2::Fp12Config, fp6_3over2::Fp6Config},
     Field, One, Zero,
