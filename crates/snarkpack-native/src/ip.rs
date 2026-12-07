@@ -109,6 +109,16 @@ pub(crate) fn final_exponentiations<E: Pairing>(
 ) -> Result<Vec<E::TargetField>, Error> {
     #[cfg(test)]
     FINAL_EXPONENTIATIONS.with(|c| c.set(c.get() + miller.len()));
+    if std::any::TypeId::of::<E>() == std::any::TypeId::of::<ark_bn254::Bn254>() {
+        let miller_bn = crate::bn254::cast_vec::<E::TargetField, ark_bn254::Fq12>(miller).unwrap();
+        let out: Result<Vec<ark_bn254::Fq12>, Error> = miller_bn
+            .into_par_iter()
+            .map(|f| {
+                crate::bn254::field::final_exponentiation_bn254(f).ok_or(Error::InvalidPairing)
+            })
+            .collect();
+        return Ok(crate::bn254::cast_vec::<ark_bn254::Fq12, E::TargetField>(out?).unwrap());
+    }
     miller
         .into_par_iter()
         .map(|f| {

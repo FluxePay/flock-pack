@@ -23,15 +23,33 @@ use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::Field;
 use ark_std::ops::AddAssign;
 use rayon::prelude::*;
-/// Returns the vector used for the linear combination fo the inner pairing product
-/// between A and B for the Groth16 aggregation: A^r * B. It is required as it
-/// is not enough to simply prove the ipp of A*B, we need a random linear
-/// combination of those.
+/// Returns `[1, s, s^2, ..., s^(num-1)]`, computed in parallel chunks when `num >= 512`.
 pub(crate) fn structured_scalar_power<F: Field>(num: usize, s: &F) -> Vec<F> {
-    let mut powers = vec![F::one()];
-    for i in 1..num {
-        powers.push(powers[i - 1] * s);
+    if num == 0 {
+        return Vec::new();
     }
+    if num < 512 {
+        let mut powers = Vec::with_capacity(num);
+        powers.push(F::one());
+        for i in 1..num {
+            powers.push(powers[i - 1] * s);
+        }
+        return powers;
+    }
+    let threads = rayon::current_num_threads().max(1);
+    let chunk = num.div_ceil(threads * 2).max(128);
+    let s_val = *s;
+    let mut powers = vec![F::zero(); num];
+    powers
+        .par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(ch_idx, slice)| {
+            let mut cur = s_val.pow([(ch_idx * chunk) as u64]);
+            for slot in slice.iter_mut() {
+                *slot = cur;
+                cur *= s_val;
+            }
+        });
     powers
 }
 

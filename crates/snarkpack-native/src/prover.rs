@@ -1,14 +1,11 @@
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
 use ark_ff::{Field, One};
 use ark_groth16::Proof;
-use ark_poly::polynomial::{
-    univariate::{DenseOrSparsePolynomial, DensePolynomial},
-    DenseUVPolynomial,
-};
+use ark_poly::polynomial::{univariate::DensePolynomial, DenseUVPolynomial};
 use ark_std::Zero;
 
 use rayon::prelude::*;
-use std::ops::{AddAssign, MulAssign, Neg};
+use std::ops::{AddAssign, MulAssign};
 
 use super::{
     batch_into_affine, commitment,
@@ -52,10 +49,24 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     }
     // We first commit to A B and C - these commitments are what the verifier
     // will use later to verify the TIPP and MIPP proofs
-    par! {
-        let a = proofs.iter().map(|proof| proof.a).collect::<Vec<_>>(),
-        let b = proofs.iter().map(|proof| proof.b).collect::<Vec<_>>(),
-        let c = proofs.iter().map(|proof| proof.c).collect::<Vec<_>>()
+    let (a, (b, c)) = if proofs.len() >= 256 {
+        rayon::join(
+            || proofs.par_iter().map(|proof| proof.a).collect::<Vec<_>>(),
+            || {
+                rayon::join(
+                    || proofs.par_iter().map(|proof| proof.b).collect::<Vec<_>>(),
+                    || proofs.par_iter().map(|proof| proof.c).collect::<Vec<_>>(),
+                )
+            },
+        )
+    } else {
+        (
+            proofs.iter().map(|proof| proof.a).collect::<Vec<_>>(),
+            (
+                proofs.iter().map(|proof| proof.b).collect::<Vec<_>>(),
+                proofs.iter().map(|proof| proof.c).collect::<Vec<_>>(),
+            ),
+        )
     };
 
     let n = proofs.len();
@@ -105,10 +116,12 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     transcript.append_gt_pair(b"C-commitment", (&com_c.0, &com_c.1));
     let r = transcript.challenge_scalar(b"r-random-fiatshamir");
 
-    // 1,r, r^2, r^3, r^4 ...
-    let r_vec: Vec<E::ScalarField> = structured_scalar_power(n, &r);
-    // 1,r^-1, r^-2, r^-3: powers of the single inverse r^-1
-    let r_inv = structured_scalar_power(n, &r.inverse().unwrap());
+    // 1,r, r^2, ... and 1,r^-1, r^-2, ... computed concurrently in parallel chunks.
+    let r_inv_scalar = r.inverse().unwrap();
+    let (r_vec, r_inv): (Vec<E::ScalarField>, Vec<E::ScalarField>) = rayon::join(
+        || structured_scalar_power(n, &r),
+        || structured_scalar_power(n, &r_inv_scalar),
+    );
 
     // B^{r} and w^{r^{-1}}
     let (b_r, wkey_r_inv) = rayon::join(
@@ -622,6 +635,95 @@ fn w_polynomial<F: Field>(transcript: &[F], r_shift: &F, z: &F) -> (Vec<F>, F) {
     (fwcoeffs, fz * zn)
 }
 
+/// Divides `coeffs` (with `coeffs[0]` shifted by `-eval_poly`) by `(X - z)` using synthetic
+/// division. Uses a 2-pass parallel block Horner scan when `coeffs.len() >= 4096`.
+/// Returns `(quotient_coeffs_padded_to_len, remainder)`.
+fn divide_by_linear<F: Field>(coeffs: &[F], eval_poly: F, z: F) -> (Vec<F>, F) {
+    let m = coeffs.len();
+    debug_assert!(m >= 1);
+    if m == 1 {
+        return (vec![F::zero()], coeffs[0] - eval_poly);
+    }
+
+    if m < 4096 {
+        let mut q = vec![F::zero(); m];
+        let mut acc = coeffs[m - 1];
+        q[m - 2] = acc;
+        for i in (1..m - 1).rev() {
+            acc = coeffs[i] + z * acc;
+            q[i - 1] = acc;
+        }
+        let rem = (coeffs[0] - eval_poly) + z * acc;
+        return (q, rem);
+    }
+
+    // Parallel 2-pass block Horner scan over `B` blocks covering `coeffs[0..m]`.
+    // In `buf[0..m]`, we compute `buf[j] = coeffs[j] + z * buf[j + 1]` (with `coeffs[0] - eval_poly`
+    // at index 0), so `buf[0]` is the remainder and `buf[1..m]` are the quotient coefficients.
+    let threads = rayon::current_num_threads().max(1);
+    let num_blocks = (threads * 2).min(m / 256).max(2);
+    let mut buf = vec![F::zero(); m];
+    let block_bounds: Vec<(usize, usize)> = (0..num_blocks)
+        .map(|b| (b * m / num_blocks, (b + 1) * m / num_blocks))
+        .collect();
+
+    // Pass 1: independent local Horner per block -> `(local_bottom, z^block_len)`.
+    let mut slices: Vec<&mut [F]> = Vec::with_capacity(num_blocks);
+    let mut rest = buf.as_mut_slice();
+    for &(lo, hi) in &block_bounds {
+        let (head, tail) = rest.split_at_mut(hi - lo);
+        slices.push(head);
+        rest = tail;
+    }
+
+    let summaries: Vec<(F, F)> = slices
+        .par_iter_mut()
+        .zip(block_bounds.par_iter())
+        .map(|(out, &(lo, hi))| {
+            let len = hi - lo;
+            let mut acc = coeffs[hi - 1];
+            out[len - 1] = acc;
+            for k in (0..len - 1).rev() {
+                let c = if lo + k == 0 {
+                    coeffs[0] - eval_poly
+                } else {
+                    coeffs[lo + k]
+                };
+                acc = c + z * acc;
+                out[k] = acc;
+            }
+            (acc, z.pow([len as u64]))
+        })
+        .collect();
+
+    // Serial prefix scan over the `num_blocks` summaries from top block down to block 0.
+    let mut carry_in = vec![F::zero(); num_blocks];
+    for b in (0..num_blocks - 1).rev() {
+        let (s_hi, p_hi) = summaries[b + 1];
+        carry_in[b] = s_hi + p_hi * carry_in[b + 1];
+    }
+
+    // Pass 2: propagate `carry_in[b]` downward through each block in parallel.
+    slices
+        .into_par_iter()
+        .zip(carry_in.into_par_iter())
+        .for_each(|(out, mut c)| {
+            if c.is_zero() {
+                return;
+            }
+            for slot in out.iter_mut().rev() {
+                c *= z;
+                *slot += c;
+            }
+        });
+
+    let rem = buf[0];
+    // Shift `buf[1..m]` left by 1 into `quotient[0..m-1]` with trailing zero.
+    buf.copy_within(1..m, 0);
+    buf[m - 1] = F::zero();
+    (buf, rem)
+}
+
 /// Returns the KZG opening proof for the given commitment key. Specifically, it
 /// returns $g^{f(alpha) - f(z) / (alpha - z)}$ for $a$ and $b$, and rejects a
 /// claimed f(z) that is not the polynomial's value.
@@ -632,9 +734,6 @@ fn create_kzg_opening<G: AffineRepr>(
     eval_poly: G::ScalarField,
     kzg_challenge: &G::ScalarField,
 ) -> Result<KZGOpening<G>, Error> {
-    let mut neg_kzg_challenge = *kzg_challenge;
-    neg_kzg_challenge = neg_kzg_challenge.neg();
-
     if poly.coeffs().len() != srs_powers_alpha_table.len() {
         return Err(Error::InvalidSRS(
             format!(
@@ -647,20 +746,13 @@ fn create_kzg_opening<G: AffineRepr>(
     }
 
     // f(X) - f(z) = (X - z) q(X) + rem; rem = 0 exactly when eval_poly = f(z)
-    let numerator = &poly - &DensePolynomial::from_coefficients_vec(vec![eval_poly]);
-    let divisor =
-        DensePolynomial::from_coefficients_vec(vec![neg_kzg_challenge, G::ScalarField::one()]);
-    let (quotient_polynomial, remainder) = DenseOrSparsePolynomial::from(numerator)
-        .divide_with_q_and_r(&divisor.into())
-        .expect("nonzero linear divisor");
+    let (quotient_polynomial_coeffs, remainder) =
+        divide_by_linear(poly.coeffs(), eval_poly, *kzg_challenge);
     if !remainder.is_zero() {
         return Err(Error::InvalidProof(
             "KZG evaluation leaves a nonzero remainder".to_string(),
         ));
     }
-
-    let mut quotient_polynomial_coeffs = quotient_polynomial.coeffs;
-    quotient_polynomial_coeffs.resize(srs_powers_alpha_table.len(), <G::ScalarField>::zero());
 
     assert_eq!(
         quotient_polynomial_coeffs.len(),
@@ -719,17 +811,26 @@ pub(super) fn polynomial_evaluation_product_form_from_transcript<F: Field>(
 // x_{l-j}.
 // f(Y) = \prod (1 + x_{l-j-1} (r_shiftY)^{2^j})
 fn polynomial_coefficients_from_transcript<F: Field>(transcript: &[F], r_shift: &F) -> Vec<F> {
-    let mut coefficients = vec![F::one()];
+    let total = 1usize << transcript.len();
+    let mut coefficients = vec![F::zero(); total];
+    coefficients[0] = F::one();
     let mut power_2_r = *r_shift;
 
     for (i, x) in transcript.iter().enumerate() {
-        let n = coefficients.len();
+        let n = 1usize << i;
         if i > 0 {
             power_2_r = power_2_r.square();
         }
-        for j in 0..n {
-            let coeff = coefficients[j] * &(*x * &power_2_r);
-            coefficients.push(coeff);
+        let factor = *x * power_2_r;
+        let (lo, hi) = coefficients[..2 * n].split_at_mut(n);
+        if n >= 512 {
+            hi.par_iter_mut()
+                .zip(lo.par_iter())
+                .for_each(|(dst, src)| *dst = *src * factor);
+        } else {
+            for (dst, src) in hi.iter_mut().zip(lo.iter()) {
+                *dst = *src * factor;
+            }
         }
     }
 
@@ -845,6 +946,38 @@ mod independent_quotient_regression {
             }
         }
     }
+
+    #[test]
+    fn parallel_linear_division_and_powers_match_sequential() {
+        use ark_std::UniformRand;
+        use rand_core::SeedableRng;
+
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0xD17_4096);
+        let s = Fr::rand(&mut rng);
+        let powers = crate::structured_scalar_power(4096, &s);
+        let mut expected_p = Fr::one();
+        for (i, &p) in powers.iter().enumerate() {
+            assert_eq!(p, expected_p, "power mismatch at {i}");
+            expected_p *= s;
+        }
+
+        let transcript: Vec<Fr> = (0..12).map(|_| Fr::rand(&mut rng)).collect();
+        let shift = Fr::rand(&mut rng);
+        let z = Fr::rand(&mut rng);
+        let coeffs = polynomial_coefficients_from_transcript(&transcript, &shift);
+        let eval_z = polynomial_evaluation_product_form_from_transcript(&transcript, &z, &shift);
+        let (q, rem) = divide_by_linear(&coeffs, eval_z, z);
+        assert!(rem.is_zero());
+        assert_eq!(q.len(), coeffs.len());
+        assert!(q[coeffs.len() - 1].is_zero());
+        // Verify (X - z) * q(X) + eval_z == f(X) at a random point t.
+        let t = Fr::rand(&mut rng);
+        let eval_poly = |c: &[Fr], x: Fr| c.iter().rev().fold(Fr::zero(), |a, b| a * x + b);
+        assert_eq!((t - z) * eval_poly(&q, t) + eval_z, eval_poly(&coeffs, t));
+        // Wrong evaluation produces exact nonzero remainder.
+        let (_, bad_rem) = divide_by_linear(&coeffs, eval_z + Fr::from(7u64), z);
+        assert_eq!(bad_rem, -Fr::from(7u64));
+    }
 }
 
 #[cfg(test)]
@@ -889,5 +1022,117 @@ mod operation_counts {
         // Four commitment outputs and Z_AB, then T/U of both pair commitments, both
         // Z_AB and both single commitments per round.
         assert_eq!(exponentiations, 4 + 1 + 10 * rounds);
+    }
+
+    #[cfg(unix)]
+    fn process_cpu_ns() -> u64 {
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        extern "C" {
+            fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+        }
+        const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0);
+        (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_aggregate_bn254() {
+        use ark_serialize::CanonicalSerialize;
+        use sha2::{Digest, Sha256};
+        use std::time::Instant;
+
+        for &(n, threads) in &[(4096usize, 16usize), (4096, 32), (16384, 32)] {
+            let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0x5A_4096);
+            // Build deterministic SRS and proofs quickly in parallel.
+            let g1_gen = G1Projective::rand(&mut rng);
+            let g2_gen = G2Projective::rand(&mut rng);
+            let make_g1 = |count: usize, seed: u64| -> Vec<ark_bn254::G1Affine> {
+                (0..count)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut r = rand_chacha::ChaChaRng::seed_from_u64(seed ^ (i as u64));
+                        (g1_gen * ark_bn254::Fr::rand(&mut r)).into_affine()
+                    })
+                    .collect()
+            };
+            let make_g2 = |count: usize, seed: u64| -> Vec<ark_bn254::G2Affine> {
+                (0..count)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut r = rand_chacha::ChaChaRng::seed_from_u64(seed ^ (i as u64));
+                        (g2_gen * ark_bn254::Fr::rand(&mut r)).into_affine()
+                    })
+                    .collect()
+            };
+            let g_alpha = make_g1(2 * n, 1);
+            let g_beta = make_g1(2 * n, 2);
+            let h_alpha = make_g2(n, 3);
+            let h_beta = make_g2(n, 4);
+            let ps = ProverSRS::<Bn254> {
+                n,
+                vkey: VKey::<Bn254> {
+                    a: h_alpha.clone(),
+                    b: h_beta.clone(),
+                },
+                wkey: WKey::<Bn254> {
+                    a: g_alpha[n..].to_vec(),
+                    b: g_beta[n..].to_vec(),
+                },
+                g_alpha_powers_table: g_alpha,
+                g_beta_powers_table: g_beta,
+                h_alpha_powers_table: h_alpha,
+                h_beta_powers_table: h_beta,
+            };
+            let a = make_g1(n, 5);
+            let b = make_g2(n, 6);
+            let c = make_g1(n, 7);
+            let proofs: Vec<Proof<Bn254>> = (0..n)
+                .map(|i| Proof {
+                    a: a[i],
+                    b: b[i],
+                    c: c[i],
+                })
+                .collect();
+
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+
+            // Warmup + timed run.
+            let mut digest_hex = String::new();
+            for run in 0..2 {
+                let (wall_ms, cpu_ms, eff, hex) = pool.install(|| {
+                    let t0 = Instant::now();
+                    let c0 = process_cpu_ns();
+                    let mut tr = crate::transcript::new_merlin_transcript(b"bench-native-opt");
+                    let agg = aggregate_proofs(&ps, &mut tr, &proofs).unwrap();
+                    let c1 = process_cpu_ns();
+                    let wall_ns = t0.elapsed().as_nanos() as f64;
+                    let cpu_ns = (c1 - c0) as f64;
+                    let mut buf = Vec::new();
+                    agg.serialize_compressed(&mut buf).unwrap();
+                    let hash = Sha256::digest(&buf);
+                    let hex: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+                    (wall_ns / 1e6, cpu_ns / 1e6, cpu_ns / wall_ns, hex)
+                });
+                digest_hex = hex;
+                eprintln!(
+                    "BENCH n={n} threads={threads} run={run}: wall={wall_ms:.2} ms cpu={cpu_ms:.2} ms eff_cores={eff:.2}/{threads} ({:.1}%) hash={digest_hex}",
+                    100.0 * eff / (threads as f64)
+                );
+            }
+            let _ = digest_hex;
+        }
     }
 }

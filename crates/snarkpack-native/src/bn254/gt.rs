@@ -1,7 +1,9 @@
+use crate::bn254::field::{cyclotomic_exp_six_u_plus_2, fq12_mul};
 use ark_bn254::Fq12;
-use ark_ff::{CyclotomicMultSubgroup, Field, Zero};
+use ark_ff::{Field, Zero};
 
 /// `6 * u + 2 = 29793968203157093288 = 0x1_9d79_7039_be76_3ba8` for BN254.
+#[cfg(test)]
 const SIX_U_PLUS_2: [u64; 2] = [0x9d79_7039_be76_3ba8, 0x1];
 
 /// Exact BN254 prime-order `GT` membership check (`v != 0` and `v^r == 1`).
@@ -19,14 +21,15 @@ pub(crate) fn is_in_gt_subgroup(v: &Fq12) -> bool {
     f2.frobenius_map_in_place(2);
     let mut f4 = *v;
     f4.frobenius_map_in_place(4);
-    if f4 * *v != f2 {
+    if fq12_mul(&f4, v) != f2 {
         return false;
     }
     let mut f1 = *v;
     f1.frobenius_map_in_place(1);
     let mut f3 = *v;
     f3.frobenius_map_in_place(3);
-    v.cyclotomic_exp(SIX_U_PLUS_2) * f1 * f3 == f2
+    let exp = cyclotomic_exp_six_u_plus_2(v);
+    fq12_mul(&fq12_mul(&exp, &f1), &f3) == f2
 }
 
 #[cfg(test)]

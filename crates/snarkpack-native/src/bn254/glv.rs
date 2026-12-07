@@ -1,9 +1,10 @@
 use crate::bn254::{
-    fq2_mul, g1_add_mixed_in_place, g1_double_in_place, g2_add_mixed_in_place, g2_batch_normalize,
-    g2_double_in_place,
+    fq2_mul, fq2_mul_by_fp, fq2_neg, fq_add, fq_double, fq_mul, fq_neg, fq_square, fq_sub,
+    g1_add_mixed_in_place, g1_batch_normalize, g1_double_in_place, g2_add_mixed_in_place,
+    g2_batch_normalize, g2_double_in_place,
 };
-use ark_bn254::{Config as Bn254Config, Fq, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
-use ark_ec::{bn::BnConfig, AffineRepr, CurveGroup};
+use ark_bn254::{Config as Bn254Config, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use ark_ec::{bn::BnConfig, AffineRepr};
 use ark_ff::{Field, MontFp, One, PrimeField, Zero};
 use rayon::prelude::*;
 
@@ -108,13 +109,13 @@ fn batch_invert_fq(vals: &mut [Fq], prefix: &mut [Fq]) {
     }
     prefix[0] = vals[0];
     for i in 1..n {
-        prefix[i] = prefix[i - 1] * vals[i];
+        prefix[i] = fq_mul(prefix[i - 1], vals[i]);
     }
     let mut inv = prefix[n - 1].inverse().expect("nonzero Fq batch inv");
     for i in (1..n).rev() {
         let v = vals[i];
-        vals[i] = prefix[i - 1] * inv;
-        inv *= v;
+        vals[i] = fq_mul(prefix[i - 1], inv);
+        inv = fq_mul(inv, v);
     }
     vals[0] = inv;
 }
@@ -219,10 +220,10 @@ impl G1GlvDecomp {
         //   phi(P)      = (beta * x, y)
         //   P + phi(P)  = (beta^2 * x, -y)  (free!)
         //   P - phi(P)  = precomputed affine
-        let bx = BETA * p.x;
-        let b2x = BETA_SQ * p.x;
+        let bx = fq_mul(BETA, p.x);
+        let b2x = fq_mul(BETA_SQ, p.x);
         let phi_p = G1Affine::new_unchecked(bx, p.y);
-        let p_plus_phi = G1Affine::new_unchecked(b2x, -p.y);
+        let p_plus_phi = G1Affine::new_unchecked(b2x, fq_neg(p.y));
 
         // Index = (d1 + 1) * 3 + (d2 + 1):
         //   0: (-1, -1) = -(P + phi(P))
@@ -302,11 +303,10 @@ fn batch_p_minus_phi(
         if p.infinity || p.x.is_zero() {
             out[i] = G1Affine::zero();
         } else {
-            let mut neg_two_y = p.y.double();
-            neg_two_y.neg_in_place();
-            let slope = neg_two_y * BETA_MINUS_ONE_INV * denoms[i];
-            let x3 = slope.square() + BETA_SQ * p.x;
-            let y3 = slope * (p.x - x3) - p.y;
+            let neg_two_y = fq_neg(fq_double(p.y));
+            let slope = fq_mul(fq_mul(neg_two_y, BETA_MINUS_ONE_INV), denoms[i]);
+            let x3 = fq_add(fq_square(slope), fq_mul(BETA_SQ, p.x));
+            let y3 = fq_sub(fq_mul(slope, fq_sub(p.x, x3)), p.y);
             out[i] = G1Affine::new_unchecked(x3, y3);
         }
     }
@@ -333,8 +333,7 @@ fn fold_g1_chunk(
         g1_add_mixed_in_place(&mut acc, &l_c[i]);
         proj[i] = acc;
     }
-    let norm = G1Projective::normalize_batch(&proj[..m]);
-    out_c.copy_from_slice(&norm);
+    g1_batch_normalize(&proj[..m], out_c, &mut prefix[..m]);
 }
 
 /// Computes `out[i] = left[i] + [scalar] * right[i]` in affine using a shared `G1GlvDecomp`.
@@ -349,10 +348,10 @@ pub(crate) fn fold_g1_with_decomp(
         return Vec::new();
     }
     let threads = rayon::current_num_threads().max(1);
-    let chunk_size = if len <= 16 {
+    let chunk_size = if len <= 8 {
         len
     } else {
-        len.div_ceil(threads * 2).clamp(16, G1_CHUNK)
+        len.div_ceil(threads * 4).clamp(8, G1_CHUNK)
     };
 
     let mut out = vec![G1Affine::zero(); len];
@@ -393,20 +392,18 @@ fn scale_g1_pair_chunk(
     for i in 0..m {
         let pa = a_c[i];
         if !pa.infinity && !pa.x.is_zero() {
-            let mut neg_two_y = pa.y.double();
-            neg_two_y.neg_in_place();
-            let slope = neg_two_y * BETA_MINUS_ONE_INV * denoms[i];
-            let x3 = slope.square() + BETA_SQ * pa.x;
-            let y3 = slope * (pa.x - x3) - pa.y;
+            let neg_two_y = fq_neg(fq_double(pa.y));
+            let slope = fq_mul(fq_mul(neg_two_y, BETA_MINUS_ONE_INV), denoms[i]);
+            let x3 = fq_add(fq_square(slope), fq_mul(BETA_SQ, pa.x));
+            let y3 = fq_sub(fq_mul(slope, fq_sub(pa.x, x3)), pa.y);
             diff_a[i] = G1Affine::new_unchecked(x3, y3);
         }
         let pb = b_c[i];
         if !pb.infinity && !pb.x.is_zero() {
-            let mut neg_two_y = pb.y.double();
-            neg_two_y.neg_in_place();
-            let slope = neg_two_y * BETA_MINUS_ONE_INV * denoms[m + i];
-            let x3 = slope.square() + BETA_SQ * pb.x;
-            let y3 = slope * (pb.x - x3) - pb.y;
+            let neg_two_y = fq_neg(fq_double(pb.y));
+            let slope = fq_mul(fq_mul(neg_two_y, BETA_MINUS_ONE_INV), denoms[m + i]);
+            let x3 = fq_add(fq_square(slope), fq_mul(BETA_SQ, pb.x));
+            let y3 = fq_sub(fq_mul(slope, fq_sub(pb.x, x3)), pb.y);
             diff_b[i] = G1Affine::new_unchecked(x3, y3);
         }
     }
@@ -417,7 +414,8 @@ fn scale_g1_pair_chunk(
         proj[i] = decomp.mul_with_p_minus_phi(a_c[i], diff_a[i]);
         proj[m + i] = decomp.mul_with_p_minus_phi(b_c[i], diff_b[i]);
     }
-    let norm = G1Projective::normalize_batch(&proj[..2 * m]);
+    let mut norm = [G1Affine::zero(); 2 * G1_CHUNK];
+    g1_batch_normalize(&proj[..2 * m], &mut norm[..2 * m], &mut prefix[..2 * m]);
     oa_c.copy_from_slice(&norm[..m]);
     ob_c.copy_from_slice(&norm[m..2 * m]);
 }
@@ -436,10 +434,10 @@ pub(crate) fn scale_g1_pair(
         return (Vec::new(), Vec::new());
     }
     let threads = rayon::current_num_threads().max(1);
-    let chunk_size = if len <= 16 {
+    let chunk_size = if len <= 8 {
         len
     } else {
-        len.div_ceil(threads * 2).clamp(16, G1_CHUNK)
+        len.div_ceil(threads * 4).clamp(8, G1_CHUNK)
     };
 
     let mut out_a = vec![G1Affine::zero(); len];
@@ -467,12 +465,8 @@ fn psi_g2(q: G2Affine) -> G2Affine {
     if q.infinity {
         return q;
     }
-    let mut x = q.x;
-    x.frobenius_map_in_place(1);
-    x = fq2_mul(x, Bn254Config::TWIST_MUL_BY_Q_X);
-    let mut y = q.y;
-    y.frobenius_map_in_place(1);
-    y = fq2_mul(y, Bn254Config::TWIST_MUL_BY_Q_Y);
+    let x = fq2_mul(Fq2::new(q.x.c0, fq_neg(q.x.c1)), Bn254Config::TWIST_MUL_BY_Q_X);
+    let y = fq2_mul(Fq2::new(q.y.c0, fq_neg(q.y.c1)), Bn254Config::TWIST_MUL_BY_Q_Y);
     G2Affine::new_unchecked(x, y)
 }
 
@@ -482,9 +476,8 @@ fn psi2_g2(q: G2Affine) -> G2Affine {
     if q.infinity {
         return q;
     }
-    let mut x = q.x;
-    x.mul_assign_by_fp(&BETA);
-    G2Affine::new_unchecked(x, -q.y)
+    let x = fq2_mul_by_fp(q.x, BETA);
+    G2Affine::new_unchecked(x, fq2_neg(q.y))
 }
 
 /// Pre-decomposed BN254 scalar for 4D Frobenius GLV multiplication on `G2`.
@@ -598,7 +591,8 @@ impl G2GlvDecomp {
         let mut proj = [G2Projective::zero(); 11];
         fill_g2_subset_proj(q, self.neg, &mut table, &mut proj);
         let mut norm = [G2Affine::zero(); 11];
-        g2_batch_normalize(&proj, &mut norm);
+        let mut prefix = [Fq2::zero(); 11];
+        g2_batch_normalize(&proj, &mut norm, &mut prefix);
         write_g2_subset_affine(&mut table, &norm);
         self.eval_with_table(&table)
     }
@@ -647,9 +641,8 @@ fn fill_g2_subset_proj(
     // Pair sums
     let s3 = add_aff(p0, p1); // mask 3 = p0 + p1
     let s5 = if neg[0] != neg[2] {
-        let mut x = q.x;
-        x.mul_assign_by_fp(&BETA_SQ);
-        G2Affine::new_unchecked(x, -p0.y).into_group()
+        let x = fq2_mul_by_fp(q.x, BETA_SQ);
+        G2Affine::new_unchecked(x, fq2_neg(p0.y)).into_group()
     } else {
         add_aff(p0, p2)
     };
@@ -658,9 +651,8 @@ fn fill_g2_subset_proj(
 
     let s9 = add_aff(p0, p3); // mask 9 = p0 + p3
     let s10 = if neg[1] != neg[3] {
-        let mut x = q1.x;
-        x.mul_assign_by_fp(&BETA_SQ);
-        G2Affine::new_unchecked(x, -p1.y).into_group()
+        let x = fq2_mul_by_fp(q1.x, BETA_SQ);
+        G2Affine::new_unchecked(x, fq2_neg(p1.y)).into_group()
     } else {
         add_aff(p1, p3)
     };
@@ -710,12 +702,13 @@ fn fold_g2_chunk(
     let m = out_c.len();
     if decomp.is_one {
         let mut proj = [G2Projective::zero(); G2_CHUNK];
+        let mut prefix = [Fq2::zero(); G2_CHUNK];
         for i in 0..m {
             let mut acc = r_c[i].into_group();
             g2_add_mixed_in_place(&mut acc, &l_c[i]);
             proj[i] = acc;
         }
-        g2_batch_normalize(&proj[..m], out_c);
+        g2_batch_normalize(&proj[..m], out_c, &mut prefix[..m]);
         return;
     }
     if decomp.len == 0 {
@@ -731,7 +724,8 @@ fn fold_g2_chunk(
         fill_g2_subset_proj(r_c[i], decomp.neg, &mut tables[i], slice);
     }
     let mut sub_norm = [G2Affine::zero(); G2_CHUNK * 11];
-    g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11]);
+    let mut prefix = [Fq2::zero(); G2_CHUNK * 11];
+    g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11], &mut prefix[..m * 11]);
     let mut acc_proj = [G2Projective::zero(); G2_CHUNK];
     for i in 0..m {
         if r_c[i].infinity {
@@ -743,7 +737,7 @@ fn fold_g2_chunk(
             acc_proj[i] = acc;
         }
     }
-    g2_batch_normalize(&acc_proj[..m], out_c);
+    g2_batch_normalize(&acc_proj[..m], out_c, &mut prefix[..m]);
 }
 
 #[inline(never)]
@@ -766,7 +760,8 @@ fn scale_g2_chunk(out_c: &mut [G2Affine], p_c: &[G2Affine], s_c: &[Fr]) {
         }
     }
     let mut sub_norm = [G2Affine::zero(); G2_CHUNK * 11];
-    g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11]);
+    let mut prefix = [Fq2::zero(); G2_CHUNK * 11];
+    g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11], &mut prefix[..m * 11]);
     let mut acc_proj = [G2Projective::zero(); G2_CHUNK];
     for i in 0..m {
         if p_c[i].infinity || (!decomps[i].is_one && decomps[i].len == 0) {
@@ -778,7 +773,7 @@ fn scale_g2_chunk(out_c: &mut [G2Affine], p_c: &[G2Affine], s_c: &[Fr]) {
             acc_proj[i] = decomps[i].eval_with_table(&tables[i]);
         }
     }
-    g2_batch_normalize(&acc_proj[..m], out_c);
+    g2_batch_normalize(&acc_proj[..m], out_c, &mut prefix[..m]);
 }
 
 /// Computes `out[i] = left[i] + [scalar] * right[i]` in affine using a shared `G2GlvDecomp`.
@@ -793,10 +788,10 @@ pub(crate) fn fold_g2_with_decomp(
         return Vec::new();
     }
     let threads = rayon::current_num_threads().max(1);
-    let chunk_size = if len <= 4 {
+    let chunk_size = if len <= 2 {
         len
     } else {
-        len.div_ceil(threads * 2).clamp(4, G2_CHUNK)
+        len.div_ceil(threads * 4).clamp(2, G2_CHUNK)
     };
 
     let mut out = vec![G2Affine::zero(); len];
@@ -815,10 +810,10 @@ pub(crate) fn scale_g2(points: &[G2Affine], scalars: &[Fr]) -> Vec<G2Affine> {
         return Vec::new();
     }
     let threads = rayon::current_num_threads().max(1);
-    let chunk_size = if len <= 4 {
+    let chunk_size = if len <= 2 {
         len
     } else {
-        len.div_ceil(threads * 2).clamp(4, G2_CHUNK)
+        len.div_ceil(threads * 4).clamp(2, G2_CHUNK)
     };
 
     let mut out = vec![G2Affine::zero(); len];
@@ -832,6 +827,7 @@ pub(crate) fn scale_g2(points: &[G2Affine], scalars: &[Fr]) -> Vec<G2Affine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ark_ec::CurveGroup;
     use ark_std::UniformRand;
     use rand_core::SeedableRng;
 

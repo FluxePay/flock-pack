@@ -8,9 +8,9 @@ use rayon::prelude::*;
 use std::any::Any;
 
 /// Number of scalars per parallel digit-extraction chunk.
-const DIGIT_CHUNK: usize = 2048;
+const DIGIT_CHUNK: usize = 512;
 
-/// Choose Pippenger window width `c` so the `1 << (c - 1)` signed buckets stay cache-friendly
+/// Choose Pippenger window width `c` so the `1 << (c - 1)` signed buckets stay inside L2 cache
 /// while minimizing total window additions.
 #[inline]
 fn choose_window<G: AffineRepr>(n: usize) -> usize {
@@ -18,9 +18,9 @@ fn choose_window<G: AffineRepr>(n: usize) -> usize {
         return 3;
     }
     let max_c = if std::mem::size_of::<G::Group>() > 128 {
-        13
+        12
     } else {
-        14
+        13
     };
     (n.ilog2() as usize).saturating_sub(3).clamp(4, max_c)
 }
@@ -239,10 +239,10 @@ where
     let num_chunks = digits.chunks.len();
 
     let threads = rayon::current_num_threads().max(1);
-    let parts = if n < 4096 || num_windows >= threads * 2 || num_chunks <= 1 {
+    let parts = if n < 2048 || num_windows >= threads * 3 || num_chunks <= 1 {
         1
     } else {
-        (threads * 2).div_ceil(num_windows).min(4).min(num_chunks)
+        (threads * 3).div_ceil(num_windows).min(4).min(num_chunks)
     };
     let chunks_per_part = num_chunks.div_ceil(parts);
 
@@ -298,10 +298,10 @@ where
 
     let threads = rayon::current_num_threads().max(1);
     let total_windows = 2 * num_windows;
-    let parts = if n < 4096 || total_windows >= threads * 2 || num_chunks <= 1 {
+    let parts = if n < 2048 || total_windows >= threads * 3 || num_chunks <= 1 {
         1
     } else {
-        (threads * 2).div_ceil(total_windows).min(4).min(num_chunks)
+        (threads * 3).div_ceil(total_windows).min(4).min(num_chunks)
     };
     let chunks_per_part = num_chunks.div_ceil(parts);
 
