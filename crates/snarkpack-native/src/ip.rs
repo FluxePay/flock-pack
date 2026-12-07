@@ -1,7 +1,7 @@
 use crate::Error;
 use ark_ec::{
     pairing::{MillerLoopOutput, Pairing},
-    AffineRepr, VariableBaseMSM,
+    AffineRepr,
 };
 use ark_ff::One;
 use ark_std::vec::Vec;
@@ -138,7 +138,7 @@ pub(crate) fn multiexponentiation<G: AffineRepr>(
     if left.len() != right.len() {
         return Err(Error::InvalidPairing);
     }
-    VariableBaseMSM::msm(left, right).map_err(|_| Error::InvalidIPVectorLength)
+    Ok(crate::bn254::msm::msm(left, right))
 }
 
 #[cfg(test)]

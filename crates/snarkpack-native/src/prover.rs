@@ -1,4 +1,4 @@
-use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, VariableBaseMSM};
+use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
 use ark_ff::{Field, One};
 use ark_groth16::Proof;
 use ark_poly::polynomial::{
@@ -671,19 +671,11 @@ fn create_kzg_opening<G: AffineRepr>(
         srs_powers_beta_table.len()
     );
 
-    // we do one proof over h^a and one proof over h^b (or g^a and g^b depending
-    // on the curve we are on). that's the extra cost of the commitment scheme
-    // used which is compatible with Groth16 CRS insteaf of the original paper
-    // of Bunz'19
-    let (a, b) = rayon::join(
-        || {
-            VariableBaseMSM::msm(&srs_powers_alpha_table, &quotient_polynomial_coeffs)
-                .expect("msm for a failed!")
-        },
-        || {
-            VariableBaseMSM::msm(&srs_powers_beta_table, &quotient_polynomial_coeffs)
-                .expect("msm for b failed!")
-        },
+    // Share parallel signed w-NAF digit extraction across both SRS tables.
+    let (a, b) = crate::bn254::msm::msm_pair(
+        srs_powers_alpha_table,
+        srs_powers_beta_table,
+        &quotient_polynomial_coeffs,
     );
     Ok(KZGOpening::new_from_proj(a, b))
 }
@@ -748,6 +740,7 @@ fn polynomial_coefficients_from_transcript<F: Field>(transcript: &[F], r_shift: 
 mod independent_quotient_regression {
     use super::*;
     use ark_bn254::{Bn254, Fr, G1Affine};
+    use ark_ec::VariableBaseMSM;
     use ark_ff::{One, PrimeField, Zero};
 
     #[test]

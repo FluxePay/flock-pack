@@ -2,6 +2,7 @@ use std::any::{Any, TypeId};
 
 pub(crate) mod glv;
 pub(crate) mod gt;
+pub(crate) mod msm;
 pub(crate) mod pairing;
 
 /// Safely casts a reference `&A` to `&B` when `A` and `B` are the same concrete type.
