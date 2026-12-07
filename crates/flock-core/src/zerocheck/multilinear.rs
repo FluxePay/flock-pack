@@ -1394,6 +1394,14 @@ impl LiveLayout {
     pub fn is_dense(&self, domain: usize) -> bool {
         matches!(self.intervals.as_slice(), [(0, e)] if *e == domain)
     }
+
+    /// Exact compacted output length of one sparse fold round from `self`
+    /// (two slots per pair in the pair-aligned cover of `shrink_intervals`).
+    pub fn folded_pair_cover_len(&self) -> usize {
+        let live_out = shrink_intervals(&self.intervals);
+        let pair_cover = shrink_intervals(&live_out);
+        pair_cover.iter().map(|&(s, e)| 2 * (e - s)).sum()
+    }
 }
 
 pub fn shrink_intervals(live: &[(usize, usize)]) -> Vec<(usize, usize)> {

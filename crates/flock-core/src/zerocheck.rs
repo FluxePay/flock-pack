@@ -1059,9 +1059,15 @@ fn prove_packed_padded_inner<C: Challenger>(
     // parallel speedup — a fresh 64 MB buffer per round, we alternate between
     // two persistent buffers. Scratch capacity = N/2 (the largest fused
     // output); only needed when the first round is actually fused.
-    let n_in = a_mlv.len();
-    let (mut a_nxt, mut b_nxt) = if n_in >= 1024 {
-        (take_f128(n_in / 2), take_f128(n_in / 2))
+    let (mut a_nxt, mut b_nxt) = if let Some(st) = store.as_ref() {
+        if i < n_mlv - 1 && domain >= 1024 && st.len() * sparse_tail_gate() <= domain {
+            let cap = st.folded_pair_cover_len();
+            (take_f128(cap), take_f128(cap))
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    } else if a_mlv.len() >= 1024 {
+        (take_f128(a_mlv.len() / 2), take_f128(a_mlv.len() / 2))
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1167,7 +1173,7 @@ fn prove_packed_padded_inner<C: Challenger>(
             // range for slice of length 678). A fragmented near-full spec
             // can force this exit at `domain >= 1024` even at gate = 1 —
             // interval ends round `st.len()` outward past the domain.
-            if a_nxt.len() < domain / 2 {
+            if log_n_before >= 10 && a_nxt.len() < domain / 2 {
                 give_f128(a_nxt);
                 give_f128(b_nxt);
                 a_nxt = take_f128(domain / 2);
@@ -1178,9 +1184,7 @@ fn prove_packed_padded_inner<C: Challenger>(
 
         let (m1, mi) = if use_sparse {
             let st = store.as_ref().expect("use_sparse implies store");
-            // Output storage is bounded by the input's: shrinking pairs can
-            // only round outward by one slot per interval end.
-            let cap = st.len() + 2 * st.intervals().len() + 2;
+            let cap = st.folded_pair_cover_len();
             if a_nxt.len() < cap {
                 give_f128(a_nxt);
                 give_f128(b_nxt);
@@ -1197,6 +1201,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                 st,
                 domain,
             );
+            debug_assert_eq!(store_out.len(), cap);
             swap(&mut a_mlv, &mut a_nxt);
             swap(&mut b_mlv, &mut b_nxt);
             a_mlv.truncate(store_out.len());
