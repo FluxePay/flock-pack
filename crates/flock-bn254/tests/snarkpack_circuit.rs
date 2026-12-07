@@ -270,6 +270,10 @@ fn diagnostics(trace: &Trace, w: &WitnessFiller) -> bool {
                     _ => false,
                 }
             }
+            OpKind::Select16 => {
+                let idx = (0..4).fold(0usize, |acc, k| acc | (((input[k] >> 63) as usize) << k));
+                output == input[4 + 4 * idx..8 + 4 * idx]
+            }
             // Hash/state/word relations have separate independent full-byte
             // endpoint parity above; no Boolean-gadget coverage claimed here.
             _ => true,
@@ -963,6 +967,7 @@ fn identical_operations_on_identical_wires_are_emitted_once() {
         ) => Some(1),
         OpKind::Field(_, Kind::Sub)
         | OpKind::InverseFq
+        | OpKind::Select16
         | OpKind::Word(WordKind::Not | WordKind::Shl | WordKind::Select | WordKind::ScalarSplit) => {
             Some(0)
         }

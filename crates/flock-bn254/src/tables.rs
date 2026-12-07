@@ -957,6 +957,207 @@ impl LinearTable {
     }
 }
 
+/// Exact 16-way four-limb (256-bit) word select driven by bit 63 of four selector words.
+/// External 128-bit ports: selectors in 0..4, sixteen four-limb candidates in 4..68,
+/// four output limbs in 68..72. All 72 ports have zero high halves (bits 64..128).
+pub(crate) struct Select16Table {
+    pub table: BooleanTable,
+}
+impl Select16Table {
+    pub const INPUT_WORDS: usize = 68;
+    pub const OUTPUT_WORDS: usize = 4;
+    pub const OUTPUT_WORD: usize = 68;
+    pub const PORTS: usize = 72;
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::PORTS * 128);
+        for word in 0..Self::PORTS {
+            for bit in 64..128 {
+                b.gates[word * 128 + bit] = Gate::Linear(vec![]);
+            }
+        }
+        let one = b.one();
+        let s = [0, 1, 2, 3].map(|k| vec![k * 128 + 63]);
+        // Two-bit decoders for (s[0], s[1]) and (s[2], s[3]), then 15 one-hot indicators ind[1..16].
+        let p3 = b.and(&s[0], &s[1]);
+        let p1 = b.xor(&s[0], &p3);
+        let p2 = b.xor(&s[1], &p3);
+        let p_any = b.xor(&s[0], &p2);
+        let p0 = b.xor(&one, &p_any);
+        let p = [p0, p1, p2, p3];
+        let q3 = b.and(&s[2], &s[3]);
+        let q1 = b.xor(&s[2], &q3);
+        let q2 = b.xor(&s[3], &q3);
+        let q_any = b.xor(&s[2], &q2);
+        let q0 = b.xor(&one, &q_any);
+        let q = [q0, q1, q2, q3];
+        let ind: Vec<Expr> = (1..16).map(|m| b.and(&p[m & 3], &q[m >> 2])).collect();
+        for limb in 0..4 {
+            for bit in 0..64 {
+                let base = vec![(4 + limb) * 128 + bit];
+                let mut acc = base.clone();
+                for m in 1..16 {
+                    let cand = vec![(4 + 4 * m + limb) * 128 + bit];
+                    let diff = b.xor(&cand, &base);
+                    let term = b.and(&ind[m - 1], &diff);
+                    acc = b.xor(&acc, &term);
+                }
+                let out = vec![(Self::OUTPUT_WORD + limb) * 128 + bit];
+                let err = b.xor(&acc, &out);
+                b.zero(err);
+            }
+        }
+        b
+    }
+    pub fn new() -> Self {
+        Self { table: Self::builder().finish() }
+    }
+    pub fn geometry() -> usize {
+        Self::builder().gates.len()
+    }
+    pub fn evaluate(inputs: &[u64]) -> Vec<u64> {
+        assert_eq!(inputs.len(), Self::INPUT_WORDS);
+        let index = (0..4).fold(0usize, |acc, k| acc | (((inputs[k] >> 63) as usize) << k));
+        inputs[4 + 4 * index..8 + 4 * index].to_vec()
+    }
+    pub fn witness(&self, inputs: &[u64], outputs: &[u64]) -> Vec<bool> {
+        assert_eq!(inputs.len(), Self::INPUT_WORDS);
+        assert_eq!(outputs.len(), Self::OUTPUT_WORDS);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for (j, &word) in inputs.iter().chain(outputs).enumerate() {
+            for bit in 0..64 {
+                z[j * 128 + bit] = (word >> bit) & 1 != 0;
+            }
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+#[cfg(test)]
+mod select16_tests {
+    use super::*;
+
+    #[test]
+    fn select16_exact_relation_and_adversarial_attacks() {
+        let table = Select16Table::new();
+        assert_eq!(table.table.one, Select16Table::PORTS * 128);
+        assert_eq!(table.table.gates.len(), 13_330);
+        assert_eq!(table.table.r1cs.k(), 16_384);
+        // Every external bit 0..64 has Boolean R1CS row z_i * z_i = z_i; bits 64..128 are pinned to 0.
+        for port in 0..Select16Table::PORTS {
+            for bit in 0..64 {
+                let i = port * 128 + bit;
+                assert_eq!(table.table.r1cs.a_0.rows[i], vec![i]);
+                assert_eq!(table.table.r1cs.b_0.rows[i], vec![i]);
+                assert_eq!(table.table.r1cs.c_0.rows[i], vec![i]);
+            }
+            for bit in 64..128 {
+                let i = port * 128 + bit;
+                assert!(table.table.r1cs.a_0.rows[i].is_empty());
+                assert_eq!(table.table.r1cs.b_0.rows[i], vec![table.table.one]);
+            }
+        }
+        // Zero dummy lane is satisfiable.
+        assert!(table.table.satisfies(&table.witness(&[0; 68], &[0; 4])));
+
+        // Build 16 distinct 4-limb candidates and test all 16 selector combinations
+        // with arbitrary low 63 bits in selector words.
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut candidates = [0u64; 64];
+        for w in &mut candidates {
+            *w = next();
+        }
+        for idx in 0..16usize {
+            let mut inputs = [0u64; 68];
+            for k in 0..4 {
+                let low = next() & ((1u64 << 63) - 1);
+                inputs[k] = low | (((idx as u64 >> k) & 1) << 63);
+            }
+            inputs[4..].copy_from_slice(&candidates);
+            let out = Select16Table::evaluate(&inputs);
+            assert_eq!(out, candidates[4 * idx..4 * idx + 4]);
+            let z = table.witness(&inputs, &out);
+            assert!(table.table.satisfies(&z), "honest idx={idx}");
+
+            // Forged output is preserved unrepaired by witness() and rejected by satisfies().
+            for limb in 0..4 {
+                for bit in [0usize, 1, 31, 63] {
+                    let mut forged_out = out.clone();
+                    forged_out[limb] ^= 1u64 << bit;
+                    let bad = table.witness(&inputs, &forged_out);
+                    assert_eq!(
+                        bad[(Select16Table::OUTPUT_WORD + limb) * 128 + bit],
+                        !z[(Select16Table::OUTPUT_WORD + limb) * 128 + bit],
+                        "forged output bit must be preserved unrepaired"
+                    );
+                    assert!(!table.table.satisfies(&bad), "idx={idx} limb={limb} bit={bit}");
+                }
+            }
+            // Nonzero high half on any port is rejected.
+            if idx == 0 || idx == 15 {
+                for port in 0..Select16Table::PORTS {
+                    for bit in [64usize, 127] {
+                        let mut bad = z.clone();
+                        bad[port * 128 + bit] = true;
+                        assert!(!table.table.satisfies(&bad), "high half port={port} bit={bit}");
+                    }
+                }
+            }
+            // Forged intermediate advice (decoder + mux products) retained while descendants rehinted.
+            if idx == 5 || idx == 10 {
+                let start = table.table.one + 1;
+                let end = table.table.gates.len();
+                let mut checked = 0usize;
+                for gate in (start..start + 17).chain((start + 17..end).step_by(31)) {
+                    if !matches!(table.table.gates[gate], Gate::Product(_, _) | Gate::Linear(_)) {
+                        continue;
+                    }
+                    let mut bad = z.clone();
+                    bad[gate] ^= true;
+                    for i in gate + 1..end {
+                        bad[i] = match &table.table.gates[i] {
+                            Gate::Product(a, b) => {
+                                BooleanTable::eval(a, &bad) & BooleanTable::eval(b, &bad)
+                            }
+                            Gate::Linear(a) => BooleanTable::eval(a, &bad),
+                            Gate::Zero(_) => false,
+                            Gate::Input => bad[i],
+                        };
+                    }
+                    assert!(!table.table.satisfies(&bad), "idx={idx} faulty gate={gate}");
+                    checked += 1;
+                }
+                assert!(checked > 100);
+            }
+        }
+        // Check non-Boolean selector bits are rejected over F128 (x * x != x for x not in {0, 1}).
+        for k in 0..4 {
+            let bit = k * 128 + 63;
+            assert_eq!(table.table.r1cs.a_0.rows[bit], vec![bit]);
+            assert_eq!(table.table.r1cs.b_0.rows[bit], vec![bit]);
+            assert_eq!(table.table.r1cs.c_0.rows[bit], vec![bit]);
+        }
+        let nonzeros: usize = [&table.table.r1cs.a_0, &table.table.r1cs.b_0]
+            .iter()
+            .map(|m| m.rows.iter().map(Vec::len).sum::<usize>())
+            .sum();
+        println!(
+            "SELECT16_KERNEL useful={} width={} cols={} ab_nonzeros={} ports={}",
+            table.table.gates.len(),
+            table.table.r1cs.k(),
+            table.table.gates.len().div_ceil(128),
+            nonzeros,
+            Select16Table::PORTS
+        );
+    }
+}
+
 #[cfg(test)]
 mod linear_tests {
     use super::*;

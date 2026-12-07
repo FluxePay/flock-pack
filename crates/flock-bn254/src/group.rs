@@ -52,6 +52,12 @@ impl<E: Element> Point<E> {
             y: E::select(c, bit, &t.y, &f.y),
         }
     }
+    pub fn select16(c: &Context<'_>, selectors: [Wire; 4], entries: &[Self; 16]) -> Self {
+        Self {
+            x: E::select16(c, selectors, &std::array::from_fn(|i| entries[i].x.clone())),
+            y: E::select16(c, selectors, &std::array::from_fn(|i| entries[i].y.clone())),
+        }
+    }
     pub fn neg(&self, c: &Context<'_>) -> Self {
         Self {
             x: self.x.clone(),
@@ -142,16 +148,26 @@ impl Point<Fp> {
                     point
                 })
                 .collect::<Vec<_>>();
-            for offset in 0..width {
-                let bit = start + offset;
-                let selector = c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32);
-                points = points
-                    .chunks_exact(2)
-                    .map(|pair| Self::select(c, selector, &pair[1], &pair[0]))
-                    .collect();
-                base.double_in_place();
+            if width == 4 {
+                let selectors = std::array::from_fn(|offset| {
+                    let bit = start + offset;
+                    base.double_in_place();
+                    c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32)
+                });
+                let entries: [Self; 16] = points.try_into().ok().expect("16 window entries");
+                acc = acc.add(c, &Self::select16(c, selectors, &entries));
+            } else {
+                for offset in 0..width {
+                    let bit = start + offset;
+                    let selector = c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32);
+                    points = points
+                        .chunks_exact(2)
+                        .map(|pair| Self::select(c, selector, &pair[1], &pair[0]))
+                        .collect();
+                    base.double_in_place();
+                }
+                acc = acc.add(c, &points[0]);
             }
-            acc = acc.add(c, &points[0]);
         }
         acc
     }
@@ -184,16 +200,26 @@ impl Point<Fp2> {
                     point
                 })
                 .collect::<Vec<_>>();
-            for offset in 0..width {
-                let bit = start + offset;
-                let selector = c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32);
-                points = points
-                    .chunks_exact(2)
-                    .map(|pair| Self::select(c, selector, &pair[1], &pair[0]))
-                    .collect();
-                base.double_in_place();
+            if width == 4 {
+                let selectors = std::array::from_fn(|offset| {
+                    let bit = start + offset;
+                    base.double_in_place();
+                    c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32)
+                });
+                let entries: [Self; 16] = points.try_into().ok().expect("16 window entries");
+                acc = acc.add(c, &Self::select16(c, selectors, &entries));
+            } else {
+                for offset in 0..width {
+                    let bit = start + offset;
+                    let selector = c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32);
+                    points = points
+                        .chunks_exact(2)
+                        .map(|pair| Self::select(c, selector, &pair[1], &pair[0]))
+                        .collect();
+                    base.double_in_place();
+                }
+                acc = acc.add(c, &points[0]);
             }
-            acc = acc.add(c, &points[0]);
         }
         acc
     }

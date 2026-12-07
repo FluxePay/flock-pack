@@ -351,3 +351,48 @@ fn joint_split_native_boundaries() {
     }
     println!("JOINT_NATIVE cases=35 full_Fr=true identities_equal_inverse=true");
 }
+
+#[test]
+fn gt_pow_and_pow_product2_use_select16_not_binary_select_trees() {
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let x = Gt::checked(&c, &Fp12::witness(&c));
+    let y = Gt::checked(&c, &Fp12::witness(&c));
+    let a = BigUint::new_witness(&b, 4);
+    let d = BigUint::new_witness(&b, 4);
+    Gt::pow_product2(&c, &x, &a, &y, &d);
+    let trace = b.build();
+    let sel_joint = trace
+        .ops
+        .iter()
+        .filter(|o| o.kind == OpKind::Word(WordKind::Select))
+        .count();
+    let g_joint = flock_bn254::backend::Geometry::for_trace(&trace);
+    println!(
+        "GT_POW_PRODUCT2_SELECT select={} dense_words={}",
+        sel_joint, g_joint.dense_words
+    );
+
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let x = Gt::checked(&c, &Fp12::witness(&c));
+    let a = BigUint::new_witness(&b, 4);
+    x.pow(&c, &a);
+    let trace = b.build();
+    let sel_pow = trace
+        .ops
+        .iter()
+        .filter(|o| o.kind == OpKind::Word(WordKind::Select))
+        .count();
+    let g_pow = flock_bn254::backend::Geometry::for_trace(&trace);
+    println!(
+        "GT_POW_SELECT select={} dense_words={}",
+        sel_pow, g_pow.dense_words
+    );
+
+    assert_eq!(sel_joint, 0, "Gt::pow_product2 must not emit binary Select trees");
+    assert!(
+        sel_pow <= 3 * 48,
+        "Gt::pow must only use binary Select for the 2-bit top window, got {sel_pow}"
+    );
+}

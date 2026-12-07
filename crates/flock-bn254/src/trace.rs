@@ -100,6 +100,8 @@ pub enum OpKind {
     CyclotomicOutputs,
     /// As `CyclotomicOutputs` with the second output 6ξt + 2y.
     CyclotomicOutputsXi,
+    /// 16-way four-limb word select: four selector words and sixteen four-limb entries in, four limbs out.
+    Select16,
     InverseFq,
     Blake3,
     Bridge,
@@ -161,6 +163,8 @@ enum Interned {
     Fp2(OperationKey<16>),
     /// Fp6 linear relations have up to ten input field elements.
     Wide(OperationKey<40>),
+    /// 16-way four-limb word select: four selector words and sixteen four-limb entries.
+    Select16(OperationKey<68>),
 }
 impl Interned {
     fn new(kind: OpKind, inputs: &[Wire], output_arity: usize) -> Option<Self> {
@@ -174,6 +178,9 @@ impl Interned {
             OpKind::Fp2Nonresidue if output_arity == 8 => 0,
             k if k.linear().is_some_and(|(_, outputs)| output_arity == 4 * outputs.len()) => {
                 return Some(Self::Wide(OperationKey::new(kind, inputs, output_arity, 0)));
+            }
+            OpKind::Select16 if output_arity == 4 => {
+                return Some(Self::Select16(OperationKey::new(kind, inputs, output_arity, 0)));
             }
             OpKind::Word(WordKind::And | WordKind::Or | WordKind::Xor | WordKind::Eq)
                 if output_arity == 1 =>
@@ -205,6 +212,7 @@ struct State {
     derived: HashMap<OperationKey<8>, usize>,
     derived_fp2: HashMap<OperationKey<16>, usize>,
     derived_wide: HashMap<OperationKey<40>, usize>,
+    derived_select16: HashMap<OperationKey<68>, usize>,
     #[cfg(test)]
     sharing_hits: HashMap<OpKind, usize>,
     #[cfg(test)]
@@ -247,6 +255,7 @@ impl CircuitBuilder {
             Some(Interned::Narrow(key)) => s.derived.get(key),
             Some(Interned::Fp2(key)) => s.derived_fp2.get(key),
             Some(Interned::Wide(key)) => s.derived_wide.get(key),
+            Some(Interned::Select16(key)) => s.derived_select16.get(key),
             None => None,
         };
         if let Some(index) = shared.copied() {
@@ -271,6 +280,7 @@ impl CircuitBuilder {
                 Interned::Narrow(key) => s.derived.insert(key, index),
                 Interned::Fp2(key) => s.derived_fp2.insert(key, index),
                 Interned::Wide(key) => s.derived_wide.insert(key, index),
+                Interned::Select16(key) => s.derived_select16.insert(key, index),
             };
             #[cfg(test)]
             {
@@ -336,6 +346,31 @@ impl CircuitBuilder {
             a
         } else {
             self.word(WordKind::Select, &[c, a, b])
+        }
+    }
+    /// Exact 16-way select over four-limb values using bit 63 of four selector words.
+    pub fn select16(&self, selectors: [Wire; 4], entries: &[&BigUint; 16]) -> BigUint {
+        for e in entries {
+            assert_eq!(e.limbs.len(), 4);
+        }
+        if entries[1..].iter().all(|e| e.limbs == entries[0].limbs) {
+            return entries[0].clone();
+        }
+        let sel_consts = {
+            let s = self.state.borrow();
+            selectors.iter().map(|&w| s.values[w]).collect::<Option<Vec<_>>>()
+        };
+        if let Some(v) = sel_consts {
+            let index = (0..4).fold(0usize, |acc, k| acc | (((v[k] >> 63) as usize) << k));
+            return entries[index].clone();
+        }
+        let mut inputs = Vec::with_capacity(68);
+        inputs.extend_from_slice(&selectors);
+        for e in entries {
+            inputs.extend_from_slice(&e.limbs);
+        }
+        BigUint {
+            limbs: self.emit(OpKind::Select16, inputs, 4),
         }
     }
     pub fn assert_eq(&self, _: &str, a: Wire, b: Wire) {
@@ -441,6 +476,8 @@ impl CircuitBuilder {
                 * (std::mem::size_of::<(OperationKey<16>, usize)>() + 1)
             + 2 * s.derived_wide.capacity().next_power_of_two()
                 * (std::mem::size_of::<(OperationKey<40>, usize)>() + 1)
+            + 2 * s.derived_select16.capacity().next_power_of_two()
+                * (std::mem::size_of::<(OperationKey<68>, usize)>() + 1)
             + 64;
         let hits = s
             .sharing_hits
@@ -469,6 +506,7 @@ impl CircuitBuilder {
             drop(s.derived);
             drop(s.derived_fp2);
             drop(s.derived_wide);
+            drop(s.derived_select16);
             assert_eq!(cache_allocation::Counters::end().live, 0);
         }
         Trace {
@@ -801,6 +839,16 @@ impl Trace {
                         w[i] = val;
                     }
                 }
+                OpKind::Select16 => {
+                    let index = ((w[ins[0]] >> 63) as usize)
+                        | (((w[ins[1]] >> 63) as usize) << 1)
+                        | (((w[ins[2]] >> 63) as usize) << 2)
+                        | (((w[ins[3]] >> 63) as usize) << 3);
+                    let base = 4 + 4 * index;
+                    for j in 0..4 {
+                        w[outs[j]] = w[ins[base + j]];
+                    }
+                }
                 k => {
                     let (count, outputs) = k.linear().expect("linear relation kind");
                     let mut in_buf = [0u64; 64];
@@ -833,6 +881,7 @@ impl Trace {
         let mut fused = None;
         let mut nonresidue = None;
         let mut linear = HashMap::new();
+        let mut select16 = None;
         let mut hash = None;
         let mut fields = HashMap::new();
         let mut words = HashMap::new();
@@ -877,6 +926,10 @@ impl Trace {
                         let (count, outputs) = k.linear().unwrap();
                         LinearTable::new(count, outputs)
                     });
+                    table.table.satisfies(&table.witness(&inputs, &outputs))
+                }
+                OpKind::Select16 => {
+                    let table = select16.get_or_insert_with(crate::tables::Select16Table::new);
                     table.table.satisfies(&table.witness(&inputs, &outputs))
                 }
                 OpKind::WeightedMac => {
@@ -1143,6 +1196,10 @@ mod arithmetic_oracle_tests {
         let fp6a = Fp6::input(&ctx);
         let fp6b = Fp6::input(&ctx);
         let _ = fp6a.mul(&ctx, &fp6b);
+        let sel_s = BigUint::new_witness(&b, 4);
+        let sel_entries: [BigUint; 16] = std::array::from_fn(|_| BigUint::new_witness(&b, 4));
+        let sel_refs: [&BigUint; 16] = std::array::from_fn(|i| &sel_entries[i]);
+        let _ = b.select16(sel_s.limbs.clone().try_into().unwrap(), &sel_refs);
         let trace = b.build();
 
         let mut init = trace.new_witness_filler();
@@ -1379,6 +1436,32 @@ mod sharing_tests {
         assert_eq!(count(OpKind::Word(WordKind::AssertEqCond)), 2);
         assert_eq!(count(OpKind::Word(WordKind::ScalarSplit)), 2);
         assert_eq!(trace.ops.len(), 8);
+    }
+
+    #[test]
+    fn select16_interns_and_folds_constants() {
+        let b = CircuitBuilder::new();
+        let sels = BigUint::new_witness(&b, 4);
+        let entries: [BigUint; 16] = std::array::from_fn(|_| BigUint::new_witness(&b, 4));
+        let refs: [&BigUint; 16] = std::array::from_fn(|i| &entries[i]);
+        let s: [Wire; 4] = sels.limbs.clone().try_into().unwrap();
+        // Identical candidate wires fold without emitting an op.
+        let same = [&entries[0]; 16];
+        assert_eq!(b.select16(s, &same).limbs, entries[0].limbs);
+        // Constant selectors fold directly to the chosen entry without emitting an op.
+        let hi = b.add_constant_64(1u64 << 63);
+        let lo = b.add_constant_64(0x7fff_ffff_ffff_ffff);
+        assert_eq!(b.select16([hi, lo, hi, lo], &refs).limbs, entries[5].limbs);
+        assert_eq!(b.select16([lo, hi, lo, hi], &refs).limbs, entries[10].limbs);
+        // Repeated identical select16 ops share their output wires; changing a selector emits a new op.
+        let first = b.select16(s, &refs);
+        let second = b.select16(s, &refs);
+        assert_eq!(first.limbs, second.limbs);
+        let other = b.select16([s[1], s[0], s[2], s[3]], &refs);
+        assert_ne!(first.limbs, other.limbs);
+        let trace = b.build();
+        let count = trace.ops.iter().filter(|op| op.kind == OpKind::Select16).count();
+        assert_eq!(count, 2);
     }
 }
 

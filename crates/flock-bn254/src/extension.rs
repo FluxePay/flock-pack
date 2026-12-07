@@ -32,6 +32,7 @@ pub trait Element: Clone {
     fn mul(&self, c: &Context<'_>, rhs: &Self) -> Self;
     fn inverse(&self, c: &Context<'_>) -> Self;
     fn select(c: &Context<'_>, bit: Wire, yes: &Self, no: &Self) -> Self;
+    fn select16(c: &Context<'_>, selectors: [Wire; 4], entries: &[Self; 16]) -> Self;
     fn square(&self, c: &Context<'_>) -> Self {
         self.mul(c, self)
     }
@@ -127,6 +128,10 @@ impl Element for Fp {
     fn select(c: &Context<'_>, bit: Wire, y: &Self, n: &Self) -> Self {
         Self(select(c.b, bit, &y.0, &n.0))
     }
+    fn select16(c: &Context<'_>, selectors: [Wire; 4], entries: &[Self; 16]) -> Self {
+        let limbs = std::array::from_fn(|i| &entries[i].0);
+        Self(c.b.select16(selectors, &limbs))
+    }
 }
 
 macro_rules! tower {
@@ -145,6 +150,7 @@ macro_rules! tower {
             fn mul(&self,c:&Context<'_>,r:&Self)->Self { self.product(c,r) }
             fn inverse(&self,c:&Context<'_>)->Self { self.inv(c) }
             fn select(c:&Context<'_>,bit:Wire,y:&Self,n:&Self)->Self { Self { $($field:<$base>::select(c,bit,&y.$field,&n.$field)),+ } }
+            fn select16(c:&Context<'_>,selectors:[Wire;4],entries:&[Self;16])->Self { Self { $($field:<$base>::select16(c,selectors,&std::array::from_fn(|i| entries[i].$field.clone()))),+ } }
             $($($method)*)?
         }
     }

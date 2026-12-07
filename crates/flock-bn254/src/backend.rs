@@ -4,7 +4,7 @@ use crate::weighted_scalar::ScalarTable;
 use crate::{
     tables::{
         ArithmeticTable, BooleanBuilder, BooleanTable, Fp2MulTable, Fp2NonresidueTable, Gate, Kind,
-        LinearTable,
+        LinearTable, Select16Table,
     },
     trace::{FieldModulus, OpKind, Trace, WitnessFiller, WordKind, WordTable, integer},
 };
@@ -33,6 +33,7 @@ enum Source {
     Fp2Mul(Fp2MulTable),
     Fp2Nonresidue(Fp2NonresidueTable),
     Linear(LinearTable),
+    Select16(Select16Table),
 }
 struct Template {
     kind: OpKind,
@@ -413,6 +414,12 @@ impl Template {
                 let ports = (0..4 * (inputs + outputs.len())).collect();
                 (Source::Linear(source), b.finish(), ports)
             }
+            OpKind::Select16 => {
+                let source = Select16Table::new();
+                let mut b = BooleanBuilder::new(source.table.one);
+                b.gates = source.table.gates.clone();
+                (Source::Select16(source), b.finish(), (0..Select16Table::PORTS).collect())
+            }
             OpKind::Field(modulus, k) => {
                 let source = ArithmeticTable::new(k, modulus.limbs());
                 let old = &source.table;
@@ -543,6 +550,10 @@ impl Template {
                 Source::Linear(table) => {
                     if op.is_some() { table.witness(&inputs, &outputs) }
                     else { table.witness(&vec![0; 4 * table.inputs], &vec![0; 4 * table.outputs.len()]) }
+                }
+                Source::Select16(table) => {
+                    if op.is_some() { table.witness(&inputs, &outputs) }
+                    else { table.witness(&[0; Select16Table::INPUT_WORDS], &[0; Select16Table::OUTPUT_WORDS]) }
                 }
                 Source::Hash => unreachable!(),
                 Source::Scalar(table) => {
@@ -902,6 +913,13 @@ impl Template {
                                 insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
                             }
                         }
+                        Source::Select16(_) => {
+                            if let Some(op) = op {
+                                for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
+                                    insert_word(&mut z, offset + j * 128, row, w[wire]);
+                                }
+                            }
+                        }
                         Source::Hash => unreachable!(),
                         Source::Scalar(_) => {
                             let (inputs, out) = if let Some(op) = op {
@@ -1167,6 +1185,7 @@ impl Geometry {
                     let (inputs, outputs) = kind.linear().unwrap();
                     (LinearTable::geometry(inputs, outputs), 4 * (inputs + outputs.len()))
                 }
+                OpKind::Select16 => (Select16Table::geometry(), Select16Table::PORTS),
                 OpKind::Field(modulus, k) => {
                     (ArithmeticTable::geometry(k, modulus.limbs()) + 1024, 12)
                 }
@@ -4669,6 +4688,219 @@ mod tests {
             println!("BENCH_POPULATE ops={} median_ms={:.2} samples={samples:.2?} digest={last_hash}",
                 trace.ops.len(), samples[samples.len() / 2]);
         }
+    }
+
+    #[test]
+    fn select16_packed_matrix_oracle() {
+        use crate::trace::BigUint;
+        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        for (count, capacity) in [(1usize, 16usize), (255, 256), (256, 256), (257, 512), (257, 128)] {
+            let builder = CircuitBuilder::new();
+            let mut sels = Vec::with_capacity(count);
+            let mut tables = Vec::with_capacity(count);
+            for _ in 0..count {
+                let s = BigUint::new_witness(&builder, 4);
+                let entries: [BigUint; 16] = std::array::from_fn(|_| BigUint::new_witness(&builder, 4));
+                let refs: [&BigUint; 16] = std::array::from_fn(|i| &entries[i]);
+                builder.select16(s.limbs.clone().try_into().unwrap(), &refs);
+                sels.push(s);
+                tables.push(entries);
+            }
+            let trace = builder.build();
+            let mut seed = 0xa076_1d64_78bd_642fu64 ^ (count as u64);
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let mut w = trace.new_witness_filler();
+            for i in 0..count {
+                let idx = i % 16;
+                let s_vals: [u64; 4] = std::array::from_fn(|k| {
+                    (next() & ((1u64 << 63) - 1)) | (((idx as u64 >> k) & 1) << 63)
+                });
+                sels[i].populate_limbs(&mut w, &s_vals);
+                for entry in &tables[i] {
+                    let limbs: [u64; 4] = std::array::from_fn(|_| next());
+                    entry.populate_limbs(&mut w, &limbs);
+                }
+            }
+            trace.populate_wire_witness(&mut w);
+            let ids: Vec<usize> = trace
+                .ops
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| (o.kind == OpKind::Select16).then_some(i))
+                .collect();
+            assert_eq!(ids.len(), count);
+            let t = Template::new(OpKind::Select16, ids.clone(), capacity);
+            let rows = ids.len().div_ceil(t.pack);
+            for row in 0..rows {
+                assert!(t.table.satisfies(&t.row(&trace, &w, row)));
+            }
+            let nu = capacity.ilog2() as usize;
+            let compare = |w: &WitnessFiller, elide: bool, poison: usize| {
+                compare_fill_mode(&t, &trace, w, nu, elide, elide, poison);
+                single.install(|| compare_fill_mode(&t, &trace, w, nu, elide, elide, poison));
+                assert_eq!(t.task_rows.lock().unwrap().as_slice(), [rows]);
+            };
+            compare(&w, false, 1);
+            compare(&w, true, 2);
+            // Forged output of the last operation reaches Z/A/B unrepaired and fails the row.
+            let last = &trace.ops[*ids.last().unwrap()];
+            for &wire in &[last.outputs[0], last.outputs[3]] {
+                let mut bad = w.clone();
+                bad[wire] ^= 1u64 << 63;
+                compare(&bad, false, 2);
+                assert!(!t.table.satisfies(&t.row(&trace, &bad, (ids.len() - 1) / t.pack)));
+            }
+            println!(
+                "SELECT16_PACKED count={count} pack={} rows={rows} capacity={capacity} scalar_ZAB=true single_task_ZAB=true forged_output_ZAB=true",
+                t.pack
+            );
+        }
+    }
+
+    #[test]
+    fn select16_registered_proof_reload() {
+        use crate::extension::{Context, Element, Fp2};
+        use crate::trace::BigUint;
+        use ark_bn254::{Fq, Fq2};
+        // Chained 16-way Fp2 selects followed by an Fp2 product (giving registered m=22 Fast geometry).
+        let build = |stages: usize| {
+            let b = CircuitBuilder::new();
+            let ctx = Context::new(&b);
+            let mut stage_sels = Vec::with_capacity(stages);
+            let mut stage_entries = Vec::with_capacity(stages);
+            let mut outputs: Vec<Fp2> = Vec::with_capacity(stages);
+            for s_idx in 0..stages {
+                let sel = BigUint::new_inout(&b, 4);
+                let mut entries: [Fp2; 16] = std::array::from_fn(|_| Fp2::witness(&ctx));
+                if s_idx > 0 {
+                    entries[11] = outputs[s_idx - 1].clone();
+                }
+                let out = Fp2::select16(&ctx, sel.limbs.clone().try_into().unwrap(), &entries);
+                stage_sels.push(sel);
+                stage_entries.push(entries);
+                outputs.push(out);
+            }
+            let prod = outputs.last().unwrap().mul(&ctx, &Fp2::constant(&ctx, Fq2::new(Fq::from(3u64), Fq::from(5u64))));
+            let expected = Fp2::input(&ctx);
+            prod.assert_equal(&ctx, &expected);
+            (CompiledTrace::new(b.build()), stage_sels, stage_entries, outputs, prod, expected)
+        };
+        let (c, sels, entries, outputs, prod, expected) = build(2);
+        let ts = c.templates.iter().position(|t| t.kind == OpKind::Select16).unwrap();
+        assert_eq!(c.counts[ts], 4);
+        let factor = Fq2::new(Fq::from(3u64), Fq::from(5u64));
+        let entry_val = |stage: usize, m: usize, salt: u64| {
+            let base = salt * 1000 + (stage as u64) * 100 + (m as u64) + 1;
+            Fq2::new(Fq::from(base), Fq::from(base * 7 + 3))
+        };
+        let fill_case = |idx0: usize, idx1: usize, salt: u64| {
+            c.populate_witness(|w| {
+                for (stage, idx) in [(0usize, idx0), (1usize, idx1)] {
+                    let sv: [u64; 4] = std::array::from_fn(|k| {
+                        (salt.wrapping_add((stage * 17 + k) as u64)) & ((1u64 << 63) - 1)
+                            | (((idx as u64 >> k) & 1) << 63)
+                    });
+                    sels[stage].populate_limbs(w, &sv);
+                    for (m, e) in entries[stage].iter().enumerate() {
+                        if stage == 1 && m == 11 {
+                            continue;
+                        }
+                        e.populate(w, entry_val(stage, m, salt));
+                    }
+                }
+                let final_sel = if idx1 == 11 {
+                    entry_val(0, idx0, salt)
+                } else {
+                    entry_val(1, idx1, salt)
+                };
+                expected.populate(w, final_sel * factor);
+            })
+        };
+        let w = fill_case(6, 11, 1);
+        assert!(c.check(&w));
+        let public: Vec<u64> = c.trace.public.iter().map(|&i| w[i]).collect();
+        let expanded = c.expanded_witness(&w);
+        let mut rows: Vec<Vec<Vec<bool>>> = c
+            .templates
+            .iter()
+            .map(|t| {
+                (0..t.operations.len().div_ceil(t.pack))
+                    .map(|r| t.row(&c.trace, &expanded, r))
+                    .collect()
+            })
+            .collect();
+        assert!(wiring_ok(&c, &rows, &public));
+        // Copy binding: locally valid Select16 row from another witness fails wiring.
+        let other = fill_case(3, 11, 2);
+        let orig = rows[ts][0].clone();
+        rows[ts][0] = c.templates[ts].row(&c.trace, &c.expanded_witness(&other), 0);
+        assert!(c.templates[ts].table.satisfies(&rows[ts][0]));
+        assert!(!wiring_ok(&c, &rows, &public));
+        rows[ts][0] = orig;
+        assert!(wiring_ok(&c, &rows, &public));
+        // Forged stage-1 output retained while stage-2 descendant and Fp2Mul are rehinted.
+        let stage0_c0 = &outputs[0].c0.0.limbs;
+        let producer = c
+            .trace
+            .ops
+            .iter()
+            .position(|o| o.outputs == *stage0_c0)
+            .unwrap();
+        assert_eq!(c.trace.ops[producer].kind, OpKind::Select16);
+        let mut bad = w.clone();
+        bad[stage0_c0[0]] ^= 1;
+        let retained = bad[stage0_c0[0]];
+        let suffix = Trace {
+            values: vec![],
+            public: vec![],
+            ops: c.trace.ops[producer + 1..].to_vec(),
+        };
+        suffix.populate_wire_witness(&mut bad);
+        assert_eq!(bad[stage0_c0[0]], retained, "forged stage-1 output must stay retained");
+        for (&ew, &pw) in expected.wires().iter().zip(&prod.wires()) {
+            bad[ew] = bad[pw];
+        }
+        assert!(!c.check(&bad));
+        let bad_exp = c.expanded_witness(&bad);
+        assert!(!c.templates[ts].table.satisfies(&c.templates[ts].row(&c.trace, &bad_exp, 0)));
+        for r in 1..c.counts[ts] {
+            assert!(c.templates[ts].table.satisfies(&c.templates[ts].row(&c.trace, &bad_exp, r)));
+        }
+        // Registered proof save, reload on rebuilt root, public/proof/shape mutations.
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        let artifacts = SplitArtifacts::new("select16");
+        std::fs::write(artifacts.path.join("select16-proof.bin"), &proof).unwrap();
+        std::fs::write(artifacts.path.join("select16-root.bin"), c.circuit.digest()).unwrap();
+        drop(c);
+        let (c, _, _, _, _, _) = build(2);
+        let root = std::fs::read(artifacts.path.join("select16-root.bin")).unwrap();
+        assert_eq!(root.as_slice(), c.circuit.digest().as_slice());
+        let saved = std::fs::read(artifacts.path.join("select16-proof.bin")).unwrap();
+        assert!(c.verify(&saved, &public));
+        for i in 0..public.len() {
+            let mut bad_pub = public.clone();
+            bad_pub[i] ^= 1u64 << 63;
+            assert!(!c.verify(&saved, &bad_pub), "selector/output mutation {i}");
+        }
+        let mut corrupt = saved.clone();
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 1;
+        assert!(!c.verify(&corrupt, &public));
+        let (wrong, _, _, _, _, _) = build(3);
+        assert_ne!(wrong.circuit.digest(), c.circuit.digest());
+        assert!(!wrong.verify(&saved, &public));
+        println!(
+            "SELECT16_REGISTERED proof_bytes={} public_mutations={} m={} forged_retained=true root_rebuild=true shape_reject=true",
+            saved.len(),
+            public.len(),
+            c.params.m
+        );
     }
 
 }

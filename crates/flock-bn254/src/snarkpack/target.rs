@@ -74,14 +74,12 @@ impl Gt {
             table.push(if rest == 0 { bases[bit].clone() }
                 else { bases[bit].mul(c, &table[rest]) });
         }
+        let table: [Fp12; 16] = table.try_into().ok().expect("16 subset entries");
         let lookup = |bit: usize| {
-            let mut entries = table.clone();
-            for scalar in scalars {
-                let select = c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32);
-                entries = entries.chunks_exact(2)
-                    .map(|p| Fp12::select(c, select, &p[1], &p[0])).collect();
-            }
-            entries[0].clone()
+            let selectors = std::array::from_fn(|i| {
+                c.b.shl(scalars[i].limbs[bit / 64], (63 - bit % 64) as u32)
+            });
+            Fp12::select16(c, selectors, &table)
         };
         let mut out = lookup(127);
         for bit in (0..127).rev() {
@@ -103,7 +101,15 @@ impl Gt {
                 table[i - 1].mul(c, &self.0)
             });
         }
+        let full_table: [Fp12; 16] = table.clone().try_into().ok().expect("16 window entries");
         let lookup = |start: usize, width: usize| {
+            if width == 4 {
+                let selectors = std::array::from_fn(|offset| {
+                    let bit = start + offset;
+                    c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32)
+                });
+                return Fp12::select16(c, selectors, &full_table);
+            }
             let mut entries = table[..1 << width].to_vec();
             for bit in start..start + width {
                 let select = c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32);
