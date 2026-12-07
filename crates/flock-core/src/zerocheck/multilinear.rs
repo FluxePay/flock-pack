@@ -52,9 +52,25 @@ use {
     },
 };
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq"
+))]
+use crate::zerocheck::multilinear::kernels::x86_64_avx2::{
+    fold_and_message_contig_avx2, fold2_packed_all_live_avx2, round23_msgs_chunk_avx2,
+};
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+use crate::zerocheck::multilinear::kernels::x86_64_avx2::fold_and_message_x86_avx2;
+
 #[cfg(not(all(
     target_arch = "x86_64",
-    target_feature = "avx512f",
+    any(target_feature = "avx512f", target_feature = "avx2"),
     target_feature = "vpclmulqdq"
 )))]
 use crate::field::f128_slice::fold_pairs;
@@ -1141,9 +1157,20 @@ pub fn fold_and_compute_round_pair_into(
             let (p1, pinf) =
                 unsafe { fold_and_message_x86_avx512(a_in, b_in, a_out, b_out, r_fold, eq_lo) };
 
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "vpclmulqdq",
+                not(target_feature = "avx512f")
+            ))]
+            // SAFETY: chunk geometry supplies two inputs per output and two
+            // outputs per eq_lo value; features are guaranteed by the cfg.
+            let (p1, pinf) =
+                unsafe { fold_and_message_x86_avx2(a_in, b_in, a_out, b_out, r_fold, eq_lo) };
+
             #[cfg(not(all(
                 target_arch = "x86_64",
-                target_feature = "avx512f",
+                any(target_feature = "avx512f", target_feature = "avx2"),
                 target_feature = "vpclmulqdq"
             )))]
             let (p1, pinf) = {
@@ -1561,6 +1588,38 @@ pub fn fold_and_round_pair_sparse_into(
                         .is_some_and(|&(s, e)| s <= y0 && y1 <= e);
                     if contig {
                         let base = store_in.offset_of(cur) + (y0 - store_in.intervals()[cur].0);
+                        #[cfg(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        ))]
+                        {
+                            let run_len = run_end - t;
+                            let o0 = piece_base + 2 * (t - piece_s);
+                            let eq_off = t & lo_mask;
+                            // SAFETY: `contig` guarantees `a[base..base+4*run_len]` and
+                            // `b[base..base+4*run_len]` are in bounds; `run_end` stops
+                            // at the `eq.n_lo` boundary so `eq.lo[eq_off..eq_off+run_len]`
+                            // is in bounds; output span `o0..o0+2*run_len` sits inside
+                            // `a_task`/`b_task`.
+                            let (rp1, rpinf) = unsafe {
+                                fold_and_message_contig_avx2(
+                                    &a[base..base + 4 * run_len],
+                                    &b[base..base + 4 * run_len],
+                                    &mut a_task[o0..o0 + 2 * run_len],
+                                    &mut b_task[o0..o0 + 2 * run_len],
+                                    r_fold,
+                                    &eq.lo[eq_off..eq_off + run_len],
+                                )
+                            };
+                            p1 ^= rp1;
+                            p_inf ^= rpinf;
+                        }
+                        #[cfg(not(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        )))]
                         for tt in t..run_end {
                             let i = base + 4 * (tt - t);
                             let (a00, b00) = (a[i], b[i]);
@@ -3432,83 +3491,139 @@ fn round23_msgs_chunk<L: Fn(usize) -> bool>(
         ]
     }
 
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
-    {
-        let table_ptr = table.data.as_ptr();
-        let a_pkt = a_packed.as_ptr();
-        let b_pkt = b_packed.as_ptr();
-        let mut p1_even = F256Unreduced::ZERO;
-        let mut pinf_even = F256Unreduced::ZERO;
-        let mut p1_odd = F256Unreduced::ZERO;
-        let mut pinf_odd = F256Unreduced::ZERO;
-        let mut w = [F256Unreduced::ZERO; 4];
-
-        for u in 0..n_groups {
-            let pe = 2 * u;
-            let po = pe + 1;
-            let even_ok = live(pair_idx_base + pe);
-            let odd_ok = live(pair_idx_base + po);
-            if !even_ok && !odd_ok {
-                continue;
-            }
-            // SAFETY: caller asserts a_packed/b_packed cover the full domain
-            // (8 bytes per row) and table has 8 * 256 entries.
-            let (a0, a1, b0, b1) = if even_ok {
-                let x0g = 2 * (pair_idx_base + pe);
-                unsafe {
-                    (
-                        fold_row_lut8(table_ptr, a_pkt.add(x0g * 8)),
-                        fold_row_lut8(table_ptr, a_pkt.add((x0g + 1) * 8)),
-                        fold_row_lut8(table_ptr, b_pkt.add(x0g * 8)),
-                        fold_row_lut8(table_ptr, b_pkt.add((x0g + 1) * 8)),
-                    )
-                }
-            } else {
-                (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO)
-            };
-            let (a2, a3, b2, b3) = if odd_ok {
-                let x0g = 2 * (pair_idx_base + po);
-                unsafe {
-                    (
-                        fold_row_lut8(table_ptr, a_pkt.add(x0g * 8)),
-                        fold_row_lut8(table_ptr, a_pkt.add((x0g + 1) * 8)),
-                        fold_row_lut8(table_ptr, b_pkt.add(x0g * 8)),
-                        fold_row_lut8(table_ptr, b_pkt.add((x0g + 1) * 8)),
-                    )
-                }
-            } else {
-                (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO)
-            };
-
-            let wt = eq_lo[po];
-            let (a0w, a1w, a2w, a3w) = (wt * a0, wt * a1, wt * a2, wt * a3);
-            if even_ok {
-                p1_even ^= a1w.mul_unreduced(b1);
-                pinf_even ^= (a0w + a1w).mul_unreduced(b0 + b1);
-            }
-            if odd_ok {
-                p1_odd ^= a3w.mul_unreduced(b3);
-                pinf_odd ^= (a2w + a3w).mul_unreduced(b2 + b3);
-                w[0] ^= a2w.mul_unreduced(b2);
-            }
-            let (e_aw, e_b) = (a0w + a2w, b0 + b2);
-            let (o_aw, o_b) = (a1w + a3w, b1 + b3);
-            w[1] ^= e_aw.mul_unreduced(e_b);
-            w[2] ^= o_aw.mul_unreduced(o_b);
-            w[3] ^= (e_aw + o_aw).mul_unreduced(e_b + o_b);
-        }
-
-        [
-            p1_even.reduce(),
-            pinf_even.reduce(),
-            p1_odd.reduce(),
-            pinf_odd.reduce(),
-            w[0].reduce(),
-            w[1].reduce(),
-            w[2].reduce(),
-            w[3].reduce(),
-        ]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    // SAFETY: caller asserts packed/table/eq_lo bounds; cfg guarantees AVX2+VPCLMULQDQ.
+    unsafe {
+        round23_msgs_chunk_avx2(
+            a_packed,
+            b_packed,
+            table.data.as_ptr(),
+            eq_lo,
+            n_groups,
+            pair_idx_base,
+            live,
+        )
     }
+
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "aes"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        )
+    )))]
+    round23_msgs_chunk_scalar(
+        a_packed,
+        b_packed,
+        table,
+        eq_lo,
+        n_groups,
+        pair_idx_base,
+        live,
+    )
+}
+
+/// Portable scalar reference for [`round23_msgs_chunk`].
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "aarch64", target_feature = "aes"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        )
+    ))
+))]
+#[allow(clippy::too_many_arguments)]
+fn round23_msgs_chunk_scalar<L: Fn(usize) -> bool>(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    table: &UniSkipFoldTable,
+    eq_lo: &[F128],
+    n_groups: usize,
+    pair_idx_base: usize,
+    live: &L,
+) -> [F128; 8] {
+    let table_ptr = table.data.as_ptr();
+    let a_pkt = a_packed.as_ptr();
+    let b_pkt = b_packed.as_ptr();
+    let mut p1_even = F256Unreduced::ZERO;
+    let mut pinf_even = F256Unreduced::ZERO;
+    let mut p1_odd = F256Unreduced::ZERO;
+    let mut pinf_odd = F256Unreduced::ZERO;
+    let mut w = [F256Unreduced::ZERO; 4];
+
+    for u in 0..n_groups {
+        let pe = 2 * u;
+        let po = pe + 1;
+        let even_ok = live(pair_idx_base + pe);
+        let odd_ok = live(pair_idx_base + po);
+        if !even_ok && !odd_ok {
+            continue;
+        }
+        // SAFETY: caller asserts a_packed/b_packed cover the full domain
+        // (8 bytes per row) and table has 8 * 256 entries.
+        let (a0, a1, b0, b1) = if even_ok {
+            let x0g = 2 * (pair_idx_base + pe);
+            unsafe {
+                (
+                    fold_row_lut8(table_ptr, a_pkt.add(x0g * 8)),
+                    fold_row_lut8(table_ptr, a_pkt.add((x0g + 1) * 8)),
+                    fold_row_lut8(table_ptr, b_pkt.add(x0g * 8)),
+                    fold_row_lut8(table_ptr, b_pkt.add((x0g + 1) * 8)),
+                )
+            }
+        } else {
+            (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO)
+        };
+        let (a2, a3, b2, b3) = if odd_ok {
+            let x0g = 2 * (pair_idx_base + po);
+            unsafe {
+                (
+                    fold_row_lut8(table_ptr, a_pkt.add(x0g * 8)),
+                    fold_row_lut8(table_ptr, a_pkt.add((x0g + 1) * 8)),
+                    fold_row_lut8(table_ptr, b_pkt.add(x0g * 8)),
+                    fold_row_lut8(table_ptr, b_pkt.add((x0g + 1) * 8)),
+                )
+            }
+        } else {
+            (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO)
+        };
+
+        let wt = eq_lo[po];
+        let (a0w, a1w, a2w, a3w) = (wt * a0, wt * a1, wt * a2, wt * a3);
+        if even_ok {
+            p1_even ^= a1w.mul_unreduced(b1);
+            pinf_even ^= (a0w + a1w).mul_unreduced(b0 + b1);
+        }
+        if odd_ok {
+            p1_odd ^= a3w.mul_unreduced(b3);
+            pinf_odd ^= (a2w + a3w).mul_unreduced(b2 + b3);
+            w[0] ^= a2w.mul_unreduced(b2);
+        }
+        let (e_aw, e_b) = (a0w + a2w, b0 + b2);
+        let (o_aw, o_b) = (a1w + a3w, b1 + b3);
+        w[1] ^= e_aw.mul_unreduced(e_b);
+        w[2] ^= o_aw.mul_unreduced(o_b);
+        w[3] ^= (e_aw + o_aw).mul_unreduced(e_b + o_b);
+    }
+
+    [
+        p1_even.reduce(),
+        pinf_even.reduce(),
+        p1_odd.reduce(),
+        pinf_odd.reduce(),
+        w[0].reduce(),
+        w[1].reduce(),
+        w[2].reduce(),
+        w[3].reduce(),
+    ]
 }
 
 /// Pass 1 of the streaming sparse R2->4 pipeline: streams over the live pairs
@@ -3815,6 +3930,41 @@ pub fn fold2_packed_round4_sparse(
                         .get(p_cur)
                         .is_some_and(|&(s, e)| s <= p0 && p1_end <= e);
                     if all_live {
+                        #[cfg(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        ))]
+                        {
+                            let run_len = run_end - t;
+                            let o0 = local + 2 * (t - piece_s);
+                            let eq_off = t & lo_mask;
+                            // SAFETY: `run_end <= domain / 2` so bytes `[64*t, 64*run_end)`
+                            // sit inside `a_packed`/`b_packed`; LUTs have `8 * 256` entries;
+                            // `run_end` does not cross an `eq.n_lo` boundary.
+                            let (rp1, rpinf) = unsafe {
+                                fold2_packed_all_live_avx2(
+                                    t0,
+                                    t1,
+                                    t2,
+                                    t3,
+                                    a_pkt,
+                                    b_pkt,
+                                    t,
+                                    run_end,
+                                    &mut a_task[o0..o0 + 2 * run_len],
+                                    &mut b_task[o0..o0 + 2 * run_len],
+                                    &eq.lo[eq_off..eq_off + run_len],
+                                )
+                            };
+                            p1 ^= rp1;
+                            p_inf ^= rpinf;
+                        }
+                        #[cfg(not(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        )))]
                         for tt in t..run_end {
                             let base_bytes = tt * 64;
                             // SAFETY: tt < domain / 2 so base_bytes + 64 <= domain * 32 = a_packed.len();
@@ -4818,5 +4968,183 @@ mod tests {
             g_via_sum += eq_remaining[x_prime] * a_x * b_x;
         }
         assert_eq!(g_via_poly, g_via_sum);
+    }
+
+    /// 256-bit AVX2 + VPCLMULQDQ 2-wide kernels match the portable scalar
+    /// reference bit-for-bit across odd/even lengths and boundary masks.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn avx2_vpclmulqdq_kernels_match_portable() {
+        use crate::field::F256Unreduced;
+        use crate::zerocheck::multilinear::{
+            fold_group4_luts,
+            kernels::x86_64_avx2::{
+                fold_and_message_contig_avx2, fold2_packed_all_live_avx2, round23_msgs_chunk_avx2,
+            },
+            round23_msgs_chunk_scalar,
+        };
+
+        let mut rng = Rng::new(0xA7C2_C100);
+
+        // 1. fold_and_message_contig_avx2 across empty, odd, even, and long runs.
+        for &n_pairs in &[0usize, 1, 2, 3, 4, 5, 7, 16, 33] {
+            let a_in: Vec<F128> = (0..4 * n_pairs).map(|_| rng.f128()).collect();
+            let b_in: Vec<F128> = (0..4 * n_pairs).map(|_| rng.f128()).collect();
+            let eq_lo: Vec<F128> = (0..n_pairs).map(|_| rng.f128()).collect();
+            let r_fold = rng.f128();
+
+            let mut a_ref = vec![F128::ZERO; 2 * n_pairs];
+            let mut b_ref = vec![F128::ZERO; 2 * n_pairs];
+            let mut p1_ref = F256Unreduced::ZERO;
+            let mut pinf_ref = F256Unreduced::ZERO;
+            for i in 0..n_pairs {
+                let (a00, a01, a10, a11) =
+                    (a_in[4 * i], a_in[4 * i + 1], a_in[4 * i + 2], a_in[4 * i + 3]);
+                let (b00, b01, b10, b11) =
+                    (b_in[4 * i], b_in[4 * i + 1], b_in[4 * i + 2], b_in[4 * i + 3]);
+                let a0 = a00 + r_fold * (a01 + a00);
+                let a1 = a10 + r_fold * (a11 + a10);
+                let b0 = b00 + r_fold * (b01 + b00);
+                let b1 = b10 + r_fold * (b11 + b10);
+                a_ref[2 * i] = a0;
+                a_ref[2 * i + 1] = a1;
+                b_ref[2 * i] = b0;
+                b_ref[2 * i + 1] = b1;
+                let eq_l = eq_lo[i];
+                p1_ref ^= eq_l.mul_unreduced(a1 * b1);
+                pinf_ref ^= eq_l.mul_unreduced((a0 + a1) * (b0 + b1));
+            }
+
+            let mut a_avx = vec![F128::ZERO; 2 * n_pairs];
+            let mut b_avx = vec![F128::ZERO; 2 * n_pairs];
+            // SAFETY: lengths match kernel contract; cfg guarantees AVX2+VPCLMULQDQ.
+            let (p1_avx, pinf_avx) = unsafe {
+                fold_and_message_contig_avx2(
+                    &a_in, &b_in, &mut a_avx, &mut b_avx, r_fold, &eq_lo,
+                )
+            };
+            assert_eq!(a_avx, a_ref, "a_out mismatch at n_pairs={n_pairs}");
+            assert_eq!(b_avx, b_ref, "b_out mismatch at n_pairs={n_pairs}");
+            assert_eq!(
+                p1_avx.reduce(),
+                p1_ref.reduce(),
+                "p1 mismatch at n_pairs={n_pairs}"
+            );
+            assert_eq!(
+                pinf_avx.reduce(),
+                pinf_ref.reduce(),
+                "pinf mismatch at n_pairs={n_pairs}"
+            );
+        }
+
+        // 2. round23_msgs_chunk_avx2 vs scalar with full, half-dead, and dead groups.
+        let n_groups = 19usize;
+        let table = UniSkipFoldTable::new(6, rng.f128());
+        let mut a_packed = vec![0u8; 4 * n_groups * 8];
+        let mut b_packed = vec![0u8; 4 * n_groups * 8];
+        rng.fill_bytes(&mut a_packed);
+        rng.fill_bytes(&mut b_packed);
+        let eq_lo: Vec<F128> = (0..2 * n_groups).map(|_| rng.f128()).collect();
+        let live = |p: usize| (p % 5) != 0 && (p % 7) != 3;
+        let ref_out = round23_msgs_chunk_scalar(
+            &a_packed, &b_packed, &table, &eq_lo, n_groups, 0, &live,
+        );
+        // SAFETY: buffers sized for `n_groups`; cfg guarantees AVX2+VPCLMULQDQ.
+        let avx_out = unsafe {
+            round23_msgs_chunk_avx2(
+                &a_packed,
+                &b_packed,
+                table.data.as_ptr(),
+                &eq_lo,
+                n_groups,
+                0,
+                &live,
+            )
+        };
+        assert_eq!(avx_out, ref_out, "round23_msgs_chunk_avx2 mismatch");
+
+        // 3. fold2_packed_all_live_avx2 vs scalar across odd and even runs.
+        let rho1 = rng.f128();
+        let rho2 = rng.f128();
+        let l0 = table.scaled_linear((F128::ONE + rho1) * (F128::ONE + rho2));
+        let l1 = table.scaled_linear(rho1 * (F128::ONE + rho2));
+        let l2 = table.scaled_linear((F128::ONE + rho1) * rho2);
+        let l3 = table.scaled_linear(rho1 * rho2);
+        for &run_len in &[1usize, 2, 3, 7, 12] {
+            let mut ap = vec![0u8; run_len * 64];
+            let mut bp = vec![0u8; run_len * 64];
+            rng.fill_bytes(&mut ap);
+            rng.fill_bytes(&mut bp);
+            let eq_run: Vec<F128> = (0..run_len).map(|_| rng.f128()).collect();
+
+            let mut a_ref = vec![F128::ZERO; 2 * run_len];
+            let mut b_ref = vec![F128::ZERO; 2 * run_len];
+            let mut p1_ref = F256Unreduced::ZERO;
+            let mut pinf_ref = F256Unreduced::ZERO;
+            for tt in 0..run_len {
+                // SAFETY: buffers sized for `run_len * 64`.
+                let ((a0, b0), (a1, b1)) = unsafe {
+                    (
+                        fold_group4_luts(
+                            l0.as_ptr(),
+                            l1.as_ptr(),
+                            l2.as_ptr(),
+                            l3.as_ptr(),
+                            ap.as_ptr().add(tt * 64),
+                            bp.as_ptr().add(tt * 64),
+                        ),
+                        fold_group4_luts(
+                            l0.as_ptr(),
+                            l1.as_ptr(),
+                            l2.as_ptr(),
+                            l3.as_ptr(),
+                            ap.as_ptr().add(tt * 64 + 32),
+                            bp.as_ptr().add(tt * 64 + 32),
+                        ),
+                    )
+                };
+                a_ref[2 * tt] = a0;
+                a_ref[2 * tt + 1] = a1;
+                b_ref[2 * tt] = b0;
+                b_ref[2 * tt + 1] = b1;
+                p1_ref ^= eq_run[tt].mul_unreduced(a1 * b1);
+                pinf_ref ^= eq_run[tt].mul_unreduced((a0 + a1) * (b0 + b1));
+            }
+
+            let mut a_avx = vec![F128::ZERO; 2 * run_len];
+            let mut b_avx = vec![F128::ZERO; 2 * run_len];
+            // SAFETY: buffers sized for `run_len * 64`; cfg guarantees AVX2+VPCLMULQDQ.
+            let (p1_avx, pinf_avx) = unsafe {
+                fold2_packed_all_live_avx2(
+                    l0.as_ptr(),
+                    l1.as_ptr(),
+                    l2.as_ptr(),
+                    l3.as_ptr(),
+                    ap.as_ptr(),
+                    bp.as_ptr(),
+                    0,
+                    run_len,
+                    &mut a_avx,
+                    &mut b_avx,
+                    &eq_run,
+                )
+            };
+            assert_eq!(a_avx, a_ref, "fold2 a_out mismatch at run_len={run_len}");
+            assert_eq!(b_avx, b_ref, "fold2 b_out mismatch at run_len={run_len}");
+            assert_eq!(
+                p1_avx.reduce(),
+                p1_ref.reduce(),
+                "fold2 p1 mismatch at run_len={run_len}"
+            );
+            assert_eq!(
+                pinf_avx.reduce(),
+                pinf_ref.reduce(),
+                "fold2 pinf mismatch at run_len={run_len}"
+            );
+        }
     }
 }
