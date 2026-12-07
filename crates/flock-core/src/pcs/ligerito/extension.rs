@@ -40,6 +40,465 @@ use crate::{
     scratch::{give_f256, take_f256},
 };
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq"
+))]
+mod avx2 {
+    use core::arch::x86_64::{
+        __m256i, _mm256_bslli_epi128, _mm256_bsrli_epi128, _mm256_castsi256_si128,
+        _mm256_clmulepi64_epi128, _mm256_extracti128_si256, _mm256_loadu_si256,
+        _mm256_or_si256, _mm256_set_epi64x, _mm256_setzero_si256, _mm256_storeu_si256,
+        _mm256_testz_si256, _mm256_xor_si256, _mm256_zextsi128_si256,
+    };
+
+    use flock_field::{
+        F128, F256,
+        gf2_128::x86_64::{
+            WideGhashX2, f128x2_broadcast, f128x2_loadu, f128x2_set, ghash_mul_x2,
+        },
+        gf2_256::mul_by_x_inv,
+    };
+
+    const _: () = assert!(core::mem::size_of::<F256>() == 32);
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn poly_x2() -> __m256i {
+        _mm256_set_epi64x(0, 0x87, 0, 0x87)
+    }
+
+    /// Reduce two independent lanes of Karatsuba accumulators `(d0, dm, d2)` mod `x^128 + 0x87`.
+    #[inline]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn reduce_karatsuba_x2(d0: __m256i, dm: __m256i, d2: __m256i, poly: __m256i) -> __m256i {
+        let d2_red = _mm256_xor_si256(
+            _mm256_xor_si256(d2, _mm256_bslli_epi128::<8>(d2)),
+            _mm256_clmulepi64_epi128::<0x01>(d2, poly),
+        );
+        let t1 = _mm256_xor_si256(_mm256_xor_si256(dm, d0), d2_red);
+        let shifted = _mm256_bslli_epi128::<8>(t1);
+        let red = _mm256_clmulepi64_epi128::<0x01>(t1, poly);
+        _mm256_xor_si256(_mm256_xor_si256(d0, shifted), red)
+    }
+
+    /// Unpack a `__m256i` holding `[lo_f128 | hi_f128]` into `F256 { c0: lo, c1: hi }`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn m256i_to_f256(v: __m256i) -> F256 {
+        let mut out = F256::ZERO;
+        // SAFETY: `F256` is `#[repr(C, align(16))]` with size 32 bytes.
+        unsafe {
+            _mm256_storeu_si256(&mut out as *mut F256 as *mut __m256i, v);
+        }
+        out
+    }
+
+    /// `Σ a[i] · b[i]` with 2x-unrolled `WideGhashX2` deferred reduction.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn dot_f128(a: &[F128], b: &[F128]) -> F128 {
+        debug_assert_eq!(a.len(), b.len());
+        let n = a.len();
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        // SAFETY: all loads are bounds-checked by `i + 4 <= n` and `i + 2 <= n`.
+        unsafe {
+            let mut acc0 = WideGhashX2::zero();
+            let mut acc1 = WideGhashX2::zero();
+            let mut i = 0usize;
+            while i + 4 <= n {
+                acc0.mul_acc(f128x2_loadu(ap.add(i)), f128x2_loadu(bp.add(i)));
+                acc1.mul_acc(f128x2_loadu(ap.add(i + 2)), f128x2_loadu(bp.add(i + 2)));
+                i += 4;
+            }
+            if i + 2 <= n {
+                acc0.mul_acc(f128x2_loadu(ap.add(i)), f128x2_loadu(bp.add(i)));
+                i += 2;
+            }
+            let mut res = (acc0.fold() ^ acc1.fold()).reduce();
+            while i < n {
+                res += *a.get_unchecked(i) * *b.get_unchecked(i);
+                i += 1;
+            }
+            res
+        }
+    }
+
+    /// Two dot products sharing `a`: `(Σ a[i]·b0[i], Σ a[i]·b1[i])` in one load pass.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn dot_f128_pair(a: &[F128], b0: &[F128], b1: &[F128]) -> (F128, F128) {
+        debug_assert_eq!(a.len(), b0.len());
+        debug_assert_eq!(a.len(), b1.len());
+        let n = a.len();
+        let ap = a.as_ptr();
+        let b0p = b0.as_ptr();
+        let b1p = b1.as_ptr();
+        // SAFETY: all loads are bounds-checked by `i + 2 <= n`.
+        unsafe {
+            let mut acc0 = WideGhashX2::zero();
+            let mut acc1 = WideGhashX2::zero();
+            let mut i = 0usize;
+            while i + 2 <= n {
+                let x = f128x2_loadu(ap.add(i));
+                acc0.mul_acc(x, f128x2_loadu(b0p.add(i)));
+                acc1.mul_acc(x, f128x2_loadu(b1p.add(i)));
+                i += 2;
+            }
+            let mut r0 = acc0.fold().reduce();
+            let mut r1 = acc1.fold().reduce();
+            while i < n {
+                let x = *a.get_unchecked(i);
+                r0 += x * *b0.get_unchecked(i);
+                r1 += x * *b1.get_unchecked(i);
+                i += 1;
+            }
+            (r0, r1)
+        }
+    }
+
+    /// Deferred-reduction chunk worker for `round_msg_fbase`.
+    /// Each `F256` basis entry sits in one `__m256i` (`[c0 | c1]`) and is multiplied
+    /// by a broadcasted `F128` scalar, keeping `c0` and `c1` in separate lanes.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn round_msg_fbase_chunk(f: &[F256], b: &[F256]) -> (F256, F256) {
+        debug_assert_eq!(f.len(), b.len());
+        debug_assert!(f.len().is_multiple_of(2));
+        let pairs = f.len() / 2;
+        let bp = b.as_ptr() as *const __m256i;
+        let zero = _mm256_setzero_si256();
+        let (mut lo0, mut dm0, mut hi0) = (zero, zero, zero);
+        let (mut lo2, mut dm2, mut hi2) = (zero, zero, zero);
+        // SAFETY: `2 * j + 1 < f.len() == b.len()` for all `j < pairs`.
+        unsafe {
+            for j in 0..pairs {
+                let f0 = *f.get_unchecked(2 * j);
+                let f1 = *f.get_unchecked(2 * j + 1);
+                debug_assert!(f0.c1.is_zero() && f1.c1.is_zero(), "f must be base-valued");
+                let vb0 = _mm256_loadu_si256(bp.add(2 * j));
+                let vb1 = _mm256_loadu_si256(bp.add(2 * j + 1));
+                let vb01 = _mm256_xor_si256(vb0, vb1);
+
+                let vf0 = f128x2_broadcast(f0.c0);
+                let vf01 = f128x2_broadcast(f0.c0 + f1.c0);
+
+                let vb0_x = _mm256_xor_si256(vb0, _mm256_bsrli_epi128::<8>(vb0));
+                let vf0_x = _mm256_xor_si256(vf0, _mm256_bsrli_epi128::<8>(vf0));
+                lo0 = _mm256_xor_si256(lo0, _mm256_clmulepi64_epi128::<0x00>(vb0, vf0));
+                hi0 = _mm256_xor_si256(hi0, _mm256_clmulepi64_epi128::<0x11>(vb0, vf0));
+                dm0 = _mm256_xor_si256(dm0, _mm256_clmulepi64_epi128::<0x00>(vb0_x, vf0_x));
+
+                let vb01_x = _mm256_xor_si256(vb01, _mm256_bsrli_epi128::<8>(vb01));
+                let vf01_x = _mm256_xor_si256(vf01, _mm256_bsrli_epi128::<8>(vf01));
+                lo2 = _mm256_xor_si256(lo2, _mm256_clmulepi64_epi128::<0x00>(vb01, vf01));
+                hi2 = _mm256_xor_si256(hi2, _mm256_clmulepi64_epi128::<0x11>(vb01, vf01));
+                dm2 = _mm256_xor_si256(dm2, _mm256_clmulepi64_epi128::<0x00>(vb01_x, vf01_x));
+            }
+            let poly = poly_x2();
+            let u0 = m256i_to_f256(reduce_karatsuba_x2(lo0, dm0, hi0, poly));
+            let u2 = m256i_to_f256(reduce_karatsuba_x2(lo2, dm2, hi2, poly));
+            (u0, u2)
+        }
+    }
+
+    /// L1-tiled AVX2+VPCLMULQDQ deferred-reduction kernel for `fold_blocks_by_eq_split_chunk`.
+    /// Accumulates unreduced `c0` and `c1` Karatsuba limbs across all live lanes in 32-element
+    /// tiles (3 KiB AoS working set, avoiding 4 KiB L1d set-aliasing) and reduces once per pair.
+    #[inline(never)]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn fold_blocks_by_eq_split_chunk_avx2(
+        f: &[F128],
+        w: &[F256],
+        live_lanes: usize,
+        d: usize,
+        h0: usize,
+        oc: &mut [F256],
+    ) {
+        const TILE: usize = 32;
+        const TILE_VECS: usize = TILE / 2;
+        let n = oc.len() / 2;
+        debug_assert!(live_lanes <= w.len());
+        debug_assert!(h0 + n <= d);
+        debug_assert_eq!(f.len(), w.len() * d);
+
+        let zero = _mm256_setzero_si256();
+        // SAFETY: target_feature guarantees avx2.
+        let poly = unsafe { poly_x2() };
+        let mut acc = [[zero; 6]; TILE_VECS];
+
+        let mut t0 = 0usize;
+        while t0 < n {
+            let tlen = (n - t0).min(TILE);
+            let pairs = tlen / 2;
+            if pairs > 0 {
+                acc[..pairs].fill([zero; 6]);
+
+                // SAFETY: `e < live_lanes <= w.len()` and `h0 + t0 + 2*pairs <= d`.
+                unsafe {
+                    for (e, &we) in w[..live_lanes].iter().enumerate() {
+                        let fs = &f[e * d + h0 + t0..e * d + h0 + t0 + 2 * pairs];
+                        let fp = fs.as_ptr();
+                        let w0 = f128x2_broadcast(we.c0);
+                        let w0_x = _mm256_xor_si256(w0, _mm256_bsrli_epi128::<8>(w0));
+                        let w1 = f128x2_broadcast(we.c1);
+                        let w1_x = _mm256_xor_si256(w1, _mm256_bsrli_epi128::<8>(w1));
+                        for j in 0..pairs {
+                            let x = f128x2_loadu(fp.add(2 * j));
+                            let x_x = _mm256_xor_si256(x, _mm256_bsrli_epi128::<8>(x));
+                            let a = acc.get_unchecked_mut(j);
+                            a[0] = _mm256_xor_si256(a[0], _mm256_clmulepi64_epi128::<0x00>(x, w0));
+                            a[1] =
+                                _mm256_xor_si256(a[1], _mm256_clmulepi64_epi128::<0x00>(x_x, w0_x));
+                            a[2] = _mm256_xor_si256(a[2], _mm256_clmulepi64_epi128::<0x11>(x, w0));
+                            a[3] = _mm256_xor_si256(a[3], _mm256_clmulepi64_epi128::<0x00>(x, w1));
+                            a[4] =
+                                _mm256_xor_si256(a[4], _mm256_clmulepi64_epi128::<0x00>(x_x, w1_x));
+                            a[5] = _mm256_xor_si256(a[5], _mm256_clmulepi64_epi128::<0x11>(x, w1));
+                        }
+                    }
+
+                    let out_slice = &mut oc[2 * t0..2 * (t0 + 2 * pairs)];
+                    let op = out_slice.as_mut_ptr() as *mut __m256i;
+                    for j in 0..pairs {
+                        let a = acc.get_unchecked(j);
+                        let c0 = reduce_karatsuba_x2(a[0], a[1], a[2], poly);
+                        let c1 = reduce_karatsuba_x2(a[3], a[4], a[5], poly);
+                        _mm256_storeu_si256(
+                            op.add(4 * j),
+                            _mm256_zextsi128_si256(_mm256_castsi256_si128(c0)),
+                        );
+                        _mm256_storeu_si256(
+                            op.add(4 * j + 1),
+                            _mm256_zextsi128_si256(_mm256_castsi256_si128(c1)),
+                        );
+                        _mm256_storeu_si256(
+                            op.add(4 * j + 2),
+                            _mm256_zextsi128_si256(_mm256_extracti128_si256::<1>(c0)),
+                        );
+                        _mm256_storeu_si256(
+                            op.add(4 * j + 3),
+                            _mm256_zextsi128_si256(_mm256_extracti128_si256::<1>(c1)),
+                        );
+                    }
+                }
+            }
+            if tlen % 2 == 1 {
+                let idx = t0 + 2 * pairs;
+                let mut acc1 = F256::ZERO;
+                for (e, &we) in w[..live_lanes].iter().enumerate() {
+                    acc1 += we * f[e * d + h0 + idx];
+                }
+                oc[2 * idx] = F256::from(acc1.c0);
+                oc[2 * idx + 1] = F256::from(acc1.c1);
+            }
+            t0 += tlen;
+        }
+    }
+
+    /// AVX2 kernel for `materialize_folded_basis_split` chunk:
+    /// `pair[0] = Σ_t coef[t] * within[t][h0 + i]`, `pair[1] = u * pair[0]`.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn materialize_folded_basis_split_chunk(
+        withins: &[&[F128]],
+        coef: &[F256],
+        h0: usize,
+        oc: &mut [F256],
+    ) {
+        let n = oc.len() / 2;
+        if coef.len() == 2 {
+            let w0 = &withins[0][h0..h0 + n];
+            let w1 = &withins[1][h0..h0 + n];
+            // SAFETY: `i < n` covers `w0`, `w1`, and `oc` pairs; `F256` is 32 bytes.
+            unsafe {
+                let vc0 = _mm256_loadu_si256(&coef[0] as *const F256 as *const __m256i);
+                let vc1 = _mm256_loadu_si256(&coef[1] as *const F256 as *const __m256i);
+                for (i, pair) in oc.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let p0 = ghash_mul_x2(vc0, f128x2_broadcast(*w0.get_unchecked(i)));
+                    let p1 = ghash_mul_x2(vc1, f128x2_broadcast(*w1.get_unchecked(i)));
+                    let v = m256i_to_f256(_mm256_xor_si256(p0, p1));
+                    pair[0] = v;
+                    pair[1] = F256::new(mul_by_x_inv(v.c1), v.c0 + v.c1);
+                }
+            }
+            return;
+        }
+        // SAFETY: `withins[t]` has length >= `h0 + n`.
+        unsafe {
+            let vcs: Vec<__m256i> = coef
+                .iter()
+                .map(|c| _mm256_loadu_si256(c as *const F256 as *const __m256i))
+                .collect();
+            for (i, pair) in oc.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let mut acc = _mm256_setzero_si256();
+                for (w, &vc) in withins.iter().zip(&vcs) {
+                    acc = _mm256_xor_si256(acc, ghash_mul_x2(vc, f128x2_broadcast(*w.get_unchecked(h0 + i))));
+                }
+                let v = m256i_to_f256(acc);
+                pair[0] = v;
+                pair[1] = F256::new(mul_by_x_inv(v.c1), v.c0 + v.c1);
+            }
+        }
+    }
+
+    /// AVX2 deferred-reduction worker for one `lo`-sized block of `introduce_ood_point`.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn ood_block(fb: &[F256], lo: &[F128], h: F128) -> (F128, F128, F128, bool) {
+        debug_assert_eq!(fb.len(), lo.len());
+        let n = lo.len();
+        let lp = lo.as_ptr();
+        let zero = _mm256_setzero_si256();
+        let (mut p_lo, mut p_dm, mut p_hi) = (zero, zero, zero);
+        let mut ext_mask = zero;
+        let mut i = 0usize;
+        // SAFETY: all accesses are guarded by `i + 4 <= n` and `i + 2 <= n`.
+        unsafe {
+            let mut q_acc = WideGhashX2::zero();
+            while i + 4 <= n {
+                let f0 = *fb.get_unchecked(i);
+                let f1 = *fb.get_unchecked(i + 1);
+                let f2 = *fb.get_unchecked(i + 2);
+                let f3 = *fb.get_unchecked(i + 3);
+                ext_mask = _mm256_or_si256(ext_mask, f128x2_set(f0.c1, f1.c1));
+                ext_mask = _mm256_or_si256(ext_mask, f128x2_set(f2.c1, f3.c1));
+
+                let vf01 = f128x2_set(f0.c0, f1.c0);
+                let vl01 = f128x2_loadu(lp.add(i));
+                let vf01_x = _mm256_xor_si256(vf01, _mm256_bsrli_epi128::<8>(vf01));
+                let vl01_x = _mm256_xor_si256(vl01, _mm256_bsrli_epi128::<8>(vl01));
+                p_lo = _mm256_xor_si256(p_lo, _mm256_clmulepi64_epi128::<0x00>(vf01, vl01));
+                p_hi = _mm256_xor_si256(p_hi, _mm256_clmulepi64_epi128::<0x11>(vf01, vl01));
+                p_dm = _mm256_xor_si256(p_dm, _mm256_clmulepi64_epi128::<0x00>(vf01_x, vl01_x));
+
+                let vf23 = f128x2_set(f2.c0, f3.c0);
+                let vl23 = f128x2_loadu(lp.add(i + 2));
+                let vf23_x = _mm256_xor_si256(vf23, _mm256_bsrli_epi128::<8>(vf23));
+                let vl23_x = _mm256_xor_si256(vl23, _mm256_bsrli_epi128::<8>(vl23));
+                p_lo = _mm256_xor_si256(p_lo, _mm256_clmulepi64_epi128::<0x00>(vf23, vl23));
+                p_hi = _mm256_xor_si256(p_hi, _mm256_clmulepi64_epi128::<0x11>(vf23, vl23));
+                p_dm = _mm256_xor_si256(p_dm, _mm256_clmulepi64_epi128::<0x00>(vf23_x, vl23_x));
+
+                let sf = f128x2_set(f0.c0 + f1.c0, f2.c0 + f3.c0);
+                let sl = f128x2_set(
+                    *lo.get_unchecked(i) + *lo.get_unchecked(i + 1),
+                    *lo.get_unchecked(i + 2) + *lo.get_unchecked(i + 3),
+                );
+                q_acc.mul_acc(sf, sl);
+                i += 4;
+            }
+            let poly = poly_x2();
+            let p01 = m256i_to_f256(reduce_karatsuba_x2(p_lo, p_dm, p_hi, poly));
+            let mut p = p01.c0;
+            let mut a = p01.c0 + p01.c1;
+            let mut q = q_acc.fold().reduce();
+            let mut ext = _mm256_testz_si256(ext_mask, ext_mask) == 0;
+            while i + 2 <= n {
+                let f0 = *fb.get_unchecked(i);
+                let f1 = *fb.get_unchecked(i + 1);
+                ext |= !(f0.c1.is_zero() && f1.c1.is_zero());
+                let l0 = *lo.get_unchecked(i);
+                let l1 = *lo.get_unchecked(i + 1);
+                let p0 = f0.c0 * l0;
+                a += p0 + f1.c0 * l1;
+                p += p0;
+                q += (f0.c0 + f1.c0) * (l0 + l1);
+                i += 2;
+            }
+            (a * h, p * h, q * h, ext)
+        }
+    }
+
+    /// AVX2 deferred-reduction chunk worker for `introduce_presplit_basis`.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn presplit_chunk(fb: &[F256], basis: &[F128]) -> (F128, F128, bool) {
+        debug_assert_eq!(fb.len(), 2 * basis.len());
+        let n = basis.len();
+        let bp = basis.as_ptr();
+        let mut ext_mask = _mm256_setzero_si256();
+        let mut i = 0usize;
+        // SAFETY: `2 * (i + 1) + 1 < fb.len()` whenever `i + 2 <= n`.
+        unsafe {
+            let mut acc_u0 = WideGhashX2::zero();
+            let mut acc_s = WideGhashX2::zero();
+            while i + 2 <= n {
+                let f0 = *fb.get_unchecked(2 * i);
+                let f1 = *fb.get_unchecked(2 * i + 1);
+                let f2 = *fb.get_unchecked(2 * i + 2);
+                let f3 = *fb.get_unchecked(2 * i + 3);
+                ext_mask = _mm256_or_si256(ext_mask, f128x2_set(f0.c1, f1.c1));
+                ext_mask = _mm256_or_si256(ext_mask, f128x2_set(f2.c1, f3.c1));
+                let vb = f128x2_loadu(bp.add(i));
+                acc_u0.mul_acc(f128x2_set(f0.c0, f2.c0), vb);
+                acc_s.mul_acc(f128x2_set(f0.c0 + f1.c0, f2.c0 + f3.c0), vb);
+                i += 2;
+            }
+            let mut u0 = acc_u0.fold().reduce();
+            let mut s = acc_s.fold().reduce();
+            let mut ext = _mm256_testz_si256(ext_mask, ext_mask) == 0;
+            while i < n {
+                let f0 = *fb.get_unchecked(2 * i);
+                let f1 = *fb.get_unchecked(2 * i + 1);
+                ext |= !(f0.c1.is_zero() && f1.c1.is_zero());
+                let bj = *basis.get_unchecked(i);
+                u0 += f0.c0 * bj;
+                s += (f0.c0 + f1.c0) * bj;
+                i += 1;
+            }
+            (u0, s, ext)
+        }
+    }
+
+    /// AVX2 worker for `glue` (`PendingBasis::Eq`): `dst[i].c0 += lo[i] * s`.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn glue_eq_chunk(dst: &mut [F256], lo: &[F128], s: F128) {
+        debug_assert_eq!(dst.len(), lo.len());
+        let n = lo.len();
+        let lp = lo.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i + 2 <= n` bounds both `lo` and `dst`.
+        unsafe {
+            let vs = f128x2_broadcast(s);
+            while i + 2 <= n {
+                let prod = m256i_to_f256(ghash_mul_x2(f128x2_loadu(lp.add(i)), vs));
+                dst.get_unchecked_mut(i).c0 += prod.c0;
+                dst.get_unchecked_mut(i + 1).c0 += prod.c1;
+                i += 2;
+            }
+            while i < n {
+                dst.get_unchecked_mut(i).c0 += *lo.get_unchecked(i) * s;
+                i += 1;
+            }
+        }
+    }
+
+    /// AVX2 worker for `glue` (`PendingBasis::PresplitBase`):
+    /// `dst[2i].c0 += basis[i] * beta`, `dst[2i+1].c1 += basis[i] * beta`.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn glue_presplit_chunk(dst: &mut [F256], basis: &[F128], beta: F128) {
+        debug_assert_eq!(dst.len(), 2 * basis.len());
+        let n = basis.len();
+        let bp = basis.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: `2 * (i + 1) + 1 < dst.len()` whenever `i + 2 <= n`.
+        unsafe {
+            let vb = f128x2_broadcast(beta);
+            while i + 2 <= n {
+                let prod = m256i_to_f256(ghash_mul_x2(f128x2_loadu(bp.add(i)), vb));
+                dst.get_unchecked_mut(2 * i).c0 += prod.c0;
+                dst.get_unchecked_mut(2 * i + 1).c1 += prod.c0;
+                dst.get_unchecked_mut(2 * i + 2).c0 += prod.c1;
+                dst.get_unchecked_mut(2 * i + 3).c1 += prod.c1;
+                i += 2;
+            }
+            while i < n {
+                let v = *basis.get_unchecked(i) * beta;
+                dst.get_unchecked_mut(2 * i).c0 += v;
+                dst.get_unchecked_mut(2 * i + 1).c1 += v;
+                i += 1;
+            }
+        }
+    }
+}
+
 /// Split extension values into the base-field table `g(b, x)`, with adjacent
 /// `(b=0, b=1)` values for every `x`.
 pub(super) fn split_coordinates(values: &[F256]) -> Vec<F128> {
@@ -127,14 +586,38 @@ pub(super) fn observe_message<Ch: Challenger>(challenger: &mut Ch, msg: Sumcheck
 fn round_msg_fbase(f: &[F256], b: &[F256]) -> SumcheckMessage256 {
     debug_assert_eq!(f.len(), b.len());
     debug_assert!(f.len().is_power_of_two() && f.len() >= 2);
-    let half = f.len() / 2;
-    let (u_0, u_2) = (0..half)
-        .into_par_iter()
-        .map(|j| {
-            let (f0, f1) = (f[2 * j], f[2 * j + 1]);
-            debug_assert!(f0.c1.is_zero() && f1.c1.is_zero(), "f must be base-valued");
-            let (b0, b1) = (b[2 * j], b[2 * j + 1]);
-            (b0 * f0.c0, (b0 + b1) * (f0.c0 + f1.c0))
+    const CHUNK_ELEMS: usize = 1 << 13;
+    let chunk = CHUNK_ELEMS.min(f.len());
+    let (u_0, u_2) = f
+        .par_chunks(chunk)
+        .zip(b.par_chunks(chunk))
+        .map(|(fc, bc)| {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "vpclmulqdq"
+            ))]
+            // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+            unsafe {
+                avx2::round_msg_fbase_chunk(fc, bc)
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "vpclmulqdq"
+            )))]
+            {
+                let (mut a0, mut a2) = (F256::ZERO, F256::ZERO);
+                for (fp, bp) in fc.as_chunks::<2>().0.iter().zip(bc.as_chunks::<2>().0) {
+                    debug_assert!(
+                        fp[0].c1.is_zero() && fp[1].c1.is_zero(),
+                        "f must be base-valued"
+                    );
+                    a0 += bp[0] * fp[0].c0;
+                    a2 += (bp[0] + bp[1]) * (fp[0].c0 + fp[1].c0);
+                }
+                (a0, a2)
+            }
         })
         .reduce(
             || (F256::ZERO, F256::ZERO),
@@ -1618,16 +2101,33 @@ impl SumcheckProver256 {
             .zip(hi.par_iter())
             .with_min_len((SEQ_MIN_ELEMS / lo.len()).max(1))
             .map(|(fb, &h)| {
-                let (mut a, mut p, mut q, mut ext) = (F128::ZERO, F128::ZERO, F128::ZERO, false);
-                for (fp, lp) in fb.as_chunks::<2>().0.iter().zip(lo.as_chunks::<2>().0) {
-                    let (f0, f1) = (fp[0].c0, fp[1].c0);
-                    ext |= !(fp[0].c1.is_zero() && fp[1].c1.is_zero());
-                    let p0 = f0 * lp[0];
-                    a += p0 + f1 * lp[1];
-                    p += p0;
-                    q += (f0 + f1) * (lp[0] + lp[1]);
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                ))]
+                // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+                unsafe {
+                    avx2::ood_block(fb, &lo, h)
                 }
-                (a * h, p * h, q * h, ext)
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                )))]
+                {
+                    let (mut a, mut p, mut q, mut ext) =
+                        (F128::ZERO, F128::ZERO, F128::ZERO, false);
+                    for (fp, lp) in fb.as_chunks::<2>().0.iter().zip(lo.as_chunks::<2>().0) {
+                        let (f0, f1) = (fp[0].c0, fp[1].c0);
+                        ext |= !(fp[0].c1.is_zero() && fp[1].c1.is_zero());
+                        let p0 = f0 * lp[0];
+                        a += p0 + f1 * lp[1];
+                        p += p0;
+                        q += (f0 + f1) * (lp[0] + lp[1]);
+                    }
+                    (a * h, p * h, q * h, ext)
+                }
             })
             .reduce(
                 || (F128::ZERO, F128::ZERO, F128::ZERO, false),
@@ -1656,14 +2156,35 @@ impl SumcheckProver256 {
         // = (S, S)` — two F128 products per pair, no promotion, no split
         // array. Same field elements as the materialized split form. The
         // base-valued invariant is checked in the same sweep.
+        let chunk = (SEQ_MIN_ELEMS / 2).min(basis.len()).max(1);
         let (u_0, s, extension) = self
             .f
-            .par_chunks_exact(2)
-            .zip(basis.par_iter())
-            .with_min_len(SEQ_MIN_ELEMS / 2)
-            .map(|(fp, &bj)| {
-                let ext = !(fp[0].c1.is_zero() && fp[1].c1.is_zero());
-                (fp[0].c0 * bj, (fp[0].c0 + fp[1].c0) * bj, ext)
+            .par_chunks(2 * chunk)
+            .zip(basis.par_chunks(chunk))
+            .map(|(fc, bc)| {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                ))]
+                // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+                unsafe {
+                    avx2::presplit_chunk(fc, bc)
+                }
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                )))]
+                {
+                    let (mut a0, mut as_, mut ext) = (F128::ZERO, F128::ZERO, false);
+                    for (fp, &bj) in fc.as_chunks::<2>().0.iter().zip(bc) {
+                        ext |= !(fp[0].c1.is_zero() && fp[1].c1.is_zero());
+                        a0 += fp[0].c0 * bj;
+                        as_ += (fp[0].c0 + fp[1].c0) * bj;
+                    }
+                    (a0, as_, ext)
+                }
             })
             .reduce(
                 || (F128::ZERO, F128::ZERO, false),
@@ -1700,20 +2221,50 @@ impl SumcheckProver256 {
                     .with_min_len((SEQ_MIN_ELEMS / lo.len()).max(1))
                     .for_each(|(dst, &h)| {
                         let s = h * beta;
+                        #[cfg(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        ))]
+                        // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+                        unsafe {
+                            avx2::glue_eq_chunk(dst, &lo, s);
+                        }
+                        #[cfg(not(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        )))]
                         for (d, &l) in dst.iter_mut().zip(&lo) {
                             d.c0 += l * s;
                         }
                     });
             }
             PendingBasis::PresplitBase(basis) => {
+                let chunk = (SEQ_MIN_ELEMS / 2).min(basis.len()).max(1);
                 self.combined_basis
-                    .par_chunks_exact_mut(2)
-                    .zip(basis.par_iter())
-                    .with_min_len(SEQ_MIN_ELEMS / 2)
-                    .for_each(|(pair, &bj)| {
-                        let v = bj * beta;
-                        pair[0].c0 += v;
-                        pair[1].c1 += v;
+                    .par_chunks_mut(2 * chunk)
+                    .zip(basis.par_chunks(chunk))
+                    .for_each(|(dst, bc)| {
+                        #[cfg(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        ))]
+                        // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+                        unsafe {
+                            avx2::glue_presplit_chunk(dst, bc, beta);
+                        }
+                        #[cfg(not(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        )))]
+                        for (pair, &bj) in dst.as_chunks_mut::<2>().0.iter_mut().zip(bc) {
+                            let v = bj * beta;
+                            pair[0].c0 += v;
+                            pair[1].c1 += v;
+                        }
                     });
             }
         }
@@ -1790,11 +2341,101 @@ struct StatTerm {
 
 /// `G_t[e] = Σ_h f[e·d + h]·within_t[h]` for every term in ONE sweep over
 /// `f`; task = (block, h-chunk), XOR-additive so the chunk order is free.
-fn block_statistics(f: &[F128], withins: &[&[F128]], d: usize) -> Vec<Vec<F128>> {
+/// Lanes `>= live_lanes` are zero-padded and skipped.
+fn block_statistics(f: &[F128], withins: &[&[F128]], d: usize, live_lanes: usize) -> Vec<Vec<F128>> {
     let n_e = f.len() / d;
-    const CH: usize = 1 << 12;
+    let live = live_lanes.min(n_e);
+    debug_assert!(
+        f[live * d..].iter().all(|x| x.is_zero()),
+        "dead lane padding must be zero"
+    );
+    const CH: usize = 1 << 14;
     let n_ch = d.div_ceil(CH);
-    let partial: Vec<Vec<F128>> = (0..n_e * n_ch)
+    if withins.len() == 1 {
+        let w0 = withins[0];
+        let partial: Vec<F128> = (0..live * n_ch)
+            .into_par_iter()
+            .map(|task| {
+                let (e, c) = (task / n_ch, task % n_ch);
+                let h0 = c * CH;
+                let h1 = (h0 + CH).min(d);
+                let fs = &f[e * d + h0..e * d + h1];
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                ))]
+                // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+                unsafe {
+                    avx2::dot_f128(fs, &w0[h0..h1])
+                }
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                )))]
+                fs.iter()
+                    .zip(&w0[h0..h1])
+                    .fold(F128::ZERO, |acc, (&x, &y)| acc + x * y)
+            })
+            .collect();
+        let mut lane_sums = vec![F128::ZERO; n_e];
+        for e in 0..live {
+            lane_sums[e] = (0..n_ch).fold(F128::ZERO, |acc, c| acc + partial[e * n_ch + c]);
+        }
+        return vec![lane_sums];
+    }
+    if withins.len() == 2 {
+        let (w0, w1) = (withins[0], withins[1]);
+        let partial: Vec<(F128, F128)> = (0..live * n_ch)
+            .into_par_iter()
+            .map(|task| {
+                let (e, c) = (task / n_ch, task % n_ch);
+                let h0 = c * CH;
+                let h1 = (h0 + CH).min(d);
+                let fs = &f[e * d + h0..e * d + h1];
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                ))]
+                // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+                unsafe {
+                    avx2::dot_f128_pair(fs, &w0[h0..h1], &w1[h0..h1])
+                }
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                )))]
+                {
+                    let r0 = fs
+                        .iter()
+                        .zip(&w0[h0..h1])
+                        .fold(F128::ZERO, |acc, (&x, &y)| acc + x * y);
+                    let r1 = fs
+                        .iter()
+                        .zip(&w1[h0..h1])
+                        .fold(F128::ZERO, |acc, (&x, &y)| acc + x * y);
+                    (r0, r1)
+                }
+            })
+            .collect();
+        let mut sums0 = vec![F128::ZERO; n_e];
+        let mut sums1 = vec![F128::ZERO; n_e];
+        for e in 0..live {
+            let (mut s0, mut s1) = (F128::ZERO, F128::ZERO);
+            for c in 0..n_ch {
+                let (a, b) = partial[e * n_ch + c];
+                s0 += a;
+                s1 += b;
+            }
+            sums0[e] = s0;
+            sums1[e] = s1;
+        }
+        return vec![sums0, sums1];
+    }
+    let partial: Vec<Vec<F128>> = (0..live * n_ch)
         .into_par_iter()
         .map(|task| {
             let (e, c) = (task / n_ch, task % n_ch);
@@ -1804,6 +2445,20 @@ fn block_statistics(f: &[F128], withins: &[&[F128]], d: usize) -> Vec<Vec<F128>>
             withins
                 .iter()
                 .map(|w| {
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx2",
+                        target_feature = "vpclmulqdq"
+                    ))]
+                    // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+                    unsafe {
+                        avx2::dot_f128(fs, &w[h0..h1])
+                    }
+                    #[cfg(not(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx2",
+                        target_feature = "vpclmulqdq"
+                    )))]
                     fs.iter()
                         .zip(&w[h0..h1])
                         .fold(F128::ZERO, |acc, (&x, &y)| acc + x * y)
@@ -1813,9 +2468,11 @@ fn block_statistics(f: &[F128], withins: &[&[F128]], d: usize) -> Vec<Vec<F128>>
         .collect();
     (0..withins.len())
         .map(|t| {
-            (0..n_e)
-                .map(|e| (0..n_ch).fold(F128::ZERO, |acc, c| acc + partial[e * n_ch + c][t]))
-                .collect()
+            let mut lane_sums = vec![F128::ZERO; n_e];
+            for e in 0..live {
+                lane_sums[e] = (0..n_ch).fold(F128::ZERO, |acc, c| acc + partial[e * n_ch + c][t]);
+            }
+            lane_sums
         })
         .collect()
 }
@@ -1860,30 +2517,58 @@ fn fold_block_pairs(v: &mut Vec<F256>, r: F256) {
 /// `split_coordinates` and the promotion produced from a materialized `f'`,
 /// minus those two passes and their allocations.
 #[inline(never)]
-fn fold_blocks_by_eq_split_chunk(f: &[F128], w: &[F256], d: usize, c: usize, oc: &mut [F256]) {
+fn fold_blocks_by_eq_split_chunk(
+    f: &[F128],
+    w: &[F256],
+    live_lanes: usize,
+    d: usize,
+    c: usize,
+    oc: &mut [F256],
+) {
     const CH: usize = 1 << 11;
     let h0 = c * CH;
-    let n = oc.len() / 2;
-    let mut acc = [F256::ZERO; CH];
-    for (e, &we) in w.iter().enumerate() {
-        let fs = &f[e * d + h0..e * d + h0 + n];
-        for (a, &x) in acc[..n].iter_mut().zip(fs) {
-            *a += we * x;
-        }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        avx2::fold_blocks_by_eq_split_chunk_avx2(f, w, live_lanes, d, h0, oc);
     }
-    for (pair, a) in oc.as_chunks_mut::<2>().0.iter_mut().zip(&acc[..n]) {
-        pair[0] = F256::from(a.c0);
-        pair[1] = F256::from(a.c1);
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    {
+        let n = oc.len() / 2;
+        let mut acc = [F256::ZERO; CH];
+        for (e, &we) in w[..live_lanes].iter().enumerate() {
+            let fs = &f[e * d + h0..e * d + h0 + n];
+            for (a, &x) in acc[..n].iter_mut().zip(fs) {
+                *a += we * x;
+            }
+        }
+        for (pair, a) in oc.as_chunks_mut::<2>().0.iter_mut().zip(&acc[..n]) {
+            pair[0] = F256::from(a.c0);
+            pair[1] = F256::from(a.c1);
+        }
     }
 }
 
-fn fold_blocks_by_eq_split(f: &[F128], w: &[F256], d: usize) -> Vec<F256> {
+fn fold_blocks_by_eq_split(f: &[F128], w: &[F256], d: usize, live_lanes: usize) -> Vec<F256> {
     debug_assert_eq!(f.len(), w.len() * d);
+    let live = live_lanes.min(w.len());
+    debug_assert!(
+        f[live * d..].iter().all(|x| x.is_zero()),
+        "dead lane padding must be zero"
+    );
     let mut out = crate::scratch::take_f256(2 * d);
     const CH: usize = 1 << 11;
     out.par_chunks_mut(2 * CH)
         .enumerate()
-        .for_each(|(c, oc)| fold_blocks_by_eq_split_chunk(f, w, d, c, oc));
+        .for_each(|(c, oc)| fold_blocks_by_eq_split_chunk(f, w, live, d, c, oc));
     out
 }
 
@@ -1892,13 +2577,28 @@ fn fold_blocks_by_eq_split(f: &[F128], w: &[F256], d: usize) -> Vec<F256> {
 /// `split_basis` produced from a materialized `B'`.
 fn materialize_folded_basis_split(terms: &[StatTerm], d: usize) -> Vec<F256> {
     let coef: Vec<F256> = terms.iter().map(|t| t.scale * t.blk[0]).collect();
+    let withins: Vec<&[F128]> = terms.iter().map(|t| t.within.as_slice()).collect();
     let mut out = crate::scratch::take_f256(2 * d);
     out.par_chunks_mut(1 << 13).enumerate().for_each(|(c, oc)| {
         let h0 = c << 12;
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        ))]
+        // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+        unsafe {
+            avx2::materialize_folded_basis_split_chunk(&withins, &coef, h0, oc);
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        )))]
         for (i, pair) in oc.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let mut v = F256::ZERO;
-            for (t, &cf) in terms.iter().zip(&coef) {
-                v += cf * t.within[h0 + i];
+            for (w, &cf) in withins.iter().zip(&coef) {
+                v += cf * w[h0 + i];
             }
             pair[0] = v;
             pair[1] = F256::U * v;
@@ -1920,6 +2620,7 @@ fn init_phase_statistics<Ch: Challenger>(
     claim_bits_0: u32,
     d: usize,
     initial_k: usize,
+    l0_num_lanes: usize,
     ood_values: &mut Vec<F128>,
     claim_batch_grinding_nonces: &mut Vec<u64>,
     challenger: &mut Ch,
@@ -1989,7 +2690,7 @@ fn init_phase_statistics<Ch: Challenger>(
     let mut stats = if withins.is_empty() {
         Vec::new()
     } else {
-        block_statistics(&packed_witness, &withins, d)
+        block_statistics(&packed_witness, &withins, d, l0_num_lanes)
     };
     let t_sweep = t0.elapsed();
     let s_g = match seeded_stats {
@@ -2021,7 +2722,7 @@ fn init_phase_statistics<Ch: Challenger>(
     for _ in 1..ood_samples {
         let z = challenger.sample_f128_vec(log_n);
         let (within, _) = split(&z);
-        let g = block_statistics(&packed_witness, &[&within], d).remove(0);
+        let g = block_statistics(&packed_witness, &[&within], d, l0_num_lanes).remove(0);
         push_ood(
             z,
             g,
@@ -2055,7 +2756,7 @@ fn init_phase_statistics<Ch: Challenger>(
     let t_rounds = t1.elapsed();
     let t2 = std::time::Instant::now();
     let w = build_eq_table256(&lane_challenges);
-    let f = fold_blocks_by_eq_split(&packed_witness, &w, d);
+    let f = fold_blocks_by_eq_split(&packed_witness, &w, d, l0_num_lanes);
     crate::scratch::give_f128(packed_witness);
     let t_fold = t2.elapsed();
     let t3 = std::time::Instant::now();
@@ -2198,6 +2899,7 @@ pub(super) fn recursive_prover_with_basis_impl<Ch: Challenger>(
             claim_bits(0),
             fold_block,
             initial_k,
+            l0_num_lanes,
             &mut ood_values,
             &mut claim_batch_grinding_nonces,
             challenger,
@@ -3625,5 +4327,208 @@ mod tests {
                         * row_weight
             });
         assert_eq!(induce_enforced_sum(&rows, &lane_point, &alpha), expected);
+    }
+
+    #[test]
+    fn stats_and_split_kernels_match_scalar() {
+        use super::{
+            StatTerm, block_statistics, fold_blocks_by_eq_split, materialize_folded_basis_split,
+        };
+        let mut rng = RandomChallenger::new(0x51AD_2560);
+        for &(d, lanes, live) in &[(1usize, 4usize, 3usize), (16, 8, 5), (512, 16, 11), (2048, 8, 6), (4096, 8, 5)] {
+            let mut f = vec![F128::ZERO; lanes * d];
+            for v in &mut f[..live * d] {
+                *v = rng.sample_f128();
+            }
+            let w0: Vec<F128> = (0..d).map(|_| rng.sample_f128()).collect();
+            let w1: Vec<F128> = (0..d).map(|_| rng.sample_f128()).collect();
+            let got = block_statistics(&f, &[&w0, &w1], d, live);
+            for (t, wi) in [&w0, &w1].iter().enumerate() {
+                for e in 0..lanes {
+                    let want = f[e * d..(e + 1) * d]
+                        .iter()
+                        .zip(wi.iter())
+                        .fold(F128::ZERO, |acc, (&x, &y)| acc + x * y);
+                    assert_eq!(got[t][e], want, "block_statistics d={d} t={t} e={e}");
+                }
+            }
+
+            let eq_w: Vec<F256> = (0..lanes).map(|_| random_f256(&mut rng)).collect();
+            let folded = fold_blocks_by_eq_split(&f, &eq_w, d, live);
+            let mut expected = vec![F256::ZERO; 2 * d];
+            for h in 0..d {
+                let mut acc = F256::ZERO;
+                for (e, &we) in eq_w.iter().enumerate() {
+                    acc += we * f[e * d + h];
+                }
+                expected[2 * h] = F256::from(acc.c0);
+                expected[2 * h + 1] = F256::from(acc.c1);
+            }
+            assert_eq!(folded, expected, "fold_blocks_by_eq_split d={d}");
+
+            let terms = vec![
+                StatTerm {
+                    scale: random_f256(&mut rng),
+                    within: w0.clone(),
+                    blk: vec![random_f256(&mut rng)],
+                    g: vec![F256::ZERO],
+                },
+                StatTerm {
+                    scale: random_f256(&mut rng),
+                    within: w1.clone(),
+                    blk: vec![random_f256(&mut rng)],
+                    g: vec![F256::ZERO],
+                },
+            ];
+            let basis = materialize_folded_basis_split(&terms, d);
+            for h in 0..d {
+                let v = (terms[0].scale * terms[0].blk[0]) * w0[h]
+                    + (terms[1].scale * terms[1].blk[0]) * w1[h];
+                assert_eq!(basis[2 * h], v, "materialize basis even d={d} h={h}");
+                assert_eq!(basis[2 * h + 1], F256::U * v, "materialize basis odd d={d} h={h}");
+            }
+
+            let msg = round_msg_fbase(&folded, &basis);
+            let mut want_u0 = F256::ZERO;
+            let mut want_u2 = F256::ZERO;
+            for j in 0..d {
+                let (f0, f1) = (folded[2 * j].c0, folded[2 * j + 1].c0);
+                let (b0, b1) = (basis[2 * j], basis[2 * j + 1]);
+                want_u0 += b0 * f0;
+                want_u2 += (b0 + b1) * (f0 + f1);
+            }
+            assert_eq!(msg.u_0, want_u0, "round_msg_fbase u0 d={d}");
+            assert_eq!(msg.u_2, want_u2, "round_msg_fbase u2 d={d}");
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run explicitly with --ignored --nocapture"]
+    fn bench_f256_stats_ladder_m26_m28() {
+        use std::time::Instant;
+
+        use rayon::prelude::{
+            IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSliceMut,
+        };
+
+        use super::{block_statistics, recursive_prover_with_basis_impl};
+        use crate::{
+            challenger::FsChallenger,
+            merkle::HashKind,
+            pcs::{
+                commit::{PcsParams, commit_lane_major},
+                ligerito::{LigeritoProfile, prover_config_for},
+                ring_switch::build_eq_scaled_parallel,
+            },
+        };
+        for &(m, log_n, initial_k, live_lanes) in &[
+            (26usize, 19usize, 6usize, 58usize),
+            (27, 20, 6, 58),
+            (28, 21, 4, 14),
+            (32, 25, 6, 58),
+        ] {
+            let cfg = prover_config_for(log_n, initial_k, LigeritoProfile::Fast)
+                .expect("fast config");
+            let c0 = log_n - initial_k;
+            let d = 1usize << c0;
+            let mut rng = RandomChallenger::new(0xBEEF_0000 + m as u64);
+            let mut q = vec![F128::ZERO; 1usize << log_n];
+            for v in &mut q[..live_lanes * d] {
+                *v = rng.sample_f128();
+            }
+            let point: Vec<F128> = (0..log_n).map(|_| rng.sample_f128()).collect();
+            let gamma = rng.sample_f128();
+            let within = build_eq_scaled_parallel(&point[..c0], F128::ONE);
+            let blk = build_eq_scaled_parallel(&point[c0..], F128::ONE);
+            let seeded_stats = block_statistics(&q, &[&within], d, live_lanes).remove(0);
+            let target = gamma
+                * seeded_stats
+                    .iter()
+                    .zip(&blk)
+                    .fold(F128::ZERO, |acc, (&s, &b)| acc + s * b);
+            let params = PcsParams {
+                m,
+                log_inv_rate: 1,
+                log_batch_size: initial_k,
+                profile: LigeritoProfile::Fast,
+                num_lanes: Some(live_lanes),
+                merkle_hash: HashKind::Blake3,
+            };
+            let (_, pd) = commit_lane_major(&q, &params);
+            let mut times = Vec::new();
+            let mut proof_bytes = 0usize;
+            for _ in 0..5 {
+                let mut ch = FsChallenger::new(b"bench-f256");
+                let vbasis = VirtualEqBasis::new(point.clone(), gamma);
+                let q_run = q.clone();
+                let stats_run = seeded_stats.clone();
+                let t0 = Instant::now();
+                let proof = recursive_prover_with_basis_impl(
+                    &cfg,
+                    q_run,
+                    Vec::new(),
+                    target,
+                    &pd.codeword,
+                    &pd.merkle_tree,
+                    live_lanes,
+                    true,
+                    None,
+                    Some(vbasis),
+                    None,
+                    None,
+                    Some(stats_run),
+                    &mut ch,
+                );
+                times.push(t0.elapsed().as_secs_f64() * 1e3);
+                proof_bytes = bincode::serialize(&proof).expect("serialize").len();
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let ts = Instant::now();
+            let _st = block_statistics(&q, &[&within], d, live_lanes);
+            let sweep_ms = ts.elapsed().as_secs_f64() * 1e3;
+            let eq_w: Vec<F256> = (0..1 << initial_k).map(|_| random_f256(&mut rng)).collect();
+            let tf = Instant::now();
+            let _fl = super::fold_blocks_by_eq_split(&q, &eq_w, d, live_lanes);
+            let fold_ms = tf.elapsed().as_secs_f64() * 1e3;
+            let ts_sc = Instant::now();
+            let _st_sc: Vec<F128> = (0..1usize << initial_k)
+                .into_par_iter()
+                .map(|e| {
+                    q[e * d..(e + 1) * d]
+                        .iter()
+                        .zip(&within)
+                        .fold(F128::ZERO, |acc, (&x, &y)| acc + x * y)
+                })
+                .collect();
+            let sweep_sc_ms = ts_sc.elapsed().as_secs_f64() * 1e3;
+            let tf_sc = Instant::now();
+            let mut out_sc = vec![F256::ZERO; 2 * d];
+            out_sc.par_chunks_mut(1 << 12).enumerate().for_each(|(c, oc)| {
+                let h0 = c << 11;
+                let n = oc.len() / 2;
+                let mut acc = vec![F256::ZERO; n];
+                for (e, &we) in eq_w.iter().enumerate() {
+                    for (a, &x) in acc.iter_mut().zip(&q[e * d + h0..e * d + h0 + n]) {
+                        *a += we * x;
+                    }
+                }
+                for (pair, a) in oc.as_chunks_mut::<2>().0.iter_mut().zip(&acc) {
+                    pair[0] = F256::from(a.c0);
+                    pair[1] = F256::from(a.c1);
+                }
+            });
+            let fold_sc_ms = tf_sc.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "[bench-f256] m={m} (log_n={log_n}, lanes={live_lanes}): median {:.2} ms (min {:.2} ms) | sweep {:.2} vs {:.2} ms | fold {:.2} vs {:.2} ms | proof {} B ({:.1} KiB)",
+                times[2],
+                times[0],
+                sweep_ms,
+                sweep_sc_ms,
+                fold_ms,
+                fold_sc_ms,
+                proof_bytes,
+                proof_bytes as f64 / 1024.0
+            );
+        }
     }
 }
