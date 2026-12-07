@@ -106,6 +106,12 @@ mod sha256x4;
 #[path = "merkle/blake3_neon.rs"]
 mod blake3_neon;
 
+/// Eight-message AVX2 BLAKE3 leaf hashing for x86_64 (handles arbitrary single-
+/// and multi-chunk leaf lengths, including 976 B L0 and 256 B L1..L7 leaves).
+#[cfg(target_arch = "x86_64")]
+#[path = "merkle/blake3_avx2.rs"]
+mod blake3_avx2;
+
 /// Global Merkle hash call/compression counters, enabled with
 /// `--features hash-count` (e.g. by `benches/verifier_hash_count.rs`).
 /// Relaxed atomics — exact totals, no ordering guarantees across threads.
@@ -277,16 +283,20 @@ fn sha256_hash4(inputs: [&[u8]; 4], outs: &mut [Hash]) {
 // and an API removal fails the build. Nothing here is reachable if the
 // equality does not hold.
 
-/// BLAKE3 domain flags, fixed by the spec. Off aarch64 the leaf batcher has
-/// no kernel to hand them to (the crate path sets its own), so they are
-/// test-only there.
+/// BLAKE3 domain flags, fixed by the spec.
 #[cfg_attr(
-    not(all(target_arch = "aarch64", target_feature = "neon")),
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )),
     allow(dead_code)
 )]
 const BLAKE3_CHUNK_START: u8 = 1;
 #[cfg_attr(
-    not(all(target_arch = "aarch64", target_feature = "neon")),
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )),
     allow(dead_code)
 )]
 const BLAKE3_CHUNK_END: u8 = 2;
@@ -383,13 +393,10 @@ fn blake3_hash_many<const N: usize>(
 }
 
 /// Batched BLAKE3 leaves: `out.len()` messages of `leaf_size` bytes, laid out
-/// contiguously in `data`. Equivalent to [`blake3_leaf_chaining_value`] per leaf, for
-/// ANY single-chunk leaf size (`1..=1024`): eight leaves per NEON call, the
-/// last block carrying its true length. The integer-lane commit's leaves
-/// are `lanes × 16` bytes — 736 at the BLAKE3 union's m=32 (46 lanes) — and
-/// the old power-of-two-only dispatch sent every one of them to the generic
-/// per-leaf hasher at half the hash roofline. Tail leaves (fewer than
-/// eight) take the generic path, which computes the same chunk CV.
+/// contiguously in `data`. Equivalent to [`blake3_leaf_chaining_value`] per leaf.
+/// On aarch64+NEON and x86_64+AVX2, groups of eight leaves run in parallel
+/// (x86_64 AVX2 covers both single-chunk and multi-chunk leaf lengths); tail
+/// leaves (< 8) use the scalar per-leaf hasher.
 pub(crate) fn blake3_hash_many_leaves(data: &[u8], leaf_size: usize, out: &mut [Hash]) -> bool {
     if !blake3_leaf_size_is_batchable(leaf_size) {
         return false;
@@ -418,17 +425,46 @@ pub(crate) fn blake3_hash_many_leaves(data: &[u8], leaf_size: usize, out: &mut [
         }
         (&data[full * leaf_size..], &mut out[full..])
     };
+    #[cfg(target_arch = "x86_64")]
+    let (data, out) = {
+        let has_avx2 = cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2");
+        if has_avx2 {
+            let full = (out.len() / 8) * 8;
+            for i in (0..full).step_by(8) {
+                // SAFETY: AVX2 is verified above; eight whole leaves of
+                // `leaf_size` bytes start at `i * leaf_size`; `out[i..i+8]`
+                // is 256 writable bytes.
+                unsafe {
+                    blake3_avx2::hash8_leaves(
+                        data.as_ptr().add(i * leaf_size),
+                        leaf_size,
+                        out.as_mut_ptr().add(i) as *mut u8,
+                    );
+                }
+            }
+            (&data[full * leaf_size..], &mut out[full..])
+        } else {
+            (data, out)
+        }
+    };
     for (o, leaf) in out.iter_mut().zip(data.chunks(leaf_size)) {
         *o = blake3_leaf_chaining_value(leaf);
     }
     true
 }
 
-/// Whether [`blake3_hash_many_leaves`] batches this leaf size — any single
-/// BLAKE3 chunk. `blake3_batch_dispatch_agrees` holds the two together.
+/// Whether [`blake3_hash_many_leaves`] batches this leaf size.
+/// `blake3_batch_dispatch_agrees` holds the two together.
 #[inline]
 pub(crate) fn blake3_leaf_size_is_batchable(leaf_size: usize) -> bool {
-    (1..=1024).contains(&leaf_size)
+    #[cfg(target_arch = "x86_64")]
+    {
+        leaf_size >= 1
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (1..=1024).contains(&leaf_size)
+    }
 }
 
 /// Batched BLAKE3 parent nodes: `data` is `out.len()` contiguous 64-byte
@@ -752,6 +788,43 @@ mod tests {
         }
         for count in [1usize, 7, 8, 9, 16] {
             check!(1024, &data, count);
+        }
+    }
+
+    #[test]
+    fn blake3_hash_many_leaves_matches_scalar_all_sizes_and_counts() {
+        let mut state = 0xCAFE_BABE_1234_5678u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 32) as u8
+        };
+        let leaf_sizes = [
+            1usize, 32, 63, 64, 65, 128, 256, 560, 976, 1024, 1088, 2048, 2500, 3072, 4096,
+        ];
+        let max_len = 33 * 4096;
+        let data: Vec<u8> = (0..max_len).map(|_| next()).collect();
+
+        for &leaf_size in &leaf_sizes {
+            for count in 0..=33usize {
+                let slice = &data[..count * leaf_size];
+                let mut got = vec![[0xa5u8; 32]; count];
+                if blake3_leaf_size_is_batchable(leaf_size) {
+                    assert!(
+                        blake3_hash_many_leaves(slice, leaf_size, &mut got),
+                        "leaf_size={leaf_size} should be batchable"
+                    );
+                } else {
+                    hash_leaves_serial(slice, leaf_size, &mut got, HashKind::Blake3);
+                }
+                for i in 0..count {
+                    let expected =
+                        blake3_leaf_chaining_value(&slice[i * leaf_size..(i + 1) * leaf_size]);
+                    assert_eq!(
+                        got[i], expected,
+                        "mismatch at leaf_size={leaf_size} count={count} leaf={i}"
+                    );
+                }
+            }
         }
     }
 }
