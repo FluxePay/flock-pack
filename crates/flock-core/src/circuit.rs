@@ -76,7 +76,10 @@ use product_gkr::{
     prove_batched_self_owned_with_grinding, s_id_basis, verify_batched_with_grinding,
     verify_batched_with_sigma_and_grinding,
 };
-use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
+use rayon::prelude::{
+    IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSlice,
+    ParallelSliceMut,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -344,7 +347,7 @@ pub struct Circuit {
     /// wires without trusting the proof producer to choose their values.
     fixed_public: Vec<Option<F128>>,
     wires: Vec<Vec<usize>>,
-    sigma: Vec<usize>,
+    sigma: Vec<u32>,
     digest_cache: OnceLock<[u8; 32]>,
 }
 
@@ -495,18 +498,24 @@ impl Circuit {
         }
 
         // ---- σ: rotate each class cyclically, fix everything else.
-        let mut sigma: Vec<usize> = (0..n_cells).collect();
+        assert!(
+            n_cells <= u32::MAX as usize,
+            "cell space 2^{} exceeds u32::MAX",
+            cells.mu()
+        );
+        let mut sigma: Vec<u32> = (0..n_cells as u32).collect();
         for class in &classes {
             for (k, &idx) in class.iter().enumerate() {
-                sigma[idx] = class[(k + 1) % class.len()];
+                sigma[idx] = class[(k + 1) % class.len()] as u32;
             }
         }
         let mut hit = vec![false; n_cells];
         for &s in &sigma {
-            if hit[s] {
+            let su = s as usize;
+            if hit[su] {
                 return Err(CircuitError::NotAPermutation);
             }
-            hit[s] = true;
+            hit[su] = true;
         }
 
         let c = Self {
@@ -572,7 +581,7 @@ impl Circuit {
     }
     /// σ over the cell space, length `2^μ`. The verifier evaluates `ŝ_σ(ρ)`
     /// from this in v1 ([`product_gkr::verify_batched_with_sigma`]).
-    pub fn sigma(&self) -> &[usize] {
+    pub fn sigma(&self) -> &[u32] {
         &self.sigma
     }
 
@@ -855,41 +864,46 @@ where
     }
 
     // ---- The gather: one eq-weighted row fold per gate cell-slot, O(2^ν)
-    // each, producing packed-direct claims.
+    // each, producing packed-direct claims in parallel across slots (and in
+    // chunks within large live prefixes; F128 XOR reduction is exact).
     let t = Instant::now();
     let eq_row = build_eq(&claim.rho[..nu]);
-    let mut gather = Vec::with_capacity(cells.num_gate_slots());
-    let mut claims = Vec::with_capacity(cells.num_gate_slots());
-    for iota in 0..cells.num_gate_slots() {
-        let CellSlot::Gate { ty, .. } = cells.slots()[iota] else {
-            unreachable!("the first num_gate_slots cell-slots are gate slots")
-        };
-        // Fold the LIVE prefix only: dummy rows are honest zeros in the
-        // padded buffer (the element closure contract; the boolean padding
-        // spec), so this is value-identical — and it makes the claim
-        // independent of whatever a pooled buffer's dead tail holds,
-        // instead of relying on it being clean.
-        let live = circuit.counts()[ty].min(rows);
-        let src = gate_slice(iota, live);
-        let mut v = F128::ZERO;
-        for (j, &e) in eq_row.iter().take(live).enumerate() {
-            v += e * src[j];
-        }
-        let point = cells.gate_claim_point(iota, &claim.rho[..nu]);
-        gather.push(v);
-        claims.push(PackedDirectClaim {
-            value: v,
-            // DEFERRED: the merged open (the only transport) never reads
-            // `eq_ind` — it derives its identity-fold weights from
-            // `point`/`value` alone — so the `2^nu`-entry tensor per gate
-            // slot is never built. A claim
-            // that DID need a materialized tensor would trip the combine's
-            // "EqPoint claims are only supported alone" assert rather than
-            // silently dropping the contribution.
-            eq_ind: DirectEqInd::EqPoint(point.clone()),
-            point,
-        });
-    }
+    let (gather, claims): (Vec<F128>, Vec<PackedDirectClaim>) = (0..cells.num_gate_slots())
+        .into_par_iter()
+        .map(|iota| {
+            let CellSlot::Gate { ty, .. } = cells.slots()[iota] else {
+                unreachable!("the first num_gate_slots cell-slots are gate slots")
+            };
+            let live = circuit.counts()[ty].min(rows);
+            let src = gate_slice(iota, live);
+            const CH: usize = 1 << 14;
+            let v = if live >= (1 << 16) {
+                src.par_chunks(CH)
+                    .zip(eq_row[..live].par_chunks(CH))
+                    .map(|(sc, ec)| {
+                        let mut acc = F128::ZERO;
+                        for (&s, &e) in sc.iter().zip(ec) {
+                            acc += e * s;
+                        }
+                        acc
+                    })
+                    .reduce(|| F128::ZERO, |a, b| a + b)
+            } else {
+                let mut acc = F128::ZERO;
+                for (&s, &e) in src.iter().zip(&eq_row[..live]) {
+                    acc += e * s;
+                }
+                acc
+            };
+            let point = cells.gate_claim_point(iota, &claim.rho[..nu]);
+            let pd = PackedDirectClaim {
+                value: v,
+                eq_ind: DirectEqInd::EqPoint(point.clone()),
+                point,
+            };
+            (v, pd)
+        })
+        .unzip();
     if trace {
         eprintln!(
             "  [wiring] gather ({} claims × 2^{nu}): {:7.2} ms",
@@ -1503,7 +1517,7 @@ mod tests {
         assert_eq!(single.wires().len(), 1);
         assert_eq!(
             single.sigma(),
-            (0..single.sigma().len()).collect::<Vec<_>>()
+            (0..single.sigma().len() as u32).collect::<Vec<_>>()
         );
     }
 
@@ -1529,16 +1543,16 @@ mod tests {
         let wired: BTreeSet<usize> = circuit.wires().iter().flatten().copied().collect();
         for (x, &sx) in sigma.iter().enumerate() {
             if !wired.contains(&x) {
-                assert_eq!(sx, x, "unwired cells are fixed points");
+                assert_eq!(sx as usize, x, "unwired cells are fixed points");
             }
         }
         // Walk each orbit: it must be exactly its class.
         for class in circuit.wires() {
             let mut orbit = vec![class[0]];
-            let mut x = sigma[class[0]];
+            let mut x = sigma[class[0]] as usize;
             while x != class[0] {
                 orbit.push(x);
-                x = sigma[x];
+                x = sigma[x] as usize;
             }
             orbit.sort_unstable();
             assert_eq!(&orbit, class);

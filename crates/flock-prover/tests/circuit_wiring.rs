@@ -555,7 +555,7 @@ fn g_side_forgery_is_rejected() {
         }
     }
     // The forgery: g = w ∘ σ. Equal grand products, different vector.
-    let g: Vec<F128> = (0..1 << mu).map(|x| w[sigma[x]]).collect();
+    let g: Vec<F128> = (0..1 << mu).map(|x| w[sigma[x] as usize]).collect();
     assert_ne!(g, w, "the witness must not already satisfy the wiring");
 
     let mut ch = FsChallenger::new(DOMAIN);
