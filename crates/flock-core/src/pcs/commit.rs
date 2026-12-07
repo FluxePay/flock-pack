@@ -20,7 +20,7 @@ use std::{env::var_os, mem::take, ptr::write_bytes, thread::scope};
 use merkle::{cap_layer, merkle_tree};
 use rayon::{
     current_num_threads,
-    prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut},
+    prelude::{IndexedParallelIterator, ParallelIterator, ParallelSlice, ParallelSliceMut},
 };
 use serde::{Deserialize, Serialize};
 
@@ -747,19 +747,28 @@ fn replicate_lane_major_fill(codeword: &mut [F128], q: &[F128], t: usize, d: usi
     // small commits do not lose their parallelism to one huge tile.
     let threads = rayon::current_num_threads().max(1);
     let tile = (d / (4 * threads)).clamp(64, 1024);
-    codeword.par_chunks_mut(msg_len).for_each(|rep| {
-        rep.par_chunks_mut(tile * t)
-            .enumerate()
-            .for_each(|(tile_idx, out)| {
-                let p0 = tile_idx * tile;
-                let n = tile.min(d - p0);
-                for lane in 0..t {
-                    let src = &q[lane * d + p0..lane * d + p0 + n];
-                    for (p, &v) in src.iter().enumerate() {
-                        out[p * t + lane] = v;
-                    }
+    // Transpose once into the first replica and fill the remaining replicas
+    // with chunked straight copies at memcpy speed.
+    let (first, rest) = codeword.split_at_mut(msg_len);
+    first
+        .par_chunks_mut(tile * t)
+        .enumerate()
+        .for_each(|(tile_idx, out)| {
+            let p0 = tile_idx * tile;
+            let n = tile.min(d - p0);
+            for lane in 0..t {
+                let src = &q[lane * d + p0..lane * d + p0 + n];
+                for (p, &v) in src.iter().enumerate() {
+                    out[p * t + lane] = v;
                 }
-            });
+            }
+        });
+    let first = &*first;
+    const COPY_CHUNK: usize = 1 << 16;
+    rest.par_chunks_mut(msg_len).for_each(|rep| {
+        rep.par_chunks_mut(COPY_CHUNK)
+            .zip(first.par_chunks(COPY_CHUNK))
+            .for_each(|(dst, src)| dst.copy_from_slice(src));
     });
 }
 

@@ -340,13 +340,27 @@ fn direct_bitbank_fold(
             }
         });
     } else {
+        let mut slot_slices: Vec<(&DirectSlotSpec, &mut [F128])> = Vec::with_capacity(specs.len());
+        let mut rest: &mut [F128] = &mut z_vec;
+        let mut cursor = 0usize;
         for spec in specs {
             if spec.n_t == 0 || spec.used_cols == 0 {
                 continue;
             }
+            assert!(
+                spec.z_vec_off >= cursor,
+                "boolean slots must be offset-ascending"
+            );
+            let (_, after_gap) = rest.split_at_mut(spec.z_vec_off - cursor);
+            let slot_bits = spec.used_cols * 128;
+            let (out_slice, tail) = after_gap.split_at_mut(slot_bits);
+            rest = tail;
+            cursor = spec.z_vec_off + slot_bits;
+            slot_slices.push((spec, out_slice));
+        }
+        let fold_one = |(spec, out_slice): (&DirectSlotSpec, &mut [F128])| {
             let n_groups = spec.n_t.div_ceil(8);
             let slot_bits = spec.used_cols * 128;
-            let out_slice = &mut z_vec[spec.z_vec_off..spec.z_vec_off + slot_bits];
             if threads > 1 && n_groups >= 32 {
                 let groups_per_chunk =
                     (n_groups.div_ceil(threads * 2)).next_multiple_of(DIRECT_FOLD_TILE_G);
@@ -400,6 +414,11 @@ fn direct_bitbank_fold(
             if slot_bits > spec.useful_bits {
                 out_slice[spec.useful_bits..].fill(F128::ZERO);
             }
+        };
+        if threads > 1 && slot_slices.len() > 1 {
+            slot_slices.into_par_iter().for_each(fold_one);
+        } else {
+            slot_slices.into_iter().for_each(fold_one);
         }
     }
     z_vec
@@ -677,21 +696,26 @@ pub fn union_bitbank_fold(
     } else {
         vec![F128::ZERO; 1usize << col_vars]
     };
-    for (((ty, slot), slot_in), &n_t) in registry
-        .boolean_types()
-        .iter()
-        .zip(registry.slots())
-        .zip(slots)
-        .zip(union.counts())
-    {
-        let y_t = partial_fold_packed_z_rows_best(
-            slot_in.z_lincheck,
-            nu + ty.k_log,
-            ty.k_log,
-            ty.useful_bits,
-            &eq_x_outer,
-            n_t,
-        );
+    // The slots fold concurrently: a registry of many slots has small ones
+    // (and narrow ones, which split over few workers) that would otherwise
+    // leave most cores idle in turn.
+    let types = registry.boolean_types();
+    let counts = union.counts();
+    let folds: Vec<Vec<F128>> = (0..slots.len())
+        .into_par_iter()
+        .map(|t| {
+            let ty = &types[t];
+            partial_fold_packed_z_rows_best(
+                slots[t].z_lincheck,
+                nu + ty.k_log,
+                ty.k_log,
+                ty.useful_bits,
+                &eq_x_outer,
+                counts[t],
+            )
+        })
+        .collect();
+    for ((ty, slot), y_t) in types.iter().zip(registry.slots()).zip(folds) {
         if single {
             z_vec = y_t;
         } else {
@@ -805,33 +829,52 @@ fn prove_union_core<Ch: Challenger>(
         vec![F128::ZERO; 1usize << col_vars]
     };
     // Per-type (ξ_A, ξ_B), kept for the matrix-eval report after the sumcheck.
-    let mut split_combs: Vec<(Vec<F128>, Vec<F128>)> = Vec::with_capacity(registry.num_boolean());
-    for ((ty, slot), circuit) in registry
-        .boolean_types()
+    // Slots of one gate share its circuit (and so its width), and the fold
+    // depends on nothing else: each distinct circuit folds once, the distinct
+    // ones concurrently.
+    let types = registry.boolean_types();
+    let mut distinct: Vec<usize> = Vec::new();
+    let comb_of: Vec<usize> = circuits
         .iter()
-        .zip(registry.slots())
-        .zip(circuits)
-    {
-        let inner = ty.k_log - k_skip;
-        let eq_inner = build_quirky_eq_table_from_weights(
-            &x_ab.z_skip.weights(k_skip),
-            &x_ab.x_inner_rest[..inner],
-        );
-        // Split, so the per-matrix bilinear values can be reported below.
-        // Same nonzeros as the α-batched fold; only the accumulation differs.
-        let (comb_a, comb_b) = circuit.fold_split(&eq_inner);
-        let comb_t: Vec<F128> = comb_a
-            .iter()
-            .zip(&comb_b)
-            .map(|(a, b)| alpha * *a + *b)
-            .collect();
-        split_combs.push((comb_a, comb_b));
+        .enumerate()
+        .map(|(t, &circuit)| {
+            let same = |&u: &usize| std::ptr::addr_eq(circuits[u], circuit);
+            distinct.iter().position(same).unwrap_or_else(|| {
+                distinct.push(t);
+                distinct.len() - 1
+            })
+        })
+        .collect();
+    let unique: Vec<((Vec<F128>, Vec<F128>), Vec<F128>)> = distinct
+        .into_par_iter()
+        .map(|t| {
+            let inner = types[t].k_log - k_skip;
+            let eq_inner = build_quirky_eq_table_from_weights(
+                &x_ab.z_skip.weights(k_skip),
+                &x_ab.x_inner_rest[..inner],
+            );
+            // Split, so the per-matrix bilinear values can be reported below.
+            // Same nonzeros as the α-batched fold; only the accumulation
+            // differs.
+            let (comb_a, comb_b) = circuits[t].fold_split(&eq_inner);
+            let comb_t = comb_a
+                .iter()
+                .zip(&comb_b)
+                .map(|(a, b)| alpha * *a + *b)
+                .collect();
+            ((comb_a, comb_b), comb_t)
+        })
+        .collect();
+    let split_combs: Vec<&(Vec<F128>, Vec<F128>)> = comb_of.iter().map(|&u| &unique[u].0).collect();
+    for ((ty, slot), &u) in types.iter().zip(registry.slots()).zip(&comb_of) {
+        let comb_t = &unique[u].1;
         if single {
-            comb_vec = comb_t; // T = 1: w_1 = 1, offset 0 — today's vector.
+            comb_vec = comb_t.clone(); // T = 1: w_1 = 1, offset 0 — today's vector.
         } else {
+            let inner = ty.k_log - k_skip;
             let w_t = eq_prefix_weight(&x_ab.x_inner_rest[inner..], slot.prefix);
             let off = slot.prefix << ty.k_log;
-            for (dst, &src) in comb_vec[off..off + comb_t.len()].iter_mut().zip(&comb_t) {
+            for (dst, &src) in comb_vec[off..off + comb_t.len()].iter_mut().zip(comb_t) {
                 *dst = w_t * src;
             }
         }
