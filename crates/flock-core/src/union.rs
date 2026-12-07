@@ -43,7 +43,7 @@ use crate::{
     pcs::{Commitment, dense_lanes},
     schedule::{Instance, Registry, TableType},
     scratch::{
-        give_zeroed_f128, release_zeroed_f128, take_f128, take_f128_nohuge, take_zeroed_f128_nohuge,
+        give_zeroed_f128, release_zeroed_f128, take_f128, take_zeroed_f128,
     },
     zerocheck::{K_SKIP, PaddingSpec},
 };
@@ -728,22 +728,18 @@ impl<'r> UnionInstance<'r> {
         let len = self.packed_len();
         let sparse = self.dense_words() * 2 <= len;
         if padding_unread {
-            let (z, a, b) = if sparse {
-                (
-                    take_f128_nohuge(len),
-                    take_f128_nohuge(len),
-                    take_f128_nohuge(len),
-                )
-            } else {
-                (take_f128(len), take_f128(len), take_f128(len))
-            };
-            return (z, a, b, WitnessBufMode::PooledDirty);
+            return (
+                take_f128(len),
+                take_f128(len),
+                take_f128(len),
+                WitnessBufMode::PooledDirty,
+            );
         }
         if sparse {
             return (
-                take_zeroed_f128_nohuge(len),
-                take_zeroed_f128_nohuge(len),
-                take_zeroed_f128_nohuge(len),
+                take_zeroed_f128(len),
+                take_zeroed_f128(len),
+                take_zeroed_f128(len),
                 WitnessBufMode::FreshZeroed,
             );
         }

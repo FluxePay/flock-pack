@@ -89,7 +89,7 @@ use crate::{
     pcs::{DirectEqInd, PackedDirectClaim},
     product_gkr,
     schedule::{IoDirection, IoWord, Registry},
-    scratch::{take_f128, take_f128_nohuge},
+    scratch::take_f128,
     union::UnionInstance,
     zerocheck::univariate_skip::build_eq,
 };
@@ -826,7 +826,7 @@ where
     let n_cells = 1usize << mu;
     let live_total: usize = mask.counts.iter().sum();
     let mut w = if live_total * 2 <= n_cells {
-        take_f128_nohuge(n_cells)
+        take_f128(n_cells)
     } else {
         take_f128(n_cells)
     };

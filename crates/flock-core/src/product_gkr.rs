@@ -88,7 +88,7 @@ use crate::{
     challenger::{Challenger, grinding_bits_for_degree},
     field::{F128, f128_slice::fold_pairs},
     fold_min_len,
-    scratch::{give_f128, release_f128, take_f128, take_f128_nohuge},
+    scratch::{give_f128, take_f128},
     sumcheck_round_min_len,
     zerocheck::univariate_skip::{SplitEqGhash, build_eq},
 };
@@ -646,7 +646,7 @@ fn gv_build_prev(v: &GVec) -> GVec {
         let lens: Vec<usize> = (0..gh).map(|g| v.lens[g].max(v.lens[g + gh])).collect();
         let work: usize = lens.iter().sum();
         let mut buf = if work * 2 <= gh * rows {
-            take_f128_nohuge(gh * rows)
+            take_f128(gh * rows)
         } else {
             take_f128(gh * rows)
         };
@@ -701,7 +701,7 @@ fn gv_build_prev(v: &GVec) -> GVec {
         let lp = len.min(h);
         let over = len.saturating_sub(h); // rows with BOTH factors real
         let mut buf = if lp * 2 <= h {
-            take_f128_nohuge(h)
+            take_f128(h)
         } else {
             take_f128(h)
         };
@@ -750,7 +750,7 @@ fn gv_fold4(vs: [&GView<'_>; 4], rho: F128) -> [GVec; 4] {
     let mut bufs: [Vec<F128>; 4] = from_fn(|j| {
         let live: usize = lens_out[j].iter().sum();
         if live * 2 <= ng * rows_out {
-            take_f128_nohuge(ng * rows_out)
+            take_f128(ng * rows_out)
         } else {
             take_f128(ng * rows_out)
         }
@@ -828,7 +828,7 @@ fn gv_fold(v: &GView<'_>, rho: F128) -> GVec {
         let lens: Vec<usize> = v.lens.iter().map(|l| l.div_ceil(2)).collect();
         let work: usize = lens.iter().sum();
         let mut buf = if work * 2 <= ng * rows {
-            take_f128_nohuge(ng * rows)
+            take_f128(ng * rows)
         } else {
             take_f128(ng * rows)
         };
@@ -1249,7 +1249,7 @@ impl<'a> GkrInputs<'a> {
     #[inline]
     fn release(self) {
         if let Self::OwnedSame(w) = self {
-            release_f128(w);
+            give_f128(w);
         }
     }
 }
@@ -1367,7 +1367,7 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
     // Parallel over (group, sub-chunk): the σ gather is read-only and the
     // writes are disjoint.
     let (mut lhs_buf, mut rhs_buf) = if live_total * 2 <= n {
-        (take_f128_nohuge(n), take_f128_nohuge(n))
+        (take_f128(n), take_f128(n))
     } else {
         (take_f128(n), take_f128(n))
     };
@@ -1549,7 +1549,7 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
         r_pt = r_prime;
     }
     for v in l_layers.into_iter().chain(r_layers) {
-        release_f128(v.buf);
+        give_f128(v.buf);
     }
     if trace_on() {
         let tot = t_sc_total.elapsed();
