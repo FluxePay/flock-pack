@@ -1832,25 +1832,31 @@ fn fold_block_pairs(v: &mut Vec<F256>, r: F256) {
 /// `(f'[h].c0, 0), (f'[h].c1, 0)` at `2h, 2h+1`, i.e. what
 /// `split_coordinates` and the promotion produced from a materialized `f'`,
 /// minus those two passes and their allocations.
+#[inline(never)]
+fn fold_blocks_by_eq_split_chunk(f: &[F128], w: &[F256], d: usize, c: usize, oc: &mut [F256]) {
+    const CH: usize = 1 << 11;
+    let h0 = c * CH;
+    let n = oc.len() / 2;
+    let mut acc = [F256::ZERO; CH];
+    for (e, &we) in w.iter().enumerate() {
+        let fs = &f[e * d + h0..e * d + h0 + n];
+        for (a, &x) in acc[..n].iter_mut().zip(fs) {
+            *a += we * x;
+        }
+    }
+    for (pair, a) in oc.as_chunks_mut::<2>().0.iter_mut().zip(&acc[..n]) {
+        pair[0] = F256::from(a.c0);
+        pair[1] = F256::from(a.c1);
+    }
+}
+
 fn fold_blocks_by_eq_split(f: &[F128], w: &[F256], d: usize) -> Vec<F256> {
     debug_assert_eq!(f.len(), w.len() * d);
     let mut out = crate::scratch::take_f256(2 * d);
     const CH: usize = 1 << 11;
-    out.par_chunks_mut(2 * CH).enumerate().for_each(|(c, oc)| {
-        let h0 = c * CH;
-        let n = oc.len() / 2;
-        let mut acc = [F256::ZERO; CH];
-        for (e, &we) in w.iter().enumerate() {
-            let fs = &f[e * d + h0..e * d + h0 + n];
-            for (a, &x) in acc[..n].iter_mut().zip(fs) {
-                *a += we * x;
-            }
-        }
-        for (pair, a) in oc.as_chunks_mut::<2>().0.iter_mut().zip(&acc[..n]) {
-            pair[0] = F256::from(a.c0);
-            pair[1] = F256::from(a.c1);
-        }
-    });
+    out.par_chunks_mut(2 * CH)
+        .enumerate()
+        .for_each(|(c, oc)| fold_blocks_by_eq_split_chunk(f, w, d, c, oc));
     out
 }
 

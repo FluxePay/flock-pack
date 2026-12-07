@@ -314,6 +314,29 @@ fn batch_p_minus_phi(
 
 const G1_CHUNK: usize = 64;
 
+#[inline(never)]
+fn fold_g1_chunk(
+    out_c: &mut [G1Affine],
+    l_c: &[G1Affine],
+    r_c: &[G1Affine],
+    decomp: &G1GlvDecomp,
+) {
+    let m = out_c.len();
+    let mut diff_aff = [G1Affine::zero(); G1_CHUNK];
+    let mut denoms = [Fq::one(); G1_CHUNK];
+    let mut prefix = [Fq::one(); G1_CHUNK];
+    batch_p_minus_phi(r_c, &mut diff_aff[..m], &mut denoms[..m], &mut prefix[..m]);
+
+    let mut proj = [G1Projective::zero(); G1_CHUNK];
+    for i in 0..m {
+        let mut acc = decomp.mul_with_p_minus_phi(r_c[i], diff_aff[i]);
+        g1_add_mixed_in_place(&mut acc, &l_c[i]);
+        proj[i] = acc;
+    }
+    let norm = G1Projective::normalize_batch(&proj[..m]);
+    out_c.copy_from_slice(&norm);
+}
+
 /// Computes `out[i] = left[i] + [scalar] * right[i]` in affine using a shared `G1GlvDecomp`.
 pub(crate) fn fold_g1_with_decomp(
     left: &[G1Affine],
@@ -336,23 +359,67 @@ pub(crate) fn fold_g1_with_decomp(
     out.par_chunks_mut(chunk_size)
         .zip(left.par_chunks(chunk_size))
         .zip(right.par_chunks(chunk_size))
-        .for_each(|((out_c, l_c), r_c)| {
-            let m = out_c.len();
-            let mut diff_aff = [G1Affine::zero(); G1_CHUNK];
-            let mut denoms = [Fq::one(); G1_CHUNK];
-            let mut prefix = [Fq::one(); G1_CHUNK];
-            batch_p_minus_phi(r_c, &mut diff_aff[..m], &mut denoms[..m], &mut prefix[..m]);
-
-            let mut proj = [G1Projective::zero(); G1_CHUNK];
-            for i in 0..m {
-                let mut acc = decomp.mul_with_p_minus_phi(r_c[i], diff_aff[i]);
-                g1_add_mixed_in_place(&mut acc, &l_c[i]);
-                proj[i] = acc;
-            }
-            let norm = G1Projective::normalize_batch(&proj[..m]);
-            out_c.copy_from_slice(&norm);
-        });
+        .for_each(|((out_c, l_c), r_c)| fold_g1_chunk(out_c, l_c, r_c, decomp));
     out
+}
+
+#[inline(never)]
+fn scale_g1_pair_chunk(
+    oa_c: &mut [G1Affine],
+    ob_c: &mut [G1Affine],
+    a_c: &[G1Affine],
+    b_c: &[G1Affine],
+    s_c: &[Fr],
+) {
+    let m = oa_c.len();
+    // Batch-invert x coordinates for both a_c and b_c in one Fq inversion.
+    let mut diff_a = [G1Affine::zero(); G1_CHUNK];
+    let mut diff_b = [G1Affine::zero(); G1_CHUNK];
+    let mut denoms = [Fq::one(); 2 * G1_CHUNK];
+    let mut prefix = [Fq::one(); 2 * G1_CHUNK];
+    for i in 0..m {
+        denoms[i] = if a_c[i].infinity || a_c[i].x.is_zero() {
+            Fq::one()
+        } else {
+            a_c[i].x
+        };
+        denoms[m + i] = if b_c[i].infinity || b_c[i].x.is_zero() {
+            Fq::one()
+        } else {
+            b_c[i].x
+        };
+    }
+    batch_invert_fq(&mut denoms[..2 * m], &mut prefix[..2 * m]);
+    for i in 0..m {
+        let pa = a_c[i];
+        if !pa.infinity && !pa.x.is_zero() {
+            let mut neg_two_y = pa.y.double();
+            neg_two_y.neg_in_place();
+            let slope = neg_two_y * BETA_MINUS_ONE_INV * denoms[i];
+            let x3 = slope.square() + BETA_SQ * pa.x;
+            let y3 = slope * (pa.x - x3) - pa.y;
+            diff_a[i] = G1Affine::new_unchecked(x3, y3);
+        }
+        let pb = b_c[i];
+        if !pb.infinity && !pb.x.is_zero() {
+            let mut neg_two_y = pb.y.double();
+            neg_two_y.neg_in_place();
+            let slope = neg_two_y * BETA_MINUS_ONE_INV * denoms[m + i];
+            let x3 = slope.square() + BETA_SQ * pb.x;
+            let y3 = slope * (pb.x - x3) - pb.y;
+            diff_b[i] = G1Affine::new_unchecked(x3, y3);
+        }
+    }
+
+    let mut proj = [G1Projective::zero(); 2 * G1_CHUNK];
+    for i in 0..m {
+        let decomp = G1GlvDecomp::from_scalar(&s_c[i]);
+        proj[i] = decomp.mul_with_p_minus_phi(a_c[i], diff_a[i]);
+        proj[m + i] = decomp.mul_with_p_minus_phi(b_c[i], diff_b[i]);
+    }
+    let norm = G1Projective::normalize_batch(&proj[..2 * m]);
+    oa_c.copy_from_slice(&norm[..m]);
+    ob_c.copy_from_slice(&norm[m..2 * m]);
 }
 
 /// Scales two parallel `G1` slices `(a, b)` by the same `scalars` slice,
@@ -384,55 +451,7 @@ pub(crate) fn scale_g1_pair(
         .zip(b.par_chunks(chunk_size))
         .zip(scalars.par_chunks(chunk_size))
         .for_each(|((((oa_c, ob_c), a_c), b_c), s_c)| {
-            let m = oa_c.len();
-            // Batch-invert x coordinates for both a_c and b_c in one Fq inversion.
-            let mut diff_a = [G1Affine::zero(); G1_CHUNK];
-            let mut diff_b = [G1Affine::zero(); G1_CHUNK];
-            let mut denoms = [Fq::one(); 2 * G1_CHUNK];
-            let mut prefix = [Fq::one(); 2 * G1_CHUNK];
-            for i in 0..m {
-                denoms[i] = if a_c[i].infinity || a_c[i].x.is_zero() {
-                    Fq::one()
-                } else {
-                    a_c[i].x
-                };
-                denoms[m + i] = if b_c[i].infinity || b_c[i].x.is_zero() {
-                    Fq::one()
-                } else {
-                    b_c[i].x
-                };
-            }
-            batch_invert_fq(&mut denoms[..2 * m], &mut prefix[..2 * m]);
-            for i in 0..m {
-                let pa = a_c[i];
-                if !pa.infinity && !pa.x.is_zero() {
-                    let mut neg_two_y = pa.y.double();
-                    neg_two_y.neg_in_place();
-                    let slope = neg_two_y * BETA_MINUS_ONE_INV * denoms[i];
-                    let x3 = slope.square() + BETA_SQ * pa.x;
-                    let y3 = slope * (pa.x - x3) - pa.y;
-                    diff_a[i] = G1Affine::new_unchecked(x3, y3);
-                }
-                let pb = b_c[i];
-                if !pb.infinity && !pb.x.is_zero() {
-                    let mut neg_two_y = pb.y.double();
-                    neg_two_y.neg_in_place();
-                    let slope = neg_two_y * BETA_MINUS_ONE_INV * denoms[m + i];
-                    let x3 = slope.square() + BETA_SQ * pb.x;
-                    let y3 = slope * (pb.x - x3) - pb.y;
-                    diff_b[i] = G1Affine::new_unchecked(x3, y3);
-                }
-            }
-
-            let mut proj = [G1Projective::zero(); 2 * G1_CHUNK];
-            for i in 0..m {
-                let decomp = G1GlvDecomp::from_scalar(&s_c[i]);
-                proj[i] = decomp.mul_with_p_minus_phi(a_c[i], diff_a[i]);
-                proj[m + i] = decomp.mul_with_p_minus_phi(b_c[i], diff_b[i]);
-            }
-            let norm = G1Projective::normalize_batch(&proj[..2 * m]);
-            oa_c.copy_from_slice(&norm[..m]);
-            ob_c.copy_from_slice(&norm[m..2 * m]);
+            scale_g1_pair_chunk(oa_c, ob_c, a_c, b_c, s_c);
         });
     (out_a, out_b)
 }
@@ -681,6 +700,87 @@ fn write_g2_subset_affine(table: &mut [G2Affine; 16], norm: &[G2Affine]) {
 
 const G2_CHUNK: usize = 16;
 
+#[inline(never)]
+fn fold_g2_chunk(
+    out_c: &mut [G2Affine],
+    l_c: &[G2Affine],
+    r_c: &[G2Affine],
+    decomp: &G2GlvDecomp,
+) {
+    let m = out_c.len();
+    if decomp.is_one {
+        let mut proj = [G2Projective::zero(); G2_CHUNK];
+        for i in 0..m {
+            let mut acc = r_c[i].into_group();
+            g2_add_mixed_in_place(&mut acc, &l_c[i]);
+            proj[i] = acc;
+        }
+        g2_batch_normalize(&proj[..m], out_c);
+        return;
+    }
+    if decomp.len == 0 {
+        out_c.copy_from_slice(l_c);
+        return;
+    }
+
+    let mut tables = [[G2Affine::zero(); 16]; G2_CHUNK];
+    let mut sub_proj = [G2Projective::zero(); G2_CHUNK * 11];
+    for i in 0..m {
+        let slice: &mut [G2Projective; 11] =
+            (&mut sub_proj[i * 11..(i + 1) * 11]).try_into().unwrap();
+        fill_g2_subset_proj(r_c[i], decomp.neg, &mut tables[i], slice);
+    }
+    let mut sub_norm = [G2Affine::zero(); G2_CHUNK * 11];
+    g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11]);
+    let mut acc_proj = [G2Projective::zero(); G2_CHUNK];
+    for i in 0..m {
+        if r_c[i].infinity {
+            acc_proj[i] = l_c[i].into_group();
+        } else {
+            write_g2_subset_affine(&mut tables[i], &sub_norm[i * 11..(i + 1) * 11]);
+            let mut acc = decomp.eval_with_table(&tables[i]);
+            g2_add_mixed_in_place(&mut acc, &l_c[i]);
+            acc_proj[i] = acc;
+        }
+    }
+    g2_batch_normalize(&acc_proj[..m], out_c);
+}
+
+#[inline(never)]
+fn scale_g2_chunk(out_c: &mut [G2Affine], p_c: &[G2Affine], s_c: &[Fr]) {
+    let m = out_c.len();
+    let mut decomps = [G2GlvDecomp {
+        neg: [false; 4],
+        nibbles: [0; 64],
+        len: 0,
+        is_one: false,
+    }; G2_CHUNK];
+    let mut tables = [[G2Affine::zero(); 16]; G2_CHUNK];
+    let mut sub_proj = [G2Projective::zero(); G2_CHUNK * 11];
+    for i in 0..m {
+        decomps[i] = G2GlvDecomp::from_scalar(&s_c[i]);
+        if !p_c[i].infinity && !decomps[i].is_one && decomps[i].len > 0 {
+            let slice: &mut [G2Projective; 11] =
+                (&mut sub_proj[i * 11..(i + 1) * 11]).try_into().unwrap();
+            fill_g2_subset_proj(p_c[i], decomps[i].neg, &mut tables[i], slice);
+        }
+    }
+    let mut sub_norm = [G2Affine::zero(); G2_CHUNK * 11];
+    g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11]);
+    let mut acc_proj = [G2Projective::zero(); G2_CHUNK];
+    for i in 0..m {
+        if p_c[i].infinity || (!decomps[i].is_one && decomps[i].len == 0) {
+            acc_proj[i] = G2Projective::zero();
+        } else if decomps[i].is_one {
+            acc_proj[i] = p_c[i].into_group();
+        } else {
+            write_g2_subset_affine(&mut tables[i], &sub_norm[i * 11..(i + 1) * 11]);
+            acc_proj[i] = decomps[i].eval_with_table(&tables[i]);
+        }
+    }
+    g2_batch_normalize(&acc_proj[..m], out_c);
+}
+
 /// Computes `out[i] = left[i] + [scalar] * right[i]` in affine using a shared `G2GlvDecomp`.
 pub(crate) fn fold_g2_with_decomp(
     left: &[G2Affine],
@@ -703,45 +803,7 @@ pub(crate) fn fold_g2_with_decomp(
     out.par_chunks_mut(chunk_size)
         .zip(left.par_chunks(chunk_size))
         .zip(right.par_chunks(chunk_size))
-        .for_each(|((out_c, l_c), r_c)| {
-            let m = out_c.len();
-            if decomp.is_one {
-                let mut proj = [G2Projective::zero(); G2_CHUNK];
-                for i in 0..m {
-                    let mut acc = r_c[i].into_group();
-                    g2_add_mixed_in_place(&mut acc, &l_c[i]);
-                    proj[i] = acc;
-                }
-                g2_batch_normalize(&proj[..m], out_c);
-                return;
-            }
-            if decomp.len == 0 {
-                out_c.copy_from_slice(l_c);
-                return;
-            }
-
-            let mut tables = [[G2Affine::zero(); 16]; G2_CHUNK];
-            let mut sub_proj = [G2Projective::zero(); G2_CHUNK * 11];
-            for i in 0..m {
-                let slice: &mut [G2Projective; 11] =
-                    (&mut sub_proj[i * 11..(i + 1) * 11]).try_into().unwrap();
-                fill_g2_subset_proj(r_c[i], decomp.neg, &mut tables[i], slice);
-            }
-            let mut sub_norm = [G2Affine::zero(); G2_CHUNK * 11];
-            g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11]);
-            let mut acc_proj = [G2Projective::zero(); G2_CHUNK];
-            for i in 0..m {
-                if r_c[i].infinity {
-                    acc_proj[i] = l_c[i].into_group();
-                } else {
-                    write_g2_subset_affine(&mut tables[i], &sub_norm[i * 11..(i + 1) * 11]);
-                    let mut acc = decomp.eval_with_table(&tables[i]);
-                    g2_add_mixed_in_place(&mut acc, &l_c[i]);
-                    acc_proj[i] = acc;
-                }
-            }
-            g2_batch_normalize(&acc_proj[..m], out_c);
-        });
+        .for_each(|((out_c, l_c), r_c)| fold_g2_chunk(out_c, l_c, r_c, decomp));
     out
 }
 
@@ -763,39 +825,7 @@ pub(crate) fn scale_g2(points: &[G2Affine], scalars: &[Fr]) -> Vec<G2Affine> {
     out.par_chunks_mut(chunk_size)
         .zip(points.par_chunks(chunk_size))
         .zip(scalars.par_chunks(chunk_size))
-        .for_each(|((out_c, p_c), s_c)| {
-            let m = out_c.len();
-            let mut decomps = [G2GlvDecomp {
-                neg: [false; 4],
-                nibbles: [0; 64],
-                len: 0,
-                is_one: false,
-            }; G2_CHUNK];
-            let mut tables = [[G2Affine::zero(); 16]; G2_CHUNK];
-            let mut sub_proj = [G2Projective::zero(); G2_CHUNK * 11];
-            for i in 0..m {
-                decomps[i] = G2GlvDecomp::from_scalar(&s_c[i]);
-                if !p_c[i].infinity && !decomps[i].is_one && decomps[i].len > 0 {
-                    let slice: &mut [G2Projective; 11] =
-                        (&mut sub_proj[i * 11..(i + 1) * 11]).try_into().unwrap();
-                    fill_g2_subset_proj(p_c[i], decomps[i].neg, &mut tables[i], slice);
-                }
-            }
-            let mut sub_norm = [G2Affine::zero(); G2_CHUNK * 11];
-            g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11]);
-            let mut acc_proj = [G2Projective::zero(); G2_CHUNK];
-            for i in 0..m {
-                if p_c[i].infinity || (!decomps[i].is_one && decomps[i].len == 0) {
-                    acc_proj[i] = G2Projective::zero();
-                } else if decomps[i].is_one {
-                    acc_proj[i] = p_c[i].into_group();
-                } else {
-                    write_g2_subset_affine(&mut tables[i], &sub_norm[i * 11..(i + 1) * 11]);
-                    acc_proj[i] = decomps[i].eval_with_table(&tables[i]);
-                }
-            }
-            g2_batch_normalize(&acc_proj[..m], out_c);
-        });
+        .for_each(|((out_c, p_c), s_c)| scale_g2_chunk(out_c, p_c, s_c));
     out
 }
 
