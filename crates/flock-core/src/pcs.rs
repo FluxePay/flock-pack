@@ -1569,20 +1569,7 @@ fn fold_pairs_in_place(v: &mut Vec<F128>, r: F128) {
 /// Round message of the product sumcheck over a dense pair (see
 /// `round_message_terms`).
 fn round_message_pairs(a: &[F128], b: &[F128]) -> (F128, F128) {
-    use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSlice};
-    a.par_chunks(4096)
-        .zip(b.par_chunks(4096))
-        .map(|(ac, bc)| {
-            let mut g_one = F128::ZERO;
-            let mut g_inf = F128::ZERO;
-            for i in 0..ac.len() / 2 {
-                let (a0, a1, b0, b1) = (ac[2 * i], ac[2 * i + 1], bc[2 * i], bc[2 * i + 1]);
-                g_one += a1 * b1;
-                g_inf += (a0 + a1) * (b0 + b1);
-            }
-            (g_one, g_inf)
-        })
-        .reduce(|| (F128::ZERO, F128::ZERO), |x, y| (x.0 + y.0, x.1 + y.1))
+    jagged::round_message_pairs_par(a, b)
 }
 
 /// Reference column bit-bank of the dense stack at `z_row` (the union prover
@@ -1771,9 +1758,10 @@ fn block_first_phase<Ch: Challenger>(
     // q' = q folded over the bound block coordinates.
     let eq_blk = crate::lincheck::build_eq_table(r_blk);
     let n_live_e = live_cols.div_ceil(2);
-    let mut qp = vec![F128::ZERO; blk];
+    let mut qp = take_f128(blk);
     qp.par_chunks_mut(2048).enumerate().for_each(|(ci, chunk)| {
         let off = ci * 2048;
+        chunk.fill(F128::ZERO);
         for e in 0..n_live_e {
             let w = eq_blk[e];
             let src = &q[e * blk + off..e * blk + off + chunk.len()];
@@ -1829,7 +1817,7 @@ fn block_first_phase<Ch: Challenger>(
             (eq_row, s)
         })
         .collect();
-    let mut wp = vec![F128::ZERO; blk];
+    let mut wp = take_f128(blk);
     wp.par_chunks_mut(2048).enumerate().for_each(|(ci, chunk)| {
         let off = ci * 2048;
         for (i, slot) in chunk.iter_mut().enumerate() {
@@ -1859,13 +1847,13 @@ fn block_first_phase<Ch: Challenger>(
 /// The remaining rounds of the merged product sumcheck over `(a0, b0)`
 /// (LSB-first pairs), starting from the caller's round message. `live` bounds
 /// the non-zero prefix of `a0` (fold ranges shrink with it; `b0` must be zero
-/// on `[area, live)`). Appends messages, grinding nonces and challenges;
-/// returns the fully folded pair and the statistics seed captured at
-/// `seed_len` (see `open_batch_mixed_ligerito_seeded`).
+/// on `[area, live)`). Consumes `b0` and reuses it as the second ping-pong
+/// buffer after round 0, needing only one `take_f128(l)` scratch buffer; both
+/// buffers are returned to `crate::scratch::give_f128` before returning.
 #[allow(clippy::too_many_arguments)]
 fn merged_sumcheck_rounds<Ch: Challenger>(
     a0: &[F128],
-    b0: &[F128],
+    mut b0: Vec<F128>,
     live: usize,
     mut g_one: F128,
     mut g_inf: F128,
@@ -1881,13 +1869,13 @@ fn merged_sumcheck_rounds<Ch: Challenger>(
     let n_rounds = l.trailing_zeros() as usize;
     debug_assert_eq!(1usize << n_rounds, l);
     if n_rounds == 0 {
-        return (a0[0], b0[0], None);
+        let out = (a0[0], b0[0], None);
+        give_f128(b0);
+        return out;
     }
     let mut live = live.min(l);
-    let mut sa = crate::scratch::take_f128(l / 2);
-    let mut sb = crate::scratch::take_f128(l / 2);
-    let mut a = crate::scratch::take_f128(l / 4);
-    let mut bb = crate::scratch::take_f128(l / 4);
+    let mid = l / 2;
+    let mut s = take_f128(l);
     let mut cur = l;
     let mut seeded_stats: Option<Vec<F128>> = None;
     for round in 0..n_rounds {
@@ -1903,47 +1891,69 @@ fn merged_sumcheck_rounds<Ch: Challenger>(
         };
         merged_rounds.push((g_one, g_inf));
         rho.push(r);
-        let (a_src, b_src): (&[F128], &[F128]) = if round == 0 { (a0, b0) } else { (&a, &bb) };
         if cur == seed_len && seed_len < l {
             let lv = live.min(cur);
-            let mut g = a_src[..lv].to_vec();
+            let a_src = if round % 2 == 1 {
+                &s[..lv]
+            } else {
+                &b0[..lv]
+            };
+            let mut g = a_src.to_vec();
             g.resize(cur, F128::ZERO);
             seeded_stats = Some(g);
         }
-        if cur > 2 {
-            let lv = live.min(cur);
-            let lhalf = lv / 2;
-            (g_one, g_inf) = jagged::fold_and_round_oop_par(
-                &a_src[..lv],
-                &b_src[..lv],
-                r,
-                &mut sa[..lhalf],
-                &mut sb[..lhalf],
-            );
-            let next = lhalf.next_multiple_of(4).min(half).max(lhalf);
-            for i in lhalf..next {
-                sa[i] = F128::ZERO;
-                sb[i] = F128::ZERO;
+        let fold_step = |a_src: &[F128],
+                         b_src: &[F128],
+                         da: &mut [F128],
+                         db: &mut [F128],
+                         live: &mut usize,
+                         g_one: &mut F128,
+                         g_inf: &mut F128| {
+            if cur > 2 {
+                let lv = (*live).min(cur);
+                let lhalf = lv / 2;
+                (*g_one, *g_inf) = jagged::fold_and_round_oop_par(
+                    &a_src[..lv],
+                    &b_src[..lv],
+                    r,
+                    &mut da[..lhalf],
+                    &mut db[..lhalf],
+                );
+                let next = lhalf.next_multiple_of(4).min(half).max(lhalf);
+                da[lhalf..next].fill(F128::ZERO);
+                db[lhalf..next].fill(F128::ZERO);
+                *live = next;
+            } else {
+                jagged::fold_oop_par(
+                    &a_src[..cur],
+                    &b_src[..cur],
+                    r,
+                    &mut da[..half],
+                    &mut db[..half],
+                );
             }
-            live = next;
+        };
+        if round == 0 {
+            let (da, db) = s.split_at_mut(mid);
+            fold_step(a0, &b0, da, db, &mut live, &mut g_one, &mut g_inf);
+        } else if round % 2 == 1 {
+            let (sa, sb) = (&s[..cur], &s[mid..mid + cur]);
+            let (da, db) = b0.split_at_mut(mid);
+            fold_step(sa, sb, da, db, &mut live, &mut g_one, &mut g_inf);
         } else {
-            jagged::fold_oop_par(
-                &a_src[..cur],
-                &b_src[..cur],
-                r,
-                &mut sa[..half],
-                &mut sb[..half],
-            );
+            let (ba, bb) = (&b0[..cur], &b0[mid..mid + cur]);
+            let (da, db) = s.split_at_mut(mid);
+            fold_step(ba, bb, da, db, &mut live, &mut g_one, &mut g_inf);
         }
-        std::mem::swap(&mut a, &mut sa);
-        std::mem::swap(&mut bb, &mut sb);
         cur = half;
     }
-    let out = (a[0], bb[0], seeded_stats);
-    crate::scratch::give_f128(sa);
-    crate::scratch::give_f128(sb);
-    crate::scratch::give_f128(a);
-    crate::scratch::give_f128(bb);
+    let out = if n_rounds % 2 == 1 {
+        (s[0], s[mid], seeded_stats)
+    } else {
+        (b0[0], b0[mid], seeded_stats)
+    };
+    give_f128(s);
+    give_f128(b0);
     out
 }
 
@@ -2178,7 +2188,7 @@ pub fn open_batch_merged<Ch: Challenger>(
         let (g_one, g_inf) = round_message_pairs(&qp, &wp);
         let (q_eval, w_eval, _) = merged_sumcheck_rounds(
             &qp,
-            &wp,
+            wp,
             qp.len(),
             g_one,
             g_inf,
@@ -2189,6 +2199,7 @@ pub fn open_batch_merged<Ch: Challenger>(
             &mut merged_round_nonces,
             &mut rho,
         );
+        give_f128(qp);
         // Round order → coordinate order: the first k−1 rounds bound the
         // block coordinates n+1.. of the dense index.
         rho.rotate_left(k_cols - 1);
@@ -2210,9 +2221,9 @@ pub fn open_batch_merged<Ch: Challenger>(
         for slot in &mut w[area..live] {
             *slot = F128::ZERO;
         }
-        let out = merged_sumcheck_rounds(
+        merged_sumcheck_rounds(
             &q,
-            &w,
+            w,
             live,
             target + u0,
             u2,
@@ -2222,9 +2233,7 @@ pub fn open_batch_merged<Ch: Challenger>(
             &mut merged_rounds,
             &mut merged_round_nonces,
             &mut rho,
-        );
-        crate::scratch::give_f128(w);
-        out
+        )
     };
     if trace {
         eprintln!(

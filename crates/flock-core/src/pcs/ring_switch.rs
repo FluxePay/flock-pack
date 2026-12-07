@@ -1591,55 +1591,119 @@ pub fn build_fold_byte_table(eq_r_dprime: &[F128]) -> Vec<F128> {
 
 /// One folded output slot: `Σ_{k=0..16} tables[k·256 + byte_k(elem)]`, where
 /// `byte_k` are the 16 little-endian bytes of `elem`. `tables` MUST be a
-/// `build_fold_byte_table` output (length `16·256`). Tree-reduced (depth 4)
-/// rather than a length-15 XOR chain so the adds pipeline.
+/// `build_fold_byte_table` output (length `16·256`).
 #[inline(always)]
 pub(crate) fn fold_one_slot(elem: F128, tables: &[F128]) -> F128 {
-    debug_assert_eq!(tables.len(), FOLD_N_BYTES * FOLD_TABLE_SIZE);
-    let lo_bytes = elem.lo.to_le_bytes();
-    let hi_bytes = elem.hi.to_le_bytes();
-    let tables_ptr = tables.as_ptr();
-    // SAFETY: byte values are u8 (0..256); the max offset is
-    // `15·256 + 255 = 4095 = 16·256 − 1`, in-bounds for the asserted length.
-    let (l0, l1, l2, l3, l4, l5, l6, l7, h0, h1, h2, h3, h4, h5, h6, h7) = unsafe {
-        (
-            *tables_ptr.add(lo_bytes[0] as usize),
-            *tables_ptr.add(FOLD_TABLE_SIZE + lo_bytes[1] as usize),
-            *tables_ptr.add(2 * FOLD_TABLE_SIZE + lo_bytes[2] as usize),
-            *tables_ptr.add(3 * FOLD_TABLE_SIZE + lo_bytes[3] as usize),
-            *tables_ptr.add(4 * FOLD_TABLE_SIZE + lo_bytes[4] as usize),
-            *tables_ptr.add(5 * FOLD_TABLE_SIZE + lo_bytes[5] as usize),
-            *tables_ptr.add(6 * FOLD_TABLE_SIZE + lo_bytes[6] as usize),
-            *tables_ptr.add(7 * FOLD_TABLE_SIZE + lo_bytes[7] as usize),
-            *tables_ptr.add(8 * FOLD_TABLE_SIZE + hi_bytes[0] as usize),
-            *tables_ptr.add(9 * FOLD_TABLE_SIZE + hi_bytes[1] as usize),
-            *tables_ptr.add(10 * FOLD_TABLE_SIZE + hi_bytes[2] as usize),
-            *tables_ptr.add(11 * FOLD_TABLE_SIZE + hi_bytes[3] as usize),
-            *tables_ptr.add(12 * FOLD_TABLE_SIZE + hi_bytes[4] as usize),
-            *tables_ptr.add(13 * FOLD_TABLE_SIZE + hi_bytes[5] as usize),
-            *tables_ptr.add(14 * FOLD_TABLE_SIZE + hi_bytes[6] as usize),
-            *tables_ptr.add(15 * FOLD_TABLE_SIZE + hi_bytes[7] as usize),
-        )
-    };
-    // Level 1: 8 pair sums.
-    let p0 = l0 + l1;
-    let p1 = l2 + l3;
-    let p2 = l4 + l5;
-    let p3 = l6 + l7;
-    let p4 = h0 + h1;
-    let p5 = h2 + h3;
-    let p6 = h4 + h5;
-    let p7 = h6 + h7;
-    // Level 2.
-    let q0 = p0 + p1;
-    let q1 = p2 + p3;
-    let q2 = p4 + p5;
-    let q3 = p6 + p7;
-    // Level 3.
-    let r0 = q0 + q1;
-    let r1 = q2 + q3;
-    // Level 4.
-    r0 + r1
+    assert!(tables.len() >= FOLD_N_BYTES * FOLD_TABLE_SIZE);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128};
+        let lo = elem.lo;
+        let hi = elem.hi;
+        let t = tables.as_ptr() as *const __m128i;
+        // SAFETY: `tables.len() >= 16 * 256` is asserted above; every masked
+        // byte is in `0..256`, so max offset is `15 * 256 + 255 = 4095`.
+        // `F128` is `#[repr(C, align(16))]` matching `__m128i`.
+        unsafe {
+            let mut a0 = _mm_loadu_si128(t.add((lo & 0xFF) as usize));
+            let mut a1 = _mm_loadu_si128(t.add(FOLD_TABLE_SIZE + ((lo >> 8) & 0xFF) as usize));
+            let mut a2 = _mm_loadu_si128(t.add(2 * FOLD_TABLE_SIZE + ((lo >> 16) & 0xFF) as usize));
+            let mut a3 = _mm_loadu_si128(t.add(3 * FOLD_TABLE_SIZE + ((lo >> 24) & 0xFF) as usize));
+            a0 = _mm_xor_si128(
+                a0,
+                _mm_loadu_si128(t.add(4 * FOLD_TABLE_SIZE + ((lo >> 32) & 0xFF) as usize)),
+            );
+            a1 = _mm_xor_si128(
+                a1,
+                _mm_loadu_si128(t.add(5 * FOLD_TABLE_SIZE + ((lo >> 40) & 0xFF) as usize)),
+            );
+            a2 = _mm_xor_si128(
+                a2,
+                _mm_loadu_si128(t.add(6 * FOLD_TABLE_SIZE + ((lo >> 48) & 0xFF) as usize)),
+            );
+            a3 = _mm_xor_si128(
+                a3,
+                _mm_loadu_si128(t.add(7 * FOLD_TABLE_SIZE + ((lo >> 56) & 0xFF) as usize)),
+            );
+            a0 = _mm_xor_si128(
+                a0,
+                _mm_loadu_si128(t.add(8 * FOLD_TABLE_SIZE + (hi & 0xFF) as usize)),
+            );
+            a1 = _mm_xor_si128(
+                a1,
+                _mm_loadu_si128(t.add(9 * FOLD_TABLE_SIZE + ((hi >> 8) & 0xFF) as usize)),
+            );
+            a2 = _mm_xor_si128(
+                a2,
+                _mm_loadu_si128(t.add(10 * FOLD_TABLE_SIZE + ((hi >> 16) & 0xFF) as usize)),
+            );
+            a3 = _mm_xor_si128(
+                a3,
+                _mm_loadu_si128(t.add(11 * FOLD_TABLE_SIZE + ((hi >> 24) & 0xFF) as usize)),
+            );
+            a0 = _mm_xor_si128(
+                a0,
+                _mm_loadu_si128(t.add(12 * FOLD_TABLE_SIZE + ((hi >> 32) & 0xFF) as usize)),
+            );
+            a1 = _mm_xor_si128(
+                a1,
+                _mm_loadu_si128(t.add(13 * FOLD_TABLE_SIZE + ((hi >> 40) & 0xFF) as usize)),
+            );
+            a2 = _mm_xor_si128(
+                a2,
+                _mm_loadu_si128(t.add(14 * FOLD_TABLE_SIZE + ((hi >> 48) & 0xFF) as usize)),
+            );
+            a3 = _mm_xor_si128(
+                a3,
+                _mm_loadu_si128(t.add(15 * FOLD_TABLE_SIZE + ((hi >> 56) & 0xFF) as usize)),
+            );
+            let res = _mm_xor_si128(_mm_xor_si128(a0, a1), _mm_xor_si128(a2, a3));
+            let mut out = F128::ZERO;
+            _mm_storeu_si128(&mut out as *mut F128 as *mut __m128i, res);
+            out
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        let lo_bytes = elem.lo.to_le_bytes();
+        let hi_bytes = elem.hi.to_le_bytes();
+        let tables_ptr = tables.as_ptr();
+        // SAFETY: byte values are u8 (0..256); the max offset is
+        // `15·256 + 255 = 4095 = 16·256 − 1`, in-bounds for the asserted length.
+        let (l0, l1, l2, l3, l4, l5, l6, l7, h0, h1, h2, h3, h4, h5, h6, h7) = unsafe {
+            (
+                *tables_ptr.add(lo_bytes[0] as usize),
+                *tables_ptr.add(FOLD_TABLE_SIZE + lo_bytes[1] as usize),
+                *tables_ptr.add(2 * FOLD_TABLE_SIZE + lo_bytes[2] as usize),
+                *tables_ptr.add(3 * FOLD_TABLE_SIZE + lo_bytes[3] as usize),
+                *tables_ptr.add(4 * FOLD_TABLE_SIZE + lo_bytes[4] as usize),
+                *tables_ptr.add(5 * FOLD_TABLE_SIZE + lo_bytes[5] as usize),
+                *tables_ptr.add(6 * FOLD_TABLE_SIZE + lo_bytes[6] as usize),
+                *tables_ptr.add(7 * FOLD_TABLE_SIZE + lo_bytes[7] as usize),
+                *tables_ptr.add(8 * FOLD_TABLE_SIZE + hi_bytes[0] as usize),
+                *tables_ptr.add(9 * FOLD_TABLE_SIZE + hi_bytes[1] as usize),
+                *tables_ptr.add(10 * FOLD_TABLE_SIZE + hi_bytes[2] as usize),
+                *tables_ptr.add(11 * FOLD_TABLE_SIZE + hi_bytes[3] as usize),
+                *tables_ptr.add(12 * FOLD_TABLE_SIZE + hi_bytes[4] as usize),
+                *tables_ptr.add(13 * FOLD_TABLE_SIZE + hi_bytes[5] as usize),
+                *tables_ptr.add(14 * FOLD_TABLE_SIZE + hi_bytes[6] as usize),
+                *tables_ptr.add(15 * FOLD_TABLE_SIZE + hi_bytes[7] as usize),
+            )
+        };
+        let p0 = l0 + l1;
+        let p1 = l2 + l3;
+        let p2 = l4 + l5;
+        let p3 = l6 + l7;
+        let p4 = h0 + h1;
+        let p5 = h2 + h3;
+        let p6 = h4 + h5;
+        let p7 = h6 + h7;
+        let q0 = p0 + p1;
+        let q1 = p2 + p3;
+        let q2 = p4 + p5;
+        let q3 = p6 + p7;
+        (q0 + q1) + (q2 + q3)
+    }
 }
 
 /// Per-output-index value of a [`RsEqInd::DeferredDense`] fold (the value the
