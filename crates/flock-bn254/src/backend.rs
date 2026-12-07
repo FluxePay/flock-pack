@@ -1558,13 +1558,13 @@ impl CompiledTrace {
                 UnionSlotProverInput::in_place(
                     move |dst| {
                         let start = Instant::now();
-                        let stripe = t.fill(&self.trace, w, nu, dst);
+                        t.fill_without_stripe(&self.trace, w, nu, dst);
                         let end = Instant::now();
                         let mut span = witness_span.lock().unwrap();
                         span.0 = Some(span.0.map_or(start, |v| v.min(start)));
                         span.1 = Some(span.1.map_or(end, |v| v.max(end)));
                         eprintln!("WITNESS {:?} {:?}", t.kind, end - start);
-                        stripe
+                        Vec::new()
                     },
                     t.table.r1cs.csc_lincheck_circuit(),
                 )

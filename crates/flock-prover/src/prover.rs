@@ -934,12 +934,18 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
             t.elapsed().as_secs_f64() * 1e3
         );
     }
-    // Element slots' stripes are empty; `zip` truncates to the boolean prefix.
+    // Element slots' stripes are empty; discard any caller-allocated stripes
+    // immediately since lincheck folds directly from the committed dense stack `q`.
     let mut stripes = stripes;
     let element_stripes = stripes.split_off(union.num_boolean());
     debug_assert!(element_stripes.iter().all(|s| s.is_empty()));
-    let linchecks: Vec<(Vec<u8>, &dyn LincheckCircuit)> =
-        stripes.into_iter().zip(circuits).collect();
+    for stripe in stripes {
+        if !stripe.is_empty() {
+            give_u8(stripe);
+        }
+    }
+    let bool_circuits: Vec<&dyn LincheckCircuit> =
+        circuits.into_iter().take(union.num_boolean()).collect();
 
     // True dense-stack commit (height-n_t stacking): commit the compacted
     // stack q — the declared n_t-row prefix of every used chunk-column;
@@ -1140,20 +1146,15 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
 
             let x_ab = union.x_ab_from_multilinear_values(z_skip, &mlv_challenges);
 
-            let lc_slots: Vec<lincheck::UnionLincheckSlot<'_>> = linchecks
-                .iter()
-                .map(|(stripe, circuit)| lincheck::UnionLincheckSlot {
-                    z_lincheck: stripe,
-                    circuit: *circuit,
-                })
-                .collect();
-            let (lc_proof, lc_claim, z_vec_pre) = lincheck::prove_union_capture_z_vec_with_grinding(
-                union,
-                &lc_slots,
-                &x_ab,
-                pcs_params.lincheck_grinding(),
-                challenger,
-            );
+            let (lc_proof, lc_claim, z_vec_pre) =
+                lincheck::UnionLincheckSlot::prove_union_from_dense_q_with_grinding(
+                    union,
+                    &bool_circuits,
+                    q_ref_outer,
+                    &x_ab,
+                    pcs_params.lincheck_grinding(),
+                    challenger,
+                );
 
             let ab = ZClaim {
                 point: union.ab_claim_point(
@@ -1197,7 +1198,11 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
             let banks = if pcs::rectangular_prefix_columns(&union.jagged_heights(), nu).is_some() {
                 let t_b = std::time::Instant::now();
                 assert!(zc_r_rest.len() > nu, "C claim point too short");
-                let bank_c = lincheck::union_bitbank_fold(union, &lc_slots, &zc_r_rest[1..1 + nu]);
+                let bank_c = lincheck::UnionLincheckSlot::bitbank_fold_from_dense_q(
+                    union,
+                    q_ref_outer,
+                    &zc_r_rest[1..1 + nu],
+                );
                 if std::env::var("PCS_TRACE").is_ok() {
                     eprintln!(
                         "  [prove_union] C-claim bit-bank fold: {:6.2} ms",
@@ -1255,16 +1260,13 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
             t.elapsed().as_secs_f64() * 1e3
         );
     }
-    // Recycle a/b and lincheck stripes warm into the scratch pool.
+    // Recycle a/b warm into the scratch pool.
     if give_back {
         give_f128(a_packed_f128);
         give_f128(b_packed_f128);
     } else {
         union.give_back_witness_buffer(a_packed_f128);
         union.give_back_witness_buffer(b_packed_f128);
-    }
-    for (stripe, _) in linchecks {
-        give_u8(stripe);
     }
 
     let all_rs_precomputed = match &boolean {
