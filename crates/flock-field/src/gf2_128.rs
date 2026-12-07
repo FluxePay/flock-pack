@@ -700,22 +700,52 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
     #[test]
     fn all_x86_variants_agree() {
+        use crate::gf2_128::software::{
+            ghash_mul_unreduced as ghash_mul_unreduced_software,
+            ghash_square as ghash_square_software,
+        };
+        use crate::gf2_128::x86_64::ghash_square_x86;
+
+        let edge_vals = [
+            F128::ZERO,
+            F128::ONE,
+            F128::generator(),
+            F128::new(1u64 << 63, 0),
+            F128::new(0, 1),
+            F128::new(0, 1u64 << 63),
+            F128::new(u64::MAX, 0),
+            F128::new(0, u64::MAX),
+            F128::new(u64::MAX, u64::MAX),
+            F128::new(0x87, 0),
+            F128::new(0x5555_5555_5555_5555, 0xAAAA_AAAA_AAAA_AAAA),
+        ];
+        let mut pairs: Vec<(F128, F128)> = Vec::new();
+        for &a in &edge_vals {
+            for &b in &edge_vals {
+                pairs.push((a, b));
+            }
+        }
         let mut rng = Rng::new(8);
-        for _ in 0..128 {
-            let a = rng.f128();
-            let b = rng.f128();
+        for _ in 0..1024 {
+            pairs.push((rng.f128(), rng.f128()));
+        }
+        for (a, b) in pairs {
             let sw = ghash_mul_software(a, b);
+            let sw_un = ghash_mul_unreduced_software(a, b);
+            let sw_sq = ghash_square_software(a);
             let sb = unsafe { ghash_mul_schoolbook_x86_64(a, b) };
             let ka = unsafe { ghash_mul_karatsuba_x86_64(a, b) };
             let kb = unsafe { ghash_mul_karatsuba_barrett_x86_64(a, b) };
             let bi = unsafe { ghash_mul_binius_x86_64(a, b) };
-            // Unreduced + deferred reduce must match the direct software product.
-            let un = unsafe { ghash_mul_unreduced_x86_64(a, b) }.reduce();
+            let un = unsafe { ghash_mul_unreduced_x86_64(a, b) };
+            let sq = unsafe { ghash_square_x86(a) };
             assert_eq!(sw, sb, "schoolbook");
             assert_eq!(sw, ka, "karatsuba");
             assert_eq!(sw, kb, "karatsuba_barrett");
             assert_eq!(sw, bi, "binius");
-            assert_eq!(sw, un, "unreduced");
+            assert_eq!(sw_un, un, "unreduced raw 256-bit");
+            assert_eq!(sw, un.reduce(), "unreduced reduced");
+            assert_eq!(sw_sq, sq, "square");
         }
     }
 

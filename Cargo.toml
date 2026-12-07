@@ -67,6 +67,13 @@ doc_overindented_list_items = "allow"
 unusual_byte_groupings = "allow"
 wildcard_imports = "deny"
 
+[profile.release]
+# ThinLTO + single codegen unit enables cross-crate inlining (e.g. F128 ops
+# across flock-field / flock-core / flock-prover) matching [profile.bench].
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
 [profile.bench]
 # line-tables-only adds function names + line numbers for sampling profilers
 # (samply, Instruments) at minimal compile-time cost.

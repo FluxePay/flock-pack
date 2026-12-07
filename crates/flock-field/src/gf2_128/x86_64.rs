@@ -1,201 +1,167 @@
 use core::arch::x86_64::{
-    __m128i, __m512i, _mm_clmulepi64_si128, _mm_extract_epi64, _mm_set_epi64x, _mm_slli_si128,
-    _mm_xor_si128, _mm512_bslli_epi128, _mm512_clmulepi64_epi128, _mm512_extracti32x4_epi32,
-    _mm512_loadu_si512, _mm512_set_epi64, _mm512_setzero_si512, _mm512_xor_si512,
+    __m128i, _mm_bslli_si128, _mm_bsrli_si128, _mm_clmulepi64_si128, _mm_set_epi64x, _mm_xor_si128,
+};
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+use core::arch::x86_64::{
+    __m512i, _mm_extract_epi64, _mm512_bslli_epi128, _mm512_clmulepi64_epi128,
+    _mm512_extracti32x4_epi32, _mm512_loadu_si512, _mm512_set_epi64, _mm512_setzero_si512,
+    _mm512_xor_si512,
 };
 
 use crate::gf2_128::{F128, F256Unreduced, ghash_reduce};
 
-/// 64×64 carry-less product, returned as a 128-bit vector {lo, hi}.
-///
-/// # Safety
-/// Caller must ensure `pclmulqdq` (and `sse4.1` for the lane extracts in
-/// callers) is enabled — statically satisfied since every caller is itself
-/// `#[target_feature(enable = "pclmulqdq,sse4.1")]`.
-#[inline]
-#[target_feature(enable = "pclmulqdq,sse4.1")]
-unsafe fn pmull(a: u64, b: u64) -> __m128i {
-    let va = _mm_set_epi64x(0, a as i64);
-    let vb = _mm_set_epi64x(0, b as i64);
-    // IMM8 = 0x00: low qword of a × low qword of b.
-    _mm_clmulepi64_si128::<0x00>(va, vb)
+#[inline(always)]
+fn f128_to_m128i(x: F128) -> __m128i {
+    // SAFETY: `F128` is `#[repr(C, align(16))]` with `{ lo: u64, hi: u64 }`,
+    // matching `__m128i` in size, alignment, and little-endian lane order.
+    unsafe { core::mem::transmute(x) }
 }
 
-#[inline]
-#[target_feature(enable = "sse4.1")]
-unsafe fn lane0(v: __m128i) -> u64 {
-    _mm_extract_epi64::<0>(v) as u64
+#[inline(always)]
+fn m128i_to_f128(v: __m128i) -> F128 {
+    // SAFETY: same size, alignment, and little-endian layout as `F128`.
+    unsafe { core::mem::transmute(v) }
 }
 
+/// Per-lane reduction-poly low word: `{ lo: 0x87, hi: 0 }`.
 #[inline]
-#[target_feature(enable = "sse4.1")]
-unsafe fn lane1(v: __m128i) -> u64 {
-    _mm_extract_epi64::<1>(v) as u64
+#[target_feature(enable = "sse2")]
+unsafe fn ghash_poly_x1() -> __m128i {
+    _mm_set_epi64x(0, 0x87)
+}
+
+/// One recursive reduction stage: `t0 + x^64 · t1 (mod x^128 + 0x87)`.
+#[inline]
+#[target_feature(enable = "pclmulqdq")]
+unsafe fn gf2_128_reduce_x1(t0: __m128i, t1: __m128i, poly: __m128i) -> __m128i {
+    let shifted = _mm_bslli_si128::<8>(t1);
+    let red = _mm_clmulepi64_si128::<0x01>(t1, poly);
+    _mm_xor_si128(_mm_xor_si128(t0, shifted), red)
 }
 
 /// Schoolbook 4 CLMUL — fully independent products, then scalar reduction.
 ///
 /// # Safety
-/// Requires `pclmulqdq` and `sse4.1`, as declared by the target-feature
-/// attribute.
-#[target_feature(enable = "pclmulqdq,sse4.1")]
+/// Requires `pclmulqdq`, as declared by the target-feature attribute.
+#[inline]
+#[target_feature(enable = "pclmulqdq")]
 pub unsafe fn ghash_mul_schoolbook(a: F128, b: F128) -> F128 {
-    // SAFETY: function carries the required target features.
-    unsafe {
-        let p_ll = pmull(a.lo, b.lo);
-        let p_lh = pmull(a.lo, b.hi);
-        let p_hl = pmull(a.hi, b.lo);
-        let p_hh = pmull(a.hi, b.hi);
+    let va = f128_to_m128i(a);
+    let vb = f128_to_m128i(b);
+    let p_ll = _mm_clmulepi64_si128::<0x00>(va, vb);
+    let p_lh = _mm_clmulepi64_si128::<0x10>(va, vb);
+    let p_hl = _mm_clmulepi64_si128::<0x01>(va, vb);
+    let p_hh = _mm_clmulepi64_si128::<0x11>(va, vb);
 
-        let cross = _mm_xor_si128(p_lh, p_hl);
-        let cr_lo = lane0(cross);
-        let cr_hi = lane1(cross);
+    let cross = _mm_xor_si128(p_lh, p_hl);
+    let lo = m128i_to_f128(_mm_xor_si128(p_ll, _mm_bslli_si128::<8>(cross)));
+    let hi = m128i_to_f128(_mm_xor_si128(p_hh, _mm_bsrli_si128::<8>(cross)));
 
-        ghash_reduce(
-            lane0(p_ll),
-            lane1(p_ll) ^ cr_lo,
-            lane0(p_hh) ^ cr_hi,
-            lane1(p_hh),
-        )
-    }
+    ghash_reduce(lo.lo, lo.hi, hi.lo, hi.hi)
 }
 
 /// Binius-style: schoolbook 4 CLMUL + recursive 2-stage reduction (2 CLMUL).
-/// Direct port of `aarch64::ghash_mul_binius`. `vextq_u64::<1>(zero, t)`
-/// (= {0, t.lo}) becomes `_mm_slli_si128::<8>(t)` — an 8-byte left shift
-/// that moves the low qword into the high lane and zeroes the low lane.
 ///
 /// # Safety
-/// Requires `pclmulqdq` and `sse4.1`, as declared by the target-feature
-/// attribute.
-#[target_feature(enable = "pclmulqdq,sse4.1")]
+/// Requires `pclmulqdq`, as declared by the target-feature attribute.
+#[inline]
+#[target_feature(enable = "pclmulqdq")]
 pub unsafe fn ghash_mul_binius(a: F128, b: F128) -> F128 {
     // SAFETY: function carries the required target features.
     unsafe {
-        let t0 = pmull(a.lo, b.lo);
-        let t1a = pmull(a.lo, b.hi);
-        let t1b = pmull(a.hi, b.lo);
-        let t2 = pmull(a.hi, b.hi);
-        let mut t1 = _mm_xor_si128(t1a, t1b);
+        let va = f128_to_m128i(a);
+        let vb = f128_to_m128i(b);
+        let poly = ghash_poly_x1();
 
-        // First reduce: t1 = t1 + x^64 · t2 (mod p).
-        let t2_shifted = _mm_slli_si128::<8>(t2); // {0, t2.lo}
-        t1 = _mm_xor_si128(t1, t2_shifted);
-        let t2_red = pmull(lane1(t2), 0x87);
-        t1 = _mm_xor_si128(t1, t2_red);
-
-        // Second reduce: t0 = t0 + x^64 · t1 (mod p).
-        let t1_shifted = _mm_slli_si128::<8>(t1); // {0, t1.lo}
-        let mut t0 = _mm_xor_si128(t0, t1_shifted);
-        let t1_red = pmull(lane1(t1), 0x87);
-        t0 = _mm_xor_si128(t0, t1_red);
-
-        F128 {
-            lo: lane0(t0),
-            hi: lane1(t0),
-        }
+        let t0 = _mm_clmulepi64_si128::<0x00>(va, vb);
+        let t1a = _mm_clmulepi64_si128::<0x10>(va, vb);
+        let t1b = _mm_clmulepi64_si128::<0x01>(va, vb);
+        let t2 = _mm_clmulepi64_si128::<0x11>(va, vb);
+        let t1 = gf2_128_reduce_x1(_mm_xor_si128(t1a, t1b), t2, poly);
+        m128i_to_f128(gf2_128_reduce_x1(t0, t1, poly))
     }
 }
 
-/// Karatsuba 3 CLMUL — middle term depends on XOR of inputs. Port of
-/// `aarch64::ghash_mul_karatsuba`.
+/// Karatsuba 3 CLMUL — middle term depends on XOR of inputs, then scalar reduction.
 ///
 /// # Safety
-/// Requires `pclmulqdq` and `sse4.1`, as declared by the target-feature
-/// attribute.
-#[target_feature(enable = "pclmulqdq,sse4.1")]
+/// Requires `pclmulqdq`, as declared by the target-feature attribute.
+#[inline]
+#[target_feature(enable = "pclmulqdq")]
 pub unsafe fn ghash_mul_karatsuba(a: F128, b: F128) -> F128 {
-    // SAFETY: function carries the required target features.
-    unsafe {
-        let p0 = pmull(a.lo, b.lo);
-        let p1 = pmull(a.hi, b.hi);
-        let pm = pmull(a.lo ^ a.hi, b.lo ^ b.hi);
+    let va = f128_to_m128i(a);
+    let vb = f128_to_m128i(b);
+    let p0 = _mm_clmulepi64_si128::<0x00>(va, vb);
+    let p1 = _mm_clmulepi64_si128::<0x11>(va, vb);
+    let va_xor = _mm_xor_si128(va, _mm_bsrli_si128::<8>(va));
+    let vb_xor = _mm_xor_si128(vb, _mm_bsrli_si128::<8>(vb));
+    let pm = _mm_clmulepi64_si128::<0x00>(va_xor, vb_xor);
+    let cross = _mm_xor_si128(_mm_xor_si128(pm, p0), p1);
 
-        let p0_lo = lane0(p0);
-        let p0_hi = lane1(p0);
-        let p1_lo = lane0(p1);
-        let p1_hi = lane1(p1);
-        let pm_lo = lane0(pm);
-        let pm_hi = lane1(pm);
-
-        let cross_lo = pm_lo ^ p0_lo ^ p1_lo;
-        let cross_hi = pm_hi ^ p0_hi ^ p1_hi;
-
-        ghash_reduce(p0_lo, p0_hi ^ cross_lo, p1_lo ^ cross_hi, p1_hi)
-    }
+    let lo = m128i_to_f128(_mm_xor_si128(p0, _mm_bslli_si128::<8>(cross)));
+    let hi = m128i_to_f128(_mm_xor_si128(p1, _mm_bsrli_si128::<8>(cross)));
+    ghash_reduce(lo.lo, lo.hi, hi.lo, hi.hi)
 }
 
-/// Karatsuba 3 CLMUL + Barrett 2 CLMUL = 5 CLMUL total. Port of
-/// `aarch64::ghash_mul_karatsuba_barrett`.
+/// Direct-XMM Karatsuba 3 CLMUL + 2-stage `0x87` reduction = 5 CLMUL total.
+///
+/// Keeps all operands and intermediates in XMM registers without GPR transfers.
+/// `d2` reduction overlaps with the Karatsuba middle product `dm`.
 ///
 /// # Safety
-/// Requires `pclmulqdq` and `sse4.1`, as declared by the target-feature
-/// attribute.
-#[target_feature(enable = "pclmulqdq,sse4.1")]
+/// Requires `pclmulqdq`, as declared by the target-feature attribute.
+#[inline]
+#[target_feature(enable = "pclmulqdq")]
 pub unsafe fn ghash_mul_karatsuba_barrett(a: F128, b: F128) -> F128 {
     // SAFETY: function carries the required target features.
     unsafe {
-        let d0 = pmull(a.lo, b.lo);
-        let d2 = pmull(a.hi, b.hi);
-        let dm = pmull(a.lo ^ a.hi, b.lo ^ b.hi);
-        let d1 = _mm_xor_si128(_mm_xor_si128(dm, d0), d2);
+        let va = f128_to_m128i(a);
+        let vb = f128_to_m128i(b);
+        let poly = ghash_poly_x1();
 
-        let d0_lo = lane0(d0);
-        let d0_hi = lane1(d0);
-        let d1_lo = lane0(d1);
-        let d1_hi = lane1(d1);
-        let d2_lo = lane0(d2);
-        let d2_hi = lane1(d2);
+        let d0 = _mm_clmulepi64_si128::<0x00>(va, vb);
+        let d2 = _mm_clmulepi64_si128::<0x11>(va, vb);
+        let va_xor = _mm_xor_si128(va, _mm_bsrli_si128::<8>(va));
+        let vb_xor = _mm_xor_si128(vb, _mm_bsrli_si128::<8>(vb));
+        let dm = _mm_clmulepi64_si128::<0x00>(va_xor, vb_xor);
 
-        let lo_lo = d0_lo;
-        let lo_hi = d0_hi ^ d1_lo;
-        let hi_lo = d2_lo ^ d1_hi;
-        let hi_hi = d2_hi;
+        // Stage 1: fold d2 into d1 = dm ^ d0 ^ d2, overlapping d2.hi * 0x87 with dm.
+        let d2_red = _mm_xor_si128(
+            _mm_xor_si128(d2, _mm_bslli_si128::<8>(d2)),
+            _mm_clmulepi64_si128::<0x01>(d2, poly),
+        );
+        let t1 = _mm_xor_si128(_mm_xor_si128(dm, d0), d2_red);
 
-        let r_hi = pmull(hi_hi, 0x87);
-        let r_lo = pmull(hi_lo, 0x87);
-
-        let r_lo_lo = lane0(r_lo);
-        let r_lo_hi = lane1(r_lo);
-        let r_hi_lo = lane0(r_hi);
-        let r_hi_hi = lane1(r_hi);
-
-        // hi_hi · 0x87 has degree ≤ 70, so r_hi_hi has at most 7 bits.
-        let ov = r_hi_hi;
-        let corr = ov ^ (ov << 1) ^ (ov << 2) ^ (ov << 7);
-
-        F128 {
-            lo: lo_lo ^ r_lo_lo ^ corr,
-            hi: lo_hi ^ r_lo_hi ^ r_hi_lo,
-        }
+        // Stage 2: fold t1 into d0.
+        m128i_to_f128(gf2_128_reduce_x1(d0, t1, poly))
     }
 }
 
-/// 256-bit unreduced schoolbook product, for XOR-accumulation then one
-/// deferred `reduce()`. Port of `aarch64::ghash_mul_unreduced_neon`.
+/// 256-bit unreduced Karatsuba product (3 CLMULs in XMM), for XOR-accumulation
+/// followed by a single deferred `reduce()`.
 ///
 /// # Safety
-/// Requires `pclmulqdq` and `sse4.1`, as declared by the target-feature
-/// attribute.
-#[target_feature(enable = "pclmulqdq,sse4.1")]
+/// Requires `pclmulqdq`, as declared by the target-feature attribute.
+#[inline]
+#[target_feature(enable = "pclmulqdq")]
 pub unsafe fn ghash_mul_unreduced_x86(a: F128, b: F128) -> F256Unreduced {
-    // SAFETY: function carries the required target features.
-    unsafe {
-        let p_ll = pmull(a.lo, b.lo);
-        let p_lh = pmull(a.lo, b.hi);
-        let p_hl = pmull(a.hi, b.lo);
-        let p_hh = pmull(a.hi, b.hi);
+    let va = f128_to_m128i(a);
+    let vb = f128_to_m128i(b);
+    let p_ll = _mm_clmulepi64_si128::<0x00>(va, vb);
+    let p_hh = _mm_clmulepi64_si128::<0x11>(va, vb);
+    let va_xor = _mm_xor_si128(va, _mm_bsrli_si128::<8>(va));
+    let vb_xor = _mm_xor_si128(vb, _mm_bsrli_si128::<8>(vb));
+    let pm = _mm_clmulepi64_si128::<0x00>(va_xor, vb_xor);
+    let cross = _mm_xor_si128(_mm_xor_si128(pm, p_ll), p_hh);
 
-        let cross = _mm_xor_si128(p_lh, p_hl);
-        let cr_lo = lane0(cross);
-        let cr_hi = lane1(cross);
+    let lo = m128i_to_f128(_mm_xor_si128(p_ll, _mm_bslli_si128::<8>(cross)));
+    let hi = m128i_to_f128(_mm_xor_si128(p_hh, _mm_bsrli_si128::<8>(cross)));
 
-        F256Unreduced {
-            r0: lane0(p_ll),
-            r1: lane1(p_ll) ^ cr_lo,
-            r2: lane0(p_hh) ^ cr_hi,
-            r3: lane1(p_hh),
-        }
+    F256Unreduced {
+        r0: lo.lo,
+        r1: lo.hi,
+        r2: hi.lo,
+        r3: hi.hi,
     }
 }
 
@@ -393,18 +359,23 @@ impl WideGhashX4 {
 }
 
 /// Dedicated square: carry-less squaring has no cross term (`(a+b)^2 = a^2 + b^2`
-/// over GF(2)), so only the two diagonal CLMULs are needed — half the CLMUL of
-/// a general multiply.
+/// over GF(2)), so only the two diagonal CLMULs plus 2-stage reduction are needed.
 ///
 /// # Safety
-/// Requires `pclmulqdq` and `sse4.1`, as declared by the target-feature
-/// attribute.
-#[target_feature(enable = "pclmulqdq,sse4.1")]
+/// Requires `pclmulqdq`, as declared by the target-feature attribute.
+#[inline]
+#[target_feature(enable = "pclmulqdq")]
 pub unsafe fn ghash_square_x86(a: F128) -> F128 {
     // SAFETY: function carries the required target features.
     unsafe {
-        let lo2 = pmull(a.lo, a.lo);
-        let hi2 = pmull(a.hi, a.hi);
-        ghash_reduce(lane0(lo2), lane1(lo2), lane0(hi2), lane1(hi2))
+        let va = f128_to_m128i(a);
+        let poly = ghash_poly_x1();
+        let d0 = _mm_clmulepi64_si128::<0x00>(va, va);
+        let d2 = _mm_clmulepi64_si128::<0x11>(va, va);
+        let t1 = _mm_xor_si128(
+            _mm_bslli_si128::<8>(d2),
+            _mm_clmulepi64_si128::<0x01>(d2, poly),
+        );
+        m128i_to_f128(gf2_128_reduce_x1(d0, t1, poly))
     }
 }
