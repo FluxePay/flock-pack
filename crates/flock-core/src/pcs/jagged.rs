@@ -2895,7 +2895,7 @@ fn build_combined_weight_and_msg(
     // Guard-zero slots past `area` that `VirtualPair`'s rounded-up 4-wide live
     // prefix can read on recycled scratch memory.
     let area_usize = (area as usize).min(n);
-    let guard_end = area_usize.next_multiple_of(4).clamp(4, n);
+    let guard_end = area_usize.next_multiple_of(4).max(4).min(n);
     a[area_usize..guard_end].fill(F128::ZERO);
     (a, (u1.reduce(), ui.reduce()))
 }
@@ -3448,7 +3448,7 @@ struct VirtualPair {
 
 impl VirtualPair {
     /// `live`: prefix outside of which the caller guarantees `x` is zero
-    /// (with guard slots `live..live.next_multiple_of(4).clamp(4, n)` zeroed).
+    /// (with guard slots `live..live.next_multiple_of(4).max(4).min(n)` zeroed).
     fn new(x: Vec<F128>, partner: Partner, rho: &[F128], round: usize, live: usize) -> Self {
         debug_assert!(live <= x.len());
         debug_assert_eq!(x.len(), 1usize << (rho.len() - round));
@@ -3456,7 +3456,7 @@ impl VirtualPair {
         Self {
             sx: take_f128(n / 2),
             split: None,
-            live: live.next_multiple_of(4).clamp(4, n),
+            live: live.next_multiple_of(4).max(4).min(n),
             x,
             flip: false,
             partner,
@@ -3483,7 +3483,7 @@ impl VirtualPair {
             x: buf,
             sx: Vec::new(),
             split: Some(n),
-            live: live.next_multiple_of(4).clamp(4, n),
+            live: live.next_multiple_of(4).max(4).min(n),
             flip: false,
             partner,
             rho: rho.to_vec(),
@@ -5728,10 +5728,11 @@ mod simd {
         ao: &mut [F128],
         bo: &mut [F128],
     ) -> (F256Unreduced, F256Unreduced) {
-        debug_assert_eq!(a.len(), 2 * ao.len());
-        debug_assert_eq!(b.len(), 2 * bo.len());
+        assert_eq!(a.len(), 2 * ao.len());
+        assert_eq!(b.len(), 2 * bo.len());
+        assert!(ao.len().is_multiple_of(2));
         const TILE: usize = 128;
-        let n_out = ao.len() & !1;
+        let n_out = ao.len();
         let mut g1 = F256Unreduced::ZERO;
         let mut gi = F256Unreduced::ZERO;
         let mut off = 0usize;
@@ -5841,9 +5842,11 @@ mod simd {
         partner: &Partner,
         eq: &SplitEq,
     ) -> (F256Unreduced, F256Unreduced) {
+        assert_eq!(a.len(), 2 * ao.len());
+        assert!(ao.len().is_multiple_of(2));
         const TILE: usize = 128;
         let mut p_buf = [F128::ZERO; TILE];
-        let n_out = ao.len() & !1;
+        let n_out = ao.len();
         let mut u1 = F256Unreduced::ZERO;
         let mut ui = F256Unreduced::ZERO;
         let mut off = 0usize;
@@ -6462,6 +6465,43 @@ mod tests {
                 let (params, _q) = random_instance(&mut ch, n, k, m);
                 check_multipoint(&params, &mut ch, &format!("n={n} k={k} m={m} rep={rep}"));
             }
+        }
+    }
+
+    #[test]
+    fn multipoint_twisted_small_domains_m1_m2() {
+        let mut ch = RandomChallenger::new(0x4D50_0102);
+        for &(n, k, m, heights) in &[
+            (1usize, 1usize, 1usize, [1u64, 1u64].as_slice()),
+            (1, 1, 1, [1, 0].as_slice()),
+            (1, 1, 2, [2, 2].as_slice()),
+            (1, 1, 2, [2, 1].as_slice()),
+            (2, 1, 2, [3, 1].as_slice()),
+        ] {
+            let params = JaggedParams::from_heights(heights, n, m);
+            let label = format!("small n={n} k={k} m={m} h={heights:?}");
+            check_multipoint(&params, &mut ch, &label);
+
+            let rho = sample_vec(&mut ch, m);
+            let g_r = sample_vec(&mut ch, n);
+            let g_cols = sample_vec(&mut ch, 1usize << k);
+            let groups = [ScalarGroupClaim {
+                z_row: &g_r,
+                cols: &g_cols,
+            }];
+            let mut chp = FsChallenger::new(b"multipoint-small-group");
+            let proof = prove_multipoint_twisted(&params, &[], &groups, &rho, &mut chp);
+            let mut chv = FsChallenger::new(b"multipoint-small-group");
+            let v = verify_multipoint_twisted(&params, &[], &groups, &rho, &proof, &mut chv)
+                .expect("small-domain dense group multipoint proof verifies");
+            let eq_idx = build_eq_table(&rho);
+            let eq_r = build_eq_table(&g_r);
+            let mut expect = F128::ZERO;
+            for e in 0..params.area() {
+                let (row, col) = params.unrank(e);
+                expect += eq_idx[e as usize] * eq_r[row] * g_cols[col];
+            }
+            assert_eq!(v, expect, "groups-only {label}");
         }
     }
 
