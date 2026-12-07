@@ -81,8 +81,8 @@ use std::{env::var, sync::OnceLock, time::Instant};
 
 use blake3::hash;
 use product_gkr::{
-    BatchedGrinding, LiveMask, ProductGkrBatchedProof, ProductGkrError,
-    prove_batched_self_owned_with_grinding, s_id_basis, verify_batched_with_grinding,
+    BatchedGrinding, LiveMask, ProductGkrBatchedProof, ProductGkrError, f128_dot_product,
+    prove_batched_from_slot_slices_with_grinding, s_id_basis, verify_batched_with_grinding,
     verify_batched_with_sigma_and_grinding,
 };
 use rayon::prelude::{
@@ -98,7 +98,6 @@ use crate::{
     pcs::{DirectEqInd, PackedDirectClaim},
     product_gkr,
     schedule::{IoDirection, IoWord, Registry},
-    scratch::take_f128,
     union::UnionInstance,
     zerocheck::univariate_skip::build_eq,
 };
@@ -1059,9 +1058,9 @@ where
     let trace = var("WIRING_TRACE").is_ok();
     let t = Instant::now();
 
-    // ---- w over the cell space. Gate cells read the committed buffer; public
-    // cells take the statement words; dummy cells are semantically zero and
-    // unread by the grouped GKR.
+    // ---- Live per-slot slices in grand-product order (zero intermediate `w`
+    // buffer). Gate cells borrow directly from the witness; public cells
+    // borrow from `public`; dead/pruned/public-column/pad slots are empty.
     let mask = circuit.live_mask();
     // The grand product's slot `q` holds cell-slot `owner[q]`
     // ([`Circuit::with_live_slots_packed`]).
@@ -1069,21 +1068,23 @@ where
     for iota in 0..owner.len() {
         owner[circuit.gkr_slot(iota)] = iota;
     }
-    let n_cells = 1usize << mu;
-    let mut w = take_f128(n_cells);
-    w.par_chunks_mut(rows).enumerate().for_each(|(q, dst)| {
-        let (iota, live) = (owner[q], mask.counts[q]);
-        match cells.slots()[iota] {
-            CellSlot::Gate { .. } => {
-                dst[..live].copy_from_slice(gate_slice(iota, live));
+    let slot_slices: Vec<&[F128]> = (0..mask.counts.len())
+        .map(|q| {
+            let (iota, live) = (owner[q], mask.counts[q]);
+            if live == 0 {
+                &[][..]
+            } else {
+                match cells.slots()[iota] {
+                    CellSlot::Gate { .. } => gate_slice(iota, live),
+                    CellSlot::Public { s } => {
+                        let base = s << nu;
+                        &public[base..base + live]
+                    }
+                    CellSlot::Pad => &[][..],
+                }
             }
-            CellSlot::Public { s } => {
-                let base = s << nu;
-                dst[..live].copy_from_slice(&public[base..base + live]);
-            }
-            CellSlot::Pad => {}
-        }
-    });
+        })
+        .collect();
 
     if trace {
         eprintln!(
@@ -1092,11 +1093,16 @@ where
         );
     }
 
-    // ---- One grand-product permutation check at f = g = w. `w` is released
-    // immediately after L0/R0 are materialized inside the GKR prover.
+    // ---- One grand-product permutation check at f = g = w, reading live
+    // slices directly into compact GKR leaf buffers.
     let t = Instant::now();
-    let (gkr, claim) =
-        prove_batched_self_owned_with_grinding(w, circuit.sigma(), Some(&mask), grinding, ch);
+    let (gkr, claim) = prove_batched_from_slot_slices_with_grinding(
+        slot_slices,
+        circuit.sigma(),
+        &mask,
+        grinding,
+        ch,
+    );
     if trace {
         eprintln!(
             "  [wiring] product GKR (μ = {mu}): {:7.2} ms",
@@ -1119,20 +1125,10 @@ where
         let v = if live >= (1 << 16) {
             src.par_chunks(CH)
                 .zip(eq_row[..live].par_chunks(CH))
-                .map(|(sc, ec)| {
-                    let mut acc = F128::ZERO;
-                    for (&s, &e) in sc.iter().zip(ec) {
-                        acc += e * s;
-                    }
-                    acc
-                })
+                .map(|(sc, ec)| f128_dot_product(sc, ec))
                 .reduce(|| F128::ZERO, |a, b| a + b)
         } else {
-            let mut acc = F128::ZERO;
-            for (&s, &e) in src.iter().zip(&eq_row[..live]) {
-                acc += e * s;
-            }
-            acc
+            f128_dot_product(src, &eq_row[..live])
         };
         let point = cells.gate_claim_point(iota, &claim.rho[..nu]);
         let pd = PackedDirectClaim {

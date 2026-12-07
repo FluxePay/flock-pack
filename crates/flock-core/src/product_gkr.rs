@@ -555,13 +555,410 @@ impl LiveMask {
 // per-group tails. Values are IDENTICAL to the dense pipeline (XOR
 // addition is exact), pinned by `grouped_matches_dense_masked`.
 
-/// A layer in grouped form: group `g`'s live prefix is `buf[g·rows ..
-/// g·rows + lens[g]]`; entries beyond a prefix are 1 and are never written
-/// or read. When `rows == 1`, a group IS one entry and `lens[g] ∈ {0, 1}`
-/// encodes ones-vs-real.
+/// Build prefix sums of `lens` (length `lens.len() + 1`, last entry = total).
+#[inline]
+fn prefix_offsets(lens: &[usize]) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(lens.len() + 1);
+    let mut acc = 0usize;
+    offsets.push(0);
+    for &l in lens {
+        acc += l;
+        offsets.push(acc);
+    }
+    offsets
+}
+
+/// Inner flat chunk size (in elements or pairs) for Rayon dispatch.
+const GKR_PAR_CHUNK: usize = 1 << 14;
+
+/// Element-wise GF(2^128) product `out[i] = a[i] * b[i]`.
+#[inline(never)]
+fn mul_slices(a: &[F128], b: &[F128], out: &mut [F128]) {
+    let n = out.len();
+    debug_assert!(a.len() >= n && b.len() >= n);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        use crate::field::gf2_128::x86_64::{f128x2_loadu, f128x2_storeu, ghash_mul_x2};
+        // SAFETY: target_feature gate guarantees avx2+vpclmulqdq; loop bounds
+        // ensure all loads/stores stay within `n <= a.len(), b.len(), out.len()`.
+        unsafe {
+            let ap = a.as_ptr();
+            let bp = b.as_ptr();
+            let op = out.as_mut_ptr();
+            let mut i = 0usize;
+            let n4 = n & !3;
+            while i < n4 {
+                let a0 = f128x2_loadu(ap.add(i));
+                let b0 = f128x2_loadu(bp.add(i));
+                let a1 = f128x2_loadu(ap.add(i + 2));
+                let b1 = f128x2_loadu(bp.add(i + 2));
+                f128x2_storeu(op.add(i), ghash_mul_x2(a0, b0));
+                f128x2_storeu(op.add(i + 2), ghash_mul_x2(a1, b1));
+                i += 4;
+            }
+            let n2 = n & !1;
+            while i < n2 {
+                let a0 = f128x2_loadu(ap.add(i));
+                let b0 = f128x2_loadu(bp.add(i));
+                f128x2_storeu(op.add(i), ghash_mul_x2(a0, b0));
+                i += 2;
+            }
+            if i < n {
+                out[i] = a[i] * b[i];
+            }
+        }
+        return;
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    for i in 0..n {
+        out[i] = a[i] * b[i];
+    }
+}
+
+/// Materialize one contiguous live leaf run:
+/// `lhs[i] = f[i] + alpha * tag(start_x + i) + beta`
+/// `rhs[i] = g[i] + alpha * tag(sigma[i]) + beta`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_leaves_run<S: SigmaIndex>(
+    f: &[F128],
+    g: &[F128],
+    sigma: &[S],
+    start_x: usize,
+    alpha: F128,
+    beta: F128,
+    lhs: &mut [F128],
+    rhs: &mut [F128],
+) {
+    let n = lhs.len();
+    debug_assert!(f.len() >= n && g.len() >= n && sigma.len() >= n && rhs.len() >= n);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        use core::arch::x86_64::{_mm256_set_epi64x, _mm256_xor_si256};
+
+        use crate::field::gf2_128::x86_64::{
+            f128x2_broadcast, f128x2_loadu, f128x2_storeu, ghash_mul_small_x2,
+        };
+        // SAFETY: target_feature gate guarantees avx2+vpclmulqdq; tags have hi == 0
+        // as required by `ghash_mul_small_x2`; loop bounds stay strictly in slice bounds.
+        unsafe {
+            let alpha_x2 = f128x2_broadcast(alpha);
+            let beta_x2 = f128x2_broadcast(beta);
+            let fp = f.as_ptr();
+            let gp = g.as_ptr();
+            let lp = lhs.as_mut_ptr();
+            let rp = rhs.as_mut_ptr();
+            let mut i = 0usize;
+            let n2 = n & !1;
+            while i < n2 {
+                let tx = _mm256_set_epi64x(
+                    0,
+                    (start_x + i + 1) as u64 as i64,
+                    0,
+                    (start_x + i) as u64 as i64,
+                );
+                let ts = _mm256_set_epi64x(
+                    0,
+                    sigma[i + 1].as_usize() as u64 as i64,
+                    0,
+                    sigma[i].as_usize() as u64 as i64,
+                );
+                let lf = f128x2_loadu(fp.add(i));
+                let rg = f128x2_loadu(gp.add(i));
+                let lv = _mm256_xor_si256(
+                    _mm256_xor_si256(lf, beta_x2),
+                    ghash_mul_small_x2(alpha_x2, tx),
+                );
+                let rv = _mm256_xor_si256(
+                    _mm256_xor_si256(rg, beta_x2),
+                    ghash_mul_small_x2(alpha_x2, ts),
+                );
+                f128x2_storeu(lp.add(i), lv);
+                f128x2_storeu(rp.add(i), rv);
+                i += 2;
+            }
+            if i < n {
+                lhs[i] = f[i] + alpha * F128::new((start_x + i) as u64, 0) + beta;
+                rhs[i] = g[i] + alpha * F128::new(sigma[i].as_usize() as u64, 0) + beta;
+            }
+        }
+        return;
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    for i in 0..n {
+        lhs[i] = f[i] + alpha * F128::new((start_x + i) as u64, 0) + beta;
+        rhs[i] = g[i] + alpha * F128::new(sigma[i].as_usize() as u64, 0) + beta;
+    }
+}
+
+/// Inner product `Σ_i eq_lo[i] * F128::new(sigma[i], 0)` with deferred
+/// reduction on AVX2+VPCLMULQDQ (1 CLMUL per element since tags have `hi == 0`).
+#[inline(never)]
+fn sparse_sigma_dot<S: SigmaIndex>(eq_lo: &[F128], sigma: &[S]) -> F128 {
+    let n = eq_lo.len();
+    debug_assert_eq!(sigma.len(), n);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        use core::arch::x86_64::{
+            _mm_cvtsi128_si64, _mm_extract_epi64, _mm_xor_si128, _mm256_clmulepi64_epi128,
+            _mm256_extracti128_si256, _mm256_set_epi64x, _mm256_setzero_si256, _mm256_xor_si256,
+        };
+
+        use crate::field::gf2_128::{F256Unreduced, x86_64::f128x2_loadu};
+        // SAFETY: target_feature gate guarantees avx2+vpclmulqdq (which implies
+        // sse4.1); loop stays strictly within slice bounds.
+        unsafe {
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+            let ep = eq_lo.as_ptr();
+            let mut i = 0usize;
+            let n2 = n & !1;
+            while i < n2 {
+                let ex = f128x2_loadu(ep.add(i));
+                let sy = _mm256_set_epi64x(
+                    0,
+                    sigma[i + 1].as_usize() as u64 as i64,
+                    0,
+                    sigma[i].as_usize() as u64 as i64,
+                );
+                acc0 = _mm256_xor_si256(acc0, _mm256_clmulepi64_epi128::<0x00>(ex, sy));
+                acc1 = _mm256_xor_si256(acc1, _mm256_clmulepi64_epi128::<0x01>(ex, sy));
+                i += 2;
+            }
+            let d0 = _mm_xor_si128(
+                _mm256_extracti128_si256::<0>(acc0),
+                _mm256_extracti128_si256::<1>(acc0),
+            );
+            let d1 = _mm_xor_si128(
+                _mm256_extracti128_si256::<0>(acc1),
+                _mm256_extracti128_si256::<1>(acc1),
+            );
+            let mut out = F256Unreduced {
+                r0: _mm_cvtsi128_si64(d0) as u64,
+                r1: (_mm_extract_epi64::<1>(d0) as u64) ^ (_mm_cvtsi128_si64(d1) as u64),
+                r2: _mm_extract_epi64::<1>(d1) as u64,
+                r3: 0,
+            }
+            .reduce();
+            if i < n {
+                out += eq_lo[i] * F128::new(sigma[i].as_usize() as u64, 0);
+            }
+            return out;
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    {
+        let mut acc = F128::ZERO;
+        for i in 0..n {
+            acc += eq_lo[i] * F128::new(sigma[i].as_usize() as u64, 0);
+        }
+        acc
+    }
+}
+
+/// Inner product `Σ_i a[i] * b[i]` over `F128`, using `WideGhashX2` deferred
+/// reduction on AVX2+VPCLMULQDQ. Bit-identical to scalar XOR accumulation.
+#[inline(never)]
+pub(crate) fn f128_dot_product(a: &[F128], b: &[F128]) -> F128 {
+    let n = a.len();
+    debug_assert_eq!(b.len(), n);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        use crate::field::gf2_128::x86_64::{WideGhashX2, f128x2_loadu};
+        // SAFETY: target_feature gate guarantees avx2+vpclmulqdq; loop stays in bounds.
+        unsafe {
+            let mut acc = WideGhashX2::zero();
+            let ap = a.as_ptr();
+            let bp = b.as_ptr();
+            let mut i = 0usize;
+            let n4 = n & !3;
+            while i < n4 {
+                acc.mul_acc(f128x2_loadu(ap.add(i)), f128x2_loadu(bp.add(i)));
+                acc.mul_acc(f128x2_loadu(ap.add(i + 2)), f128x2_loadu(bp.add(i + 2)));
+                i += 4;
+            }
+            let n2 = n & !1;
+            while i < n2 {
+                acc.mul_acc(f128x2_loadu(ap.add(i)), f128x2_loadu(bp.add(i)));
+                i += 2;
+            }
+            let mut out = acc.fold().reduce();
+            if i < n {
+                out += a[i] * b[i];
+            }
+            return out;
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    {
+        let mut acc = F128::ZERO;
+        for (&x, &y) in a.iter().zip(b) {
+            acc += x * y;
+        }
+        acc
+    }
+}
+
+/// Branch-free bulk message accumulation for pairs `x in x_start..x_end`
+/// within a single `eq.hi` block (`lo[lo_start..lo_start + run]`), returning
+/// `(one_l, inf_l, one_r, inf_r)` before multiplying by `hi[blk]` or `lambda`.
+#[inline(never)]
+fn gv_message_bulk_block(
+    s0: &[F128],
+    s1: &[F128],
+    s2: &[F128],
+    s3: &[F128],
+    lo: &[F128],
+    x_start: usize,
+    lo_start: usize,
+    run: usize,
+) -> (F128, F128, F128, F128) {
+    debug_assert!(2 * (x_start + run) <= s0.len());
+    debug_assert!(2 * (x_start + run) <= s1.len());
+    debug_assert!(2 * (x_start + run) <= s2.len());
+    debug_assert!(2 * (x_start + run) <= s3.len());
+    debug_assert!(lo_start + run <= lo.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        use core::arch::x86_64::{_mm256_permute2x128_si256, _mm256_xor_si256};
+
+        use crate::field::gf2_128::x86_64::{WideGhashX2, f128x2_loadu, ghash_mul_x2};
+        // SAFETY: target_feature gate guarantees avx2+vpclmulqdq; bounds checked above.
+        unsafe {
+            let p0 = s0.as_ptr();
+            let p1 = s1.as_ptr();
+            let p2 = s2.as_ptr();
+            let p3 = s3.as_ptr();
+            let pl = lo.as_ptr();
+            let mut acc_one_l = WideGhashX2::zero();
+            let mut acc_inf_l = WideGhashX2::zero();
+            let mut acc_one_r = WideGhashX2::zero();
+            let mut acc_inf_r = WideGhashX2::zero();
+            let mut t = 0usize;
+            let run2 = run & !1;
+            while t < run2 {
+                let x = x_start + t;
+                let el = f128x2_loadu(pl.add(lo_start + t));
+
+                let a_lo = f128x2_loadu(p0.add(2 * x));
+                let a_hi = f128x2_loadu(p0.add(2 * x + 2));
+                let a0 = _mm256_permute2x128_si256::<0x20>(a_lo, a_hi);
+                let a1 = _mm256_permute2x128_si256::<0x31>(a_lo, a_hi);
+                let a01 = _mm256_xor_si256(a0, a1);
+
+                let b_lo = f128x2_loadu(p1.add(2 * x));
+                let b_hi = f128x2_loadu(p1.add(2 * x + 2));
+                let b0 = _mm256_permute2x128_si256::<0x20>(b_lo, b_hi);
+                let b1 = _mm256_permute2x128_si256::<0x31>(b_lo, b_hi);
+                let b01 = _mm256_xor_si256(b0, b1);
+
+                acc_one_l.mul_acc(el, ghash_mul_x2(a1, b1));
+                acc_inf_l.mul_acc(el, ghash_mul_x2(a01, b01));
+
+                let c_lo = f128x2_loadu(p2.add(2 * x));
+                let c_hi = f128x2_loadu(p2.add(2 * x + 2));
+                let c0 = _mm256_permute2x128_si256::<0x20>(c_lo, c_hi);
+                let c1 = _mm256_permute2x128_si256::<0x31>(c_lo, c_hi);
+                let c01 = _mm256_xor_si256(c0, c1);
+
+                let d_lo = f128x2_loadu(p3.add(2 * x));
+                let d_hi = f128x2_loadu(p3.add(2 * x + 2));
+                let d0 = _mm256_permute2x128_si256::<0x20>(d_lo, d_hi);
+                let d1 = _mm256_permute2x128_si256::<0x31>(d_lo, d_hi);
+                let d01 = _mm256_xor_si256(d0, d1);
+
+                acc_one_r.mul_acc(el, ghash_mul_x2(c1, d1));
+                acc_inf_r.mul_acc(el, ghash_mul_x2(c01, d01));
+                t += 2;
+            }
+            let mut one_l = acc_one_l.fold().reduce();
+            let mut inf_l = acc_inf_l.fold().reduce();
+            let mut one_r = acc_one_r.fold().reduce();
+            let mut inf_r = acc_inf_r.fold().reduce();
+            if t < run {
+                let x = x_start + t;
+                let el = lo[lo_start + t];
+                let (a0, a1) = (s0[2 * x], s0[2 * x + 1]);
+                let (b0, b1) = (s1[2 * x], s1[2 * x + 1]);
+                let (c0, c1) = (s2[2 * x], s2[2 * x + 1]);
+                let (d0, d1) = (s3[2 * x], s3[2 * x + 1]);
+                one_l += el * (a1 * b1);
+                inf_l += el * ((a0 + a1) * (b0 + b1));
+                one_r += el * (c1 * d1);
+                inf_r += el * ((c0 + c1) * (d0 + d1));
+            }
+            return (one_l, inf_l, one_r, inf_r);
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    {
+        let (mut one_l, mut inf_l, mut one_r, mut inf_r) =
+            (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO);
+        for t in 0..run {
+            let x = x_start + t;
+            let el = lo[lo_start + t];
+            let (a0, a1) = (s0[2 * x], s0[2 * x + 1]);
+            let (b0, b1) = (s1[2 * x], s1[2 * x + 1]);
+            let (c0, c1) = (s2[2 * x], s2[2 * x + 1]);
+            let (d0, d1) = (s3[2 * x], s3[2 * x + 1]);
+            one_l += el * (a1 * b1);
+            inf_l += el * ((a0 + a1) * (b0 + b1));
+            one_r += el * (c1 * d1);
+            inf_r += el * ((c0 + c1) * (d0 + d1));
+        }
+        (one_l, inf_l, one_r, inf_r)
+    }
+}
+
+/// A layer in compact grouped form: group `g`'s live prefix lives contiguously
+/// at `buf[offsets[g]..offsets[g + 1]]` (`offsets[g + 1] - offsets[g] == lens[g]`);
+/// entries beyond a prefix are implicitly `1` and are neither allocated nor read.
+/// When `rows == 1`, a group IS one entry and `lens[g] ∈ {0, 1}` encodes
+/// ones-vs-real.
 struct GVec {
     buf: Vec<F128>,
     lens: Vec<usize>,
+    offsets: Vec<usize>,
     rows: usize,
 }
 
@@ -570,51 +967,66 @@ impl GVec {
     fn val(&self, x: usize) -> F128 {
         let (g, r) = (x / self.rows, x % self.rows);
         if r < self.lens[g] {
-            self.buf[x]
+            self.buf[self.offsets[g] + r]
         } else {
             F128::ONE
         }
     }
 
+    #[inline]
+    fn group(&self, g: usize) -> &[F128] {
+        &self.buf[self.offsets[g]..self.offsets[g + 1]]
+    }
+
     fn view(&self) -> GView<'_> {
+        let total = *self.offsets.last().unwrap_or(&0);
         GView {
-            buf: &self.buf[..self.lens.len() * self.rows],
+            buf: &self.buf[..total],
             lens: self.lens.clone(),
+            offsets: self.offsets.clone(),
             rows: self.rows,
         }
     }
 
     /// The top-bit split into two halves (the batched sumcheck's `V(·,0)`,
     /// `V(·,1)`): multi-group layers split on the top GROUP bit; a
-    /// single-group layer splits its rows.
+    /// single-group layer splits its rows. Zero-copy on compact storage.
     fn split(&self) -> (GView<'_>, GView<'_>) {
-        let n = self.lens.len() * self.rows;
-        let h = n / 2;
         if self.lens.len() >= 2 {
             let gh = self.lens.len() / 2;
+            let mid = self.offsets[gh];
+            let total = *self.offsets.last().unwrap();
+            let hi_offsets: Vec<usize> = self.offsets[gh..].iter().map(|&o| o - mid).collect();
             (
                 GView {
-                    buf: &self.buf[..h],
+                    buf: &self.buf[..mid],
                     lens: self.lens[..gh].to_vec(),
+                    offsets: self.offsets[..=gh].to_vec(),
                     rows: self.rows,
                 },
                 GView {
-                    buf: &self.buf[h..],
+                    buf: &self.buf[mid..total],
                     lens: self.lens[gh..].to_vec(),
+                    offsets: hi_offsets,
                     rows: self.rows,
                 },
             )
         } else {
+            let h = self.rows / 2;
             let len = self.lens[0];
+            let lo_len = len.min(h);
+            let hi_len = len.saturating_sub(h).min(h);
             (
                 GView {
-                    buf: &self.buf[..h],
-                    lens: vec![len.min(h)],
+                    buf: &self.buf[..lo_len],
+                    lens: vec![lo_len],
+                    offsets: vec![0, lo_len],
                     rows: h,
                 },
                 GView {
-                    buf: &self.buf[h..],
-                    lens: vec![len.saturating_sub(h).min(h)],
+                    buf: &self.buf[lo_len..lo_len + hi_len],
+                    lens: vec![hi_len],
+                    offsets: vec![0, hi_len],
                     rows: h,
                 },
             )
@@ -622,11 +1034,12 @@ impl GVec {
     }
 }
 
-/// A borrowed grouped slice (a split half, or a folded working vector seen
-/// through its owner).
+/// A borrowed compact grouped slice (a split half, or a folded working vector
+/// seen through its owner).
 struct GView<'a> {
     buf: &'a [F128],
     lens: Vec<usize>,
+    offsets: Vec<usize>,
     rows: usize,
 }
 
@@ -635,194 +1048,301 @@ impl GView<'_> {
     fn val(&self, x: usize) -> F128 {
         let (g, r) = (x / self.rows, x % self.rows);
         if r < self.lens[g] {
-            self.buf[x]
+            self.buf[self.offsets[g] + r]
         } else {
             F128::ONE
         }
     }
-}
 
-/// Build the product layer below a grouped layer (high-bit pairing).
-/// Slice-based: the branch-free bulk runs to the shorter prefix, the
-/// remainder multiplies by implicit 1s (a copy).
-fn gv_build_prev(v: &GVec) -> GVec {
-    if v.lens.len() >= 2 {
-        // Merge group g with group g + G/2, row-wise.
-        let gh = v.lens.len() / 2;
-        let rows = v.rows;
-        let lens: Vec<usize> = (0..gh).map(|g| v.lens[g].max(v.lens[g + gh])).collect();
-        let work: usize = lens.iter().sum();
-        let mut buf = if work * 2 <= gh * rows {
-            take_f128(gh * rows)
-        } else {
-            take_f128(gh * rows)
-        };
-        let body = |g: usize, out: &mut [F128]| {
-            let (la, lb) = (v.lens[g], v.lens[g + gh]);
-            let (lo, hi) = (la.min(lb), la.max(lb));
-            let a = &v.buf[g * rows..g * rows + la];
-            let b = &v.buf[(g + gh) * rows..(g + gh) * rows + lb];
-            for i in 0..lo {
-                out[i] = a[i] * b[i];
-            }
-            let longer = if la >= lb { a } else { b };
-            out[lo..hi].copy_from_slice(&longer[lo..hi]);
-        };
-        if work >= par_threshold() {
-            // WITHIN-group chunking too — the group axis collapses to one a
-            // few layers up, and the widest merges must not run one-core.
-            const CH: usize = 1 << 14;
-            buf[..gh * rows]
-                .par_chunks_mut(rows)
-                .enumerate()
-                .for_each(|(g, out)| {
-                    let (la, lb) = (v.lens[g], v.lens[g + gh]);
-                    let (lo, hi) = (la.min(lb), la.max(lb));
-                    let a = &v.buf[g * rows..g * rows + la];
-                    let b = &v.buf[(g + gh) * rows..(g + gh) * rows + lb];
-                    out[..lo]
-                        .par_chunks_mut(CH)
-                        .enumerate()
-                        .for_each(|(ci, oc)| {
-                            let base = ci * CH;
-                            for (i, o) in oc.iter_mut().enumerate() {
-                                let x = base + i;
-                                *o = a[x] * b[x];
-                            }
-                        });
-                    let longer = if la >= lb { a } else { b };
-                    out[lo..hi].copy_from_slice(&longer[lo..hi]);
-                });
-        } else {
-            for (g, out) in buf[..gh * rows].chunks_mut(rows).enumerate() {
-                body(g, out);
-            }
-        }
-        GVec { buf, lens, rows }
-    } else {
-        // Single group: pair row i with row i + h. The product prefix
-        // parallelizes above the gate — this arm carries the whole build
-        // once the groups have merged.
-        let h = v.rows / 2;
-        let len = v.lens[0];
-        let lp = len.min(h);
-        let over = len.saturating_sub(h); // rows with BOTH factors real
-        let mut buf = if lp * 2 <= h {
-            take_f128(h)
-        } else {
-            take_f128(h)
-        };
-        let (head, src) = (&mut buf[..over], &v.buf);
-        if over >= par_threshold() {
-            const CH: usize = 1 << 14;
-            head.par_chunks_mut(CH).enumerate().for_each(|(ci, oc)| {
-                let base = ci * CH;
-                for (i, o) in oc.iter_mut().enumerate() {
-                    let x = base + i;
-                    *o = src[x] * src[x + h];
-                }
-            });
-        } else {
-            for (i, o) in head.iter_mut().enumerate() {
-                *o = src[i] * src[i + h];
-            }
-        }
-        buf[over..lp].copy_from_slice(&v.buf[over..lp]);
-        GVec {
-            buf,
-            lens: vec![lp],
-            rows: h,
-        }
+    #[inline]
+    fn group(&self, g: usize) -> &[F128] {
+        &self.buf[self.offsets[g]..self.offsets[g + 1]]
     }
 }
 
-/// Fold the low variable of a grouped view at `rho`. Row folds halve the
-/// per-group prefixes (the odd boundary pair mixes in a 1); once
-/// `rows == 1`, folds pair adjacent GROUPS (both-ones pairs stay 1
-/// without a write).
-/// Fold all FOUR grouped views at `rho` in one dispatch. Fold-only — each
-/// (vector, group) task walks its OWN live length, so none of the
-/// max-length interleaving that made the fold+message fusion net-negative
-/// (see the rejection note in the round loop) applies here. Two wins over
-/// four [`gv_fold`] calls: one rayon dispatch per round instead of four,
-/// and the parallel gate sees the four vectors' COMBINED work, so layers
-/// whose single-vector folds sat just below the gate parallelize.
-/// Byte-identical: the per-vector fold bodies are `gv_fold`'s verbatim.
+/// Build one flat chunk `[chunk_start..chunk_start + lc.len())` of the
+/// multi-group product layer below `(l, r)`, which share `lens` and `offsets`.
+#[inline(never)]
+fn gv_build_prev_pair_chunk(
+    l: &GVec,
+    r: &GVec,
+    offsets: &[usize],
+    chunk_start: usize,
+    lc: &mut [F128],
+    rc: &mut [F128],
+) {
+    let gh = l.lens.len() / 2;
+    let chunk_end = chunk_start + lc.len();
+    let mut pos = chunk_start;
+    let mut out_off = 0usize;
+    let mut g = offsets.partition_point(|&o| o <= pos) - 1;
+    while pos < chunk_end {
+        while offsets[g + 1] <= pos {
+            g += 1;
+        }
+        let in_g_start = pos - offsets[g];
+        let take = (offsets[g + 1] - pos).min(chunk_end - pos);
+        let in_g_end = in_g_start + take;
+
+        let (la_len, lb_len) = (l.lens[g], l.lens[g + gh]);
+        let lo = la_len.min(lb_len);
+        let la = l.group(g);
+        let lb = l.group(g + gh);
+        let ra = r.group(g);
+        let rb = r.group(g + gh);
+
+        let m_end = in_g_end.min(lo);
+        if in_g_start < m_end {
+            let m_len = m_end - in_g_start;
+            mul_slices(
+                &la[in_g_start..m_end],
+                &lb[in_g_start..m_end],
+                &mut lc[out_off..out_off + m_len],
+            );
+            mul_slices(
+                &ra[in_g_start..m_end],
+                &rb[in_g_start..m_end],
+                &mut rc[out_off..out_off + m_len],
+            );
+        }
+        let c_start = in_g_start.max(lo);
+        if c_start < in_g_end {
+            let c_off = out_off + (c_start - in_g_start);
+            let c_len = in_g_end - c_start;
+            let l_longer = if la_len >= lb_len { la } else { lb };
+            let r_longer = if la_len >= lb_len { ra } else { rb };
+            lc[c_off..c_off + c_len].copy_from_slice(&l_longer[c_start..in_g_end]);
+            rc[c_off..c_off + c_len].copy_from_slice(&r_longer[c_start..in_g_end]);
+        }
+
+        pos += take;
+        out_off += take;
+        g += 1;
+    }
+}
+
+/// Build the product layer below a matched pair of grouped layers `(l, r)`
+/// (high-bit pairing) in a single flat parallel pass. Small layers run
+/// sequentially with zero Rayon dispatch.
+fn gv_build_prev_pair(l: &GVec, r: &GVec) -> (GVec, GVec) {
+    debug_assert_eq!(l.lens, r.lens);
+    debug_assert_eq!(l.rows, r.rows);
+    if l.lens.len() >= 2 {
+        let gh = l.lens.len() / 2;
+        let rows = l.rows;
+        let lens: Vec<usize> = (0..gh).map(|g| l.lens[g].max(l.lens[g + gh])).collect();
+        let offsets = prefix_offsets(&lens);
+        let total = offsets[gh];
+        if total == 0 {
+            return (
+                GVec {
+                    buf: Vec::new(),
+                    lens: lens.clone(),
+                    offsets: offsets.clone(),
+                    rows,
+                },
+                GVec {
+                    buf: Vec::new(),
+                    lens,
+                    offsets,
+                    rows,
+                },
+            );
+        }
+        let mut l_buf = take_f128(total);
+        let mut r_buf = take_f128(total);
+        if total >= par_threshold() {
+            l_buf[..total]
+                .par_chunks_mut(GKR_PAR_CHUNK)
+                .zip(r_buf[..total].par_chunks_mut(GKR_PAR_CHUNK))
+                .enumerate()
+                .for_each(|(ci, (lc, rc))| {
+                    gv_build_prev_pair_chunk(l, r, &offsets, ci * GKR_PAR_CHUNK, lc, rc);
+                });
+        } else {
+            gv_build_prev_pair_chunk(l, r, &offsets, 0, &mut l_buf[..total], &mut r_buf[..total]);
+        }
+        (
+            GVec {
+                buf: l_buf,
+                lens: lens.clone(),
+                offsets: offsets.clone(),
+                rows,
+            },
+            GVec {
+                buf: r_buf,
+                lens,
+                offsets,
+                rows,
+            },
+        )
+    } else {
+        let h = l.rows / 2;
+        let len = l.lens[0];
+        let lp = len.min(h);
+        let over = len.saturating_sub(h);
+        let lens = vec![lp];
+        let offsets = vec![0, lp];
+        if lp == 0 {
+            return (
+                GVec {
+                    buf: Vec::new(),
+                    lens: lens.clone(),
+                    offsets: offsets.clone(),
+                    rows: h,
+                },
+                GVec {
+                    buf: Vec::new(),
+                    lens,
+                    offsets,
+                    rows: h,
+                },
+            );
+        }
+        let mut l_buf = take_f128(lp);
+        let mut r_buf = take_f128(lp);
+        if over > 0 {
+            if over >= par_threshold() {
+                l_buf[..over]
+                    .par_chunks_mut(GKR_PAR_CHUNK)
+                    .zip(r_buf[..over].par_chunks_mut(GKR_PAR_CHUNK))
+                    .enumerate()
+                    .for_each(|(ci, (lc, rc))| {
+                        let base = ci * GKR_PAR_CHUNK;
+                        let cnt = lc.len();
+                        mul_slices(&l.buf[base..base + cnt], &l.buf[base + h..base + h + cnt], lc);
+                        mul_slices(&r.buf[base..base + cnt], &r.buf[base + h..base + h + cnt], rc);
+                    });
+            } else {
+                mul_slices(&l.buf[..over], &l.buf[h..h + over], &mut l_buf[..over]);
+                mul_slices(&r.buf[..over], &r.buf[h..h + over], &mut r_buf[..over]);
+            }
+        }
+        if over < lp {
+            l_buf[over..lp].copy_from_slice(&l.buf[over..lp]);
+            r_buf[over..lp].copy_from_slice(&r.buf[over..lp]);
+        }
+        (
+            GVec {
+                buf: l_buf,
+                lens: lens.clone(),
+                offsets: offsets.clone(),
+                rows: h,
+            },
+            GVec {
+                buf: r_buf,
+                lens,
+                offsets,
+                rows: h,
+            },
+        )
+    }
+}
+
+/// Fold one flat output chunk `[chunk_start..chunk_start + dst.len())` of a
+/// compact grouped view at `rho`.
+#[inline(never)]
+fn fold_compact_chunk(
+    v: &GView<'_>,
+    offsets_out: &[usize],
+    chunk_start: usize,
+    dst: &mut [F128],
+    rho: F128,
+) {
+    let chunk_end = chunk_start + dst.len();
+    let mut pos = chunk_start;
+    let mut out_off = 0usize;
+    let mut g = offsets_out.partition_point(|&o| o <= pos) - 1;
+    while pos < chunk_end {
+        while offsets_out[g + 1] <= pos {
+            g += 1;
+        }
+        let in_g_start = pos - offsets_out[g];
+        let take = (offsets_out[g + 1] - pos).min(chunk_end - pos);
+        let in_g_end = in_g_start + take;
+
+        let len = v.lens[g];
+        let full = len / 2;
+        let src = v.group(g);
+        let p_end = in_g_end.min(full);
+        if in_g_start < p_end {
+            fold_pairs(src, in_g_start, &mut dst[out_off..out_off + (p_end - in_g_start)], rho);
+        }
+        if in_g_end > full {
+            let a = src[len - 1];
+            dst[out_off + (full - in_g_start)] = a + (a + F128::ONE) * rho;
+        }
+
+        pos += take;
+        out_off += take;
+        g += 1;
+    }
+}
+
+/// Fold all FOUR compact grouped views at `rho` in one flat dispatch (or
+/// sequentially below `par_threshold()`).
 fn gv_fold4(vs: [&GView<'_>; 4], rho: F128) -> [GVec; 4] {
     let rows = vs[0].rows;
     debug_assert!(rows >= 2 && vs.iter().all(|v| v.rows == rows));
     let rows_out = rows / 2;
     let ng = vs[0].lens.len();
     let lens_out: [Vec<usize>; 4] = from_fn(|j| vs[j].lens.iter().map(|l| l.div_ceil(2)).collect());
+    let offsets_out: [Vec<usize>; 4] = from_fn(|j| prefix_offsets(&lens_out[j]));
+    let totals: [usize; 4] = from_fn(|j| offsets_out[j][ng]);
     let mut bufs: [Vec<F128>; 4] = from_fn(|j| {
-        let live: usize = lens_out[j].iter().sum();
-        if live * 2 <= ng * rows_out {
-            take_f128(ng * rows_out)
+        if totals[j] == 0 {
+            Vec::new()
         } else {
-            take_f128(ng * rows_out)
+            take_f128(totals[j])
         }
     });
-    let body = |j: usize, g: usize, out: &mut [F128]| {
-        let len = vs[j].lens[g];
-        let full = len / 2;
-        let src = &vs[j].buf[g * rows..g * rows + len];
-        fold_pairs(src, 0, &mut out[..full], rho);
-        if len % 2 == 1 {
-            let a = src[len - 1];
-            out[full] = a + (a + F128::ONE) * rho;
-        }
-    };
-    let work: usize = (0..4).map(|j| lens_out[j].iter().sum::<usize>()).sum();
+    let work: usize = totals.iter().sum();
     if work >= par_threshold() {
-        const CH: usize = 1 << 14;
-        bufs.par_iter_mut().enumerate().for_each(|(j, buf)| {
-            buf[..ng * rows_out]
-                .par_chunks_mut(rows_out)
-                .enumerate()
-                .for_each(|(g, out)| {
-                    let len = vs[j].lens[g];
-                    let full = len / 2;
-                    let src = &vs[j].buf[g * rows..g * rows + len];
-                    out[..full]
-                        .par_chunks_mut(CH)
-                        .enumerate()
-                        .for_each(|(ci, oc)| {
-                            fold_pairs(src, ci * CH, oc, rho);
-                        });
-                    if len % 2 == 1 {
-                        let a = src[len - 1];
-                        out[full] = a + (a + F128::ONE) * rho;
-                    }
-                });
-        });
+        let mut tasks: Vec<(usize, usize, &mut [F128])> =
+            Vec::with_capacity(work.div_ceil(GKR_PAR_CHUNK) + 4);
+        for (j, buf) in bufs.iter_mut().enumerate() {
+            for (ci, chunk) in buf[..totals[j]].chunks_mut(GKR_PAR_CHUNK).enumerate() {
+                tasks.push((j, ci * GKR_PAR_CHUNK, chunk));
+            }
+        }
+        tasks
+            .into_par_iter()
+            .for_each(|(j, chunk_start, chunk)| {
+                fold_compact_chunk(vs[j], &offsets_out[j], chunk_start, chunk, rho);
+            });
     } else {
         for (j, buf) in bufs.iter_mut().enumerate() {
-            for (g, out) in buf[..ng * rows_out].chunks_mut(rows_out).enumerate() {
-                body(j, g, out);
+            if totals[j] > 0 {
+                fold_compact_chunk(vs[j], &offsets_out[j], 0, &mut buf[..totals[j]], rho);
             }
         }
     }
     let [b0, b1, b2, b3] = bufs;
     let [l0, l1, l2, l3] = lens_out;
+    let [o0, o1, o2, o3] = offsets_out;
     [
         GVec {
             buf: b0,
             lens: l0,
+            offsets: o0,
             rows: rows_out,
         },
         GVec {
             buf: b1,
             lens: l1,
+            offsets: o1,
             rows: rows_out,
         },
         GVec {
             buf: b2,
             lens: l2,
+            offsets: o2,
             rows: rows_out,
         },
         GVec {
             buf: b3,
             lens: l3,
+            offsets: o3,
             rows: rows_out,
         },
     ]
@@ -833,62 +1353,53 @@ fn gv_fold(v: &GView<'_>, rho: F128) -> GVec {
         let rows = v.rows / 2;
         let ng = v.lens.len();
         let lens: Vec<usize> = v.lens.iter().map(|l| l.div_ceil(2)).collect();
-        let work: usize = lens.iter().sum();
-        let mut buf = if work * 2 <= ng * rows {
-            take_f128(ng * rows)
-        } else {
-            take_f128(ng * rows)
-        };
-        let body = |g: usize, out: &mut [F128]| {
-            let len = v.lens[g];
-            let full = len / 2;
-            let src = &v.buf[g * v.rows..g * v.rows + len];
-            fold_pairs(src, 0, &mut out[..full], rho);
-            if len % 2 == 1 {
-                let a = src[len - 1];
-                out[full] = a + (a + F128::ONE) * rho;
-            }
-        };
-        if work >= par_threshold() {
-            const CH: usize = 1 << 14;
-            buf[..ng * rows]
-                .par_chunks_mut(rows)
+        let offsets = prefix_offsets(&lens);
+        let total = offsets[ng];
+        if total == 0 {
+            return GVec {
+                buf: Vec::new(),
+                lens,
+                offsets,
+                rows,
+            };
+        }
+        let mut buf = take_f128(total);
+        if total >= par_threshold() {
+            buf[..total]
+                .par_chunks_mut(GKR_PAR_CHUNK)
                 .enumerate()
-                .for_each(|(g, out)| {
-                    let len = v.lens[g];
-                    let full = len / 2;
-                    let src = &v.buf[g * v.rows..g * v.rows + len];
-                    out[..full]
-                        .par_chunks_mut(CH)
-                        .enumerate()
-                        .for_each(|(ci, oc)| {
-                            fold_pairs(src, ci * CH, oc, rho);
-                        });
-                    if len % 2 == 1 {
-                        let a = src[len - 1];
-                        out[full] = a + (a + F128::ONE) * rho;
-                    }
+                .for_each(|(ci, chunk)| {
+                    fold_compact_chunk(v, &offsets, ci * GKR_PAR_CHUNK, chunk, rho);
                 });
         } else {
-            for (g, out) in buf[..ng * rows].chunks_mut(rows).enumerate() {
-                body(g, out);
-            }
+            fold_compact_chunk(v, &offsets, 0, &mut buf[..total], rho);
         }
-        GVec { buf, lens, rows }
+        GVec {
+            buf,
+            lens,
+            offsets,
+            rows,
+        }
     } else {
         let gh = v.lens.len() / 2;
         let mut lens = Vec::with_capacity(gh);
-        let mut buf = take_f128(gh);
+        let mut buf = Vec::with_capacity(gh);
         for j in 0..gh {
             if v.lens[2 * j] == 0 && v.lens[2 * j + 1] == 0 {
                 lens.push(0);
             } else {
                 let a = v.val(2 * j);
-                buf[j] = a + (a + v.val(2 * j + 1)) * rho;
+                buf.push(a + (a + v.val(2 * j + 1)) * rho);
                 lens.push(1);
             }
         }
-        GVec { buf, lens, rows: 1 }
+        let offsets = prefix_offsets(&lens);
+        GVec {
+            buf,
+            lens,
+            offsets,
+            rows: 1,
+        }
     }
 }
 
@@ -913,7 +1424,100 @@ fn range_eq_sum(lo: &[F128], hi: &[F128], plo: &[F128], phi: &[F128], a: usize, 
     acc
 }
 
-/// The batched round message over four grouped views (Convention A —
+/// Evaluate one flat pair-space chunk `[chunk_start..chunk_end)` of `gv_message`,
+/// returning `(one_l, inf_l, one_r, inf_r)` with `eq.hi` already applied and
+/// `lambda` still factored out.
+#[inline(never)]
+fn gv_message_chunk(
+    vs: [&GView<'_>; 4],
+    pair_offsets: &[usize],
+    pr: usize,
+    lo: &[F128],
+    hi: &[F128],
+    chunk_start: usize,
+    chunk_end: usize,
+) -> (F128, F128, F128, F128) {
+    let bsz = lo.len();
+    debug_assert!(bsz.is_power_of_two());
+    let (bmask, bshift) = (bsz - 1, bsz.trailing_zeros() as usize);
+    #[inline]
+    fn rd(s: &[F128], r: usize) -> F128 {
+        if r < s.len() { s[r] } else { F128::ONE }
+    }
+
+    let (mut p_one_l, mut p_inf_l, mut p_one_r, mut p_inf_r) =
+        (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO);
+    let mut pos = chunk_start;
+    let mut g = pair_offsets.partition_point(|&o| o <= pos) - 1;
+    while pos < chunk_end {
+        while pair_offsets[g + 1] <= pos {
+            g += 1;
+        }
+        let x_start = pos - pair_offsets[g];
+        let take = (pair_offsets[g + 1] - pos).min(chunk_end - pos);
+        let x_end = x_start + take;
+
+        let s0 = vs[0].group(g);
+        let s1 = vs[1].group(g);
+        let s2 = vs[2].group(g);
+        let s3 = vs[3].group(g);
+        let bulk_end = (s0.len().min(s1.len()).min(s2.len()).min(s3.len()) / 2).min(x_end);
+
+        // Bulk [x_start..bulk_end): all four slices in bounds, branch-free,
+        // split by eq.hi block so `hi[blk]` is applied once per block.
+        let mut x = x_start;
+        while x < bulk_end {
+            let flat = g * pr + x;
+            let blk = flat >> bshift;
+            let lo_start = flat & bmask;
+            let run = (bsz - lo_start).min(bulk_end - x);
+            let (ol, il, or_, ir) =
+                gv_message_bulk_block(s0, s1, s2, s3, lo, x, lo_start, run);
+            let eh = hi[blk];
+            p_one_l += eh * ol;
+            p_inf_l += eh * il;
+            p_one_r += eh * or_;
+            p_inf_r += eh * ir;
+            x += run;
+        }
+
+        // Tail [x..x_end): at least one slice ended (implicit 1s), still
+        // factoring out `hi[blk]` and `lambda`.
+        while x < x_end {
+            let flat = g * pr + x;
+            let blk = flat >> bshift;
+            let lo_start = flat & bmask;
+            let run = (bsz - lo_start).min(x_end - x);
+            let (mut ol, mut il, mut or_, mut ir) =
+                (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO);
+            for t in 0..run {
+                let xt = x + t;
+                let (r0, r1) = (2 * xt, 2 * xt + 1);
+                let (a0, a1) = (rd(s0, r0), rd(s0, r1));
+                let (b0, b1) = (rd(s1, r0), rd(s1, r1));
+                let (c0, c1) = (rd(s2, r0), rd(s2, r1));
+                let (d0, d1) = (rd(s3, r0), rd(s3, r1));
+                let el = lo[lo_start + t];
+                ol += el * (a1 * b1);
+                il += el * ((a0 + a1) * (b0 + b1));
+                or_ += el * (c1 * d1);
+                ir += el * ((c0 + c1) * (d0 + d1));
+            }
+            let eh = hi[blk];
+            p_one_l += eh * ol;
+            p_inf_l += eh * il;
+            p_one_r += eh * or_;
+            p_inf_r += eh * ir;
+            x += run;
+        }
+
+        pos += take;
+        g += 1;
+    }
+    (p_one_l, p_inf_l, p_one_r, p_inf_r)
+}
+
+/// The batched round message over four compact grouped views (Convention A —
 /// `G(1)`, `G(∞)` of `l0·l1 + λ·r0·r1` under the eq weights). Live pair
 /// prefixes are summed directly; all-ones tail ranges contribute
 /// `(1 + λ)·eq-mass` to `G(1)` only.
@@ -930,107 +1534,56 @@ fn gv_message(
     let one_plus_lambda = F128::ONE + lambda;
     if rows >= 2 {
         let pr = rows / 2;
-        let bsz = lo.len();
-        debug_assert!(bsz.is_power_of_two());
-        let (bmask, bshift) = (bsz - 1, bsz.trailing_zeros() as usize);
-        #[inline]
-        fn rd(s: &[F128], r: usize) -> F128 {
-            if r < s.len() { s[r] } else { F128::ONE }
-        }
-        let body = |g: usize| -> (F128, F128) {
-            let lmax = vs.iter().map(|v| v.lens[g]).max().unwrap();
+        let mut pair_offsets = Vec::with_capacity(ng + 1);
+        let mut total_pairs = 0usize;
+        let mut tail_mass = F128::ZERO;
+        pair_offsets.push(0);
+        for g in 0..ng {
+            let lmax = vs[0].lens[g]
+                .max(vs[1].lens[g])
+                .max(vs[2].lens[g])
+                .max(vs[3].lens[g]);
             let lp = lmax.div_ceil(2).min(pr);
-            let s0 = &vs[0].buf[g * rows..g * rows + vs[0].lens[g]];
-            let s1 = &vs[1].buf[g * rows..g * rows + vs[1].lens[g]];
-            let s2 = &vs[2].buf[g * rows..g * rows + vs[2].lens[g]];
-            let s3 = &vs[3].buf[g * rows..g * rows + vs[3].lens[g]];
-            let (mut g_one, mut g_inf) = (F128::ZERO, F128::ZERO);
-            for x in 0..lp {
-                let (r0, r1) = (2 * x, 2 * x + 1);
-                let (a0, a1) = (rd(s0, r0), rd(s0, r1));
-                let (b0, b1) = (rd(s1, r0), rd(s1, r1));
-                let (c0, c1) = (rd(s2, r0), rd(s2, r1));
-                let (d0, d1) = (rd(s3, r0), rd(s3, r1));
-                let v_one = a1 * b1 + lambda * (c1 * d1);
-                let v_inf = (a0 + a1) * (b0 + b1) + lambda * ((c0 + c1) * (d0 + d1));
-                let flat = g * pr + x;
-                let el = lo[flat & bmask] * hi[flat >> bshift];
-                g_one += el * v_one;
-                g_inf += el * v_inf;
-            }
-            // The all-ones tail: v_one = 1 + λ, v_inf = 0.
-            let mass = range_eq_sum(lo, hi, plo, phi, g * pr + lp, (g + 1) * pr);
-            (g_one + one_plus_lambda * mass, g_inf)
-        };
-        let work: usize = (0..ng)
-            .map(|g| vs.iter().map(|v| v.lens[g]).max().unwrap() / 2)
-            .sum();
-        if work >= par_threshold() {
-            // Parallel over (group, sub-chunk): group-only parallelism
-            // starves once the group axis collapses (the widest layers are
-            // single-group on the wired-leaf shape). Partial sums per chunk
-            // reduce exactly (XOR reassociation); the O(1) all-ones tail
-            // mass is added once per group.
-            const CH: usize = 1 << 14;
-            (0..ng)
-                .into_par_iter()
-                .map(|g| {
-                    let lmax = vs.iter().map(|v| v.lens[g]).max().unwrap();
-                    let lp = lmax.div_ceil(2).min(pr);
-                    let s0 = &vs[0].buf[g * rows..g * rows + vs[0].lens[g]];
-                    let s1 = &vs[1].buf[g * rows..g * rows + vs[1].lens[g]];
-                    let s2 = &vs[2].buf[g * rows..g * rows + vs[2].lens[g]];
-                    let s3 = &vs[3].buf[g * rows..g * rows + vs[3].lens[g]];
-                    let (g_one, g_inf) = (0..lp.div_ceil(CH))
-                        .into_par_iter()
-                        .map(|ci| {
-                            let (a, b) = (ci * CH, ((ci + 1) * CH).min(lp));
-                            let (mut p_one, mut p_inf) = (F128::ZERO, F128::ZERO);
-                            for x in a..b {
-                                let (r0, r1) = (2 * x, 2 * x + 1);
-                                let (a0, a1) = (rd(s0, r0), rd(s0, r1));
-                                let (b0, b1) = (rd(s1, r0), rd(s1, r1));
-                                let (c0, c1) = (rd(s2, r0), rd(s2, r1));
-                                let (d0, d1) = (rd(s3, r0), rd(s3, r1));
-                                let v_one = a1 * b1 + lambda * (c1 * d1);
-                                let v_inf =
-                                    (a0 + a1) * (b0 + b1) + lambda * ((c0 + c1) * (d0 + d1));
-                                let flat = g * pr + x;
-                                let el = lo[flat & bmask] * hi[flat >> bshift];
-                                p_one += el * v_one;
-                                p_inf += el * v_inf;
-                            }
-                            (p_one, p_inf)
-                        })
-                        .reduce(|| (F128::ZERO, F128::ZERO), |(a, b), (c, d)| (a + c, b + d));
-                    let mass = range_eq_sum(lo, hi, plo, phi, g * pr + lp, (g + 1) * pr);
-                    (g_one + one_plus_lambda * mass, g_inf)
-                })
-                .reduce(|| (F128::ZERO, F128::ZERO), |(a, b), (c, d)| (a + c, b + d))
-        } else {
-            let (mut g_one, mut g_inf) = (F128::ZERO, F128::ZERO);
-            for g in 0..ng {
-                let (o, i) = body(g);
-                g_one += o;
-                g_inf += i;
-            }
-            (g_one, g_inf)
+            total_pairs += lp;
+            pair_offsets.push(total_pairs);
+            tail_mass += range_eq_sum(lo, hi, plo, phi, g * pr + lp, (g + 1) * pr);
         }
+        let (one_l, inf_l, one_r, inf_r) = if total_pairs == 0 {
+            (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO)
+        } else if total_pairs >= par_threshold() {
+            (0..total_pairs.div_ceil(GKR_PAR_CHUNK))
+                .into_par_iter()
+                .map(|ci| {
+                    let a = ci * GKR_PAR_CHUNK;
+                    let b = (a + GKR_PAR_CHUNK).min(total_pairs);
+                    gv_message_chunk(vs, &pair_offsets, pr, lo, hi, a, b)
+                })
+                .reduce(
+                    || (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO),
+                    |(a0, a1, a2, a3), (b0, b1, b2, b3)| (a0 + b0, a1 + b1, a2 + b2, a3 + b3),
+                )
+        } else {
+            gv_message_chunk(vs, &pair_offsets, pr, lo, hi, 0, total_pairs)
+        };
+        let g_one = one_l + lambda * one_r + one_plus_lambda * tail_mass;
+        let g_inf = inf_l + lambda * inf_r;
+        (g_one, g_inf)
     } else {
         // Group-pair space: at most 2^c pairs — iterate densely.
-        let (mut g_one, mut g_inf) = (F128::ZERO, F128::ZERO);
+        let (mut one_l, mut inf_l, mut one_r, mut inf_r) =
+            (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO);
         for x in 0..ng / 2 {
             let (a0, a1) = (vs[0].val(2 * x), vs[0].val(2 * x + 1));
             let (b0, b1) = (vs[1].val(2 * x), vs[1].val(2 * x + 1));
             let (c0, c1) = (vs[2].val(2 * x), vs[2].val(2 * x + 1));
             let (d0, d1) = (vs[3].val(2 * x), vs[3].val(2 * x + 1));
-            let v_one = a1 * b1 + lambda * (c1 * d1);
-            let v_inf = (a0 + a1) * (b0 + b1) + lambda * ((c0 + c1) * (d0 + d1));
             let el = lo[x % lo.len()] * hi[x / lo.len()];
-            g_one += el * v_one;
-            g_inf += el * v_inf;
+            one_l += el * (a1 * b1);
+            inf_l += el * ((a0 + a1) * (b0 + b1));
+            one_r += el * (c1 * d1);
+            inf_r += el * ((c0 + c1) * (d0 + d1));
         }
-        (g_one, g_inf)
+        (one_l + lambda * one_r, inf_l + lambda * inf_r)
     }
 }
 
@@ -1241,20 +1794,50 @@ fn batched_round_message(
     }
 }
 
-/// Input tables for [`prove_batched_impl`]: either borrowed `(f, g)` slices or
-/// an owned single table `w` (`f = g = w`) that is released back to the scratch
-/// pool immediately after the leaf layer (`L0`/`R0`) is materialized.
+/// Input tables for [`prove_batched_impl`]: borrowed `(f, g)` slices, an owned
+/// single table `w` (`f = g = w`), or per-GKR-slot live slices (`f = g`) that
+/// avoid materializing a full `2^μ` buffer before leaf construction.
 enum GkrInputs<'a> {
     Borrowed(&'a [F128], &'a [F128]),
     OwnedSame(Vec<F128>),
+    SlotSlicesSame(Vec<&'a [F128]>),
 }
 
 impl<'a> GkrInputs<'a> {
+    #[inline]
+    fn len(&self, live: Option<&LiveMask>) -> usize {
+        match self {
+            Self::Borrowed(f, g) => {
+                assert_eq!(g.len(), f.len());
+                f.len()
+            }
+            Self::OwnedSame(w) => w.len(),
+            Self::SlotSlicesSame(slots) => {
+                let m = live.expect("SlotSlicesSame requires a LiveMask");
+                assert_eq!(slots.len(), m.counts.len());
+                slots.len() << m.nu
+            }
+        }
+    }
+
     #[inline]
     fn slices(&self) -> (&[F128], &[F128]) {
         match self {
             Self::Borrowed(f, g) => (f, g),
             Self::OwnedSame(w) => (w.as_slice(), w.as_slice()),
+            Self::SlotSlicesSame(_) => unreachable!("dense path does not use SlotSlicesSame"),
+        }
+    }
+
+    #[inline]
+    fn slot_slices(&self, iota: usize, base: usize, cnt: usize) -> (&[F128], &[F128]) {
+        match self {
+            Self::Borrowed(f, g) => (&f[base..base + cnt], &g[base..base + cnt]),
+            Self::OwnedSame(w) => (&w[base..base + cnt], &w[base..base + cnt]),
+            Self::SlotSlicesSame(slots) => {
+                let s = &slots[iota][..cnt];
+                (s, s)
+            }
         }
     }
 
@@ -1309,6 +1892,25 @@ pub fn prove_batched_self_owned_with_grinding<C: Challenger, S: SigmaIndex>(
     ch: &mut C,
 ) -> (ProductGkrBatchedProof, ProductGkrBatchedClaim) {
     prove_batched_impl(GkrInputs::OwnedSame(w), sigma, live, false, grinding, ch)
+}
+
+/// Masked `f = g` prover reading live entries directly from per-slot slices
+/// (`slot_slices[q][..live.counts[q]]`), avoiding a `2^μ` intermediate buffer.
+pub(crate) fn prove_batched_from_slot_slices_with_grinding<C: Challenger, S: SigmaIndex>(
+    slot_slices: Vec<&[F128]>,
+    sigma: &[S],
+    live: &LiveMask,
+    grinding: BatchedGrinding,
+    ch: &mut C,
+) -> (ProductGkrBatchedProof, ProductGkrBatchedClaim) {
+    prove_batched_impl(
+        GkrInputs::SlotSlicesSame(slot_slices),
+        sigma,
+        Some(live),
+        false,
+        grinding,
+        ch,
+    )
 }
 
 /// The DENSE pipeline forced under a mask — the grouped pipeline's
@@ -1477,6 +2079,36 @@ pub(crate) fn forge_masked_batched_for_tests<C: Challenger, S: SigmaIndex>(
     (proof, r_pt)
 }
 
+/// Evaluate one flat live-element chunk `[chunk_start..chunk_end)` of the
+/// sparse masked σ MLE `Σ eq_hi(slot) * eq_lo(row) * tag(σ(x))`.
+#[inline(never)]
+fn sparse_sigma_eval_chunk<S: SigmaIndex>(
+    sigma: &[S],
+    offsets: &[usize],
+    nu: usize,
+    eq_lo: &[F128],
+    eq_hi: &[F128],
+    chunk_start: usize,
+    chunk_end: usize,
+) -> F128 {
+    let mut total = F128::ZERO;
+    let mut pos = chunk_start;
+    let mut g = offsets.partition_point(|&o| o <= pos) - 1;
+    while pos < chunk_end {
+        while offsets[g + 1] <= pos {
+            g += 1;
+        }
+        let r_start = pos - offsets[g];
+        let take = (offsets[g + 1] - pos).min(chunk_end - pos);
+        let base = (g << nu) + r_start;
+        let dot = sparse_sigma_dot(&eq_lo[r_start..r_start + take], &sigma[base..base + take]);
+        total += eq_hi[g] * dot;
+        pos += take;
+        g += 1;
+    }
+    total
+}
+
 /// The sparse masked σ evaluation: `Σ_live eq_lo(row)·eq_hi(slot)·tag(σ(x))`
 /// — O(live + 2^ν + 2^c), exact under XOR addition, identical to the dense
 /// masked-table MLE.
@@ -1484,24 +2116,73 @@ fn sparse_sigma_eval<S: SigmaIndex>(sigma: &[S], m: &LiveMask, rho: &[F128]) -> 
     let (lo, hi) = rho.split_at(m.nu);
     let eq_lo = build_eq(lo);
     let eq_hi = build_eq(hi);
-    m.counts
-        .par_iter()
-        .enumerate()
-        .map(|(iota, &cnt)| {
-            let base = iota << m.nu;
-            let mut acc = F128::ZERO;
-            for row in 0..cnt {
-                acc += eq_lo[row] * F128::new(sigma[base + row].as_usize() as u64, 0);
-            }
-            eq_hi[iota] * acc
-        })
-        .reduce(|| F128::ZERO, |a, b| a + b)
+    let offsets = prefix_offsets(&m.counts);
+    let live_total = *offsets.last().unwrap_or(&0);
+    if live_total == 0 {
+        return F128::ZERO;
+    }
+    if live_total >= par_threshold() {
+        (0..live_total.div_ceil(GKR_PAR_CHUNK))
+            .into_par_iter()
+            .map(|ci| {
+                let a = ci * GKR_PAR_CHUNK;
+                let b = (a + GKR_PAR_CHUNK).min(live_total);
+                sparse_sigma_eval_chunk(sigma, &offsets, m.nu, &eq_lo, &eq_hi, a, b)
+            })
+            .reduce(|| F128::ZERO, |a, b| a + b)
+    } else {
+        sparse_sigma_eval_chunk(sigma, &offsets, m.nu, &eq_lo, &eq_hi, 0, live_total)
+    }
 }
 
-/// The GROUPED masked pipeline (phase 2b): live-prefix leaves, prefix-only
-/// layer building and folds, and round messages with closed-form all-ones
-/// tails. Transcript-identical to the dense masked pipeline (the
-/// `grouped_matches_dense_masked` oracle).
+/// Fill one flat live-element chunk `[chunk_start..chunk_start + lc.len())` of
+/// the compact leaf buffers `(lhs_buf, rhs_buf)`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_leaves_chunk<S: SigmaIndex>(
+    inputs: &GkrInputs<'_>,
+    sigma: &[S],
+    counts: &[usize],
+    offsets: &[usize],
+    rows: usize,
+    alpha: F128,
+    beta: F128,
+    chunk_start: usize,
+    lc: &mut [F128],
+    rc: &mut [F128],
+) {
+    let chunk_end = chunk_start + lc.len();
+    let mut pos = chunk_start;
+    let mut out_off = 0usize;
+    let mut g = offsets.partition_point(|&o| o <= pos) - 1;
+    while pos < chunk_end {
+        while offsets[g + 1] <= pos {
+            g += 1;
+        }
+        let r_start = pos - offsets[g];
+        let take = (offsets[g + 1] - pos).min(chunk_end - pos);
+        let base = g * rows;
+        let (f_slot, g_slot) = inputs.slot_slices(g, base, counts[g]);
+        build_leaves_run(
+            &f_slot[r_start..r_start + take],
+            &g_slot[r_start..r_start + take],
+            &sigma[base + r_start..base + r_start + take],
+            base + r_start,
+            alpha,
+            beta,
+            &mut lc[out_off..out_off + take],
+            &mut rc[out_off..out_off + take],
+        );
+        pos += take;
+        out_off += take;
+        g += 1;
+    }
+}
+
+/// The GROUPED masked pipeline: compact live-prefix leaves, prefix-only
+/// layer building and folds, flat Rayon dispatch, and round messages with
+/// closed-form all-ones tails. Transcript-identical to the dense masked
+/// pipeline (the `grouped_matches_dense_masked` oracle).
 fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
     inputs: GkrInputs<'_>,
     sigma: &[S],
@@ -1512,69 +2193,92 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
     grinding_nonces: &mut Vec<u64>,
     ch: &mut C,
 ) -> (ProductGkrBatchedProof, ProductGkrBatchedClaim) {
-    let (f, g) = inputs.slices();
-    let n = f.len();
+    let n = inputs.len(Some(m));
     let mu = n.trailing_zeros() as usize;
     assert!(mu <= 64, "s_id-as-index needs μ ≤ 64");
-    let tag = |i: usize| F128::new(i as u64, 0);
     let rows = 1usize << m.nu;
-    let live_total: usize = m.counts.iter().sum();
+    let offsets = prefix_offsets(&m.counts);
+    let live_total = *offsets.last().unwrap_or(&0);
     let mut t = Instant::now();
 
-    // Leaves: live prefixes only (tails are implicit 1s, never written).
-    // Parallel over (group, sub-chunk): the σ gather is read-only and the
-    // writes are disjoint.
-    let (mut lhs_buf, mut rhs_buf) = if live_total * 2 <= n {
-        (take_f128(n), take_f128(n))
+    // Compact leaves: allocate and write only the `live_total` live cells;
+    // tails are implicit 1s. Single flat chunk dispatch, zero nested Rayon.
+    let (mut lhs_buf, mut rhs_buf) = if live_total == 0 {
+        (Vec::new(), Vec::new())
     } else {
-        (take_f128(n), take_f128(n))
+        (take_f128(live_total), take_f128(live_total))
     };
-    const LEAF_CH: usize = 1 << 14;
-    lhs_buf[..n]
-        .par_chunks_mut(rows)
-        .zip(rhs_buf[..n].par_chunks_mut(rows))
-        .enumerate()
-        .for_each(|(iota, (lg, rg))| {
-            let cnt = m.counts[iota];
-            let base = iota * rows;
-            lg[..cnt]
-                .par_chunks_mut(LEAF_CH)
-                .zip(rg[..cnt].par_chunks_mut(LEAF_CH))
+    if live_total > 0 {
+        if live_total >= par_threshold() {
+            lhs_buf[..live_total]
+                .par_chunks_mut(GKR_PAR_CHUNK)
+                .zip(rhs_buf[..live_total].par_chunks_mut(GKR_PAR_CHUNK))
                 .enumerate()
                 .for_each(|(ci, (lc, rc))| {
-                    let start = base + ci * LEAF_CH;
-                    for (i, (l, r)) in lc.iter_mut().zip(rc.iter_mut()).enumerate() {
-                        let x = start + i;
-                        *l = f[x] + alpha * tag(x) + beta;
-                        *r = g[x] + alpha * tag(sigma[x].as_usize()) + beta;
-                    }
+                    build_leaves_chunk(
+                        &inputs,
+                        sigma,
+                        &m.counts,
+                        &offsets,
+                        rows,
+                        alpha,
+                        beta,
+                        ci * GKR_PAR_CHUNK,
+                        lc,
+                        rc,
+                    );
                 });
-        });
-    // `f` and `g` are consumed; release owned `w` before allocating layers `1..mu`.
+        } else {
+            build_leaves_chunk(
+                &inputs,
+                sigma,
+                &m.counts,
+                &offsets,
+                rows,
+                alpha,
+                beta,
+                0,
+                &mut lhs_buf[..live_total],
+                &mut rhs_buf[..live_total],
+            );
+        }
+    }
+    // Inputs are consumed; release owned `w` (if any) before allocating layers.
     inputs.release();
     let lhs = GVec {
         buf: lhs_buf,
         lens: m.counts.clone(),
+        offsets: offsets.clone(),
         rows,
     };
     let rhs = GVec {
         buf: rhs_buf,
         lens: m.counts.clone(),
+        offsets,
         rows,
     };
     tp(&mut t, "  leaves(grouped)");
 
-    // Layer stack, built downward: stack[d] is layer `mu − d`.
+    // Layer stack, built downward: stack[d] is layer `mu - d`.
     let mut l_layers: Vec<GVec> = Vec::with_capacity(mu + 1);
     let mut r_layers: Vec<GVec> = Vec::with_capacity(mu + 1);
     l_layers.push(lhs);
     r_layers.push(rhs);
     for d in 0..mu {
-        l_layers.push(gv_build_prev(&l_layers[d]));
-        r_layers.push(gv_build_prev(&r_layers[d]));
+        let (nl, nr) = gv_build_prev_pair(&l_layers[d], &r_layers[d]);
+        l_layers.push(nl);
+        r_layers.push(nr);
     }
-    let top_lhs = l_layers[mu].val(0);
-    let top_rhs = r_layers[mu].val(0);
+    let top_l = l_layers.pop().unwrap();
+    let top_r = r_layers.pop().unwrap();
+    let top_lhs = top_l.val(0);
+    let top_rhs = top_r.val(0);
+    if !top_l.buf.is_empty() {
+        give_f128(top_l.buf);
+    }
+    if !top_r.buf.is_empty() {
+        give_f128(top_r.buf);
+    }
     ch.observe_f128(top_lhs);
     ch.observe_f128(top_rhs);
     tp(&mut t, "  build-layers(grouped)");
@@ -1582,31 +2286,16 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
     let mut r_pt: Vec<F128> = Vec::new();
     let mut layers = Vec::with_capacity(mu);
     let (mut claim_l, mut claim_r) = (F128::ZERO, F128::ZERO);
-    // Sub-phase attribution for the layer sumchecks (GKR_TRACE): eq-prep
-    // (SplitEqGhash + prefix sums, serial per round), messages, folds+FS,
-    // and the per-layer remainder.
-    //
-    // The message and fold passes stay SEPARATE, measured, not by
-    // omission: the zerocheck-style fold-and-round fusion (round i's fold
-    // also emitting round i+1's message — valid here because a layer's
-    // round weights are eq over suffixes of the PREVIOUS layer's point,
-    // known before ρ_i) was built and benchmarked at m32, with a
-    // branch-free hot region for the all-live prefix. It measured a WASH
-    // multi-threaded (54.8-63.8 vs ~54-60 ms GKR total) and +16 ms
-    // single-threaded: the split passes each walk their OWN vector's live
-    // length — a fold never visits an empty or short partner at all —
-    // while a fused pass walks the MAX length across all four views for
-    // the message, dragging fold logic through the implicit-ones regions.
-    // On the grouped shapes (live groups split-paired with empty ones)
-    // that tax exceeds the saved traversal.
     let (mut d_eq, mut d_msg, mut d_fold) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let t_sc_total = Instant::now();
     for k in 0..mu {
         let lambda = grind_sample(ch, grinding_nonces, grinding.lambda_bits);
         let mut rounds = Vec::with_capacity(k);
         let mut r_prime = Vec::with_capacity(k + 1);
-        let (l0v, l1v) = l_layers[mu - (k + 1)].split();
-        let (r0v, r1v) = r_layers[mu - (k + 1)].split();
+        let layer_l = l_layers.pop().unwrap();
+        let layer_r = r_layers.pop().unwrap();
+        let (l0v, l1v) = layer_l.split();
+        let (r0v, r1v) = layer_r.split();
         let mut cur: Option<[GVec; 4]> = None;
         for i in 0..k {
             let t_ph = Instant::now();
@@ -1675,7 +2364,9 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
             };
             if let Some(old) = cur.take() {
                 for v in old {
-                    give_f128(v.buf);
+                    if !v.buf.is_empty() {
+                        give_f128(v.buf);
+                    }
                 }
             }
             cur = Some(next);
@@ -1687,8 +2378,18 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
         };
         if let Some(old) = cur.take() {
             for v in old {
-                give_f128(v.buf);
+                if !v.buf.is_empty() {
+                    give_f128(v.buf);
+                }
             }
+        }
+        // Release this layer's buffers immediately so subsequent layers reuse them warm.
+        drop((l0v, l1v, r0v, r1v));
+        if !layer_l.buf.is_empty() {
+            give_f128(layer_l.buf);
+        }
+        if !layer_r.buf.is_empty() {
+            give_f128(layer_r.buf);
         }
         for v in [vl0, vl1, vr0, vr1] {
             ch.observe_f128(v);
@@ -1705,9 +2406,6 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
         claim_r = vr0 + (vr0 + vr1) * c_k;
         r_prime.push(c_k);
         r_pt = r_prime;
-    }
-    for v in l_layers.into_iter().chain(r_layers) {
-        give_f128(v.buf);
     }
     if trace_on() {
         let tot = t_sc_total.elapsed();
@@ -1758,11 +2456,7 @@ fn prove_batched_impl<C: Challenger, S: SigmaIndex>(
     grinding: BatchedGrinding,
     ch: &mut C,
 ) -> (ProductGkrBatchedProof, ProductGkrBatchedClaim) {
-    let n = {
-        let (f, g) = inputs.slices();
-        assert_eq!(g.len(), f.len());
-        f.len()
-    };
+    let n = inputs.len(live);
     assert_eq!(sigma.len(), n);
     assert!(n.is_power_of_two() && n >= 2, "need N = 2^μ ≥ 2");
     let mu = n.trailing_zeros() as usize;
@@ -2217,19 +2911,18 @@ fn verify_batched_core<C: Challenger, S: SigmaIndex>(
     // the proof's claimed value.
     let s_sigma = match (sigma_opt, live) {
         (Some(sigma), Some(m)) => {
-            // Sparse masked evaluation over the live cells only — the same
-            // sum the prover computes, exact under XOR addition.
+            // Sparse masked evaluation over live cells only, using the SIMD
+            // inner-product kernel (exact under XOR addition).
             let (lo, hi) = r_pt.split_at(m.nu);
             let eq_lo = build_eq(lo);
             let eq_hi = build_eq(hi);
             let mut acc = F128::ZERO;
             for (iota, &cnt) in m.counts.iter().enumerate() {
-                let base = iota << m.nu;
-                let mut s = F128::ZERO;
-                for row in 0..cnt {
-                    s += eq_lo[row] * F128::new(sigma[base + row].as_usize() as u64, 0);
+                if cnt == 0 {
+                    continue;
                 }
-                acc += eq_hi[iota] * s;
+                let base = iota << m.nu;
+                acc += eq_hi[iota] * sparse_sigma_dot(&eq_lo[..cnt], &sigma[base..base + cnt]);
             }
             acc
         }
@@ -2855,5 +3548,237 @@ mod tests {
         let (top, verdict) = check(&broken);
         assert_eq!(top, F128::ZERO, "the dead word zeroes the products");
         assert_eq!(verdict, Err(ProductGkrError::ZeroProduct));
+    }
+
+    /// Exercises the compact grouped pipeline and AVX2 kernels above
+    /// `par_threshold()` (flat chunk parallelism across mixed odd/even/empty
+    /// slot lengths), asserting byte-identical proof & claim against the dense
+    /// masked oracle and exact `BatchedGrinding::per_challenge_128()` roundtrip.
+    #[test]
+    fn grouped_parallel_matches_dense_masked() {
+        let nu = 14usize;
+        let c = 4usize;
+        let mu = nu + c;
+        let n = 1usize << mu;
+        let counts = vec![
+            16_384, 0, 11_111, 7_777, 1, 16_383, 0, 12_345, 5_432, 0, 9_999, 16_384, 3, 0, 8_191,
+            4_097,
+        ];
+        let mask = LiveMask { nu, counts };
+        let mut rng = Rng::new(0x9A8A_2026);
+        let mut f = vec![F128::ZERO; n];
+        let mut sigma: Vec<u32> = (0..n as u32).collect();
+        let mut live_ix = Vec::new();
+        for (iota, &cnt) in mask.counts.iter().enumerate() {
+            let base = iota << nu;
+            for r in 0..cnt {
+                let x = base + r;
+                f[x] = rng.f128();
+                live_ix.push(x);
+            }
+        }
+        // Rotate live indices in cycles of 3 so σ permutes live cells only.
+        for chunk in live_ix.chunks(3) {
+            for k in 0..chunk.len() {
+                sigma[chunk[k]] = chunk[(k + 1) % chunk.len()] as u32;
+            }
+        }
+        let mut g = vec![F128::ZERO; n];
+        for &x in &live_ix {
+            g[x] = f[sigma[x] as usize];
+        }
+
+        let mut ch_g = FsChallenger::new(b"par-grouped-oracle");
+        let (pg, cg) = prove_batched(&f, &g, &sigma, Some(&mask), &mut ch_g);
+        let mut ch_d = FsChallenger::new(b"par-grouped-oracle");
+        let (pd, cd) = prove_batched_dense_masked_for_tests(&f, &g, &sigma, Some(&mask), &mut ch_d);
+        assert_eq!(pg, pd, "parallel compact grouped proof must match dense");
+        assert_eq!(cg, cd, "parallel compact grouped claim must match dense");
+
+        // Also check slot-slices entry point + target grinding roundtrip (f = g = w).
+        let mut w = vec![F128::ZERO; n];
+        for chunk in live_ix.chunks(3) {
+            let v = rng.f128();
+            for &x in chunk {
+                w[x] = v;
+            }
+        }
+        let rows = 1usize << nu;
+        let slot_slices: Vec<&[F128]> = mask
+            .counts
+            .iter()
+            .enumerate()
+            .map(|(iota, &cnt)| &w[iota * rows..iota * rows + cnt])
+            .collect();
+        let grinding = BatchedGrinding::per_challenge_128();
+        let mut ch_p = FsChallenger::new(b"par-slot-grind");
+        let (ps, cs) = super::prove_batched_from_slot_slices_with_grinding(
+            slot_slices,
+            &sigma,
+            &mask,
+            grinding,
+            &mut ch_p,
+        );
+        let mut ch_o = FsChallenger::new(b"par-slot-grind");
+        let (po, co) = prove_batched_with_grinding(&w, &w, &sigma, Some(&mask), grinding, &mut ch_o);
+        assert_eq!(ps, po, "slot-slices proof must match borrowed proof");
+        assert_eq!(cs, co);
+        let mut ch_v = FsChallenger::new(b"par-slot-grind");
+        let cv = super::verify_batched_with_sigma_and_grinding(
+            mu,
+            &ps,
+            &sigma,
+            Some(&mask),
+            grinding,
+            &mut ch_v,
+        )
+        .expect("verified under target grinding");
+        assert_eq!(cv, cs);
+    }
+
+    /// Wall-time & RSS microbenchmark on BN254-shaped sparse wiring instances:
+    /// - `mu = 26` (`nu = 17`, `512` slots, ~8.7M live = 13% live, BN254 n=2)
+    /// - `mu = 28` (`nu = 19`, `512` slots, ~37.5M live = 14% live, BN254 N=4096)
+    /// Compares unpacked vs bit-reversed packed slot layouts, both without and
+    /// with production `BatchedGrinding::per_challenge_128()`.
+    #[test]
+    #[ignore]
+    fn bench_bn254_wiring_gkr() {
+        fn vm_rss_mib() -> f64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines().find_map(|l| {
+                        l.strip_prefix("VmRSS:")
+                            .and_then(|v| v.split_whitespace().next()?.parse::<f64>().ok())
+                            .map(|kb| kb / 1024.0)
+                    })
+                })
+                .unwrap_or(0.0)
+        }
+        fn vm_hwm_mib() -> f64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines().find_map(|l| {
+                        l.strip_prefix("VmHWM:")
+                            .and_then(|v| v.split_whitespace().next()?.parse::<f64>().ok())
+                            .map(|kb| kb / 1024.0)
+                    })
+                })
+                .unwrap_or(0.0)
+        }
+
+        // Representative BN254 slot distribution (scaled by `scale` for mu=26 vs mu=28).
+        for (nu, scale) in [(17usize, 1usize), (19usize, 4usize)] {
+            let c = 9usize;
+            let mu = nu + c;
+            let n = 1usize << mu;
+            let rows = 1usize << nu;
+            let mut counts = Vec::with_capacity(1 << c);
+            for &(n_slots, cnt) in &[
+                (24usize, 81_373usize),
+                (12, 31_042),
+                (12, 48),
+                (64, 10_432),
+                (48, 17_104),
+                (48, 7_000),
+                (48, 3_500),
+                (72, 8_814),
+                (32, 10_500),
+                (11, 198),
+                (12, 2),
+                (16, 4_866),
+                (12, 94_027),
+                (12, 85_170),
+                (12, 41),
+                (8, 95_763),
+                (3, 55_216),
+                (3, 46_692),
+                (3, 11_012),
+                (3, 5_360),
+                (3, 2_544),
+                (3, 2_178),
+                (2, 2_031),
+                (2, 1_390),
+                (4, 218),
+                (3, 76),
+                (4, 9),
+                (1, 20_000),
+            ] {
+                counts.extend(std::iter::repeat_n((cnt * scale).min(rows), n_slots));
+            }
+            counts.resize(1 << c, 0);
+            let live_total: usize = counts.iter().sum();
+
+            let mut order: Vec<usize> = (0..counts.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(counts[i]));
+            let mut packed_counts = vec![0usize; counts.len()];
+            for (k, &iota) in order.iter().enumerate() {
+                let q = k.reverse_bits() >> (usize::BITS as usize - c);
+                packed_counts[q] = counts[iota];
+            }
+
+            let mut sigma: Vec<u32> = (0..n as u32).collect();
+            let live_vals: Vec<F128> = (0..rows).map(|i| F128::new((i / 2) as u64 + 1, 7)).collect();
+
+            for (label, mask_counts) in [("unpacked", counts), ("packed", packed_counts)] {
+                let mask = LiveMask {
+                    nu,
+                    counts: mask_counts,
+                };
+                for (iota, &cnt) in mask.counts.iter().enumerate() {
+                    let base = iota << nu;
+                    let mut r = 0;
+                    while r + 1 < cnt {
+                        sigma[base + r] = (base + r + 1) as u32;
+                        sigma[base + r + 1] = (base + r) as u32;
+                        r += 2;
+                    }
+                }
+                let slot_slices: Vec<&[F128]> = mask
+                    .counts
+                    .iter()
+                    .map(|&cnt| &live_vals[..cnt])
+                    .collect();
+
+                for (glabel, grinding) in [
+                    ("no-grind", BatchedGrinding::disabled()),
+                    ("grind-128", BatchedGrinding::per_challenge_128()),
+                ] {
+                    let t0 = std::time::Instant::now();
+                    let mut ch = FsChallenger::new(b"bench-bn254-gkr");
+                    let (proof, _) = super::prove_batched_from_slot_slices_with_grinding(
+                        slot_slices.clone(),
+                        &sigma,
+                        &mask,
+                        grinding,
+                        &mut ch,
+                    );
+                    let dt = t0.elapsed().as_secs_f64() * 1e3;
+                    let mut chv = FsChallenger::new(b"bench-bn254-gkr");
+                    super::verify_batched_with_sigma_and_grinding(
+                        mu,
+                        &proof,
+                        &sigma,
+                        Some(&mask),
+                        grinding,
+                        &mut chv,
+                    )
+                    .expect("bench proof verifies");
+                    eprintln!(
+                        "BENCH_GKR mu={mu} live={live_total} layout={label:<8} mode={glabel:<9} prove={dt:7.2} ms rss={:.0} MiB hwm={:.0} MiB",
+                        vm_rss_mib(),
+                        vm_hwm_mib(),
+                    );
+                }
+                for (iota, &cnt) in mask.counts.iter().enumerate() {
+                    let base = iota << nu;
+                    for r in 0..cnt {
+                        sigma[base + r] = (base + r) as u32;
+                    }
+                }
+            }
+        }
     }
 }
