@@ -133,23 +133,27 @@ pub(super) fn butterfly_fused_4layer(values: &mut [F128; 16], twiddles: &[F128; 
     target_feature = "vpclmulqdq",
     any(target_feature = "avx512f", target_feature = "avx2")
 )))]
-pub(super) unsafe fn butterfly_fused_4layer_row(
+pub(super) unsafe fn butterfly_fused_4layer_rows(
     ptr: *mut F128,
     sixteenth: usize,
     num_ntts: usize,
-    r: usize,
+    live: usize,
+    row_start: usize,
+    row_end: usize,
     twiddles: &[F128; 15],
 ) {
     // SAFETY: caller supplies the pointer geometry and disjointness contract.
     unsafe {
-        for lane in 0..num_ntts {
-            let mut values = [F128::ZERO; 16];
-            for (i, value) in values.iter_mut().enumerate() {
-                *value = *ptr.add((i * sixteenth + r) * num_ntts + lane);
-            }
-            butterfly_fused_4layer(&mut values, twiddles);
-            for (i, value) in values.iter().enumerate() {
-                *ptr.add((i * sixteenth + r) * num_ntts + lane) = *value;
+        for r in row_start..row_end {
+            for lane in 0..live {
+                let mut values = [F128::ZERO; 16];
+                for (i, value) in values.iter_mut().enumerate() {
+                    *value = *ptr.add((i * sixteenth + r) * num_ntts + lane);
+                }
+                butterfly_fused_4layer(&mut values, twiddles);
+                for (i, value) in values.iter().enumerate() {
+                    *ptr.add((i * sixteenth + r) * num_ntts + lane) = *value;
+                }
             }
         }
     }

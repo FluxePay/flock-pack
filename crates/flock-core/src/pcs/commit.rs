@@ -20,7 +20,7 @@ use std::{env::var_os, mem::take, ptr::write_bytes, thread::scope};
 use merkle::{cap_layer, merkle_tree};
 use rayon::{
     current_num_threads,
-    prelude::{IndexedParallelIterator, ParallelIterator, ParallelSlice, ParallelSliceMut},
+    prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut},
 };
 use serde::{Deserialize, Serialize};
 
@@ -715,61 +715,121 @@ pub fn commit_lane_major(q: &[F128], params: &PcsParams) -> (Commitment, ProverD
     let t_take = std::time::Instant::now();
     let mut codeword = crate::scratch::take_f128(codeword_len);
     let t_take = t_take.elapsed();
-    let t_fill = std::time::Instant::now();
-    replicate_lane_major_fill(&mut codeword, q, t, d);
-    if timing {
-        eprintln!(
-            "[commit-timing] scan+take {:.2} ms | lane fill {:.2} ms",
-            t_take.as_secs_f64() * 1e3,
-            t_fill.elapsed().as_secs_f64() * 1e3
+    let t_work = std::time::Instant::now();
+    let ntt = AdditiveNttF128::standard(params.k_code());
+
+    // When hashing with BLAKE3 on non-trivial trees with live data, hash each
+    // L2-resident (<= 256 KiB) sub-tree's leaves and aligned local parent
+    // levels inline as soon as the deep NTT pass finishes it — eliminating the
+    // full-codeword DRAM re-read of a separate Merkle stage.
+    let inline_merkle =
+        live > 0 && params.merkle_hash == HashKind::Blake3 && params.n_leaves() >= 256;
+    if inline_merkle {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n_leaves = params.n_leaves();
+        let leaf_size = params.leaf_size_bytes();
+        let mut tree: Vec<Hash> = alloc_zeroed_vec(2 * n_leaves - 1);
+        let min_local_levels = AtomicUsize::new(usize::MAX);
+        let tree_ptr = tree.as_mut_ptr() as usize;
+
+        let on_sub = |start_elem: usize, sub: &[F128]| {
+            let leaf_start = start_elem / t;
+            let leaf_len = sub.len() / t;
+            assert!(
+                leaf_len.is_power_of_two() && leaf_start.is_multiple_of(leaf_len),
+                "leaf job ({leaf_start}, {leaf_len}) is not an aligned power of two"
+            );
+            // SAFETY: sub-groups partition the finalized codeword into disjoint
+            // aligned power-of-two leaf ranges, so each call writes disjoint
+            // leaf and local parent slices of `tree`.
+            unsafe {
+                let bytes = from_raw_parts(sub.as_ptr() as *const u8, leaf_len * leaf_size);
+                let outs = core::slice::from_raw_parts_mut(
+                    (tree_ptr as *mut Hash).add(leaf_start),
+                    leaf_len,
+                );
+                merkle::hash_leaves_serial(bytes, leaf_size, outs, HashKind::Blake3);
+                let local_parent_levels = leaf_len.trailing_zeros() as usize;
+                min_local_levels.fetch_min(local_parent_levels, Ordering::Relaxed);
+                let mut read_level_start = 0usize;
+                let mut read_level_len = n_leaves;
+                let mut local_start = leaf_start;
+                let mut local_len = leaf_len;
+                for _ in 0..local_parent_levels {
+                    let write_level_start = read_level_start + read_level_len;
+                    let read = from_raw_parts(
+                        (tree_ptr as *const Hash).add(read_level_start + local_start),
+                        local_len,
+                    );
+                    let write = core::slice::from_raw_parts_mut(
+                        (tree_ptr as *mut Hash).add(write_level_start + (local_start >> 1)),
+                        local_len >> 1,
+                    );
+                    merkle::hash_parents_serial(read, write);
+                    read_level_start = write_level_start;
+                    read_level_len >>= 1;
+                    local_start >>= 1;
+                    local_len >>= 1;
+                }
+            }
+        };
+
+        ntt.forward_transform_interleaved_from_lane_major_with(
+            &mut codeword,
+            q,
+            t,
+            live,
+            d,
+            Some(&on_sub),
+        );
+        let prehashed_levels = min_local_levels.load(Ordering::Relaxed);
+        assert!(
+            prehashed_levels <= n_leaves.trailing_zeros() as usize,
+            "no leaf job ran"
+        );
+        let merkle_tree = merkle::merkle_tree_from_prehashed_level(
+            tree,
+            n_leaves,
+            HashKind::Blake3,
+            prehashed_levels,
+        );
+        let cap = cap_layer(&merkle_tree, n_leaves, params.level_zero_cap_depth()).to_vec();
+        if timing {
+            eprintln!(
+                "[commit-timing] scan+take {:.2} ms | fused lane-major ntt+merkle {:.2} ms",
+                t_take.as_secs_f64() * 1e3,
+                t_work.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        return (
+            Commitment {
+                cap,
+                params: params.clone(),
+            },
+            ProverData {
+                codeword,
+                merkle_tree,
+            },
         );
     }
-    finalize_commit(codeword, live, params)
+
+    ntt.forward_transform_interleaved_from_lane_major_with(&mut codeword, q, t, live, d, None);
+    if timing {
+        eprintln!(
+            "[commit-timing] scan+take {:.2} ms | fused lane-major ntt {:.2} ms",
+            t_take.as_secs_f64() * 1e3,
+            t_work.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    commit_merkle(codeword, params)
 }
 
 /// [`replicate_message_fill`] for a lane-major message: fill `codeword` with
 /// `2^r` replicas of the transposed `t`-lane extract, `msg[p·t + l] =
-/// q[l·D + p]`. Cache-blocked over position tiles (see
-/// [`lane_grid_from_lane_major`]).
+/// q[l·D + p]`. Uses L1-tiled inner sub-blocks to keep writes cache-resident.
+#[cfg(test)]
 fn replicate_lane_major_fill(codeword: &mut [F128], q: &[F128], t: usize, d: usize) {
-    let msg_len = t * d;
-    debug_assert!(codeword.len().is_multiple_of(msg_len));
-    // Positions per tile. Each tile reads ONE contiguous run per lane, so the
-    // tile length IS the read burst length: at 64 positions that is a 1 KiB
-    // burst per lane, and with `t` lanes whose regions sit `d` elements apart
-    // the hardware prefetcher never establishes a stream — measured ~9 GB/s
-    // for what is a pure copy. Longer bursts fix that: at m=32 ST the fill
-    // goes 136 -> 94 ms median (64 -> 1024 positions; 4096 is slightly worse).
-    // At MT it is a wash (bandwidth-saturated across 8 workers either way),
-    // so this is an ST/low-thread win taken at zero MT cost.
-    //
-    // Sized against the work, not fixed: keep at least ~4 tiles per worker so
-    // small commits do not lose their parallelism to one huge tile.
-    let threads = rayon::current_num_threads().max(1);
-    let tile = (d / (4 * threads)).clamp(64, 1024);
-    // Transpose once into the first replica and fill the remaining replicas
-    // with chunked straight copies at memcpy speed.
-    let (first, rest) = codeword.split_at_mut(msg_len);
-    first
-        .par_chunks_mut(tile * t)
-        .enumerate()
-        .for_each(|(tile_idx, out)| {
-            let p0 = tile_idx * tile;
-            let n = tile.min(d - p0);
-            for lane in 0..t {
-                let src = &q[lane * d + p0..lane * d + p0 + n];
-                for (p, &v) in src.iter().enumerate() {
-                    out[p * t + lane] = v;
-                }
-            }
-        });
-    let first = &*first;
-    const COPY_CHUNK: usize = 1 << 16;
-    rest.par_chunks_mut(msg_len).for_each(|rep| {
-        rep.par_chunks_mut(COPY_CHUNK)
-            .zip(first.par_chunks(COPY_CHUNK))
-            .for_each(|(dst, src)| dst.copy_from_slice(src));
-    });
+    crate::ntt::additive_ntt_f128::replicate_lane_major_tiled(codeword, q, t, d);
 }
 
 /// Fill `codeword` with `2^r` replicas of `msg` (`r = log2(codeword.len() /
@@ -805,6 +865,7 @@ pub(crate) fn replicate_message_fill(codeword: &mut [F128], msg: &[F128]) {
 
 /// Shared tail of [`commit`] / [`commit_into`]: interleaved forward additive
 /// NTT (RS-encode every lane) then the initial Merkle tree over codeword rows.
+#[cfg(test)]
 fn finalize_commit(
     codeword: Vec<F128>,
     live_lanes: usize,
@@ -1448,5 +1509,108 @@ mod tests {
         let z_packed = pack_witness(&z, m);
         let (_, pd) = commit(&z_packed, &params);
         assert_eq!(pd.codeword.len(), 2 * z_packed.len());
+    }
+
+    #[test]
+    #[ignore = "microbenchmark for commit_lane_major and interleaved NTT"]
+    fn bench_commit_lane_major_ntt() {
+        use std::time::Instant;
+        let threads = rayon::current_num_threads();
+        println!("=== commit_lane_major + interleaved NTT bench (threads={threads}) ===");
+        for (m, t, iters) in [
+            (26usize, 58usize, 5usize),
+            (28, 58, 5),
+            (30, 58, 3),
+            (31, 61, 3),
+            (32, 61, 3),
+            (33, 61, 3),
+        ] {
+            let params = PcsParams {
+                m,
+                log_inv_rate: 1,
+                log_batch_size: 6,
+                profile: LigeritoProfile::Fast,
+                num_lanes: Some(t),
+                merkle_hash: HashKind::Blake3,
+            };
+            let log_dim = params.log_dim();
+            let d = 1usize << log_dim;
+            let q_len = 1usize << params.log_msg_len();
+            let mut q = vec![F128::ZERO; q_len];
+            for lane in 0..t {
+                let base = lane * d;
+                for p in 0..d {
+                    let x = ((lane as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                        ^ ((p as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                    q[base + p] = F128::new(x, x.rotate_left(23) ^ 0xA5A5_5A5A);
+                }
+            }
+
+            // Warmup (fills scratch pool with codeword buffer).
+            let (cap_ref, pd_warm) = commit_lane_major(&q, &params);
+            let cap0 = cap_ref.cap[0];
+            drop(pd_warm);
+
+            let mut commit_ms = Vec::with_capacity(iters);
+            let mut fused_ntt_ms = Vec::with_capacity(iters);
+            let mut fill_ms = Vec::with_capacity(iters);
+            let mut ntt_ms = Vec::with_capacity(iters);
+            let mut merkle_ms = Vec::with_capacity(iters);
+
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let (c, pd) = commit_lane_major(&q, &params);
+                commit_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(c.cap[0], cap0);
+                drop(pd);
+            }
+
+            for _ in 0..iters {
+                let mut cw = take_f128(params.codeword_len_f128());
+                let t0 = Instant::now();
+                let ntt = AdditiveNttF128::standard(params.k_code());
+                ntt.forward_transform_interleaved_from_lane_major_with(
+                    &mut cw, &q, t, t, d, None,
+                );
+                fused_ntt_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                crate::scratch::give_f128(cw);
+            }
+
+            for _ in 0..iters {
+                let mut cw = take_f128(params.codeword_len_f128());
+                let t0 = Instant::now();
+                replicate_lane_major_fill(&mut cw, &q, t, d);
+                fill_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+
+                let t1 = Instant::now();
+                let ntt = AdditiveNttF128::standard(params.k_code());
+                ntt.forward_transform_interleaved_live_from_layer(&mut cw, t, t, params.log_inv_rate);
+                ntt_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+
+                let t2 = Instant::now();
+                let (c, pd) = commit_merkle(cw, &params);
+                merkle_ms.push(t2.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(c.cap[0], cap0);
+                drop(pd);
+            }
+
+            commit_ms.sort_by(|a, b| a.total_cmp(b));
+            fused_ntt_ms.sort_by(|a, b| a.total_cmp(b));
+            fill_ms.sort_by(|a, b| a.total_cmp(b));
+            ntt_ms.sort_by(|a, b| a.total_cmp(b));
+            merkle_ms.sort_by(|a, b| a.total_cmp(b));
+            let mid = iters / 2;
+            let cw_mib = (params.codeword_len_f128() * 16) as f64 / (1024.0 * 1024.0);
+            println!(
+                "m={m} t={t} cw={cw_mib:.1}MiB | commit_lane_major={:.2}ms | fused_fill+ntt={:.2}ms | staged: fill={:.2}ms ntt={:.2}ms merkle={:.2}ms (sum={:.2}ms) | cap0={:02x}{:02x}{:02x}{:02x}",
+                commit_ms[mid],
+                fused_ntt_ms[mid],
+                fill_ms[mid],
+                ntt_ms[mid],
+                merkle_ms[mid],
+                fill_ms[mid] + ntt_ms[mid] + merkle_ms[mid],
+                cap0[0], cap0[1], cap0[2], cap0[3],
+            );
+        }
     }
 }

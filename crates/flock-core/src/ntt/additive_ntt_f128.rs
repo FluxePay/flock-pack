@@ -75,7 +75,7 @@ use crate::all_core_pool;
 use crate::{
     field::F128,
     ntt::additive_ntt_f128::kernels::{
-        butterfly_fused_2layer, butterfly_fused_3layer, butterfly_fused_4layer_row,
+        butterfly_fused_2layer, butterfly_fused_3layer_rows_tile, butterfly_fused_4layer_rows,
         butterfly_row_pair,
     },
 };
@@ -172,6 +172,74 @@ impl AdditiveNttF128 {
         span_get(&v[1..], block)
     }
 
+    /// Derive the 3 twiddles `(t0, t1_a, t1_b)` for a fused 2-layer block at
+    /// `(layer, block)` using O(1) XORs for the inner layer.
+    #[inline]
+    fn twiddles_2layer(&self, layer: usize, block: usize) -> (F128, F128, F128) {
+        let log_dom = self.log_domain_size();
+        let t0 = span_get(&self.evals[log_dom - layer - 1][1..], block);
+        let v1 = &self.evals[log_dom - layer - 2];
+        let b1 = span_get(&v1[1..], block << 1);
+        (t0, b1, b1 + v1[1])
+    }
+
+    /// Derive the 7 twiddles `(t0, t1[2], t2[4])` for a fused 3-layer block at
+    /// `(layer, block)` using O(1) XORs for the inner layers.
+    #[inline]
+    fn twiddles_3layer(&self, layer: usize, block: usize) -> (F128, [F128; 2], [F128; 4]) {
+        let log_dom = self.log_domain_size();
+        let t0 = span_get(&self.evals[log_dom - layer - 1][1..], block);
+        let v1 = &self.evals[log_dom - layer - 2];
+        let b1 = span_get(&v1[1..], block << 1);
+        let t1 = [b1, b1 + v1[1]];
+        let v2 = &self.evals[log_dom - layer - 3];
+        let b2 = span_get(&v2[1..], block << 2);
+        let e0 = v2[1];
+        let e1 = v2[2];
+        let t2 = [b2, b2 + e0, b2 + e1, b2 + e0 + e1];
+        (t0, t1, t2)
+    }
+
+    /// Derive the 15 twiddles for a fused 4-layer block at `(layer, block)`
+    /// using O(1) XORs for the inner layers.
+    #[inline]
+    fn twiddles_4layer(&self, layer: usize, block: usize) -> [F128; 15] {
+        let log_dom = self.log_domain_size();
+        let t0 = span_get(&self.evals[log_dom - layer - 1][1..], block);
+        let v1 = &self.evals[log_dom - layer - 2];
+        let b1 = span_get(&v1[1..], block << 1);
+        let v2 = &self.evals[log_dom - layer - 3];
+        let b2 = span_get(&v2[1..], block << 2);
+        let e2_0 = v2[1];
+        let e2_1 = v2[2];
+        let b2_1 = b2 + e2_0;
+        let v3 = &self.evals[log_dom - layer - 4];
+        let b3 = span_get(&v3[1..], block << 3);
+        let e3_0 = v3[1];
+        let e3_1 = v3[2];
+        let e3_2 = v3[3];
+        let b3_1 = b3 + e3_0;
+        let b3_2 = b3 + e3_1;
+        let b3_3 = b3_1 + e3_1;
+        [
+            t0,
+            b1,
+            b1 + v1[1],
+            b2,
+            b2_1,
+            b2 + e2_1,
+            b2_1 + e2_1,
+            b3,
+            b3_1,
+            b3_2,
+            b3_3,
+            b3 + e3_2,
+            b3_1 + e3_2,
+            b3_2 + e3_2,
+            b3_3 + e3_2,
+        ]
+    }
+
     /// Forward additive NTT in place. `data.len()` must be `2^log_d` for some
     /// `log_d ≤ log_domain_size()`. Layer `l ∈ [0, log_d)` is processed in
     /// order (neighbors-last: top layer first).
@@ -252,6 +320,31 @@ impl AdditiveNttF128 {
             cache_n_top.max(want_subs_log.min(max_n_top))
         } else {
             cache_n_top
+        }
+    }
+
+    /// Effective top/deep split for a transform starting at `start_layer`.
+    ///
+    /// On x86_64 with fused-4 kernels, when the remaining top layer count
+    /// `n_top - start_layer` is `1 (mod 4)` (e.g., 5 at m=29, 9 at m=33, 13 at
+    /// m=37), absorbing one layer into the L3-resident deep sub-tree (2 MiB ->
+    /// 4 MiB, which immediately splits via fused-4 into 256 KiB L2 sub-trees)
+    /// eliminates an entire full-buffer DRAM sweep.
+    fn interleaved_n_top_for(&self, log_d: usize, num_ntts: usize, start_layer: usize) -> usize {
+        let n_top = self.interleaved_n_top(log_d, num_ntts);
+        let fused4_ok = cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "vpclmulqdq",
+            any(target_feature = "avx512f", target_feature = "avx2")
+        ));
+        if fused4_ok
+            && n_top > start_layer
+            && (n_top - start_layer) % 4 == 1
+            && (1usize << (n_top - 1)) >= 2 * rayon::current_num_threads().max(1)
+        {
+            n_top - 1
+        } else {
+            n_top
         }
     }
 
@@ -676,6 +769,130 @@ impl AdditiveNttF128 {
         }
     }
 
+    /// Forward interleaved NTT directly from a **lane-major** message `q`
+    /// (`q[lane * d + pos]` for `lane ∈ 0..num_ntts`, `pos ∈ 0..d`), writing
+    /// the complete RS codeword into `data` (whose prior contents may be
+    /// arbitrary).
+    ///
+    /// On AVX2+VPCLMULQDQ targets, fuses the lane-major transpose + `2^r`
+    /// replication directly with the first fused-4 top NTT pass: reads `q`
+    /// once in 4×4 in-register transposed tiles and writes all `2^r` replica
+    /// blocks in one pass, then continues the remaining layers from
+    /// `start_layer + 4` with the optional per-sub-group completion hook
+    /// `on_sub`. Dead trailing lanes `[live..num_ntts)` are zeroed in place
+    /// and skipped in subsequent NTT passes.
+    pub fn forward_transform_interleaved_from_lane_major_with(
+        &self,
+        data: &mut [F128],
+        q: &[F128],
+        num_ntts: usize,
+        live: usize,
+        d: usize,
+        on_sub: Option<&(dyn Fn(usize, &[F128]) + Sync)>,
+    ) {
+        assert!(num_ntts > 0);
+        assert!(live <= num_ntts, "live lanes are a prefix of the stride");
+        assert!(d.is_power_of_two() && d > 0);
+        assert!(q.len() >= num_ntts * d);
+        let n_total = data.len();
+        assert_eq!(n_total % num_ntts, 0);
+        let n_positions = n_total / num_ntts;
+        assert_eq!(n_positions % d, 0);
+        let reps = n_positions / d;
+        assert!(reps.is_power_of_two() && reps >= 2, "need a blow-up >= 2");
+        let start_layer = log2_pow2(reps);
+        let log_d = log2_pow2(n_positions);
+        assert!(log_d <= self.log_domain_size());
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        ))]
+        {
+            let n_top = self.interleaved_n_top_for(log_d, num_ntts, start_layer);
+            if log_d >= 8 && n_top > 0 && start_layer + 4 <= n_top && d >= 16 {
+                let twiddles: Vec<[F128; 15]> = (0..reps)
+                    .map(|b| self.twiddles_4layer(start_layer, b))
+                    .collect();
+                let sixteenth = d >> 4;
+                // Size each tile so `16 * tile_rows * num_ntts * 16 B` stays
+                // L2-resident (<= 256 KiB; 16 rows at 64 lanes = 256 KiB, and
+                // each point's transpose slice is 16 KiB <= 32 KiB L1D).
+                let l2_rows = ((256 << 10) / (16 * num_ntts * 16)).clamp(4, 32);
+                let tile_rows = (l2_rows & !3).max(4);
+                let num_tiles = sixteenth.div_ceil(tile_rows);
+                let q_addr = q.as_ptr() as usize;
+                let cw_addr = data.as_mut_ptr() as usize;
+                if num_tiles <= 1 || sixteenth < 64 {
+                    // SAFETY: single tile covers 0..sixteenth; valid lengths asserted above.
+                    unsafe {
+                        kernels::butterfly_fused_4layer_from_lane_major_tile(
+                            q_addr as *const F128,
+                            cw_addr as *mut F128,
+                            d,
+                            num_ntts,
+                            live,
+                            0,
+                            sixteenth,
+                            &twiddles,
+                        );
+                    }
+                } else {
+                    (0..num_tiles).into_par_iter().for_each(|tile| {
+                        let row_start = tile * tile_rows;
+                        let row_end = (row_start + tile_rows).min(sixteenth);
+                        // SAFETY: distinct tiles own disjoint row ranges `row_start..row_end`
+                        // across every replica block; `q` is read-only.
+                        unsafe {
+                            kernels::butterfly_fused_4layer_from_lane_major_tile(
+                                q_addr as *const F128,
+                                cw_addr as *mut F128,
+                                d,
+                                num_ntts,
+                                live,
+                                row_start,
+                                row_end,
+                                &twiddles,
+                            );
+                        }
+                    });
+                }
+                self.interleaved_parallel_live_from_layer(
+                    data,
+                    num_ntts,
+                    live,
+                    start_layer + 4,
+                    on_sub,
+                );
+                return;
+            }
+        }
+
+        // Fallback: L1-tiled lane-major transpose + replicate, then ordinary NTT.
+        replicate_lane_major_tiled(data, q, num_ntts, d);
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        ))]
+        {
+            self.interleaved_parallel_live_from_layer(data, num_ntts, live, start_layer, on_sub);
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        )))]
+        {
+            if live > 0 {
+                self.interleaved_scalar_live_from_layer(data, num_ntts, live, start_layer);
+            }
+            if let Some(cb) = on_sub {
+                cb(0, data);
+            }
+        }
+    }
+
     /// Parallel interleaved forward NTT over the first `live` lanes (dead
     /// lanes stay untouched — they must be zero, see
     /// [`Self::forward_transform_interleaved_live_from_layer`]), with the
@@ -693,10 +910,16 @@ impl AdditiveNttF128 {
         start_layer: usize,
         on_sub: Option<&(dyn Fn(usize, &[F128]) + Sync)>,
     ) {
+        if live == 0 {
+            if let Some(cb) = on_sub {
+                cb(0, data);
+            }
+            return;
+        }
         let n_total = data.len();
         let log_d = log2_pow2(n_total / num_ntts);
 
-        let n_top = self.interleaved_n_top(log_d, num_ntts);
+        let n_top = self.interleaved_n_top_for(log_d, num_ntts, start_layer);
         if n_top == 0 || log_d < 8 {
             self.interleaved_scalar_live_from_layer(data, num_ntts, live, start_layer);
             if let Some(cb) = on_sub {
@@ -705,202 +928,291 @@ impl AdditiveNttF128 {
             return;
         }
 
-        // Top layers: full-buffer sweep. Parallelize **rows within each
-        // block** so even layer 0 (1 huge block) gets rayon parallelism.
-        //
-        // Layer fusion: at top layers each layer is a separate full-buffer
-        // sweep (read 512 MB + write 512 MB at m=31). Fusing two consecutive
-        // layers in one pass loads each row once, applies both butterflies
-        // in registers, stores once — halving memory traffic on the fused
-        // layers. Each "outer block" at layer L has 4 contributing rows per
-        // quarter-row; layer L butterflies (a,c) and (b,d) (distance =
-        // block_size/2), layer L+1 butterflies (a,b) and (c,d) (distance =
-        // block_size/4).
-        // Fuse FOUR layers per pass only where a SIMD fused-4 kernel exists
-        // (x86 AVX-512). On other targets the 16-point kernel falls back to
-        // scalar, which is slower than the NEON fused-2 path — so keep fused-2
-        // there. NEON fused-4 is a future addition.
-        // The fused-4 kernel walks rows through raw pointers with its own
-        // offset math; the dead-lane skip keeps to the slice-based kernels,
-        // so a bounded transform takes the fused-3/2/block route instead.
-        let fused4_ok = live == num_ntts
-            && cfg!(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "vpclmulqdq"
-            ));
-        // Fused-3 (8-point): the aarch64 middle tier — a third fewer full-
-        // buffer passes than fused-2 on the layers it covers, with 8 values
-        // + 7 twiddles in flight (the 16-point kernel's register pressure is
-        // what lost on this target). `FLOCK_NTT_NO_FUSED3=1` disables — the
-        // A/B knob.
+        // Top layers: full-buffer sweeps with flat (block, row_tile) Rayon
+        // parallelism (one parallel dispatch per fused pass, zero inter-block
+        // barriers). On x86_64 with VPCLMULQDQ (AVX2 or AVX-512), fuse up to 4
+        // layers per sweep and pick step sizes from {4, 3, 2, 1} so we achieve
+        // ceil(rem/4) DRAM passes with no leftover 1-layer sweep.
+        let fused4_ok = cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "vpclmulqdq",
+            any(target_feature = "avx512f", target_feature = "avx2")
+        ));
         let fused3_ok = var_os("FLOCK_NTT_NO_FUSED3").is_none();
+        let threads = current_num_threads().max(1);
         let mut layer = start_layer.min(n_top);
         while layer < n_top {
             let num_blocks = 1usize << layer;
             let block_size = 1usize << (log_d - layer);
-            let block_bytes = block_size * num_ntts;
+            let block_elems = block_size * num_ntts;
+            let rem = n_top - layer;
 
-            if fused4_ok && layer + 3 < n_top && block_size >= 16 {
-                // Fuse four layers (layer..layer+4): one read+write per block
-                // instead of four. Each block contributes a 16-point butterfly.
-                let sixteenth = block_size >> 4;
-                for block in 0..num_blocks {
-                    let mut tw = [F128 { lo: 0, hi: 0 }; 15];
-                    tw[0] = self.twiddle(layer, block);
-                    for s in 0..2 {
-                        tw[1 + s] = self.twiddle(layer + 1, 2 * block + s);
-                    }
-                    for s in 0..4 {
-                        tw[3 + s] = self.twiddle(layer + 2, 4 * block + s);
-                    }
-                    for s in 0..8 {
-                        tw[7 + s] = self.twiddle(layer + 3, 8 * block + s);
-                    }
-                    let start = block * block_bytes;
-                    butterfly_interleaved_fused_4layer_par_rows(
-                        &mut data[start..start + block_bytes],
-                        &tw,
-                        sixteenth,
-                        num_ntts,
-                    );
+            let step = if fused4_ok && block_size >= 16 {
+                match rem {
+                    1 => 1,
+                    2 => 2,
+                    3 => 3,
+                    4 => 4,
+                    5 | 6 | 9 => 3,
+                    _ => 4,
                 }
-                layer += 4;
-            } else if fused3_ok && layer + 2 < n_top && block_size >= 8 {
-                // Fuse three layers (layer..layer+3): 8-point butterflies,
-                // one read+write pass where fused-2 alternation needs 1.5.
-                let eighth = block_size >> 3;
-                for block in 0..num_blocks {
-                    let t0 = self.twiddle(layer, block);
-                    let t1 = [
-                        self.twiddle(layer + 1, 2 * block),
-                        self.twiddle(layer + 1, 2 * block + 1),
-                    ];
-                    let t2 = [
-                        self.twiddle(layer + 2, 4 * block),
-                        self.twiddle(layer + 2, 4 * block + 1),
-                        self.twiddle(layer + 2, 4 * block + 2),
-                        self.twiddle(layer + 2, 4 * block + 3),
-                    ];
-                    let start = block * block_bytes;
-                    butterfly_interleaved_fused_3layer_par_rows(
-                        &mut data[start..start + block_bytes],
-                        t0,
-                        t1,
-                        t2,
-                        eighth,
-                        num_ntts,
-                        live,
-                    );
-                }
-                layer += 3;
-            } else if layer + 1 < n_top && block_size >= 4 {
-                // Fuse layers (layer, layer+1).
-                let quarter = block_size >> 2;
-                for block in 0..num_blocks {
-                    let t_outer = self.twiddle(layer, block);
-                    let t_inner_a = self.twiddle(layer + 1, 2 * block);
-                    let t_inner_b = self.twiddle(layer + 1, 2 * block + 1);
-                    let start = block * block_bytes;
-                    butterfly_interleaved_fused_2layer_par_rows(
-                        &mut data[start..start + block_bytes],
-                        t_outer,
-                        t_inner_a,
-                        t_inner_b,
-                        quarter,
-                        num_ntts,
-                        live,
-                    );
-                }
-                layer += 2;
+            } else if fused3_ok && rem >= 3 && block_size >= 8 {
+                3
+            } else if rem >= 2 && block_size >= 4 {
+                2
             } else {
-                let block_size_half = block_size >> 1;
-                for block in 0..num_blocks {
-                    let t = self.twiddle(layer, block);
-                    let start = block * block_bytes;
-                    butterfly_interleaved_block_par_rows(
-                        &mut data[start..start + block_bytes],
-                        t,
-                        block_size_half,
-                        num_ntts,
-                        live,
-                    );
+                1
+            };
+
+            match step {
+                4 => {
+                    let sixteenth = block_size >> 4;
+                    let twiddles: Vec<[F128; 15]> = (0..num_blocks)
+                        .map(|b| self.twiddles_4layer(layer, b))
+                        .collect();
+                    let total_rows = num_blocks * sixteenth;
+                    let tile_rows = (total_rows / (4 * threads)).clamp(1, 64);
+                    let tiles_per_block = sixteenth.div_ceil(tile_rows);
+                    let total_jobs = num_blocks * tiles_per_block;
+                    let base = data.as_mut_ptr() as usize;
+                    if total_rows < 256 || total_jobs <= 1 {
+                        for (block, tw) in twiddles.iter().enumerate() {
+                            // SAFETY: disjoint block slice inside `data`; `live <= num_ntts`.
+                            unsafe {
+                                butterfly_fused_4layer_rows(
+                                    (base as *mut F128).add(block * block_elems),
+                                    sixteenth,
+                                    num_ntts,
+                                    live,
+                                    0,
+                                    sixteenth,
+                                    tw,
+                                );
+                            }
+                        }
+                    } else {
+                        (0..total_jobs).into_par_iter().for_each(|job| {
+                            let block = job / tiles_per_block;
+                            let tile = job % tiles_per_block;
+                            let row_start = tile * tile_rows;
+                            let row_end = (row_start + tile_rows).min(sixteenth);
+                            // SAFETY: (block, tile) pairs own pairwise-disjoint row ranges.
+                            unsafe {
+                                butterfly_fused_4layer_rows(
+                                    (base as *mut F128).add(block * block_elems),
+                                    sixteenth,
+                                    num_ntts,
+                                    live,
+                                    row_start,
+                                    row_end,
+                                    &twiddles[block],
+                                );
+                            }
+                        });
+                    }
                 }
-                layer += 1;
+                3 => {
+                    let eighth = block_size >> 3;
+                    let twiddles: Vec<(F128, [F128; 2], [F128; 4])> = (0..num_blocks)
+                        .map(|b| self.twiddles_3layer(layer, b))
+                        .collect();
+                    let total_rows = num_blocks * eighth;
+                    let tile_rows = (total_rows / (4 * threads)).clamp(1, 64);
+                    let tiles_per_block = eighth.div_ceil(tile_rows);
+                    let total_jobs = num_blocks * tiles_per_block;
+                    let base = data.as_mut_ptr() as usize;
+                    if total_rows < 256 || total_jobs <= 1 {
+                        for (block, (t0, t1, t2)) in twiddles.iter().enumerate() {
+                            // SAFETY: disjoint block slice inside `data`.
+                            unsafe {
+                                butterfly_fused_3layer_tile(
+                                    (base as *mut F128).add(block * block_elems),
+                                    eighth,
+                                    num_ntts,
+                                    live,
+                                    0,
+                                    eighth,
+                                    *t0,
+                                    t1,
+                                    t2,
+                                );
+                            }
+                        }
+                    } else {
+                        (0..total_jobs).into_par_iter().for_each(|job| {
+                            let block = job / tiles_per_block;
+                            let tile = job % tiles_per_block;
+                            let row_start = tile * tile_rows;
+                            let row_end = (row_start + tile_rows).min(eighth);
+                            let (t0, ref t1, ref t2) = twiddles[block];
+                            // SAFETY: (block, tile) pairs own pairwise-disjoint row ranges.
+                            unsafe {
+                                butterfly_fused_3layer_tile(
+                                    (base as *mut F128).add(block * block_elems),
+                                    eighth,
+                                    num_ntts,
+                                    live,
+                                    row_start,
+                                    row_end,
+                                    t0,
+                                    t1,
+                                    t2,
+                                );
+                            }
+                        });
+                    }
+                }
+                2 => {
+                    let quarter = block_size >> 2;
+                    let twiddles: Vec<(F128, F128, F128)> = (0..num_blocks)
+                        .map(|b| self.twiddles_2layer(layer, b))
+                        .collect();
+                    let total_rows = num_blocks * quarter;
+                    let tile_rows = (total_rows / (4 * threads)).clamp(1, 64);
+                    let tiles_per_block = quarter.div_ceil(tile_rows);
+                    let total_jobs = num_blocks * tiles_per_block;
+                    let base = data.as_mut_ptr() as usize;
+                    if total_rows < 256 || total_jobs <= 1 {
+                        for (block, &(t_outer, t_inner_a, t_inner_b)) in twiddles.iter().enumerate()
+                        {
+                            // SAFETY: disjoint block slice inside `data`.
+                            unsafe {
+                                butterfly_fused_2layer_tile(
+                                    (base as *mut F128).add(block * block_elems),
+                                    quarter,
+                                    num_ntts,
+                                    live,
+                                    0,
+                                    quarter,
+                                    t_outer,
+                                    t_inner_a,
+                                    t_inner_b,
+                                );
+                            }
+                        }
+                    } else {
+                        (0..total_jobs).into_par_iter().for_each(|job| {
+                            let block = job / tiles_per_block;
+                            let tile = job % tiles_per_block;
+                            let row_start = tile * tile_rows;
+                            let row_end = (row_start + tile_rows).min(quarter);
+                            let (t_outer, t_inner_a, t_inner_b) = twiddles[block];
+                            // SAFETY: (block, tile) pairs own pairwise-disjoint row ranges.
+                            unsafe {
+                                butterfly_fused_2layer_tile(
+                                    (base as *mut F128).add(block * block_elems),
+                                    quarter,
+                                    num_ntts,
+                                    live,
+                                    row_start,
+                                    row_end,
+                                    t_outer,
+                                    t_inner_a,
+                                    t_inner_b,
+                                );
+                            }
+                        });
+                    }
+                }
+                _ => {
+                    let half = block_size >> 1;
+                    let twiddles: Vec<F128> =
+                        (0..num_blocks).map(|b| self.twiddle(layer, b)).collect();
+                    let total_rows = num_blocks * half;
+                    let tile_rows = (total_rows / (4 * threads)).clamp(1, 128);
+                    let tiles_per_block = half.div_ceil(tile_rows);
+                    let total_jobs = num_blocks * tiles_per_block;
+                    let base = data.as_mut_ptr() as usize;
+                    if total_rows < 512 || total_jobs <= 1 {
+                        for (block, &t) in twiddles.iter().enumerate() {
+                            let start = block * block_elems;
+                            butterfly_interleaved_block(
+                                &mut data[start..start + block_elems],
+                                t,
+                                half,
+                                num_ntts,
+                                live,
+                            );
+                        }
+                    } else {
+                        (0..total_jobs).into_par_iter().for_each(|job| {
+                            let block = job / tiles_per_block;
+                            let tile = job % tiles_per_block;
+                            let row_start = tile * tile_rows;
+                            let row_end = (row_start + tile_rows).min(half);
+                            let t = twiddles[block];
+                            // SAFETY: (block, tile) pairs own pairwise-disjoint row pairs.
+                            unsafe {
+                                let bptr = (base as *mut F128).add(block * block_elems);
+                                let off_bot = half * num_ntts;
+                                for r in row_start..row_end {
+                                    let o = r * num_ntts;
+                                    let top = core::slice::from_raw_parts_mut(bptr.add(o), live);
+                                    let bot = core::slice::from_raw_parts_mut(
+                                        bptr.add(o + off_bot),
+                                        live,
+                                    );
+                                    butterfly_row_pair(top, bot, t);
+                                }
+                            }
+                        });
+                    }
+                }
             }
+            layer += step;
         }
 
-        // Deep layers: process each sub-NTT-group cache-resident.
+        // Deep layers: each Rayon worker owns an L3-sized sub-group (~2 MiB)
+        // and recurses depth-first through L2 (~256 KiB) and L1 (~32 KiB)
+        // sub-trees so every layer after the first stays completely in cache.
         let sub_size_positions = 1usize << (log_d - n_top);
         let sub_bytes = sub_size_positions * num_ntts;
+        let eff_start = n_top.max(start_layer);
+        let skip_levels = eff_start - n_top;
 
-        // Within each sub-group, fuse consecutive GENERAL-width layer pairs
-        // into one sweep (halves the sub's L1/L2 traffic and the butterfly
-        // load/store count for those layers — the deep pass is compute-bound,
-        // not DRAM-bound, so in-cache traffic and instruction count are what
-        // matter). The three deepest layers stay single-layer: their twiddles
-        // are all half-width (see `mul_small_twiddle`) and the fast path in
-        // `butterfly_interleaved_block` beats fusion's general muls.
-        let fuse = true;
-        let halfwidth_start = log_d.saturating_sub(3);
         let deep = |data: &mut [F128]| {
             data.par_chunks_mut(sub_bytes)
                 .enumerate()
                 .for_each(|(sub_idx, sub_data)| {
                     let sub_base = sub_idx * sub_bytes;
-                    let mut layer = n_top.max(start_layer);
-                    while layer < log_d {
-                        let layer_in_sub = layer - n_top;
-                        let num_blocks_in_sub = 1usize << layer_in_sub;
-                        let block_size = 1usize << (log_d - layer);
-                        let block_bytes = block_size * num_ntts;
-
-                        if fuse && layer + 2 <= halfwidth_start && block_size >= 4 {
-                            let quarter = block_size >> 2;
-                            for block_in_sub in 0..num_blocks_in_sub {
-                                let global_block = sub_idx * num_blocks_in_sub + block_in_sub;
-                                let t_outer = self.twiddle(layer, global_block);
-                                let t_inner_a = self.twiddle(layer + 1, 2 * global_block);
-                                let t_inner_b = self.twiddle(layer + 1, 2 * global_block + 1);
-                                let block_start = block_in_sub * block_bytes;
-                                let block = &mut sub_data[block_start..block_start + block_bytes];
-                                butterfly_interleaved_fused_2layer_serial(
-                                    block, t_outer, t_inner_a, t_inner_b, quarter, num_ntts, live,
-                                );
-                            }
-                            layer += 2;
-                        } else {
-                            let block_size_half = block_size >> 1;
-                            for block_in_sub in 0..num_blocks_in_sub {
-                                let global_block = sub_idx * num_blocks_in_sub + block_in_sub;
-                                let twiddle = self.twiddle(layer, global_block);
-                                let block_start = block_in_sub * block_bytes;
-                                let block = &mut sub_data[block_start..block_start + block_bytes];
-                                butterfly_interleaved_block(
-                                    block,
-                                    twiddle,
-                                    block_size_half,
-                                    num_ntts,
-                                    live,
-                                );
-                            }
-                            layer += 1;
+                    if eff_start >= log_d {
+                        if let Some(cb) = on_sub {
+                            cb(sub_base, sub_data);
                         }
+                        return;
                     }
-                    if let Some(cb) = on_sub {
-                        cb(sub_base, sub_data);
+                    if skip_levels == 0 {
+                        self.deep_subtree_with_hook(
+                            sub_data,
+                            sub_base,
+                            n_top,
+                            log_d,
+                            sub_idx,
+                            num_ntts,
+                            live,
+                            fused4_ok,
+                            on_sub,
+                        );
+                    } else {
+                        let sub_blocks = 1usize << skip_levels;
+                        let child_len = sub_bytes >> skip_levels;
+                        for c in 0..sub_blocks {
+                            let child_off = c * child_len;
+                            self.deep_subtree_with_hook(
+                                &mut sub_data[child_off..child_off + child_len],
+                                sub_base + child_off,
+                                eff_start,
+                                log_d,
+                                (sub_idx << skip_levels) + c,
+                                num_ntts,
+                                live,
+                                fused4_ok,
+                                on_sub,
+                            );
+                        }
                     }
                 });
         };
-        // The deep pass is a flat parallel-for over independent ~2 MB
-        // sub-groups with a single join — measured ~80% PMULL-compute-bound at
-        // m=30 (one streaming pass of traffic, 11 in-cache layers). Unlike the
-        // barrier-per-block top passes, it drains cleanly around slow cores,
-        // and the E-cores have PMULL too — so large transforms hop to the
-        // all-core (P+E) pool. Pool choice cannot change output bits (each
-        // sub-group is written deterministically). Gate: enough sub-groups to
-        // drain (≥ 4× workers) and ≥ 64 MB of data so the pool switch and
-        // E-core L2 pressure can't hurt small/recursive commits.
         let n_subs = data.len() / sub_bytes;
         let use_all_cores = std::mem::size_of_val(data) >= (64 << 20) && {
             let pool = all_core_pool();
@@ -912,8 +1224,155 @@ impl AdditiveNttF128 {
         } else {
             deep(data);
         }
-        #[allow(unreachable_code)]
-        {}
+    }
+
+    /// Recursive depth-first L3 -> L2 -> L1 cache-blocked sub-tree execution.
+    ///
+    /// On x86_64 with VPCLMULQDQ, executes `ceil(remaining/4)` fused passes
+    /// with step sizes in `{4, 3, 2, 1}` (small-twiddle fast paths are built
+    /// directly into the fused-4/3/2 kernels) and recurses depth-first into
+    /// each child slice so L2 (<= 256 KiB) and L1 (<= 32 KiB) sub-trees stay
+    /// resident until completely finished. When `on_sub` is provided, invokes
+    /// it right as each L2-sized (<= 256 KiB) sub-tree completes so leaf
+    /// hashing reads straight from L2 cache.
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "aes"),
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn deep_subtree_with_hook(
+        &self,
+        sub: &mut [F128],
+        sub_base: usize,
+        layer: usize,
+        log_d: usize,
+        global_block: usize,
+        num_ntts: usize,
+        live: usize,
+        fused4_ok: bool,
+        on_sub: Option<&(dyn Fn(usize, &[F128]) + Sync)>,
+    ) {
+        // Trigger `on_sub` at the L2 boundary (<= 256 KiB) so inline leaf
+        // hashing reads finished leaves straight out of private L2 cache.
+        const L2_HOOK_MAX_BYTES: usize = 256 << 10;
+        let sub_size_bytes = std::mem::size_of_val(sub);
+        if on_sub.is_some() && sub_size_bytes <= L2_HOOK_MAX_BYTES {
+            self.deep_subtree_with_hook(
+                sub,
+                sub_base,
+                layer,
+                log_d,
+                global_block,
+                num_ntts,
+                live,
+                fused4_ok,
+                None,
+            );
+            if let Some(cb) = on_sub {
+                cb(sub_base, sub);
+            }
+            return;
+        }
+
+        let remaining = log_d - layer;
+        if remaining == 0 {
+            if let Some(cb) = on_sub {
+                cb(sub_base, sub);
+            }
+            return;
+        }
+
+        let block_size = 1usize << remaining;
+        let step = if fused4_ok {
+            match remaining {
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                5 | 6 | 9 => 3,
+                _ => 4,
+            }
+        } else {
+            // Non-x86 targets (aarch64): keep fused-2 above the bottom 3
+            // half-width layers where `mul_small_twiddle` runs single-layer.
+            let halfwidth_start = log_d.saturating_sub(3);
+            if layer + 2 <= halfwidth_start && block_size >= 4 {
+                2
+            } else {
+                1
+            }
+        };
+
+        match step {
+            4 => {
+                let sixteenth = block_size >> 4;
+                let tw = self.twiddles_4layer(layer, global_block);
+                // SAFETY: `sub` has length `16 * sixteenth * num_ntts`, `live <= num_ntts`.
+                unsafe {
+                    butterfly_fused_4layer_rows(
+                        sub.as_mut_ptr(),
+                        sixteenth,
+                        num_ntts,
+                        live,
+                        0,
+                        sixteenth,
+                        &tw,
+                    );
+                }
+            }
+            3 => {
+                let eighth = block_size >> 3;
+                let (t0, t1, t2) = self.twiddles_3layer(layer, global_block);
+                // SAFETY: `sub` has length `8 * eighth * num_ntts`, `live <= num_ntts`.
+                unsafe {
+                    butterfly_fused_3layer_tile(
+                        sub.as_mut_ptr(),
+                        eighth,
+                        num_ntts,
+                        live,
+                        0,
+                        eighth,
+                        t0,
+                        &t1,
+                        &t2,
+                    );
+                }
+            }
+            2 => {
+                let quarter = block_size >> 2;
+                let (t_outer, t_inner_a, t_inner_b) = self.twiddles_2layer(layer, global_block);
+                butterfly_interleaved_fused_2layer_serial(
+                    sub, t_outer, t_inner_a, t_inner_b, quarter, num_ntts, live,
+                );
+            }
+            _ => {
+                let half = block_size >> 1;
+                let twiddle = self.twiddle(layer, global_block);
+                butterfly_interleaved_block(sub, twiddle, half, num_ntts, live);
+            }
+        }
+
+        let next_layer = layer + step;
+        if next_layer < log_d {
+            let child_count = 1usize << step;
+            let child_len = sub.len() >> step;
+            for c in 0..child_count {
+                let child_off = c * child_len;
+                self.deep_subtree_with_hook(
+                    &mut sub[child_off..child_off + child_len],
+                    sub_base + child_off,
+                    next_layer,
+                    log_d,
+                    (global_block << step) + c,
+                    num_ntts,
+                    live,
+                    fused4_ok,
+                    on_sub,
+                );
+            }
+        } else if let Some(cb) = on_sub {
+            cb(sub_base, sub);
+        }
     }
 
     /// Scalar reference implementation. Used as the test oracle and on
@@ -1204,126 +1663,83 @@ impl AdditiveNttF128 {
     }
 }
 
-/// Like [`butterfly_interleaved_block`] but parallelizes across rows via
-/// rayon. Used at top layers where the block is large (≥ 1024 rows) and only
-/// 1-2 blocks exist (so block-level parallelism would be too coarse).
+/// Process rows `row_start..row_end` of a fused 3-layer (8-point) block.
 ///
-/// Falls back to sequential when the row count is small.
-#[inline]
-fn butterfly_interleaved_block_par_rows(
-    block: &mut [F128],
-    twiddle: F128,
-    block_size_half: usize,
-    num_ntts: usize,
-    live: usize,
-) {
-    const PARALLEL_ROW_THRESHOLD: usize = 512;
-    if block_size_half < PARALLEL_ROW_THRESHOLD {
-        butterfly_interleaved_block(block, twiddle, block_size_half, num_ntts, live);
-        return;
-    }
-    let half_offset = block_size_half * num_ntts;
-    let (top, bot) = block.split_at_mut(half_offset);
-    // Zero-twiddle fast path (see `butterfly_interleaved_block`).
-    if twiddle == F128::ZERO {
-        top.par_chunks_mut(num_ntts)
-            .zip(bot.par_chunks_mut(num_ntts))
-            .for_each(|(top_row, bot_row)| {
-                for lane in 0..num_ntts {
-                    bot_row[lane] += top_row[lane];
-                }
-            });
-        return;
-    }
-    top.par_chunks_mut(num_ntts)
-        .zip(bot.par_chunks_mut(num_ntts))
-        .for_each(|(top_row, bot_row)| {
-            butterfly_row_pair(&mut top_row[..live], &mut bot_row[..live], twiddle);
-        });
-}
-
-/// Fused 3-layer butterfly over one layer-L block: 8-point sub-butterflies,
-/// rows `r + k·eighth` for `k ∈ 0..8` per group. Layer L pairs at distance
-/// `4·eighth` (@ `t0`), L+1 at `2·eighth` (@ `t1[half]`), L+2 at `eighth`
-/// (@ `t2[quarter]`). One read+write pass over the block for three layers.
+/// # Safety
+/// `block_ptr` points to `8 * eighth * num_ntts` writable `F128`, `live <= num_ntts`,
+/// `row_start <= row_end <= eighth`, and concurrent calls own disjoint row ranges.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+))]
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn butterfly_interleaved_fused_3layer_par_rows(
-    block: &mut [F128],
-    t0: F128,
-    t1: [F128; 2],
-    t2: [F128; 4],
+unsafe fn butterfly_fused_3layer_tile(
+    block_ptr: *mut F128,
     eighth: usize,
     num_ntts: usize,
     live: usize,
+    row_start: usize,
+    row_end: usize,
+    t0: F128,
+    t1: &[F128; 2],
+    t2: &[F128; 4],
 ) {
-    const PARALLEL_ROW_THRESHOLD: usize = 256;
-    let stride = eighth * num_ntts;
-    debug_assert_eq!(block.len(), 8 * stride);
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        butterfly_fused_3layer_rows_tile(
+            block_ptr, eighth, num_ntts, live, row_start, row_end, t0, t1, t2,
+        );
+    }
+}
 
-    // Split the block into eight eighths, then zip row-wise: each task is
-    // one row-group index = 8 logical rows of work.
-    let (q0, rest) = block.split_at_mut(stride);
-    let (q1, rest) = rest.split_at_mut(stride);
-    let (q2, rest) = rest.split_at_mut(stride);
-    let (q3, rest) = rest.split_at_mut(stride);
-    let (q4, rest) = rest.split_at_mut(stride);
-    let (q5, rest) = rest.split_at_mut(stride);
-    let (q6, q7) = rest.split_at_mut(stride);
-
-    if eighth < PARALLEL_ROW_THRESHOLD {
-        for r in 0..eighth {
-            let o = r * num_ntts;
-            butterfly_fused_3layer(
-                [
-                    &mut q0[o..o + live],
-                    &mut q1[o..o + live],
-                    &mut q2[o..o + live],
-                    &mut q3[o..o + live],
-                    &mut q4[o..o + live],
-                    &mut q5[o..o + live],
-                    &mut q6[o..o + live],
-                    &mut q7[o..o + live],
-                ],
-                t0,
-                &t1,
-                &t2,
+/// Process rows `row_start..row_end` of a fused 2-layer (4-point) block.
+///
+/// # Safety
+/// `block_ptr` points to `4 * quarter * num_ntts` writable `F128`, `live <= num_ntts`,
+/// `row_start <= row_end <= quarter`, and concurrent calls own disjoint row ranges.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+))]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn butterfly_fused_2layer_tile(
+    block_ptr: *mut F128,
+    quarter: usize,
+    num_ntts: usize,
+    live: usize,
+    row_start: usize,
+    row_end: usize,
+    t_outer: F128,
+    t_inner_a: F128,
+    t_inner_b: F128,
+) {
+    let stride = quarter * num_ntts;
+    let zero_block = t_outer == F128::ZERO && t_inner_a == F128::ZERO;
+    for r in row_start..row_end {
+        let o = r * num_ntts;
+        // SAFETY: the 4 row slices at `o + k * stride` (`k in 0..4`) are
+        // pairwise disjoint because `live <= num_ntts <= stride`.
+        unsafe {
+            fused_2layer_row_op(
+                core::slice::from_raw_parts_mut(block_ptr.add(o), live),
+                core::slice::from_raw_parts_mut(block_ptr.add(o + stride), live),
+                core::slice::from_raw_parts_mut(block_ptr.add(o + 2 * stride), live),
+                core::slice::from_raw_parts_mut(block_ptr.add(o + 3 * stride), live),
+                t_outer,
+                t_inner_a,
+                t_inner_b,
+                zero_block,
             );
         }
-    } else {
-        q0.par_chunks_mut(num_ntts)
-            .zip(q1.par_chunks_mut(num_ntts))
-            .zip(q2.par_chunks_mut(num_ntts))
-            .zip(q3.par_chunks_mut(num_ntts))
-            .zip(q4.par_chunks_mut(num_ntts))
-            .zip(q5.par_chunks_mut(num_ntts))
-            .zip(q6.par_chunks_mut(num_ntts))
-            .zip(q7.par_chunks_mut(num_ntts))
-            .for_each(|(((((((r0, r1), r2), r3), r4), r5), r6), r7)| {
-                butterfly_fused_3layer(
-                    [
-                        &mut r0[..live],
-                        &mut r1[..live],
-                        &mut r2[..live],
-                        &mut r3[..live],
-                        &mut r4[..live],
-                        &mut r5[..live],
-                        &mut r6[..live],
-                        &mut r7[..live],
-                    ],
-                    t0,
-                    &t1,
-                    &t2,
-                );
-            });
     }
 }
 
 /// One quarter-row of the fused 2-layer butterfly, with the zero-twiddle
-/// short-circuit for outer block 0 (`t_outer = t_inner_a = 0` — only the
-/// (c,d) inner butterfly multiplies; the branch is per-row, not per-lane).
-/// The general case delegates to the arch-dispatched
-/// [`butterfly_fused_2layer`].
+/// short-circuit for outer block 0 (`t_outer = t_inner_a = 0`). On AVX2+VPCLMULQDQ
+/// `butterfly_fused_2layer` handles the zero-block path directly in SIMD in one pass.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn fused_2layer_row_op(
     row_a: &mut [F128],
@@ -1335,27 +1751,33 @@ fn fused_2layer_row_op(
     t_inner_b: F128,
     zero_block: bool,
 ) {
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    )))]
     if zero_block {
         for lane in 0..row_a.len() {
             let a = row_a[lane];
             let b = row_b[lane];
-            // Layer L with t_outer=0: a,b unchanged; c += a; d += b.
             row_c[lane] += a;
             row_d[lane] += b;
-            // Layer L+1: (a,b) with t_inner_a=0: a unchanged; b += a.
             row_b[lane] = b + a;
         }
-        // (c,d) with the real t_inner_b via the arch-dispatched butterfly.
         butterfly_row_pair(row_c, row_d, t_inner_b);
         return;
     }
+    let _ = zero_block;
     butterfly_fused_2layer(row_a, row_b, row_c, row_d, t_outer, t_inner_a, t_inner_b);
 }
 
-/// Forced-serial fused 2-layer butterfly for use INSIDE the deep pass's
-/// per-sub-group workers (already running one task per pool worker — nested
-/// row-parallelism would only add dispatch overhead). Same math as
-/// [`butterfly_interleaved_fused_2layer_par_rows`].
+/// Forced-serial fused 2-layer butterfly for use inside the deep pass's
+/// per-sub-group workers.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+))]
 fn butterfly_interleaved_fused_2layer_serial(
     block: &mut [F128],
     t_outer: F128,
@@ -1390,86 +1812,50 @@ fn butterfly_interleaved_fused_2layer_serial(
     }
 }
 
-/// Fused 2-layer butterfly: combines layer L (twiddle `t_outer`, shared by
-/// the whole outer block) with layer L+1 (twiddles `t_inner_a` for the top
-/// half, `t_inner_b` for the bottom half). Reads each row of the outer
-/// block once and writes once — halving memory traffic vs running the two
-/// layers as separate sweeps.
+/// L1-tiled lane-major transpose + replication into `codeword` (used as the
+/// fallback when the fused lane-major top pass cannot apply, and by
+/// [`crate::pcs::commit::replicate_lane_major_fill`]).
 ///
-/// `block` has length `4 * quarter * num_ntts` (= one layer-L block of
-/// `4*quarter` rows). For each `r ∈ 0..quarter`, four rows participate:
-/// `a=r`, `b=r+quarter`, `c=r+2*quarter`, `d=r+3*quarter`. Layer L
-/// butterflies `(a,c)` and `(b,d)`; layer L+1 then butterflies `(a,b)` (in
-/// the new top sub-block) and `(c,d)` (in the new bottom sub-block).
-#[inline]
-fn butterfly_interleaved_fused_2layer_par_rows(
-    block: &mut [F128],
-    t_outer: F128,
-    t_inner_a: F128,
-    t_inner_b: F128,
-    quarter: usize,
-    num_ntts: usize,
-    live: usize,
-) {
-    const PARALLEL_ROW_THRESHOLD: usize = 256;
-    let stride = quarter * num_ntts;
-    debug_assert_eq!(block.len(), 4 * stride);
-
-    // Block 0 of the outer layer has t_outer = 0 AND t_inner_a =
-    // twiddle(L+1, 0) = 0 — only the (c,d) inner butterfly multiplies. The
-    // branch is per-row, not per-lane.
-    let zero_block = t_outer == F128::ZERO && t_inner_a == F128::ZERO;
-    let do_one =
-        |row_a: &mut [F128], row_b: &mut [F128], row_c: &mut [F128], row_d: &mut [F128]| {
-            fused_2layer_row_op(
-                row_a, row_b, row_c, row_d, t_outer, t_inner_a, t_inner_b, zero_block,
-            );
-        };
-
-    // Split the block into four quarters, then zip row-wise. Each rayon task
-    // processes one quarter-row index = 4 logical rows of work.
-    let (top_half, bot_half) = block.split_at_mut(2 * stride);
-    let (q1, q2) = top_half.split_at_mut(stride);
-    let (q3, q4) = bot_half.split_at_mut(stride);
-
-    if quarter < PARALLEL_ROW_THRESHOLD {
-        for r in 0..quarter {
-            let off = r * num_ntts;
-            let (q1r, q1_rest) = q1[off..].split_at_mut(num_ntts);
-            let _ = q1_rest;
-            let (q2r, _) = q2[off..].split_at_mut(num_ntts);
-            let (q3r, _) = q3[off..].split_at_mut(num_ntts);
-            let (q4r, _) = q4[off..].split_at_mut(num_ntts);
-            do_one(
-                &mut q1r[..live],
-                &mut q2r[..live],
-                &mut q3r[..live],
-                &mut q4r[..live],
-            );
-        }
-    } else {
-        q1.par_chunks_mut(num_ntts)
-            .zip(q2.par_chunks_mut(num_ntts))
-            .zip(q3.par_chunks_mut(num_ntts))
-            .zip(q4.par_chunks_mut(num_ntts))
-            .for_each(|(((row_a, row_b), row_c), row_d)| {
-                do_one(
-                    &mut row_a[..live],
-                    &mut row_b[..live],
-                    &mut row_c[..live],
-                    &mut row_d[..live],
-                );
-            });
-    }
+/// Inner sub-tiles of `SUB_POS = 16` positions keep the transposed output slice
+/// (`16 * t * 16 B <= 16 KiB`) L1D-resident while avoiding L1/L2 write thrashing.
+pub(crate) fn replicate_lane_major_tiled(codeword: &mut [F128], q: &[F128], t: usize, d: usize) {
+    use rayon::prelude::ParallelSlice;
+    let msg_len = t * d;
+    debug_assert!(codeword.len().is_multiple_of(msg_len));
+    let threads = rayon::current_num_threads().max(1);
+    let tile = (d / (4 * threads)).clamp(16, 256);
+    const SUB_POS: usize = 16;
+    let (first, rest) = codeword.split_at_mut(msg_len);
+    first
+        .par_chunks_mut(tile * t)
+        .enumerate()
+        .for_each(|(tile_idx, out)| {
+            let p0 = tile_idx * tile;
+            let n = tile.min(d - p0);
+            let mut sp = 0;
+            while sp < n {
+                let sn = SUB_POS.min(n - sp);
+                let out_sub = &mut out[sp * t..(sp + sn) * t];
+                for lane in 0..t {
+                    let src = &q[lane * d + p0 + sp..lane * d + p0 + sp + sn];
+                    for (p, &v) in src.iter().enumerate() {
+                        out_sub[p * t + lane] = v;
+                    }
+                }
+                sp += sn;
+            }
+        });
+    let first = &*first;
+    const COPY_CHUNK: usize = 1 << 16;
+    rest.par_chunks_mut(msg_len).for_each(|rep| {
+        rep.par_chunks_mut(COPY_CHUNK)
+            .zip(first.par_chunks(COPY_CHUNK))
+            .for_each(|(dst, src)| dst.copy_from_slice(src));
+    });
 }
 
-/// [`butterfly_interleaved_fused_2layer_par_rows`] sourcing its input rows
-/// from `src` instead of from `block`'s prior contents (which may be
-/// arbitrary/uninit). Each task copies its four `src` rows into the
-/// destination rows and butterflies them in place while the lines are
-/// L1-hot: DRAM sees one write per line, and the standalone replicate pass
-/// this replaces disappears. `src.len() == block.len()` (one would-be
-/// replica), same quarter-row layout on both sides.
+/// Fused 2-layer butterfly sourcing its input rows from `src` instead of from
+/// `block`'s prior contents (which may be arbitrary/uninit).
 fn butterfly_interleaved_fused_2layer_par_rows_from_src(
     block: &mut [F128],
     src: &[F128],
@@ -1539,16 +1925,13 @@ fn butterfly_interleaved_fused_2layer_par_rows_from_src(
 }
 
 /// Fill `data` with `data.len() / msg.len()` replicas of `msg` — the exact
-/// post-copy-layer state of the RS encoding. Fallback for shapes the fused
-/// first pass of [`AdditiveNttF128::forward_transform_interleaved_from_message`]
-/// cannot serve. Every slot of `data` is written (prior contents arbitrary).
+/// post-copy-layer state of the RS encoding.
 fn replicate_interleaved(data: &mut [F128], msg: &[F128]) {
     use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
     let msg_len = msg.len();
     debug_assert_eq!(data.len() % msg_len, 0);
     const COPY_CHUNK: usize = 1 << 16;
     if msg_len >= COPY_CHUNK {
-        // Both are powers of two, so chunks never straddle a replica boundary.
         data.par_chunks_mut(COPY_CHUNK)
             .enumerate()
             .for_each(|(i, dst)| {
@@ -1562,33 +1945,14 @@ fn replicate_interleaved(data: &mut [F128], msg: &[F128]) {
     }
 }
 
-/// Butterfly one block of an interleaved (SoA) buffer with shared twiddle.
-///
-/// `block` has length `(2 * block_size_half) * num_ntts` and is laid out as
-/// `num_ntts` lanes interleaved per row, `2 * block_size_half` rows total.
-/// Pairs row `r` with row `r + block_size_half` for `r ∈ 0..block_size_half`.
-///
-/// **Note**: This is scalar-per-lane on purpose. With `num_ntts = 32` and
-/// shared twiddle, the inner loop has 32 independent F_{2^128} muls per row
-/// that the compiler ILPs effectively (each mul uses NEON via the field's
-/// `binius_mul` already). An explicit 2-lane `ghash_mul_vec2_neon` variant was
-/// tried but **regressed** by ~10-30% because the explicit batching prevented
-/// ILP across more than 2 muls and added load/store overhead.
-#[inline]
-/// `v · t` for a HALF-WIDTH twiddle (`t.hi == 0`, i.e. deg(t) ≤ 63): the
-/// schoolbook shrinks to 2 PMULL and the 192-bit product needs only a single
-/// reduction fold (overflow deg ≤ 62+7 < 128) — half the cost of the general
-/// multiply. In the polynomial basis `{1, x, x², …}` the THREE DEEPEST layers'
-/// twiddles are all half-width (they are spans/short combinations of low
-/// basis powers): 3/17 ≈ 18% of all NTT mults.
+/// `v · t` for a HALF-WIDTH twiddle (`t.hi == 0`, i.e. deg(t) ≤ 63) on aarch64.
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline]
 fn mul_small_twiddle(v: F128, t_lo: u64) -> F128 {
     unsafe {
         let d0 = vreinterpretq_u64_p128(vmull_p64(v.lo, t_lo));
         let d1 = vreinterpretq_u64_p128(vmull_p64(v.hi, t_lo));
-        // 192-bit product: r0 = d0.lo, r1 = d0.hi ^ d1.lo, r2 = d1.hi (r3 = 0).
         let r2 = vgetq_lane_u64::<1>(d1);
-        // One fold: r2 · (x^7+x^2+x+1) lands entirely within 128 bits.
         let h = vreinterpretq_u64_p128(vmull_p64(r2, 0x87));
         F128 {
             lo: vgetq_lane_u64::<0>(d0) ^ vgetq_lane_u64::<0>(h),
@@ -1597,6 +1961,10 @@ fn mul_small_twiddle(v: F128, t_lo: u64) -> F128 {
     }
 }
 
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "aes"),
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+))]
 fn butterfly_interleaved_block(
     block: &mut [F128],
     twiddle: F128,
@@ -1605,29 +1973,29 @@ fn butterfly_interleaved_block(
     live: usize,
 ) {
     let off_bot = block_size_half * num_ntts;
-    // Zero-twiddle fast path: block 0 of EVERY layer has twiddle 0
-    // (`twiddle(l, 0) = span_get(_, 0) = 0`), so its butterfly degenerates to
-    // (u, v + u) — no multiply. Σ_l 2^-l ≈ 1 layer-equivalent ≈ 6% of all NTT
-    // mults, and the NTT is mult-throughput-bound.
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    )))]
     if twiddle == F128::ZERO {
         for r in 0..block_size_half {
             let off_top = r * num_ntts;
             let off_bot_r = off_top + off_bot;
-            for lane in 0..num_ntts {
+            for lane in 0..live {
                 let u = block[off_top + lane];
                 block[off_bot_r + lane] += u;
             }
         }
         return;
     }
-    // Half-width-twiddle fast path (see `mul_small_twiddle`): the deep layers
-    // this kernel serves are exactly where all twiddles are half-width.
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     if twiddle.hi == 0 {
         for r in 0..block_size_half {
             let off_top = r * num_ntts;
             let off_bot_r = off_top + off_bot;
-            for lane in 0..num_ntts {
+            for lane in 0..live {
                 let v = block[off_bot_r + lane];
                 let new_u = block[off_top + lane] + mul_small_twiddle(v, twiddle.lo);
                 block[off_top + lane] = new_u;
@@ -1640,35 +2008,6 @@ fn butterfly_interleaved_block(
     for r in 0..block_size_half {
         let o = r * num_ntts;
         butterfly_row_pair(&mut top[o..o + live], &mut bot[o..o + live], twiddle);
-    }
-}
-
-/// Butterfly one top-layer block, fusing four layers `(L..L+4)`. `block` holds
-/// `16 * sixteenth` rows of `num_ntts` lanes; `t` carries the 15 twiddles for
-/// the sub-butterflies (see module comment above). Parallel over row groups.
-#[inline]
-fn butterfly_interleaved_fused_4layer_par_rows(
-    block: &mut [F128],
-    t: &[F128; 15],
-    sixteenth: usize,
-    num_ntts: usize,
-) {
-    const PARALLEL_ROW_THRESHOLD: usize = 256;
-    debug_assert_eq!(block.len(), 16 * sixteenth * num_ntts);
-    // Carry the base as `usize` (Send+Sync) so rayon's per-`r` closure can hold
-    // it without a raw-pointer `Sync` shim. Each `r` writes the disjoint rows
-    // `{i*sixteenth + r : i ∈ 0..16}`, so concurrent writes never alias.
-    let base = block.as_mut_ptr() as usize;
-    if sixteenth < PARALLEL_ROW_THRESHOLD {
-        for r in 0..sixteenth {
-            // SAFETY: row group r writes disjoint rows of this block.
-            unsafe { butterfly_fused_4layer_row(base as *mut F128, sixteenth, num_ntts, r, t) };
-        }
-    } else {
-        (0..sixteenth).into_par_iter().for_each(|r| {
-            // SAFETY: distinct r → disjoint row groups → no aliasing.
-            unsafe { butterfly_fused_4layer_row(base as *mut F128, sixteenth, num_ntts, r, t) };
-        });
     }
 }
 
@@ -2087,6 +2426,48 @@ mod tests {
                 }
             }
             assert_eq!(got, expect, "fused_4layer_row num_ntts={num_ntts}");
+        }
+    }
+
+    #[test]
+    fn from_lane_major_matches_scalar_reference() {
+        let mut rng = Rng::new(0x1A6E_4444);
+        for (log_dim, t, live, reps) in [
+            (13usize, 58usize, 58usize, 2usize),
+            (13, 61, 61, 2),
+            (13, 61, 57, 2),
+            (12, 63, 63, 4),
+            (12, 64, 60, 2),
+            (11, 5, 3, 2),
+            (11, 7, 0, 2),
+            (6, 13, 11, 4),
+        ] {
+            let d = 1usize << log_dim;
+            let log_d = log_dim + log2_pow2(reps);
+            let ntt = AdditiveNttF128::standard(log_d);
+            let mut q = vec![F128::ZERO; t * d];
+            for lane in 0..live {
+                for p in 0..d {
+                    q[lane * d + p] = rng.f128();
+                }
+            }
+
+            let mut expect = vec![F128::ZERO; (1usize << log_d) * t];
+            for p in 0..d {
+                for lane in 0..t {
+                    expect[p * t + lane] = q[lane * d + p];
+                }
+            }
+            ntt.forward_transform_interleaved_scalar(&mut expect, t);
+
+            let mut got = rand_vec(&mut rng, (1usize << log_d) * t);
+            ntt.forward_transform_interleaved_from_lane_major_with(
+                &mut got, &q, t, live, d, None,
+            );
+            assert_eq!(
+                got, expect,
+                "from_lane_major mismatch (log_dim={log_dim}, t={t}, live={live}, reps={reps})"
+            );
         }
     }
 }

@@ -12,7 +12,7 @@ use crate::ntt::additive_ntt_f128::kernels::aarch64::{butterfly_block, butterfly
 )))]
 use crate::ntt::additive_ntt_f128::kernels::portable::{
     butterfly_fused_2layer as butterfly_fused_2layer_portable,
-    butterfly_fused_4layer_row as butterfly_fused_4layer_row_portable,
+    butterfly_fused_4layer_rows as butterfly_fused_4layer_rows_portable,
     butterfly_row_pair as butterfly_row_pair_portable,
 };
 #[cfg(not(all(
@@ -28,7 +28,10 @@ use crate::ntt::additive_ntt_f128::kernels::portable::butterfly_fused_3layer as 
     target_feature = "vpclmulqdq",
     not(target_feature = "avx512f")
 ))]
-use crate::ntt::additive_ntt_f128::kernels::x86_64::butterfly_fused_3layer as butterfly_fused_3layer_x86_64;
+use crate::ntt::additive_ntt_f128::kernels::x86_64::{
+    butterfly_fused_3layer_rows_x86,
+    butterfly_fused_4layer_from_lane_major_tile as butterfly_fused_4layer_from_lane_major_tile_x86_64,
+};
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "vpclmulqdq",
@@ -36,7 +39,7 @@ use crate::ntt::additive_ntt_f128::kernels::x86_64::butterfly_fused_3layer as bu
 ))]
 use crate::ntt::additive_ntt_f128::kernels::x86_64::{
     butterfly_fused_2layer as butterfly_fused_2layer_x86_64,
-    butterfly_fused_4layer_row as butterfly_fused_4layer_row_x86_64,
+    butterfly_fused_4layer_rows as butterfly_fused_4layer_rows_x86_64,
     butterfly_row_pair as butterfly_row_pair_x86_64,
 };
 use crate::field::F128;
@@ -107,12 +110,21 @@ pub(super) fn butterfly_fused_2layer(
     butterfly_fused_2layer_portable(a, b, c, d, t_outer, t_inner_a, t_inner_b);
 }
 
-/// Fused three-layer (8-point) butterfly over one row group. Uses 2-wide
-/// AVX2+VPCLMULQDQ on Zen-class x86_64 without AVX-512, and portable scalar
-/// elsewhere (AVX-512 prefers fused-4; aarch64 uses compiler ILP across lanes).
+/// Process a range of fused-three-layer row groups `row_start..row_end` across
+/// the first `live` interleaved lanes of a `num_ntts`-wide block.
+///
+/// # Safety
+/// Caller guarantees valid pointer geometry (`8 * eighth * num_ntts` elements),
+/// `live <= num_ntts`, `row_start <= row_end <= eighth`, and disjoint row ranges.
+#[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn butterfly_fused_3layer(
-    rows: [&mut [F128]; 8],
+pub(super) unsafe fn butterfly_fused_3layer_rows_tile(
+    ptr: *mut F128,
+    eighth: usize,
+    num_ntts: usize,
+    live: usize,
+    row_start: usize,
+    row_end: usize,
     t0: F128,
     t1: &[F128; 2],
     t2: &[F128; 4],
@@ -123,9 +135,11 @@ pub(super) fn butterfly_fused_3layer(
         target_feature = "vpclmulqdq",
         not(target_feature = "avx512f")
     ))]
-    // SAFETY: the cfg gate guarantees avx2 and vpclmulqdq.
+    // SAFETY: cfg gate guarantees avx2+vpclmulqdq; caller owns pointer contract.
     unsafe {
-        butterfly_fused_3layer_x86_64(rows, t0, t1, t2);
+        butterfly_fused_3layer_rows_x86(
+            ptr, eighth, num_ntts, live, row_start, row_end, t0, t1, t2,
+        );
     }
 
     #[cfg(not(all(
@@ -134,20 +148,48 @@ pub(super) fn butterfly_fused_3layer(
         target_feature = "vpclmulqdq",
         not(target_feature = "avx512f")
     )))]
-    butterfly_fused_3layer_portable(rows, t0, t1, t2);
+    {
+        let stride = eighth * num_ntts;
+        for r in row_start..row_end {
+            let o = r * num_ntts;
+            // SAFETY: 8 row slices at `o + k * stride` are disjoint since `live <= num_ntts <= stride`.
+            unsafe {
+                butterfly_fused_3layer_portable(
+                    [
+                        core::slice::from_raw_parts_mut(ptr.add(o), live),
+                        core::slice::from_raw_parts_mut(ptr.add(o + stride), live),
+                        core::slice::from_raw_parts_mut(ptr.add(o + 2 * stride), live),
+                        core::slice::from_raw_parts_mut(ptr.add(o + 3 * stride), live),
+                        core::slice::from_raw_parts_mut(ptr.add(o + 4 * stride), live),
+                        core::slice::from_raw_parts_mut(ptr.add(o + 5 * stride), live),
+                        core::slice::from_raw_parts_mut(ptr.add(o + 6 * stride), live),
+                        core::slice::from_raw_parts_mut(ptr.add(o + 7 * stride), live),
+                    ],
+                    t0,
+                    t1,
+                    t2,
+                );
+            }
+        }
+    }
 }
 
-/// Process one fused-four-layer row group across every interleaved NTT lane.
+/// Process a range of fused-four-layer row groups `row_start..row_end` across
+/// the first `live` interleaved lanes of a `num_ntts`-wide block.
 ///
 /// # Safety
-/// The caller must ensure the 16 row slices selected by `r` are valid and
-/// disjoint from any row group being processed concurrently.
+/// The caller must ensure the 16 row slices selected by every `r in
+/// row_start..row_end` are valid (`live <= num_ntts`) and disjoint from any
+/// row range being processed concurrently.
+#[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) unsafe fn butterfly_fused_4layer_row(
+pub(super) unsafe fn butterfly_fused_4layer_rows(
     ptr: *mut F128,
     sixteenth: usize,
     num_ntts: usize,
-    r: usize,
+    live: usize,
+    row_start: usize,
+    row_end: usize,
     twiddles: &[F128; 15],
 ) {
     #[cfg(all(
@@ -158,7 +200,9 @@ pub(super) unsafe fn butterfly_fused_4layer_row(
     // SAFETY: target features are guaranteed by cfg; the caller owns the row
     // geometry and disjointness contract.
     unsafe {
-        butterfly_fused_4layer_row_x86_64(ptr, sixteenth, num_ntts, r, twiddles);
+        butterfly_fused_4layer_rows_x86_64(
+            ptr, sixteenth, num_ntts, live, row_start, row_end, twiddles,
+        );
     }
 
     #[cfg(not(all(
@@ -168,7 +212,60 @@ pub(super) unsafe fn butterfly_fused_4layer_row(
     )))]
     // SAFETY: forwarded caller contract.
     unsafe {
-        butterfly_fused_4layer_row_portable(ptr, sixteenth, num_ntts, r, twiddles);
+        butterfly_fused_4layer_rows_portable(
+            ptr, sixteenth, num_ntts, live, row_start, row_end, twiddles,
+        );
+    }
+}
+
+/// Process one fused-four-layer row group across every interleaved NTT lane.
+///
+/// # Safety
+/// The caller must ensure the 16 row slices selected by `r` are valid and
+/// disjoint from any row group being processed concurrently.
+#[cfg(test)]
+#[inline]
+pub(super) unsafe fn butterfly_fused_4layer_row(
+    ptr: *mut F128,
+    sixteenth: usize,
+    num_ntts: usize,
+    r: usize,
+    twiddles: &[F128; 15],
+) {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        butterfly_fused_4layer_rows(ptr, sixteenth, num_ntts, num_ntts, r, r + 1, twiddles);
+    }
+}
+
+/// Fused lane-major transpose + replicate + 4-layer top NTT pass over a row
+/// tile `row_start..row_end`. AVX2+VPCLMULQDQ entry.
+///
+/// # Safety
+/// Forwarded to `x86_64::butterfly_fused_4layer_from_lane_major_tile`.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) unsafe fn butterfly_fused_4layer_from_lane_major_tile(
+    q: *const F128,
+    codeword: *mut F128,
+    d: usize,
+    num_ntts: usize,
+    live: usize,
+    row_start: usize,
+    row_end: usize,
+    twiddles: &[[F128; 15]],
+) {
+    // SAFETY: cfg gate guarantees avx2+vpclmulqdq; caller owns pointer contract.
+    unsafe {
+        butterfly_fused_4layer_from_lane_major_tile_x86_64(
+            q, codeword, d, num_ntts, live, row_start, row_end, twiddles,
+        );
     }
 }
 
