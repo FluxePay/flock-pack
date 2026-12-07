@@ -1472,11 +1472,16 @@ impl CompiledTrace {
         assert_eq!(1usize << circuit.cells().mu(), geometry.copy_cells);
         assert_eq!(circuit.wires().len(), geometry.copy_classes);
         assert_eq!(circuit.wires().iter().map(Vec::len).sum::<usize>(), geometry.wired_cells);
+        let m = union.dense_m();
         let params = PcsParams {
-            m: union.dense_m(),
+            m,
             log_inv_rate: 1,
             log_batch_size: 6,
-            profile: LigeritoProfile::Fast,
+            profile: if m >= 24 {
+                LigeritoProfile::FastAffine
+            } else {
+                LigeritoProfile::Fast
+            },
             num_lanes: union.commit_lanes(6),
             merkle_hash: Default::default(),
         };

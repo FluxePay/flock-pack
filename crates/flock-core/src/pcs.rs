@@ -35,6 +35,7 @@ use jagged::{
 };
 use ligerito::{
     BasisWindowFn, FoldLookahead, LigeritoProof, ProverConfig, VerifierConfig, VirtualEqBasis,
+    affine::{AffineL0, AffineProof, prove_affine_l0, verify_affine_l0},
     extension::recursive_verifier_with_basis_succinct, lookahead_accum_group, lookahead_finish,
     recursive_prover_with_basis_precomputed_round0_lanes, xor_acc8,
 };
@@ -339,6 +340,10 @@ pub fn open_batch_mixed_ligerito_seeded<Ch: Challenger>(
     let trace = var("PCS_TRACE").is_ok();
     let t_total = Instant::now();
 
+    assert!(
+        !commitment.params.profile.affine_fold(),
+        "the affine fold opens only through open_batch_merged"
+    );
     assert_eq!(
         lig_config.initial_k, commitment.params.log_batch_size,
         "ligerito initial_k ({}) must match PcsParams.log_batch_size ({}) for L0 reuse",
@@ -1247,6 +1252,9 @@ pub fn verify_opening_batch_ligerito_mixed_with_grinding<Ch: Challenger>(
     let n_pd = packed_direct.len();
     assert_eq!(skip_weights.len(), n_rs);
     assert_eq!(x_outers.len(), n_rs);
+    if commitment.params.profile.affine_fold() {
+        return Err(PcsError::Ligerito);
+    }
     if proof.ring_switches.len() != n_rs {
         return Err(PcsError::RingSwitch(RingSwitchError::MalformedProof));
     }
@@ -2306,19 +2314,46 @@ pub fn open_batch_merged<Ch: Challenger>(
             )
         },
         || {
-            open_batch_mixed_ligerito_seeded(
-                q,
-                prover_data,
-                commitment,
-                &[],
-                &[],
-                &[pd],
-                &PaddingSpec::dense(commitment.params.m),
-                lig_config,
-                grinding,
-                seeded_stats,
-                challenger,
-            )
+            if commitment.params.profile.affine_fold() {
+                let num_lanes = commitment.params.num_ntts();
+                assert!(
+                    num_lanes <= 1usize << lig_config.initial_k,
+                    "the affine inner open: more lanes than 2^initial_k"
+                );
+                let affine = prove_affine_l0(
+                    lig_config,
+                    AffineL0::Lanes {
+                        witness: q,
+                        point: rho.clone(),
+                        gamma: F128::ONE,
+                        seeded_stats,
+                        num_lanes,
+                    },
+                    q_eval,
+                    &prover_data.codeword,
+                    &prover_data.merkle_tree,
+                    challenger,
+                );
+                BatchOpeningProofLigerito {
+                    ring_switches: Vec::new(),
+                    batching_nonces: Vec::new(),
+                    ligerito: LigeritoProof::from_affine(affine),
+                }
+            } else {
+                open_batch_mixed_ligerito_seeded(
+                    q,
+                    prover_data,
+                    commitment,
+                    &[],
+                    &[],
+                    &[pd],
+                    &PaddingSpec::dense(commitment.params.m),
+                    lig_config,
+                    grinding,
+                    seeded_stats,
+                    challenger,
+                )
+            }
         },
     );
     challenger.merge_child(ch_a);
@@ -2830,22 +2865,36 @@ fn verify_batch_merged_core<Ch: Challenger>(
         );
     }
     let t = Instant::now();
-    let pd = PackedDirectClaimRef {
-        point: &rho,
-        value: proof.q_eval,
-    };
-    verify_opening_batch_ligerito_mixed_with_grinding(
-        commitment,
-        &[],
-        &[],
-        &[],
-        &[pd],
-        &proof.inner,
-        lig_config,
-        grinding,
-        challenger,
-    )
-    .map_err(|_| PcsOpenError::Ligerito)?;
+    if commitment.params.profile.affine_fold() {
+        if !proof.inner.ring_switches.is_empty() || !proof.inner.batching_nonces.is_empty() {
+            return Err(PcsOpenError::Ligerito);
+        }
+        let affine = proof
+            .inner
+            .ligerito
+            .try_into_affine(lig_config)
+            .ok_or(PcsOpenError::Ligerito)?;
+        if !verify_inner_affine(commitment, &rho, proof.q_eval, &affine, lig_config, challenger) {
+            return Err(PcsOpenError::Ligerito);
+        }
+    } else {
+        let pd = PackedDirectClaimRef {
+            point: &rho,
+            value: proof.q_eval,
+        };
+        verify_opening_batch_ligerito_mixed_with_grinding(
+            commitment,
+            &[],
+            &[],
+            &[],
+            &[pd],
+            &proof.inner,
+            lig_config,
+            grinding,
+            challenger,
+        )
+        .map_err(|_| PcsOpenError::Ligerito)?;
+    }
     challenger.merge_child(ch_a);
     // The assist's claim against the merged sumcheck's folded target. A pure
     // arithmetic check — it consumes no challenges, so the fork moved it here
@@ -2860,6 +2909,44 @@ fn verify_batch_merged_core<Ch: Challenger>(
         );
     }
     Ok(())
+}
+
+/// Verify the affine inner opening of `q̂(ρ) = q_eval` against the lane-major L0 commitment.
+fn verify_inner_affine<Ch: Challenger>(
+    commitment: &Commitment,
+    rho: &[F128],
+    q_eval: F128,
+    proof: &AffineProof,
+    lig_config: &VerifierConfig,
+    challenger: &mut Ch,
+) -> bool {
+    let log_n = commitment.params.m - LOG_PACKING;
+    let k = lig_config.initial_k;
+    let lanes = commitment.params.num_ntts();
+    if rho.len() != log_n || k >= log_n || lanes > 1usize << k {
+        return false;
+    }
+    let cols = log_n - k;
+    let mut rotated = rho.to_vec();
+    rotated.rotate_left(cols);
+    verify_affine_l0(
+        lig_config,
+        proof,
+        log_n,
+        q_eval,
+        &commitment.cap,
+        (lanes, Some(&rho[..cols])),
+        |rs, residual_log| {
+            let prefix = rotated
+                .iter()
+                .zip(rs)
+                .fold(F128::ONE, |acc, (&z, &r)| acc * (F128::ONE + z + r));
+            let out = build_eq_scaled_parallel(&rotated[rs.len()..], prefix);
+            debug_assert_eq!(out.len(), 1usize << residual_log);
+            out
+        },
+        challenger,
+    )
 }
 
 #[cfg(test)]

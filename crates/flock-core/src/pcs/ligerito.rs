@@ -62,6 +62,7 @@ use crate::{
     scratch::{give_f128, take_f128},
 };
 
+pub mod affine;
 pub(crate) mod extension;
 
 // ===================================================================
@@ -120,14 +121,21 @@ pub enum LigeritoProfile {
     /// envelope's fixed point was iterated against). Frozen, like `Fast100`.
     Slim100,
     Secure,
+    /// `Fast` with the affine F128 fold in the merged open's inner Ligerito
+    /// opening (`ligerito::affine`): shares `Fast`'s commitment, transport,
+    /// and outer grinding, with a certified affine ladder from
+    /// [`affine::affine_ladder_for`].
+    FastAffine,
+    /// `Slim` with the affine F128 inner opening.
+    SlimAffine,
 }
 
 impl LigeritoProfile {
     /// L0 code rate index for this profile (`rho_0 = 2^-log_inv_rate`).
     pub fn log_inv_rate(self) -> usize {
         match self {
-            Self::Fast100 | Self::Fast | Self::Secure => 1,
-            Self::Slim100 | Self::Slim => 2,
+            Self::Fast100 | Self::Fast | Self::FastAffine | Self::Secure => 1,
+            Self::Slim100 | Self::Slim | Self::SlimAffine => 2,
         }
     }
     /// Historical profile-local target. Strict Fast/Slim configs retain the
@@ -137,13 +145,33 @@ impl LigeritoProfile {
     /// query floor.
     pub fn security_bits(self) -> usize {
         match self {
-            Self::Fast100 | Self::Fast | Self::Slim100 | Self::Slim => 100,
+            Self::Fast100
+            | Self::Fast
+            | Self::FastAffine
+            | Self::Slim100
+            | Self::Slim
+            | Self::SlimAffine => 100,
             Self::Secure => 120,
+        }
+    }
+    /// Whether the merged open's inner opening uses the affine F128 fold.
+    pub fn affine_fold(self) -> bool {
+        matches!(self, Self::FastAffine | Self::SlimAffine)
+    }
+    /// The base profile whose embedded security config, transport, and grinding
+    /// this profile shares (`FastAffine` -> `Fast`, `SlimAffine` -> `Slim`).
+    pub fn base(self) -> Self {
+        match self {
+            Self::FastAffine => Self::Fast,
+            Self::SlimAffine => Self::Slim,
+            other => other,
         }
     }
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fast => "fast",
+            Self::FastAffine => "fast-affine",
+            Self::SlimAffine => "slim-affine",
             Self::Fast100 => "fast100",
             Self::Slim => "slim",
             Self::Slim100 => "slim100",
@@ -564,6 +592,7 @@ const EMBEDDED_CONFIGS: &[((usize, LigeritoProfile), &str)] =
 /// Look up the embedded security config TOML for `(m, profile)`.
 /// Returns `None` if no config has been derived for this combination yet.
 pub fn embedded_security_config(m: usize, profile: LigeritoProfile) -> Option<&'static str> {
+    let profile = profile.base();
     EMBEDDED_CONFIGS.iter().find_map(|&(key, toml)| {
         if key == (m, profile) {
             Some(toml)
@@ -611,6 +640,9 @@ pub fn prover_config_for(
     log_batch_size: usize,
     profile: LigeritoProfile,
 ) -> Result<ProverConfig, String> {
+    if profile.affine_fold() {
+        return affine::affine_ladder_for(profile, log_n, log_batch_size).map(|(p, _)| p);
+    }
     let m = log_n + LOG_PACKING;
     let toml = embedded_security_config(m, profile).ok_or_else(|| {
         format!(
@@ -641,6 +673,9 @@ pub fn verifier_config_for(
     log_batch_size: usize,
     profile: LigeritoProfile,
 ) -> Result<VerifierConfig, String> {
+    if profile.affine_fold() {
+        return affine::affine_ladder_for(profile, log_n, log_batch_size).map(|(_, v)| v);
+    }
     let m = log_n + LOG_PACKING;
     let toml = embedded_security_config(m, profile).ok_or_else(|| {
         format!(
@@ -1272,7 +1307,10 @@ impl LigeritoSecurityConfig {
     fn validate_profile(&self, profile: LigeritoProfile) -> Result<(), String> {
         let expected = match profile {
             LigeritoProfile::Secure => "f256_split_no_row_union_over_ben_sasson_2025_cor_1_4",
-            LigeritoProfile::Fast | LigeritoProfile::Slim => {
+            LigeritoProfile::Fast
+            | LigeritoProfile::FastAffine
+            | LigeritoProfile::SlimAffine
+            | LigeritoProfile::Slim => {
                 "f256_split_johnson_two_point_ood_query128_c3_algebraic_row_union_over_bchks25_thm_4_6"
             }
             LigeritoProfile::Fast100 | LigeritoProfile::Slim100 => {
@@ -1785,7 +1823,10 @@ impl LigeritoSecurityConfig {
         // 2026-08-27 consolidation; still < 3 folds, so codewords keep
         // shrinking). Fast100/Slim100/Secure keep the shipped +1/level.
         let rate_gain = match profile {
-            LigeritoProfile::Slim | LigeritoProfile::Fast => 2,
+            LigeritoProfile::Slim
+            | LigeritoProfile::SlimAffine
+            | LigeritoProfile::Fast
+            | LigeritoProfile::FastAffine => 2,
             _ => 1,
         };
         Self::derive_profile_ladder(m, profile, 3, rate_gain)
@@ -1816,11 +1857,18 @@ impl LigeritoSecurityConfig {
         // took the `Fast` name in the 2026-08-27 consolidation. Fast100 stays
         // grind-free: it is the frozen historical cost point.
         let query_grind: usize = match profile {
-            LigeritoProfile::Slim100 | LigeritoProfile::Slim | LigeritoProfile::Fast => 16,
+            LigeritoProfile::Slim100
+            | LigeritoProfile::Slim
+            | LigeritoProfile::Fast
+            | LigeritoProfile::FastAffine
+            | LigeritoProfile::SlimAffine => 16,
             LigeritoProfile::Fast100 | LigeritoProfile::Secure => 0,
         };
         let query_target_bits = match profile {
-            LigeritoProfile::Fast | LigeritoProfile::Slim => LIST_DECODING_QUERY_TARGET_BITS,
+            LigeritoProfile::Fast
+            | LigeritoProfile::FastAffine
+            | LigeritoProfile::SlimAffine
+            | LigeritoProfile::Slim => LIST_DECODING_QUERY_TARGET_BITS,
             // Fast100 IS Fast at the pre-list-decoding cost point: the
             // query term targets the profile's own 100 bits, reproducing
             // the schedule shipped before the strict-128 milestone.
@@ -1853,6 +1901,8 @@ impl LigeritoSecurityConfig {
                 29,
                 LigeritoProfile::Fast100
                 | LigeritoProfile::Fast
+                | LigeritoProfile::FastAffine
+                | LigeritoProfile::SlimAffine
                 | LigeritoProfile::Slim100
                 | LigeritoProfile::Slim,
             ) => 5usize,
@@ -1860,6 +1910,8 @@ impl LigeritoSecurityConfig {
                 28,
                 LigeritoProfile::Fast100
                 | LigeritoProfile::Fast
+                | LigeritoProfile::FastAffine
+                | LigeritoProfile::SlimAffine
                 | LigeritoProfile::Slim100
                 | LigeritoProfile::Slim,
             ) => 4usize,
@@ -1875,6 +1927,8 @@ impl LigeritoSecurityConfig {
                 LigeritoProfile::Secure => udr_per_query_bits_asymptotic(rate),
                 LigeritoProfile::Fast100
                 | LigeritoProfile::Fast
+                | LigeritoProfile::FastAffine
+                | LigeritoProfile::SlimAffine
                 | LigeritoProfile::Slim100
                 | LigeritoProfile::Slim => paper_per_query_bits(rate, JOHNSON_ETA),
             }
@@ -1921,6 +1975,8 @@ impl LigeritoSecurityConfig {
                 LigeritoProfile::Secure => udr_per_query_bits(rate, cols, UDR_PROXIMITY_LOSS),
                 LigeritoProfile::Fast100
                 | LigeritoProfile::Fast
+                | LigeritoProfile::FastAffine
+                | LigeritoProfile::SlimAffine
                 | LigeritoProfile::Slim100
                 | LigeritoProfile::Slim => paper_per_query_bits(rate, JOHNSON_ETA),
             };
@@ -1951,6 +2007,8 @@ impl LigeritoSecurityConfig {
                 }
                 LigeritoProfile::Fast100
                 | LigeritoProfile::Fast
+                | LigeritoProfile::FastAffine
+                | LigeritoProfile::SlimAffine
                 | LigeritoProfile::Slim100
                 | LigeritoProfile::Slim => {
                     let eps_pg =
@@ -2020,7 +2078,10 @@ impl LigeritoSecurityConfig {
 
         let analysis_version = match profile {
             LigeritoProfile::Secure => "f256_split_no_row_union_over_ben_sasson_2025_cor_1_4",
-            LigeritoProfile::Fast | LigeritoProfile::Slim => {
+            LigeritoProfile::Fast
+            | LigeritoProfile::FastAffine
+            | LigeritoProfile::SlimAffine
+            | LigeritoProfile::Slim => {
                 "f256_split_johnson_two_point_ood_query128_c3_algebraic_row_union_over_bchks25_thm_4_6"
             }
             // Same analysis as Fast; only the query term's target differs
@@ -2218,6 +2279,129 @@ pub struct LigeritoProof {
 }
 
 impl LigeritoProof {
+    /// Pack an [`affine::AffineProof`] losslessly into `LigeritoProof`'s wire fields.
+    /// Keeps `LigeritoProof`'s bincode layout unchanged for non-affine profiles.
+    pub fn from_affine(mut proof: affine::AffineProof) -> Self {
+        assert!(
+            proof.openings.len() >= 2,
+            "affine proof requires at least L0 and final openings"
+        );
+        let final_open = proof.openings.pop().expect("checked len >= 2");
+        let mut openings = proof.openings.into_iter();
+        let initial_proof = openings.next().expect("checked len >= 2");
+        let recursive_proofs: Vec<RecursiveProof> = openings.collect();
+
+        let sumcheck_transcript_f256: Vec<SumcheckMessage256> = proof
+            .grids
+            .iter()
+            .map(|g| SumcheckMessage256 {
+                u_0: F256::new(g[0], g[1]),
+                u_2: F256::new(g[2], g[3]),
+            })
+            .collect();
+        let mut tail: Vec<F128> = Vec::with_capacity(
+            proof.grids.len() + proof.overflows.iter().map(Vec::len).sum::<usize>(),
+        );
+        for g in &proof.grids {
+            tail.push(g[4]);
+        }
+        for ov in &proof.overflows {
+            tail.extend_from_slice(ov);
+        }
+        let sumcheck_transcript: Vec<SumcheckMessage> = tail
+            .chunks(2)
+            .map(|pair| SumcheckMessage {
+                u_0: pair[0],
+                u_2: pair.get(1).copied().unwrap_or(F128::ZERO),
+            })
+            .collect();
+
+        Self {
+            initial_cap: proof.initial_cap,
+            initial_proof,
+            recursive_caps: proof.recursive_caps,
+            recursive_proofs,
+            final_proof: FinalProof {
+                yr: proof.yr,
+                opened_rows: final_open.opened_rows,
+                merkle_proof: final_open.merkle_proof,
+            },
+            sumcheck_transcript,
+            sumcheck_transcript_f256,
+            grinding_nonces: proof.grinding_nonces,
+            ood_values: proof.ood_values,
+            fold_grinding_nonces: proof.fold_grinding_nonces,
+            claim_batch_grinding_nonces: proof.claim_batch_grinding_nonces,
+            consistency_batch_grinding_nonces: proof.consistency_batch_grinding_nonces,
+        }
+    }
+
+    /// Unpack a [`LigeritoProof`] produced by [`Self::from_affine`], strictly validating
+    /// every length and zero-padding slot to prevent proof malleability.
+    pub fn try_into_affine(&self, config: &VerifierConfig) -> Option<affine::AffineProof> {
+        let r = config.recursive_steps;
+        if r < 1 || config.recursive_ks.len() != r {
+            return None;
+        }
+        if self.recursive_proofs.len() != r - 1 {
+            return None;
+        }
+        let n_grids: usize = config.initial_k + config.recursive_ks.iter().sum::<usize>();
+        let ov_lens: Vec<usize> = std::iter::once(config.initial_k)
+            .chain(config.recursive_ks[..r - 1].iter().copied())
+            .collect();
+        let n_ov: usize = ov_lens.iter().sum();
+        let n_tail = n_grids + n_ov;
+        if self.sumcheck_transcript_f256.len() != n_grids
+            || self.sumcheck_transcript.len() != n_tail.div_ceil(2)
+        {
+            return None;
+        }
+        if n_tail % 2 == 1 && !self.sumcheck_transcript.last()?.u_2.is_zero() {
+            return None;
+        }
+        let mut tail = Vec::with_capacity(n_tail);
+        for (idx, msg) in self.sumcheck_transcript.iter().enumerate() {
+            tail.push(msg.u_0);
+            if 2 * idx + 1 < n_tail {
+                tail.push(msg.u_2);
+            }
+        }
+        let grids: Vec<[F128; 5]> = self
+            .sumcheck_transcript_f256
+            .iter()
+            .zip(&tail[..n_grids])
+            .map(|(m, &g4)| [m.u_0.c0, m.u_0.c1, m.u_2.c0, m.u_2.c1, g4])
+            .collect();
+        let mut overflows = Vec::with_capacity(r);
+        let mut off = n_grids;
+        for len in ov_lens {
+            overflows.push(tail[off..off + len].to_vec());
+            off += len;
+        }
+        let mut openings = Vec::with_capacity(r + 1);
+        openings.push(self.initial_proof.clone());
+        openings.extend(self.recursive_proofs.iter().cloned());
+        openings.push(RecursiveProof {
+            opened_rows: self.final_proof.opened_rows.clone(),
+            merkle_proof: self.final_proof.merkle_proof.clone(),
+        });
+
+        Some(affine::AffineProof {
+            initial_cap: self.initial_cap.clone(),
+            recursive_caps: self.recursive_caps.clone(),
+            openings,
+            grids,
+            overflows,
+            yr: self.final_proof.yr.clone(),
+            ood_values: self.ood_values.clone(),
+            fold_grinding_nonces: self.fold_grinding_nonces.clone(),
+            claim_batch_grinding_nonces: self.claim_batch_grinding_nonces.clone(),
+            consistency_batch_grinding_nonces: self.consistency_batch_grinding_nonces.clone(),
+            grinding_nonces: self.grinding_nonces.clone(),
+        })
+    }
+
     pub fn size_bytes(&self) -> usize {
         const ELEM: usize = size_of::<F128>();
         let level_bytes = |p: &RecursiveProof| -> usize {
