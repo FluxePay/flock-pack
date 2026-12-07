@@ -3223,6 +3223,711 @@ pub fn fold2_compact_round4_sparse(
     (a_out, b_out, r_next[0] * sum1, sum_inf, store_out)
 }
 
+/// Fast 8-byte row fold over an `8 × 256` `F128` byte LUT.
+///
+/// # Safety
+/// `table_ptr` must point to at least `8 * 256` `F128` entries and `row_ptr`
+/// must expose 8 readable bytes.
+#[inline(always)]
+unsafe fn fold_row_lut8(table_ptr: *const F128, row_ptr: *const u8) -> F128 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is baseline on x86_64; F128 is repr(C, align(16)) and valid
+    // for all bit patterns; table and row bounds are guaranteed by caller.
+    unsafe {
+        use core::arch::x86_64::{__m128i, _mm_load_si128, _mm_xor_si128};
+        let w = u64::from_le((row_ptr as *const u64).read_unaligned());
+        let mut acc = _mm_load_si128(table_ptr.add((w & 0xff) as usize).cast::<__m128i>());
+        acc = _mm_xor_si128(
+            acc,
+            _mm_load_si128(table_ptr.add(256 + ((w >> 8) & 0xff) as usize).cast::<__m128i>()),
+        );
+        acc = _mm_xor_si128(
+            acc,
+            _mm_load_si128(table_ptr.add(512 + ((w >> 16) & 0xff) as usize).cast::<__m128i>()),
+        );
+        acc = _mm_xor_si128(
+            acc,
+            _mm_load_si128(table_ptr.add(768 + ((w >> 24) & 0xff) as usize).cast::<__m128i>()),
+        );
+        acc = _mm_xor_si128(
+            acc,
+            _mm_load_si128(table_ptr.add(1024 + ((w >> 32) & 0xff) as usize).cast::<__m128i>()),
+        );
+        acc = _mm_xor_si128(
+            acc,
+            _mm_load_si128(table_ptr.add(1280 + ((w >> 40) & 0xff) as usize).cast::<__m128i>()),
+        );
+        acc = _mm_xor_si128(
+            acc,
+            _mm_load_si128(table_ptr.add(1536 + ((w >> 48) & 0xff) as usize).cast::<__m128i>()),
+        );
+        acc = _mm_xor_si128(
+            acc,
+            _mm_load_si128(table_ptr.add(1792 + ((w >> 56) & 0xff) as usize).cast::<__m128i>()),
+        );
+        core::mem::transmute::<__m128i, F128>(acc)
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    // SAFETY: aarch64 + table/row bounds guaranteed by caller.
+    unsafe {
+        use core::arch::aarch64::{vgetq_lane_u64, vreinterpretq_u64_u8};
+        let v = vreinterpretq_u64_u8(fold_one_row_neon_q_unchecked_8(
+            table_ptr as *const u8,
+            row_ptr,
+        ));
+        F128 {
+            lo: vgetq_lane_u64::<0>(v),
+            hi: vgetq_lane_u64::<1>(v),
+        }
+    }
+
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "aes")
+    )))]
+    // SAFETY: table/row bounds guaranteed by caller.
+    unsafe {
+        let mut acc = F128::ZERO;
+        for j in 0..8 {
+            acc += *table_ptr.add(j * 256 + *row_ptr.add(j) as usize);
+        }
+        acc
+    }
+}
+
+/// Message-only round-2/3 chunk over `n_groups` groups of two pairs starting
+/// at even global pair `pair_idx_base`, inside one `eq_hi` block. Computes the
+/// eight parity-split aggregates without storing any intermediate state.
+#[allow(clippy::too_many_arguments)]
+fn round23_msgs_chunk<L: Fn(usize) -> bool>(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    table: &UniSkipFoldTable,
+    eq_lo: &[F128],
+    n_groups: usize,
+    pair_idx_base: usize,
+    live: &L,
+) -> [F128; 8] {
+    debug_assert!(pair_idx_base.is_multiple_of(2));
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    // SAFETY: `aes` by the cfg; offsets bounded by caller's length asserts.
+    unsafe {
+        use crate::field::gf2_128::aarch64::{WideNeon, mul_q, wide_mul_unreduced_q};
+        use core::arch::aarch64::{
+            uint64x2_t, vdupq_n_u64, veorq_u64, vgetq_lane_u64, vld1q_u64, vreinterpretq_u64_u8,
+        };
+
+        let table_ptr = table.data.as_ptr() as *const u8;
+        let a_pkt = a_packed.as_ptr();
+        let b_pkt = b_packed.as_ptr();
+        let zero = vdupq_n_u64(0);
+        let ones_row = [0xFFu8; 8];
+        let b_ones = vreinterpretq_u64_u8(fold_one_row_neon_q_unchecked_8(
+            table_ptr,
+            ones_row.as_ptr(),
+        ));
+        let one_val = F128::ONE;
+        let one_q = vld1q_u64((&raw const one_val).cast::<u64>());
+        let ones_is_one = {
+            let d = veorq_u64(b_ones, one_q);
+            (vgetq_lane_u64::<0>(d) | vgetq_lane_u64::<1>(d)) == 0
+        };
+
+        let mut acc = [
+            WideNeon::zero(),
+            WideNeon::zero(),
+            WideNeon::zero(),
+            WideNeon::zero(),
+            WideNeon::zero(),
+            WideNeon::zero(),
+            WideNeon::zero(),
+            WideNeon::zero(),
+        ];
+
+        for u in 0..n_groups {
+            let pe = 2 * u;
+            let po = pe + 1;
+            let even_ok = live(pair_idx_base + pe);
+            let odd_ok = live(pair_idx_base + po);
+            if !even_ok && !odd_ok {
+                continue;
+            }
+
+            let fold_pair = |p: usize,
+                             ok: bool|
+             -> (uint64x2_t, uint64x2_t, uint64x2_t, uint64x2_t, bool) {
+                if !ok {
+                    return (zero, zero, zero, zero, false);
+                }
+                let x0g = 2 * (pair_idx_base + p);
+                let x1g = x0g + 1;
+                let b0_code = (b_pkt.add(x0g * 8) as *const u64).read_unaligned();
+                let b1_code = (b_pkt.add(x1g * 8) as *const u64).read_unaligned();
+                let a0 = vreinterpretq_u64_u8(fold_one_row_neon_q_unchecked_8(
+                    table_ptr,
+                    a_pkt.add(x0g * 8),
+                ));
+                let a1 = vreinterpretq_u64_u8(fold_one_row_neon_q_unchecked_8(
+                    table_ptr,
+                    a_pkt.add(x1g * 8),
+                ));
+                if (b0_code & b1_code) == u64::MAX {
+                    return (a0, a1, b_ones, b_ones, true);
+                }
+                let b0 = vreinterpretq_u64_u8(fold_one_row_neon_q_unchecked_8(
+                    table_ptr,
+                    b_pkt.add(x0g * 8),
+                ));
+                let b1 = vreinterpretq_u64_u8(fold_one_row_neon_q_unchecked_8(
+                    table_ptr,
+                    b_pkt.add(x1g * 8),
+                ));
+                (a0, a1, b0, b1, false)
+            };
+
+            let (a0, a1, b0, b1, deg0) = fold_pair(pe, even_ok);
+            let (a2, a3, b2, b3, deg1) = fold_pair(po, odd_ok);
+            let wt = vld1q_u64((&raw const eq_lo[po]).cast::<u64>());
+            if deg0 && deg1 && ones_is_one {
+                acc[0].xor_assign(wide_mul_unreduced_q(wt, a1));
+                acc[2].xor_assign(wide_mul_unreduced_q(wt, a3));
+                acc[4].xor_assign(wide_mul_unreduced_q(wt, a2));
+                continue;
+            }
+            let a0w = mul_q(a0, wt);
+            let a1w = mul_q(a1, wt);
+            let a2w = mul_q(a2, wt);
+            let a3w = mul_q(a3, wt);
+            acc[0].xor_assign(wide_mul_unreduced_q(a1w, b1));
+            if !deg0 {
+                acc[1].xor_assign(wide_mul_unreduced_q(veorq_u64(a0w, a1w), veorq_u64(b0, b1)));
+            }
+            acc[2].xor_assign(wide_mul_unreduced_q(a3w, b3));
+            if !deg1 {
+                acc[3].xor_assign(wide_mul_unreduced_q(veorq_u64(a2w, a3w), veorq_u64(b2, b3)));
+            }
+            acc[4].xor_assign(wide_mul_unreduced_q(a2w, b2));
+            let e_aw = veorq_u64(a0w, a2w);
+            let e_b = veorq_u64(b0, b2);
+            let o_aw = veorq_u64(a1w, a3w);
+            let o_b = veorq_u64(b1, b3);
+            acc[5].xor_assign(wide_mul_unreduced_q(e_aw, e_b));
+            acc[6].xor_assign(wide_mul_unreduced_q(o_aw, o_b));
+            acc[7].xor_assign(wide_mul_unreduced_q(
+                veorq_u64(e_aw, o_aw),
+                veorq_u64(e_b, o_b),
+            ));
+        }
+
+        [
+            acc[0].reduce(),
+            acc[1].reduce(),
+            acc[2].reduce(),
+            acc[3].reduce(),
+            acc[4].reduce(),
+            acc[5].reduce(),
+            acc[6].reduce(),
+            acc[7].reduce(),
+        ]
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    {
+        let table_ptr = table.data.as_ptr();
+        let a_pkt = a_packed.as_ptr();
+        let b_pkt = b_packed.as_ptr();
+        let mut p1_even = F256Unreduced::ZERO;
+        let mut pinf_even = F256Unreduced::ZERO;
+        let mut p1_odd = F256Unreduced::ZERO;
+        let mut pinf_odd = F256Unreduced::ZERO;
+        let mut w = [F256Unreduced::ZERO; 4];
+
+        for u in 0..n_groups {
+            let pe = 2 * u;
+            let po = pe + 1;
+            let even_ok = live(pair_idx_base + pe);
+            let odd_ok = live(pair_idx_base + po);
+            if !even_ok && !odd_ok {
+                continue;
+            }
+            // SAFETY: caller asserts a_packed/b_packed cover the full domain
+            // (8 bytes per row) and table has 8 * 256 entries.
+            let (a0, a1, b0, b1) = if even_ok {
+                let x0g = 2 * (pair_idx_base + pe);
+                unsafe {
+                    (
+                        fold_row_lut8(table_ptr, a_pkt.add(x0g * 8)),
+                        fold_row_lut8(table_ptr, a_pkt.add((x0g + 1) * 8)),
+                        fold_row_lut8(table_ptr, b_pkt.add(x0g * 8)),
+                        fold_row_lut8(table_ptr, b_pkt.add((x0g + 1) * 8)),
+                    )
+                }
+            } else {
+                (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO)
+            };
+            let (a2, a3, b2, b3) = if odd_ok {
+                let x0g = 2 * (pair_idx_base + po);
+                unsafe {
+                    (
+                        fold_row_lut8(table_ptr, a_pkt.add(x0g * 8)),
+                        fold_row_lut8(table_ptr, a_pkt.add((x0g + 1) * 8)),
+                        fold_row_lut8(table_ptr, b_pkt.add(x0g * 8)),
+                        fold_row_lut8(table_ptr, b_pkt.add((x0g + 1) * 8)),
+                    )
+                }
+            } else {
+                (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO)
+            };
+
+            let wt = eq_lo[po];
+            let (a0w, a1w, a2w, a3w) = (wt * a0, wt * a1, wt * a2, wt * a3);
+            if even_ok {
+                p1_even ^= a1w.mul_unreduced(b1);
+                pinf_even ^= (a0w + a1w).mul_unreduced(b0 + b1);
+            }
+            if odd_ok {
+                p1_odd ^= a3w.mul_unreduced(b3);
+                pinf_odd ^= (a2w + a3w).mul_unreduced(b2 + b3);
+                w[0] ^= a2w.mul_unreduced(b2);
+            }
+            let (e_aw, e_b) = (a0w + a2w, b0 + b2);
+            let (o_aw, o_b) = (a1w + a3w, b1 + b3);
+            w[1] ^= e_aw.mul_unreduced(e_b);
+            w[2] ^= o_aw.mul_unreduced(o_b);
+            w[3] ^= (e_aw + o_aw).mul_unreduced(e_b + o_b);
+        }
+
+        [
+            p1_even.reduce(),
+            pinf_even.reduce(),
+            p1_odd.reduce(),
+            pinf_odd.reduce(),
+            w[0].reduce(),
+            w[1].reduce(),
+            w[2].reduce(),
+            w[3].reduce(),
+        ]
+    }
+}
+
+/// Pass 1 of the streaming sparse R2->4 pipeline: streams over the live pairs
+/// of `(a_packed, b_packed)` with zero intermediate state allocation and emits
+/// round 2's wire message `(m1a, mia)` and round 3's deferred quadratic `la3`.
+///
+/// Returns `(pairs, groups, m1a, mia, la3)` so Pass 2
+/// ([`fold2_packed_round4_sparse`]) reuses the same live pair and group maps.
+#[allow(clippy::too_many_arguments)]
+pub fn uni_skip_round23_msgs_sparse(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    m: usize,
+    k_skip: usize,
+    table: &UniSkipFoldTable,
+    mlv_challenges: &[F128],
+    padding: &PaddingSpec,
+) -> (
+    Vec<(usize, usize)>,
+    LiveLayout,
+    F128,
+    F128,
+    DeferredRoundMsg,
+) {
+    assert_eq!(k_skip, 6, "streaming sparse round-2 is k_skip=6 only");
+    assert_eq!(table.n_chunks, 8);
+    let n_chunks = table.n_chunks;
+    let n_out = 1usize << (m - k_skip);
+    let n_pairs = n_out / 2;
+    assert_eq!(a_packed.len(), n_out * n_chunks);
+    assert_eq!(b_packed.len(), n_out * n_chunks);
+    assert_eq!(mlv_challenges.len(), m - k_skip);
+    assert!(
+        padding.as_single_run().is_none(),
+        "streaming sparse round 2 is for multi-run specs only"
+    );
+    let r1 = mlv_challenges[1];
+    assert_ne!(
+        r1,
+        F128::ZERO,
+        "streaming sparse round-2 requires nonzero r[k_skip+1]"
+    );
+
+    let pairs = padding.useful_block_intervals(k_skip + 1);
+    let ranges: Vec<(usize, usize)> = pairs.iter().map(|&(s, e)| (s / 2, e.div_ceil(2))).collect();
+    let groups = LiveLayout::new(shrink_intervals(&pairs));
+    debug_assert_eq!(
+        groups.len(),
+        ranges.iter().map(|&(s, e)| e - s).sum::<usize>()
+    );
+
+    let n_vars = mlv_challenges.len() - 1;
+    let eq = SplitEqGhash::with_n_hi(
+        &mlv_challenges[1..],
+        SplitEqGhash::MAX_N_HI.min(n_vars.saturating_sub(1)),
+    );
+    let lo_size = 1usize << eq.n_lo;
+    assert_eq!(lo_size * (1usize << eq.n_hi), n_pairs);
+    assert!(lo_size >= 2, "streaming sweep pairs two x_lo per group");
+    let lo_mask = lo_size - 1;
+    let kappa = (F128::ONE + r1) * r1.inv();
+
+    const GROUPS_PER_TASK: usize = 1 << 15;
+    let threads = current_num_threads().max(1);
+    let target = (groups.len() / (4 * threads)).clamp(1 << 9, GROUPS_PER_TASK);
+    let (pieces, tasks) = balanced_interval_tasks(&ranges, target);
+
+    let (sum1, sum_inf, agg) = tasks
+        .into_par_iter()
+        .map(|t_range| {
+            let task_pieces = &pieces[t_range];
+            let (mut s1, mut s_inf, mut wa) = (F128::ZERO, F128::ZERO, [F128::ZERO; 6]);
+            for &(gs, ge) in task_pieces {
+                let (ps, pe) = pairs[ranges.partition_point(|&(_, end)| end <= gs)];
+                let live = |p: usize| ps <= p && p < pe;
+                let mut g = gs;
+                while g < ge {
+                    let run_end = ((((2 * g) >> eq.n_lo) + 1) << eq.n_lo).div_ceil(2).min(ge);
+                    let n = run_end - g;
+                    let out = round23_msgs_chunk(
+                        a_packed,
+                        b_packed,
+                        table,
+                        &eq.lo[(2 * g) & lo_mask..],
+                        n,
+                        2 * g,
+                        &live,
+                    );
+                    let eq_h = eq.hi[(2 * g) >> eq.n_lo];
+                    s1 += eq_h * (kappa * out[0] + out[2]);
+                    s_inf += eq_h * (kappa * out[1] + out[3]);
+                    for (w, &v) in wa.iter_mut().zip(&out[2..]) {
+                        *w += eq_h * v;
+                    }
+                    g = run_end;
+                }
+            }
+            (s1, s_inf, wa)
+        })
+        .reduce(
+            || (F128::ZERO, F128::ZERO, [F128::ZERO; 6]),
+            |(s1, si, mut wa), (c1, ci, wb)| {
+                for (a, v) in wa.iter_mut().zip(wb.iter()) {
+                    *a += *v;
+                }
+                (s1 + c1, si + ci, wa)
+            },
+        );
+
+    let r1_inv = r1.inv();
+    let la = deferred_msg_from_w([
+        r1_inv * agg[2],
+        r1_inv * agg[0],
+        r1_inv * agg[1],
+        r1_inv * agg[3],
+        r1_inv * agg[4],
+        r1_inv * agg[5],
+    ]);
+
+    (pairs, groups, mlv_challenges[0] * sum1, sum_inf, la)
+}
+
+/// Fold one pair of adjacent 8-byte rows `(row0, row1)` for both `a` and `b`
+/// using scaled byte LUTs `(t0, t1)` and XOR into `(acc_a, acc_b)`.
+///
+/// # Safety
+/// `t0`, `t1` must each point to `8 * 256` `F128` entries; `a_pair` and
+/// `b_pair` must each expose 16 readable bytes.
+#[inline(always)]
+unsafe fn fold_pair_luts_accum(
+    t0: *const F128,
+    t1: *const F128,
+    a_pair: *const u8,
+    b_pair: *const u8,
+    acc_a: &mut F128,
+    acc_b: &mut F128,
+) {
+    // SAFETY: caller guarantees table and 16-byte pair bounds.
+    unsafe {
+        *acc_a += fold_row_lut8(t0, a_pair);
+        *acc_b += fold_row_lut8(t0, b_pair);
+        *acc_a += fold_row_lut8(t1, a_pair.add(8));
+        *acc_b += fold_row_lut8(t1, b_pair.add(8));
+    }
+}
+
+/// Fold a full 4-row group (32 bytes of `a`, 32 bytes of `b`) directly to its
+/// quarter-level `(a_q, b_q)` using the four scaled byte LUTs `l0..l3`.
+///
+/// # Safety
+/// Each `t_k` must point to `8 * 256` `F128` entries; `a_grp` and `b_grp` must
+/// each expose 32 readable bytes.
+#[inline(always)]
+unsafe fn fold_group4_luts(
+    t0: *const F128,
+    t1: *const F128,
+    t2: *const F128,
+    t3: *const F128,
+    a_grp: *const u8,
+    b_grp: *const u8,
+) -> (F128, F128) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is baseline on x86_64; F128 is repr(C, align(16)); bounds
+    // are guaranteed by the caller.
+    unsafe {
+        use core::arch::x86_64::{__m128i, _mm_load_si128, _mm_setzero_si128, _mm_xor_si128};
+        let mut acc_a = _mm_setzero_si128();
+        let mut acc_b = _mm_setzero_si128();
+        let tables = [t0, t1, t2, t3];
+        for r in 0..4usize {
+            let t = tables[r];
+            let wa = u64::from_le((a_grp.add(r * 8) as *const u64).read_unaligned());
+            let wb = u64::from_le((b_grp.add(r * 8) as *const u64).read_unaligned());
+            for j in 0..8usize {
+                let base = t.add(j * 256);
+                let ba = ((wa >> (8 * j)) & 0xff) as usize;
+                let bb = ((wb >> (8 * j)) & 0xff) as usize;
+                acc_a = _mm_xor_si128(acc_a, _mm_load_si128(base.add(ba).cast::<__m128i>()));
+                acc_b = _mm_xor_si128(acc_b, _mm_load_si128(base.add(bb).cast::<__m128i>()));
+            }
+        }
+        (
+            core::mem::transmute::<__m128i, F128>(acc_a),
+            core::mem::transmute::<__m128i, F128>(acc_b),
+        )
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: bounds guaranteed by caller.
+    unsafe {
+        let mut acc_a = F128::ZERO;
+        let mut acc_b = F128::ZERO;
+        fold_pair_luts_accum(t0, t1, a_grp, b_grp, &mut acc_a, &mut acc_b);
+        fold_pair_luts_accum(t2, t3, a_grp.add(16), b_grp.add(16), &mut acc_a, &mut acc_b);
+        (acc_a, acc_b)
+    }
+}
+
+/// Pass 2 of the streaming sparse R2->4 pipeline: binds `rho1` and `rho2`
+/// directly from `(a_packed, b_packed)` into the quarter-level `(a_out, b_out)`
+/// using four F2-linear scaled byte LUTs (128 KiB total) and emits round 4's
+/// message `(r_next[0]·G(1), G(∞))` in the same pass.
+///
+/// For each group `g` covering post-URM rows `4g..4g+4`:
+///
+///   out[g] = fold_{λ0}(row 4g) + fold_{λ1}(row 4g+1)
+///          + fold_{λ2}(row 4g+2) + fold_{λ3}(row 4g+3)
+///
+/// with `λ0 = (1+rho1)(1+rho2)`, `λ1 = rho1(1+rho2)`, `λ2 = (1+rho1)rho2`,
+/// `λ3 = rho1·rho2`. Dead pairs outside `pairs` are never read and contribute
+/// exact zero; dead groups inside the pair-aligned cover are written as zero.
+#[allow(clippy::too_many_arguments)]
+pub fn fold2_packed_round4_sparse(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    pairs: &[(usize, usize)],
+    groups: &LiveLayout,
+    table: &UniSkipFoldTable,
+    rho1: F128,
+    rho2: F128,
+    r_next: &[F128],
+    domain: usize,
+) -> (Vec<F128>, Vec<F128>, F128, F128, LiveLayout) {
+    let nc = table.n_chunks;
+    assert_eq!(nc, 8);
+    assert!(domain.is_power_of_two() && domain >= 4);
+    assert_eq!(r_next.len(), domain.trailing_zeros() as usize);
+    assert_eq!(a_packed.len(), domain * 4 * nc);
+    assert_eq!(b_packed.len(), domain * 4 * nc);
+    debug_assert!(groups.intervals().last().is_none_or(|&(_, e)| e <= domain));
+
+    let one_plus_r1 = F128::ONE + rho1;
+    let one_plus_r2 = F128::ONE + rho2;
+    let table_l0 = table.scaled_linear(one_plus_r1 * one_plus_r2);
+    let table_l1 = table.scaled_linear(rho1 * one_plus_r2);
+    let table_l2 = table.scaled_linear(one_plus_r1 * rho2);
+    let table_l3 = table.scaled_linear(rho1 * rho2);
+
+    let eq = SplitEqGhash::new(&r_next[1..]);
+    let lo_mask = (1usize << eq.n_lo) - 1;
+
+    let pair_cover = shrink_intervals(groups.intervals());
+    let store_out = LiveLayout::new(pair_cover.iter().map(|&(s, e)| (2 * s, 2 * e)).collect());
+    let mut a_out = take_f128(store_out.len());
+    let mut b_out = take_f128(store_out.len());
+
+    const CHUNK: usize = 1 << 12;
+    let live_total: usize = pair_cover.iter().map(|&(s, e)| e - s).sum();
+    let threads = current_num_threads().max(1);
+    let target = (live_total / (4 * threads)).clamp(1 << 8, CHUNK);
+    let (pieces, tasks) = balanced_interval_tasks(&pair_cover, target);
+    let mut work: Vec<(&[(usize, usize)], &mut [F128], &mut [F128])> =
+        Vec::with_capacity(tasks.len());
+    {
+        let mut a_rem: &mut [F128] = &mut a_out[..];
+        let mut b_rem: &mut [F128] = &mut b_out[..];
+        for t in &tasks {
+            let span: usize = pieces[t.clone()].iter().map(|&(s, e)| 2 * (e - s)).sum();
+            let (a_task, rest) = take(&mut a_rem).split_at_mut(span);
+            a_rem = rest;
+            let (b_task, rest) = take(&mut b_rem).split_at_mut(span);
+            b_rem = rest;
+            work.push((&pieces[t.clone()], a_task, b_task));
+        }
+    }
+
+    let t0_ptr = table_l0.as_ptr() as usize;
+    let t1_ptr = table_l1.as_ptr() as usize;
+    let t2_ptr = table_l2.as_ptr() as usize;
+    let t3_ptr = table_l3.as_ptr() as usize;
+
+    let (sum1, sum_inf) = work
+        .into_par_iter()
+        .map(|(task_pieces, a_task, b_task)| {
+            let t0 = t0_ptr as *const F128;
+            let t1 = t1_ptr as *const F128;
+            let t2 = t2_ptr as *const F128;
+            let t3 = t3_ptr as *const F128;
+            let a_pkt = a_packed.as_ptr();
+            let b_pkt = b_packed.as_ptr();
+
+            let mut p_cur = pairs.partition_point(|&(_, e)| e <= 4 * task_pieces[0].0);
+            let pair_live = |cur: &mut usize, p: usize| -> bool {
+                while *cur < pairs.len() && pairs[*cur].1 <= p {
+                    *cur += 1;
+                }
+                pairs.get(*cur).is_some_and(|&(s, _)| s <= p)
+            };
+
+            let (mut s1, mut s_inf) = (F128::ZERO, F128::ZERO);
+            let mut local = 0usize;
+            for &(piece_s, piece_e) in task_pieces {
+                let mut t = piece_s;
+                while t < piece_e {
+                    let run_end = (((t >> eq.n_lo) + 1) << eq.n_lo).min(piece_e);
+                    let mut p1 = F256Unreduced::ZERO;
+                    let mut p_inf = F256Unreduced::ZERO;
+
+                    let (p0, p1_end) = (4 * t, 4 * run_end);
+                    while p_cur < pairs.len() && pairs[p_cur].1 <= p0 {
+                        p_cur += 1;
+                    }
+                    let all_live = pairs
+                        .get(p_cur)
+                        .is_some_and(|&(s, e)| s <= p0 && p1_end <= e);
+                    if all_live {
+                        for tt in t..run_end {
+                            let base_bytes = tt * 64;
+                            // SAFETY: tt < domain / 2 so base_bytes + 64 <= domain * 32 = a_packed.len();
+                            // all four LUTs have 8 * 256 entries.
+                            let ((a0, b0), (a1, b1)) = unsafe {
+                                (
+                                    fold_group4_luts(
+                                        t0,
+                                        t1,
+                                        t2,
+                                        t3,
+                                        a_pkt.add(base_bytes),
+                                        b_pkt.add(base_bytes),
+                                    ),
+                                    fold_group4_luts(
+                                        t0,
+                                        t1,
+                                        t2,
+                                        t3,
+                                        a_pkt.add(base_bytes + 32),
+                                        b_pkt.add(base_bytes + 32),
+                                    ),
+                                )
+                            };
+                            let o = local + 2 * (tt - piece_s);
+                            a_task[o] = a0;
+                            a_task[o + 1] = a1;
+                            b_task[o] = b0;
+                            b_task[o + 1] = b1;
+                            let eq_l = eq.lo[tt & lo_mask];
+                            p1 ^= eq_l.mul_unreduced(a1 * b1);
+                            p_inf ^= eq_l.mul_unreduced((a0 + a1) * (b0 + b1));
+                        }
+                    } else {
+                        for tt in t..run_end {
+                            let mut fold_one = |g: usize| -> (F128, F128) {
+                                let p_e = 2 * g;
+                                let p_o = p_e + 1;
+                                let e_ok = pair_live(&mut p_cur, p_e);
+                                let o_ok = pair_live(&mut p_cur, p_o);
+                                if !e_ok && !o_ok {
+                                    return (F128::ZERO, F128::ZERO);
+                                }
+                                let base = g * 32;
+                                // SAFETY: g < domain so base + 32 <= domain * 32 = a_packed.len().
+                                if e_ok && o_ok {
+                                    return unsafe {
+                                        fold_group4_luts(
+                                            t0,
+                                            t1,
+                                            t2,
+                                            t3,
+                                            a_pkt.add(base),
+                                            b_pkt.add(base),
+                                        )
+                                    };
+                                }
+                                let mut ag = F128::ZERO;
+                                let mut bg = F128::ZERO;
+                                if e_ok {
+                                    unsafe {
+                                        fold_pair_luts_accum(
+                                            t0,
+                                            t1,
+                                            a_pkt.add(base),
+                                            b_pkt.add(base),
+                                            &mut ag,
+                                            &mut bg,
+                                        );
+                                    }
+                                }
+                                if o_ok {
+                                    unsafe {
+                                        fold_pair_luts_accum(
+                                            t2,
+                                            t3,
+                                            a_pkt.add(base + 16),
+                                            b_pkt.add(base + 16),
+                                            &mut ag,
+                                            &mut bg,
+                                        );
+                                    }
+                                }
+                                (ag, bg)
+                            };
+                            let (a0, b0) = fold_one(2 * tt);
+                            let (a1, b1) = fold_one(2 * tt + 1);
+                            let o = local + 2 * (tt - piece_s);
+                            a_task[o] = a0;
+                            a_task[o + 1] = a1;
+                            b_task[o] = b0;
+                            b_task[o + 1] = b1;
+                            let eq_l = eq.lo[tt & lo_mask];
+                            p1 ^= eq_l.mul_unreduced(a1 * b1);
+                            p_inf ^= eq_l.mul_unreduced((a0 + a1) * (b0 + b1));
+                        }
+                    }
+                    let eq_h = eq.hi[t >> eq.n_lo];
+                    s1 += eq_h * p1.reduce();
+                    s_inf += eq_h * p_inf.reduce();
+                    t = run_end;
+                }
+                local += 2 * (piece_e - piece_s);
+            }
+            (s1, s_inf)
+        })
+        .reduce(
+            || (F128::ZERO, F128::ZERO),
+            |(x1, xi), (y1, yi)| (x1 + y1, xi + yi),
+        );
+    (a_out, b_out, r_next[0] * sum1, sum_inf, store_out)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_arch = "aarch64")]

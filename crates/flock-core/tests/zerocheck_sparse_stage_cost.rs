@@ -211,12 +211,12 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// Round 2 keeps the compact state (48 B per live 128-bit pair) and rounds 3
-/// and 4 bind from it into the quarter level (16 B per pair), so the stage's
-/// RSS growth stays near 64 B per live pair; the folded-row state plus its
-/// first tail output held 96.
+/// Streaming two-pass R2->4 keeps no intermediate round-2 state; peak live
+/// buffers are the quarter-level `(a, b)` (16 B per live pair) plus the
+/// exact-sized first tail scratch `(a_nxt, b_nxt)` (8 B per live pair), so
+/// stage RSS growth stays near 24 B per live pair.
 #[test]
-fn sparse_zerocheck_stage_rss_stays_below_80_bytes_per_live_pair() {
+fn sparse_zerocheck_stage_rss_stays_below_28_bytes_per_live_pair() {
     let _guard = SERIAL.lock().unwrap();
     let (m, spec, pairs) = bn254_shape(10);
     let w = witness(m, &spec);
@@ -228,8 +228,8 @@ fn sparse_zerocheck_stage_rss_stays_below_80_bytes_per_live_pair() {
         rss as f64 / pairs as f64
     );
     assert!(
-        rss <= 80 * pairs,
-        "zerocheck stage RSS growth {rss} B exceeds 80 B per live pair ({pairs} pairs)"
+        rss <= 28 * pairs,
+        "zerocheck stage RSS growth {rss} B exceeds 28 B per live pair ({pairs} pairs)"
     );
 }
 

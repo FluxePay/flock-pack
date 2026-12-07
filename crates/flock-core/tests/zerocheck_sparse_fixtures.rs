@@ -763,17 +763,21 @@ fn sparse_zerocheck_prover_output_matches_fixtures_on_poisoned_scratch() {
             recycled.digest
         );
         // Every take of the recycled proof was served a poisoned buffer:
-        // none missed the pool, the compact round-2 state's delta bytes (the
-        // proof's only byte-pool take) were poisoned, and so were at least
-        // its three simultaneously live `F128` buffers (compact anchors and
-        // the quarter-level a, b).
+        // none missed the pool, the streaming R2->4 path allocates no
+        // byte-pool deltas, and all simultaneously live `F128` buffers
+        // (quarter-level a, b and tail ping-pong / dense-expansion buffers)
+        // were served poisoned and overwritten.
         assert_eq!(
             (words.fresh, bytes.fresh),
             (0, 0),
             "{name}: a take missed the poisoned pool"
         );
-        assert_eq!(bytes.written, 1, "{name}: delta bytes not served poisoned");
-        assert!(words.written >= 3, "{name}: {words:?}");
+        assert_eq!(
+            (poisoned.bytes.len(), bytes.written),
+            (0, 0),
+            "{name}: streaming R2->4 must not take byte-pool scratch"
+        );
+        assert!(words.written >= 4, "{name}: {words:?}");
 
         for (j, (p, c)) in recycled
             .proof

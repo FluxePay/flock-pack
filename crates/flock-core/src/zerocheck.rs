@@ -789,10 +789,11 @@ fn prove_packed_padded_inner<C: Challenger>(
     //
     // The buffers hold the LIVE SPAN, not the padded domain: dead positions get
     // no storage at all, so both the fold cost and the footprint are
-    // count-derived and the phase leaves the capacity axis entirely. Round 2
-    // stores the compact variant-K state over the live pair groups (48 B per
-    // live pair instead of 64 for the folded rows), and rounds 3 and 4 bind
-    // from it in one pass into the quarter level. When the
+    // count-derived and the phase leaves the capacity axis entirely. Rounds
+    // 2..4 run as a zero-intermediate streaming two-pass over the packed bits:
+    // Pass 1 computes round 2's message and round 3's deferred quadratic in
+    // registers, and Pass 2 folds directly into the quarter level via four
+    // scaled byte LUTs while emitting round 4's message. When the
     // tail leaves the sparse path — the live fraction crosses the gate, or the
     // domain drops below the fused threshold and the naive kernels need global
     // indexing — `expand_to_dense` scatters the live span back into a full
@@ -882,11 +883,12 @@ fn prove_packed_padded_inner<C: Challenger>(
     let mut domain = 1usize << n_mlv;
     let (mut a_mlv, mut b_mlv, mut store, mut rho_prev, mut pending2, mut i);
     if sparse_from_round2 {
-        // Compact live-span state: round 2's message and round 3's (deferred
-        // in rho1) from one sweep, then rho1 and rho2 bound in one pass that
-        // emits round 4's message and leaves the quarter level for the
-        // sparse tail.
-        let (compact, groups, m1a, mia, la3) = multilinear::uni_skip_fold_round23_compact_sparse(
+        // Streaming 2-pass R2->4 over live pair groups: Pass 1 emits round 2's
+        // message and round 3's deferred quadratic directly from packed bits
+        // with zero intermediate state; Pass 2 binds rho1 and rho2 via four
+        // scaled byte LUTs into the quarter level and emits round 4's message.
+        let t_p1 = Instant::now();
+        let (pairs, groups, m1a, mia, la3) = multilinear::uni_skip_round23_msgs_sparse(
             a_packed,
             b_packed,
             m,
@@ -895,6 +897,12 @@ fn prove_packed_padded_inner<C: Challenger>(
             &mlv_arg,
             padding,
         );
+        if zc_timing {
+            eprintln!(
+                "[zc-timing] round2 pass1 msgs: {:.2} ms",
+                t_p1.elapsed().as_secs_f64() * 1e3
+            );
+        }
         multilinear_msgs.push((m1a, mia));
         challenger.observe_f128(m1a);
         challenger.observe_f128(mia);
@@ -909,8 +917,11 @@ fn prove_packed_padded_inner<C: Challenger>(
         let quarter = 1usize << (n_mlv - 2);
         let mut r_next4 = vec![F128::ONE; n_mlv - 2];
         r_next4[1..].copy_from_slice(&r[k_skip + 3..]);
-        let (a_q, b_q, m4_1, m4_inf, st) = multilinear::fold2_compact_round4_sparse(
-            &compact,
+        let t_p2 = Instant::now();
+        let (a_q, b_q, m4_1, m4_inf, st) = multilinear::fold2_packed_round4_sparse(
+            a_packed,
+            b_packed,
+            &pairs,
             &groups,
             &fold_table,
             rho1,
@@ -918,7 +929,12 @@ fn prove_packed_padded_inner<C: Challenger>(
             &r_next4,
             quarter,
         );
-        compact.recycle();
+        if zc_timing {
+            eprintln!(
+                "[zc-timing] round2 pass2 fold4: {:.2} ms",
+                t_p2.elapsed().as_secs_f64() * 1e3
+            );
+        }
         multilinear_msgs.push((m4_1, m4_inf));
         challenger.observe_f128(m4_1);
         challenger.observe_f128(m4_inf);
