@@ -23,11 +23,10 @@ const PREPARED_CHUNK: usize = 16;
 /// $\prod_i e(g1_i, g2_{j,i})$, where `j` selects one of the shared G2 vectors.
 pub(crate) type Terms<'a, G1> = &'a [(&'a [G1], usize)];
 
-/// Returns every product's pairing value. All vectors have one common length.
-/// Each shared G2 vector is prepared once per chunk of indices for all products
-/// that consume it, and the Miller loops of one product are multiplied before
-/// its single final exponentiation, which equals the product of its pairings.
-pub(crate) fn pairing_products<E: Pairing>(
+/// Returns pre-final-exponentiation Miller loop outputs for every product. All
+/// vectors have one common length. Each shared G2 vector is prepared once per
+/// chunk of indices for all products that consume it.
+pub(crate) fn miller_products<E: Pairing>(
     g2: &[&[E::G2Affine]],
     products: &[Terms<'_, E::G1Affine>],
 ) -> Result<Vec<E::TargetField>, Error> {
@@ -53,7 +52,7 @@ pub(crate) fn pairing_products<E: Pairing>(
             .collect();
         let prod_refs: Vec<&[(&[ark_bn254::G1Affine], usize)]> =
             prod_storage.iter().map(|v| v.as_slice()).collect();
-        let out = crate::bn254::pairing::pairing_products_bn254(&g2_bn, &prod_refs)?;
+        let out = crate::bn254::pairing::miller_products_bn254(&g2_bn, &prod_refs)?;
         return Ok(crate::bn254::cast_vec::<ark_bn254::Fq12, E::TargetField>(out).unwrap());
     }
     let len = g2.first().map_or(0, |v| v.len());
@@ -101,8 +100,15 @@ pub(crate) fn pairing_products<E: Pairing>(
             || one.clone(),
             |a, b| a.into_iter().zip(b).map(|(x, y)| x * y).collect(),
         );
+    Ok(miller)
+}
+
+/// Applies parallel final exponentiation to a batch of Miller loop outputs.
+pub(crate) fn final_exponentiations<E: Pairing>(
+    miller: Vec<E::TargetField>,
+) -> Result<Vec<E::TargetField>, Error> {
     #[cfg(test)]
-    FINAL_EXPONENTIATIONS.with(|c| c.set(c.get() + products.len()));
+    FINAL_EXPONENTIATIONS.with(|c| c.set(c.get() + miller.len()));
     miller
         .into_par_iter()
         .map(|f| {
@@ -111,6 +117,18 @@ pub(crate) fn pairing_products<E: Pairing>(
                 .ok_or(Error::InvalidPairing)
         })
         .collect()
+}
+
+/// Returns every product's pairing value. All vectors have one common length.
+/// Each shared G2 vector is prepared once per chunk of indices for all products
+/// that consume it, and the Miller loops of one product are multiplied before
+/// its single final exponentiation, which equals the product of its pairings.
+pub(crate) fn pairing_products<E: Pairing>(
+    g2: &[&[E::G2Affine]],
+    products: &[Terms<'_, E::G1Affine>],
+) -> Result<Vec<E::TargetField>, Error> {
+    let miller = miller_products::<E>(g2, products)?;
+    final_exponentiations::<E>(miller)
 }
 
 pub(crate) fn multiexponentiation<G: AffineRepr>(

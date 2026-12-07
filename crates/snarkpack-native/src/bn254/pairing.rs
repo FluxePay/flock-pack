@@ -666,6 +666,7 @@ pub(crate) fn miller_products_bn254(
 }
 
 /// Computes BN254 pairing products using batched-affine G2 prep and unit-c0 multi-Miller loops.
+#[cfg(test)]
 pub(crate) fn pairing_products_bn254(
     g2: &[&[G2Affine]],
     products: &[&[(&[G1Affine], usize)]],
