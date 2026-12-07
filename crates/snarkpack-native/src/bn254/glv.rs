@@ -1,5 +1,9 @@
+use crate::bn254::{
+    fq2_mul, g1_add_mixed_in_place, g1_double_in_place, g2_add_mixed_in_place, g2_batch_normalize,
+    g2_double_in_place,
+};
 use ark_bn254::{Config as Bn254Config, Fq, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
-use ark_ec::{bn::BnConfig, AffineRepr, CurveGroup, Group};
+use ark_ec::{bn::BnConfig, AffineRepr, CurveGroup};
 use ark_ff::{Field, MontFp, One, PrimeField, Zero};
 use rayon::prelude::*;
 
@@ -244,9 +248,9 @@ impl G1GlvDecomp {
 
         let mut acc = table[self.digits[self.len - 1] as usize].into_group();
         for &code in self.digits[..self.len - 1].iter().rev() {
-            acc.double_in_place();
+            g1_double_in_place(&mut acc);
             if code != 4 {
-                acc += &table[code as usize];
+                g1_add_mixed_in_place(&mut acc, &table[code as usize]);
             }
         }
         acc
@@ -342,7 +346,7 @@ pub(crate) fn fold_g1_with_decomp(
             let mut proj = [G1Projective::zero(); G1_CHUNK];
             for i in 0..m {
                 let mut acc = decomp.mul_with_p_minus_phi(r_c[i], diff_aff[i]);
-                acc += &l_c[i];
+                g1_add_mixed_in_place(&mut acc, &l_c[i]);
                 proj[i] = acc;
             }
             let norm = G1Projective::normalize_batch(&proj[..m]);
@@ -446,10 +450,10 @@ fn psi_g2(q: G2Affine) -> G2Affine {
     }
     let mut x = q.x;
     x.frobenius_map_in_place(1);
-    x *= Bn254Config::TWIST_MUL_BY_Q_X;
+    x = fq2_mul(x, Bn254Config::TWIST_MUL_BY_Q_X);
     let mut y = q.y;
     y.frobenius_map_in_place(1);
-    y *= Bn254Config::TWIST_MUL_BY_Q_Y;
+    y = fq2_mul(y, Bn254Config::TWIST_MUL_BY_Q_Y);
     G2Affine::new_unchecked(x, y)
 }
 
@@ -554,9 +558,9 @@ impl G2GlvDecomp {
         }
         let mut acc = table[self.nibbles[self.len - 1] as usize].into_group();
         for &mask in self.nibbles[..self.len - 1].iter().rev() {
-            acc.double_in_place();
+            g2_double_in_place(&mut acc);
             if mask != 0 {
-                acc += &table[mask as usize];
+                g2_add_mixed_in_place(&mut acc, &table[mask as usize]);
             }
         }
         acc
@@ -574,7 +578,8 @@ impl G2GlvDecomp {
         let mut table = [G2Affine::zero(); 16];
         let mut proj = [G2Projective::zero(); 11];
         fill_g2_subset_proj(q, self.neg, &mut table, &mut proj);
-        let norm = G2Projective::normalize_batch(&proj);
+        let mut norm = [G2Affine::zero(); 11];
+        g2_batch_normalize(&proj, &mut norm);
         write_g2_subset_affine(&mut table, &norm);
         self.eval_with_table(&table)
     }
@@ -610,33 +615,41 @@ fn fill_g2_subset_proj(
     table[4] = p2;
     table[8] = p3;
 
+    let add_aff = |a: G2Affine, b: G2Affine| -> G2Projective {
+        let mut p = a.into_group();
+        g2_add_mixed_in_place(&mut p, &b);
+        p
+    };
+    let add_mixed = |mut p: G2Projective, b: G2Affine| -> G2Projective {
+        g2_add_mixed_in_place(&mut p, &b);
+        p
+    };
+
     // Pair sums
-    let s3 = p0.into_group() + p1; // mask 3 = p0 + p1
+    let s3 = add_aff(p0, p1); // mask 3 = p0 + p1
     let s5 = if neg[0] != neg[2] {
-        // p0 and p2 share y-coordinate, so p0 + p2 = (beta^2 * x, -p0.y) is free!
         let mut x = q.x;
         x.mul_assign_by_fp(&BETA_SQ);
         G2Affine::new_unchecked(x, -p0.y).into_group()
     } else {
-        p0.into_group() + p2
+        add_aff(p0, p2)
     };
-    let s6 = p1.into_group() + p2; // mask 6 = p1 + p2
-    let s7 = s3 + p2; // mask 7 = p0 + p1 + p2
+    let s6 = add_aff(p1, p2); // mask 6 = p1 + p2
+    let s7 = add_mixed(s3, p2); // mask 7 = p0 + p1 + p2
 
-    let s9 = p0.into_group() + p3; // mask 9 = p0 + p3
+    let s9 = add_aff(p0, p3); // mask 9 = p0 + p3
     let s10 = if neg[1] != neg[3] {
-        // p1 and p3 share y-coordinate, so p1 + p3 = (beta^2 * q1.x, -p1.y) is free!
         let mut x = q1.x;
         x.mul_assign_by_fp(&BETA_SQ);
         G2Affine::new_unchecked(x, -p1.y).into_group()
     } else {
-        p1.into_group() + p3
+        add_aff(p1, p3)
     };
-    let s11 = s3 + p3; // mask 11 = p0 + p1 + p3
-    let s12 = p2.into_group() + p3; // mask 12 = p2 + p3
-    let s13 = s5 + p3; // mask 13 = p0 + p2 + p3
-    let s14 = s6 + p3; // mask 14 = p1 + p2 + p3
-    let s15 = s7 + p3; // mask 15 = p0 + p1 + p2 + p3
+    let s11 = add_mixed(s3, p3); // mask 11 = p0 + p1 + p3
+    let s12 = add_aff(p2, p3); // mask 12 = p2 + p3
+    let s13 = add_mixed(s5, p3); // mask 13 = p0 + p2 + p3
+    let s14 = add_mixed(s6, p3); // mask 14 = p1 + p2 + p3
+    let s15 = add_mixed(s7, p3); // mask 15 = p0 + p1 + p2 + p3
 
     proj[0] = s3;
     proj[1] = s5;
@@ -695,10 +708,11 @@ pub(crate) fn fold_g2_with_decomp(
             if decomp.is_one {
                 let mut proj = [G2Projective::zero(); G2_CHUNK];
                 for i in 0..m {
-                    proj[i] = r_c[i].into_group() + l_c[i];
+                    let mut acc = r_c[i].into_group();
+                    g2_add_mixed_in_place(&mut acc, &l_c[i]);
+                    proj[i] = acc;
                 }
-                let norm = G2Projective::normalize_batch(&proj[..m]);
-                out_c.copy_from_slice(&norm);
+                g2_batch_normalize(&proj[..m], out_c);
                 return;
             }
             if decomp.len == 0 {
@@ -713,7 +727,8 @@ pub(crate) fn fold_g2_with_decomp(
                     (&mut sub_proj[i * 11..(i + 1) * 11]).try_into().unwrap();
                 fill_g2_subset_proj(r_c[i], decomp.neg, &mut tables[i], slice);
             }
-            let sub_norm = G2Projective::normalize_batch(&sub_proj[..m * 11]);
+            let mut sub_norm = [G2Affine::zero(); G2_CHUNK * 11];
+            g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11]);
             let mut acc_proj = [G2Projective::zero(); G2_CHUNK];
             for i in 0..m {
                 if r_c[i].infinity {
@@ -721,12 +736,11 @@ pub(crate) fn fold_g2_with_decomp(
                 } else {
                     write_g2_subset_affine(&mut tables[i], &sub_norm[i * 11..(i + 1) * 11]);
                     let mut acc = decomp.eval_with_table(&tables[i]);
-                    acc += &l_c[i];
+                    g2_add_mixed_in_place(&mut acc, &l_c[i]);
                     acc_proj[i] = acc;
                 }
             }
-            let norm = G2Projective::normalize_batch(&acc_proj[..m]);
-            out_c.copy_from_slice(&norm);
+            g2_batch_normalize(&acc_proj[..m], out_c);
         });
     out
 }
@@ -767,7 +781,8 @@ pub(crate) fn scale_g2(points: &[G2Affine], scalars: &[Fr]) -> Vec<G2Affine> {
                     fill_g2_subset_proj(p_c[i], decomps[i].neg, &mut tables[i], slice);
                 }
             }
-            let sub_norm = G2Projective::normalize_batch(&sub_proj[..m * 11]);
+            let mut sub_norm = [G2Affine::zero(); G2_CHUNK * 11];
+            g2_batch_normalize(&sub_proj[..m * 11], &mut sub_norm[..m * 11]);
             let mut acc_proj = [G2Projective::zero(); G2_CHUNK];
             for i in 0..m {
                 if p_c[i].infinity || (!decomps[i].is_one && decomps[i].len == 0) {
@@ -779,8 +794,7 @@ pub(crate) fn scale_g2(points: &[G2Affine], scalars: &[Fr]) -> Vec<G2Affine> {
                     acc_proj[i] = decomps[i].eval_with_table(&tables[i]);
                 }
             }
-            let norm = G2Projective::normalize_batch(&acc_proj[..m]);
-            out_c.copy_from_slice(&norm);
+            g2_batch_normalize(&acc_proj[..m], out_c);
         });
     out
 }

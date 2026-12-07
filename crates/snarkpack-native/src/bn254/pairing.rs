@@ -1,19 +1,28 @@
+use crate::bn254::{fq12_mul, fq12_square_in_place, fq2_mul};
 use crate::Error;
 use ark_bn254::{
     Bn254, Config as Bn254Config, Fq, Fq12, Fq12Config, Fq2, Fq6, Fq6Config, G1Affine, G2Affine,
 };
-use ark_ec::{bn::BnConfig, pairing::Pairing};
 #[cfg(test)]
 use ark_ec::pairing::MillerLoopOutput;
+use ark_ec::{bn::BnConfig, pairing::Pairing};
 use ark_ff::{
     fields::{fp12_2over3over2::Fp12Config, fp6_3over2::Fp6Config},
     Field, One, Zero,
 };
 use rayon::prelude::*;
 
+/// Minimal NAF (LSB to MSB) of `6u + 2 = 29793968203157093288`:
+/// 65 entries with only 21 nonzeros in `[0..64]`.
+const ATE_LOOP_COUNT_NAF: [i8; 65] = [
+    0, 0, 0, 1, 0, 1, 0, -1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 0, 1, 0, -1, 0, 0, 0, 0,
+    -1, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, -1, 0, -1, 0,
+    0, 0, 1, 0, 1, 1,
+];
+
 /// Number of line evaluations per BN254 G2 point:
-/// 64 doublings + 25 nonzero NAF bits in `ATE_LOOP_COUNT[0..64]` + 2 Frobenius additions.
-const NUM_LINES: usize = 91;
+/// 64 doublings + 21 nonzero NAF bits in `ATE_LOOP_COUNT_NAF[0..64]` + 2 Frobenius additions.
+const NUM_LINES: usize = 87;
 
 /// Maximum chunk size for batched-affine G2 line prep and multi-Miller loop.
 /// Keeps step-major line slices hot in L1/L2 while sharing one `Fq12::square` across the chunk.
@@ -88,9 +97,9 @@ impl ChunkScratch {
     }
 }
 
-/// Montgomery batch inversion for a slice of guaranteed-nonzero field elements.
+/// Montgomery batch inversion for a slice of guaranteed-nonzero `Fq` elements.
 #[inline]
-fn batch_invert_nonzero<F: Field>(vals: &mut [F], prefix: &mut [F]) {
+fn batch_invert_fq(vals: &mut [Fq], prefix: &mut [Fq]) {
     let n = vals.len();
     if n == 0 {
         return;
@@ -110,29 +119,52 @@ fn batch_invert_nonzero<F: Field>(vals: &mut [F], prefix: &mut [F]) {
     vals[0] = inv_acc;
 }
 
+/// Montgomery batch inversion for guaranteed-nonzero `Fq2` elements using `fq2_mul`.
+#[inline]
+fn batch_invert_fq2(vals: &mut [Fq2], prefix: &mut [Fq2]) {
+    let n = vals.len();
+    if n == 0 {
+        return;
+    }
+    prefix[0] = vals[0];
+    for i in 1..n {
+        prefix[i] = fq2_mul(prefix[i - 1], vals[i]);
+    }
+    let mut inv_acc = prefix[n - 1]
+        .inverse()
+        .expect("nonzero batch inversion input");
+    for i in (1..n).rev() {
+        let v = vals[i];
+        vals[i] = fq2_mul(prefix[i - 1], inv_acc);
+        inv_acc = fq2_mul(inv_acc, v);
+    }
+    vals[0] = inv_acc;
+}
+
 #[inline(always)]
 fn mul_by_char(x: Fq2, y: Fq2) -> (Fq2, Fq2) {
     let mut sx = x;
     sx.frobenius_map_in_place(1);
-    sx *= Bn254Config::TWIST_MUL_BY_Q_X;
+    sx = fq2_mul(sx, Bn254Config::TWIST_MUL_BY_Q_X);
     let mut sy = y;
     sy.frobenius_map_in_place(1);
-    sy *= Bn254Config::TWIST_MUL_BY_Q_Y;
+    sy = fq2_mul(sy, Bn254Config::TWIST_MUL_BY_Q_Y);
     (sx, sy)
 }
 
-/// Multiply an `Fq6` element by sparse `c0 + c1*v`, given precomputed `c01 = c0 + c1`.
+/// Multiply an `Fq6` element by sparse `c0 + c1*v`, given precomputed `c01 = c0 + c1`,
+/// using 5 Karatsuba `fq2_mul` calls (15 BMI2+ADX `Fq` muls).
 #[inline(always)]
 fn fp6_mul_by_01(x: &Fq6, c0: &Fq2, c1: &Fq2, c01: &Fq2) -> Fq6 {
-    let a_a = x.c0 * c0;
-    let b_b = x.c1 * c1;
+    let a_a = fq2_mul(x.c0, *c0);
+    let b_b = fq2_mul(x.c1, *c1);
 
-    let mut t1 = *c1 * (x.c1 + x.c2) - b_b;
+    let mut t1 = fq2_mul(*c1, x.c1 + x.c2) - b_b;
     Fq6Config::mul_fp2_by_nonresidue_in_place(&mut t1);
     t1 += a_a;
 
-    let t3 = *c0 * (x.c0 + x.c2) - a_a + b_b;
-    let t2 = *c01 * (x.c0 + x.c1) - a_a - b_b;
+    let t3 = fq2_mul(*c0, x.c0 + x.c2) - a_a + b_b;
+    let t2 = fq2_mul(*c01, x.c0 + x.c1) - a_a - b_b;
 
     Fq6::new(t1, t2, t3)
 }
@@ -199,7 +231,7 @@ fn prepare_g1_chunk(
         }
     }
 
-    batch_invert_nonzero(&mut scratch.g1_denoms[..total], &mut scratch.g1_prefix[..total]);
+    batch_invert_fq(&mut scratch.g1_denoms[..total], &mut scratch.g1_prefix[..total]);
 
     for (u_idx, slice) in unique_g1.iter().enumerate() {
         let base = u_idx * m;
@@ -249,7 +281,7 @@ fn prepare_g2_chunk(
     }
 
     let mut step = 0usize;
-    let loop_count = Bn254Config::ATE_LOOP_COUNT;
+    let loop_count = &ATE_LOOP_COUNT_NAF;
     for i in (1..loop_count.len()).rev() {
         // 1. Doubling step across all `num_g2 * m` points.
         for slot in 0..total {
@@ -266,7 +298,7 @@ fn prepare_g2_chunk(
                 scratch.g2_denoms[slot] = Fq2::one();
             }
         }
-        batch_invert_nonzero(&mut scratch.g2_denoms[..total], &mut scratch.g2_prefix[..total]);
+        batch_invert_fq2(&mut scratch.g2_denoms[..total], &mut scratch.g2_prefix[..total]);
         for g_idx in 0..num_g2 {
             let base = g_idx * m;
             let line_base = (g_idx * NUM_LINES + step) * m;
@@ -277,10 +309,10 @@ fn prepare_g2_chunk(
                     let ty = scratch.t_y[slot];
                     let x_sq = tx.square();
                     let three_x_sq = x_sq.double() + x_sq;
-                    let slope = three_x_sq * scratch.g2_denoms[slot];
-                    let bias = slope * tx - ty;
+                    let slope = fq2_mul(three_x_sq, scratch.g2_denoms[slot]);
+                    let bias = fq2_mul(slope, tx) - ty;
                     let new_x = slope.square() - tx.double();
-                    let new_y = bias - slope * new_x;
+                    let new_y = bias - fq2_mul(slope, new_x);
                     scratch.t_x[slot] = new_x;
                     scratch.t_y[slot] = new_y;
                     scratch.lines[line_base + idx] = AffineLine { slope, bias };
@@ -289,7 +321,7 @@ fn prepare_g2_chunk(
         }
         step += 1;
 
-        // 2. Addition step if `ATE_LOOP_COUNT[i - 1]` is +1 or -1.
+        // 2. Addition step if `ATE_LOOP_COUNT_NAF[i - 1]` is +1 or -1.
         let bit = loop_count[i - 1];
         if bit != 0 {
             let neg = bit < 0;
@@ -307,7 +339,7 @@ fn prepare_g2_chunk(
                     scratch.g2_denoms[slot] = Fq2::one();
                 }
             }
-            batch_invert_nonzero(&mut scratch.g2_denoms[..total], &mut scratch.g2_prefix[..total]);
+            batch_invert_fq2(&mut scratch.g2_denoms[..total], &mut scratch.g2_prefix[..total]);
             for g_idx in 0..num_g2 {
                 let base = g_idx * m;
                 let line_base = (g_idx * NUM_LINES + step) * m;
@@ -322,10 +354,10 @@ fn prepare_g2_chunk(
                         } else {
                             scratch.q_y[slot]
                         };
-                        let slope = (ty - qy) * scratch.g2_denoms[slot];
-                        let bias = slope * qx - qy;
+                        let slope = fq2_mul(ty - qy, scratch.g2_denoms[slot]);
+                        let bias = fq2_mul(slope, qx) - qy;
                         let new_x = slope.square() - tx - qx;
-                        let new_y = bias - slope * new_x;
+                        let new_y = bias - fq2_mul(slope, new_x);
                         scratch.t_x[slot] = new_x;
                         scratch.t_y[slot] = new_y;
                         scratch.lines[line_base + idx] = AffineLine { slope, bias };
@@ -355,7 +387,7 @@ fn prepare_g2_chunk(
             scratch.g2_denoms[slot] = Fq2::one();
         }
     }
-    batch_invert_nonzero(&mut scratch.g2_denoms[..total], &mut scratch.g2_prefix[..total]);
+    batch_invert_fq2(&mut scratch.g2_denoms[..total], &mut scratch.g2_prefix[..total]);
     for g_idx in 0..num_g2 {
         let base = g_idx * m;
         let line_base = (g_idx * NUM_LINES + step) * m;
@@ -366,10 +398,10 @@ fn prepare_g2_chunk(
                 let ty = scratch.t_y[slot];
                 let q1x = scratch.q_x[slot];
                 let q1y = scratch.q_y[slot];
-                let slope = (ty - q1y) * scratch.g2_denoms[slot];
-                let bias = slope * q1x - q1y;
+                let slope = fq2_mul(ty - q1y, scratch.g2_denoms[slot]);
+                let bias = fq2_mul(slope, q1x) - q1y;
                 let new_x = slope.square() - tx - q1x;
-                let new_y = bias - slope * new_x;
+                let new_y = bias - fq2_mul(slope, new_x);
                 scratch.t_x[slot] = new_x;
                 scratch.t_y[slot] = new_y;
                 scratch.lines[line_base + idx] = AffineLine { slope, bias };
@@ -397,7 +429,7 @@ fn prepare_g2_chunk(
             scratch.g2_denoms[slot] = Fq2::one();
         }
     }
-    batch_invert_nonzero(&mut scratch.g2_denoms[..total], &mut scratch.g2_prefix[..total]);
+    batch_invert_fq2(&mut scratch.g2_denoms[..total], &mut scratch.g2_prefix[..total]);
     for g_idx in 0..num_g2 {
         let base = g_idx * m;
         let line_base = (g_idx * NUM_LINES + step) * m;
@@ -407,8 +439,8 @@ fn prepare_g2_chunk(
                 let ty = scratch.t_y[slot];
                 let q2x = scratch.q_x[slot];
                 let q2y = scratch.q_y[slot];
-                let slope = (ty - q2y) * scratch.g2_denoms[slot];
-                let bias = slope * q2x - q2y;
+                let slope = fq2_mul(ty - q2y, scratch.g2_denoms[slot]);
+                let bias = fq2_mul(slope, q2x) - q2y;
                 scratch.lines[line_base + idx] = AffineLine { slope, bias };
             }
         }
@@ -428,11 +460,11 @@ fn eval_product_fast(
         return Fq12::one();
     }
     let mut f = Fq12::one();
-    let loop_count = Bn254Config::ATE_LOOP_COUNT;
+    let loop_count = &ATE_LOOP_COUNT_NAF;
     let mut step = 0usize;
     for i in (1..loop_count.len()).rev() {
         if i != loop_count.len() - 1 {
-            f.square_in_place();
+            fq12_square_in_place(&mut f);
         }
         for &(g1_u, g2_j) in terms {
             let p_slice = &scratch.g1_norm[g1_u * m..(g1_u + 1) * m];
@@ -506,7 +538,7 @@ fn eval_product_checked(
 
     let mut f = Fq12::one();
     if has_normal {
-        let loop_count = Bn254Config::ATE_LOOP_COUNT;
+        let loop_count = &ATE_LOOP_COUNT_NAF;
         // Precompute active indices per term into a flat buffer.
         scratch.active_idx.clear();
         let mut term_ranges = Vec::with_capacity(terms.len());
@@ -527,7 +559,7 @@ fn eval_product_checked(
         let mut step = 0usize;
         for i in (1..loop_count.len()).rev() {
             if i != loop_count.len() - 1 {
-                f.square_in_place();
+                fq12_square_in_place(&mut f);
             }
             for &(g1_u, g2_j, ref r) in &term_ranges {
                 let p_slice = &scratch.g1_norm[g1_u * m..(g1_u + 1) * m];
@@ -655,7 +687,7 @@ pub(crate) fn miller_products_bn254(
             || vec![Fq12::one(); num_products],
             |mut a, b| {
                 for (x, y) in a.iter_mut().zip(b) {
-                    *x *= y;
+                    *x = fq12_mul(x, &y);
                 }
                 a
             },

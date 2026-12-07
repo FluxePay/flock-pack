@@ -1,6 +1,11 @@
+use crate::bn254::{
+    cast_slice, g1_add_in_place, g1_add_mixed_in_place, g2_add_in_place, g2_add_mixed_in_place,
+};
+use ark_bn254::{G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_ec::{AffineRepr, Group, VariableBaseMSM};
 use ark_ff::{PrimeField, Zero};
 use rayon::prelude::*;
+use std::any::Any;
 
 /// Number of scalars per parallel digit-extraction chunk.
 const DIGIT_CHUNK: usize = 2048;
@@ -124,6 +129,57 @@ where
     G::Group: VariableBaseMSM<MulBase = G>,
 {
     let num_buckets = 1usize << (digits.c - 1);
+
+    if let Some(g1_bases) = cast_slice::<G, G1Affine>(bases) {
+        let mut buckets = vec![G1Projective::zero(); num_buckets];
+        for ch in chunk_start..chunk_end {
+            let base_start = ch * DIGIT_CHUNK;
+            let m = (digits.len - base_start).min(DIGIT_CHUNK);
+            let base_slice = &g1_bases[base_start..base_start + m];
+            let digit_slice = &digits.chunks[ch][w * m..(w + 1) * m];
+            for (base, &d) in base_slice.iter().zip(digit_slice.iter()) {
+                if d > 0 {
+                    g1_add_mixed_in_place(&mut buckets[(d - 1) as usize], base);
+                } else if d < 0 {
+                    let neg = -*base;
+                    g1_add_mixed_in_place(&mut buckets[(-d - 1) as usize], &neg);
+                }
+            }
+        }
+        let mut running_sum = G1Projective::zero();
+        let mut res = G1Projective::zero();
+        for b in buckets.iter().rev() {
+            g1_add_in_place(&mut running_sum, b);
+            g1_add_in_place(&mut res, &running_sum);
+        }
+        return *(&res as &dyn Any).downcast_ref::<G::Group>().unwrap();
+    }
+
+    if let Some(g2_bases) = cast_slice::<G, G2Affine>(bases) {
+        let mut buckets = vec![G2Projective::zero(); num_buckets];
+        for ch in chunk_start..chunk_end {
+            let base_start = ch * DIGIT_CHUNK;
+            let m = (digits.len - base_start).min(DIGIT_CHUNK);
+            let base_slice = &g2_bases[base_start..base_start + m];
+            let digit_slice = &digits.chunks[ch][w * m..(w + 1) * m];
+            for (base, &d) in base_slice.iter().zip(digit_slice.iter()) {
+                if d > 0 {
+                    g2_add_mixed_in_place(&mut buckets[(d - 1) as usize], base);
+                } else if d < 0 {
+                    let neg = -*base;
+                    g2_add_mixed_in_place(&mut buckets[(-d - 1) as usize], &neg);
+                }
+            }
+        }
+        let mut running_sum = G2Projective::zero();
+        let mut res = G2Projective::zero();
+        for b in buckets.iter().rev() {
+            g2_add_in_place(&mut running_sum, b);
+            g2_add_in_place(&mut res, &running_sum);
+        }
+        return *(&res as &dyn Any).downcast_ref::<G::Group>().unwrap();
+    }
+
     let mut buckets = vec![G::Group::zero(); num_buckets];
 
     for ch in chunk_start..chunk_end {
