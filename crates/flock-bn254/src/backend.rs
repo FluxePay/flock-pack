@@ -614,6 +614,31 @@ impl Template {
         nu: usize,
         dst: SlotWitnessDest<'_>,
     ) -> Vec<u8> {
+        self.fill_inner(trace, w, nu, dst, true)
+    }
+
+    #[allow(dead_code)]
+    fn fill_without_stripe(
+        &self,
+        trace: &Trace,
+        w: &WitnessFiller,
+        nu: usize,
+        dst: SlotWitnessDest<'_>,
+    ) {
+        let stripe = self.fill_inner(trace, w, nu, dst, false);
+        if !stripe.is_empty() {
+            flock_core::scratch::give_u8(stripe);
+        }
+    }
+
+    fn fill_inner(
+        &self,
+        trace: &Trace,
+        w: &WitnessFiller,
+        nu: usize,
+        dst: SlotWitnessDest<'_>,
+        emit_stripe: bool,
+    ) -> Vec<u8> {
         if matches!(self.source, Source::Hash) {
             let blocks = self
                 .operations
@@ -638,10 +663,13 @@ impl Template {
         // rows, an 8192-bit window spans columns and can read their gaps.
         let elide = dst.elide_padding_writes && rows >= 64;
         let real_used_words = self.table.r1cs.useful_bits.div_ceil(128);
-        // The union fold reads ceil(count / 8) stripe groups. fill_rows
-        // overwrites every useful plane byte in those groups, with unused high
-        // bits zeroed by its live mask; later groups are not consumed.
-        let mut stripe = flock_core::scratch::take_u8(k * rows / 8);
+        // The union fold reads ceil(count / 8) stripe groups when stripes are
+        // emitted. Direct dense-q lincheck skips stripe allocation entirely.
+        let mut stripe = if emit_stripe {
+            flock_core::scratch::take_u8(k * rows / 8)
+        } else {
+            Vec::new()
+        };
         if !elide && live_rows < rows {
             for buf in [&mut *dst.z, &mut *dst.a, &mut *dst.b] {
                 buf.par_chunks_exact_mut(rows).for_each(|col| {
@@ -696,17 +724,22 @@ impl Template {
             ranges.push((first, task_live, end));
             first += task_live;
         }
-        let mut stripe_slices = Vec::with_capacity(ranges.len());
-        let mut stripe_rest = &mut stripe[..live_rows.div_ceil(8) * k];
-        for &(_, task_live, _) in &ranges {
-            let bytes = task_live.div_ceil(8) * k;
-            let (part, tail) = stripe_rest.split_at_mut(bytes);
-            stripe_slices.push(part);
-            stripe_rest = tail;
+        let mut stripe_slices: Vec<&mut [u8]> = Vec::with_capacity(ranges.len());
+        if emit_stripe {
+            let mut stripe_rest = &mut stripe[..live_rows.div_ceil(8) * k];
+            for &(_, task_live, _) in &ranges {
+                let bytes = task_live.div_ceil(8) * k;
+                let (part, tail) = stripe_rest.split_at_mut(bytes);
+                stripe_slices.push(part);
+                stripe_rest = tail;
+            }
+            debug_assert!(stripe_rest.is_empty());
+        } else {
+            stripe_slices.resize_with(ranges.len(), || &mut []);
         }
-        debug_assert!(stripe_rest.is_empty());
         let output_bits = self.output_bits();
-        let zero_stripe_dead = (!elide || !dst.dead_padding_unread) && real_used_words < k / 128;
+        let zero_stripe_dead =
+            emit_stripe && (!elide || !dst.dead_padding_unread) && real_used_words < k / 128;
         partition_columns_ranges(dst.z, rows, real_used_words, &ranges)
             .into_par_iter()
             .zip(partition_columns_ranges(dst.a, rows, real_used_words, &ranges))
@@ -1054,6 +1087,9 @@ impl Template {
             for (row, value) in dest[word][start..start + live].iter_mut().enumerate() {
                 *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
             }
+        }
+        if stripe.is_empty() {
+            return;
         }
         // Stripe group g holds byte g % 8 of lane g / 8 of every Z plane: one
         // 8 by 8 byte transpose per eight planes, gathered into one 128-byte
@@ -4263,6 +4299,128 @@ mod tests {
     }
 
     #[test]
+    fn fill_without_stripe_and_direct_q_lincheck_match_stripe() {
+        use crate::extension::{Context, Element, Fp6};
+        use ark_bn254::{Fq, Fq2, Fq6};
+        use flock_core::{
+            challenger::Challenger,
+            lincheck::{
+                LincheckCircuit, LincheckGrinding, QuirkyPoint, SkipPoint, UnionLincheckSlot,
+                prove_union_capture_z_vec_with_grinding, union_bitbank_fold,
+            },
+            zerocheck::K_SKIP,
+        };
+
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let fq = PrimeField::new(&b, BASE_MODULUS);
+        let x_fp6 = Fp6::input(&ctx);
+        let y_fp6 = Fp6::input(&ctx);
+        let prod = x_fp6.mul(&ctx, &y_fp6);
+        let nr = prod.c0.nonresidue(&ctx);
+        let _ = fq.mul(&b, &nr.c0.0, &nr.c1.0);
+        let c = CompiledTrace::new(b.build());
+        let w = c.populate_witness(|w| {
+            x_fp6.populate(
+                w,
+                Fq6::new(
+                    Fq2::new(Fq::from(3u64), Fq::from(5u64)),
+                    Fq2::new(Fq::from(7u64), Fq::from(11u64)),
+                    Fq2::new(Fq::from(13u64), Fq::from(17u64)),
+                ),
+            );
+            y_fp6.populate(
+                w,
+                Fq6::new(
+                    Fq2::new(Fq::from(19u64), Fq::from(23u64)),
+                    Fq2::new(Fq::from(29u64), Fq::from(31u64)),
+                    Fq2::new(Fq::from(37u64), Fq::from(41u64)),
+                ),
+            );
+        });
+        let expanded = c.expanded_witness(&w);
+        let union = UnionInstance::new(&c.registry, c.counts.clone());
+        let nu = c.registry.nu();
+        let poison = F128::new(0xdeadbeefcafebabe, 0x0123456789abcdef);
+
+        let mut z_with = vec![poison; union.packed_len()];
+        let mut a_with = z_with.clone();
+        let mut b_with = z_with.clone();
+        let mut stripes = Vec::new();
+        for (t, dst) in c
+            .templates
+            .iter()
+            .zip(union.slot_dests(&mut z_with, &mut a_with, &mut b_with, true, true))
+        {
+            stripes.push(t.fill(&c.trace, &expanded, nu, dst));
+        }
+
+        let mut z_no = vec![poison; union.packed_len()];
+        let mut a_no = z_no.clone();
+        let mut b_no = z_no.clone();
+        for (t, dst) in c
+            .templates
+            .iter()
+            .zip(union.slot_dests(&mut z_no, &mut a_no, &mut b_no, true, true))
+        {
+            t.fill_without_stripe(&c.trace, &expanded, nu, dst);
+        }
+        assert_eq!(z_no, z_with, "z buffer must be bit-identical without stripe");
+        assert_eq!(a_no, a_with, "a buffer must be bit-identical without stripe");
+        assert_eq!(b_no, b_with, "b buffer must be bit-identical without stripe");
+
+        let q = union.compact_witness_unchecked(&z_no);
+        let circuits: Vec<&dyn LincheckCircuit> = c
+            .templates
+            .iter()
+            .map(|t| t.table.r1cs.csc_lincheck_circuit() as &dyn LincheckCircuit)
+            .collect();
+        let lc_slots: Vec<UnionLincheckSlot<'_>> = stripes
+            .iter()
+            .zip(&circuits)
+            .map(|(s, &circuit)| UnionLincheckSlot {
+                z_lincheck: s,
+                circuit,
+            })
+            .collect();
+
+        let mut ch_pt = FsChallenger::new(b"witgen-opt-direct-q-point");
+        let col_vars = union.m_bool() - nu;
+        let x_ab = QuirkyPoint {
+            z_skip: SkipPoint::Phi8(ch_pt.sample_f128()),
+            x_inner_rest: (0..col_vars - K_SKIP).map(|_| ch_pt.sample_f128()).collect(),
+            x_outer: (0..nu).map(|_| ch_pt.sample_f128()).collect(),
+        };
+        let z_vec_stripe = union_bitbank_fold(&union, &lc_slots, &x_ab.x_outer);
+        let z_vec_q = UnionLincheckSlot::bitbank_fold_from_dense_q(&union, &q, &x_ab.x_outer);
+        let z_vec_z = UnionLincheckSlot::bitbank_fold_from_padded_z(&union, &z_no, &x_ab.x_outer);
+        assert_eq!(z_vec_q, z_vec_stripe, "dense q bitbank fold must match stripe bit-for-bit");
+        assert_eq!(z_vec_z, z_vec_stripe, "padded z bitbank fold must match stripe bit-for-bit");
+
+        let mut ch1 = FsChallenger::new(DOMAIN);
+        let (p1, cl1, g1) = prove_union_capture_z_vec_with_grinding(
+            &union,
+            &lc_slots,
+            &x_ab,
+            LincheckGrinding::per_challenge_128(),
+            &mut ch1,
+        );
+        let mut ch2 = FsChallenger::new(DOMAIN);
+        let (p2, cl2, g2) = UnionLincheckSlot::prove_union_from_dense_q_with_grinding(
+            &union,
+            &circuits,
+            &q,
+            &x_ab,
+            LincheckGrinding::per_challenge_128(),
+            &mut ch2,
+        );
+        assert_eq!(p1, p2);
+        assert_eq!(cl1, cl2);
+        assert_eq!(g1, g2);
+        assert_eq!(ch1.sample_f128(), ch2.sample_f128());
+    }
+
+    #[test]
     #[ignore = "dev-host timing benchmark for sparse table fill and populate_wire_witness"]
     fn witgen_opt_dev_timings() {
         use crate::extension::{Context, Element, Fp2, Fp6};
@@ -4318,8 +4476,19 @@ mod tests {
             }
             samples.remove(0);
             samples.sort_by(|x, y| x.total_cmp(y));
-            println!("BENCH_BASE_MUL_SPARSE rows={count} cap={} threads={} median_ms={:.2} samples={samples:.2?}",
-                1 << nu, rayon::current_num_threads(), samples[samples.len() / 2]);
+            let mut no_stripe = Vec::new();
+            for _ in 0..6 {
+                let start = Instant::now();
+                t.fill_without_stripe(&trace, &w, nu, SlotWitnessDest {
+                    z: &mut z, a: &mut a, b: &mut b_buf,
+                    elide_padding_writes: true, dead_padding_unread: true,
+                });
+                no_stripe.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            no_stripe.remove(0);
+            no_stripe.sort_by(|x, y| x.total_cmp(y));
+            println!("BENCH_BASE_MUL_SPARSE rows={count} cap={} threads={} median_ms={:.2} no_stripe_ms={:.2} samples={samples:.2?}",
+                1 << nu, rayon::current_num_threads(), samples[samples.len() / 2], no_stripe[no_stripe.len() / 2]);
         }
 
         // 2. Sparse Field(Scalar, Mul): 4,096 live rows in nu=16 (65,536 capacity).

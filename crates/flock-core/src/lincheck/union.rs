@@ -61,13 +61,15 @@
 
 use std::{env::var, time::Instant};
 
+use rayon::prelude::{IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator};
+
 use crate::{
     challenger::Challenger,
     field::F128,
     lincheck::{
         LincheckCircuit, LincheckClaim, LincheckError, LincheckGrinding, LincheckProof,
         QuirkyPoint, SkipPoint, build_eq_table, build_quirky_eq_table_from_weights,
-        column_sumcheck_prove, inner_product, partial_fold_packed_z_rows_best,
+        build_sum_table, column_sumcheck_prove, inner_product, partial_fold_packed_z_rows_best,
     },
     matrix_fold::{MatrixClaim, Weight},
     schedule::Registry,
@@ -85,6 +87,457 @@ pub struct UnionLincheckSlot<'a> {
     /// The slot's lincheck circuit; its `const_pin_col` must match the
     /// registry type's `const_pin`.
     pub circuit: &'a dyn LincheckCircuit,
+}
+
+/// Fold 8 consecutive row words of one 128-bit chunk-column into 128 bit-plane
+/// accumulators using a prebuilt 256-entry `eq8` sum table.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn fold_8_f128_into(rows: &[F128; 8], table: &[F128; 256], acc: &mut [F128; 128]) {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_storeu_si128,
+        _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpacklo_epi8,
+        _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_xor_si128,
+    };
+    // SAFETY: SSE2 is baseline on x86_64; F128 is #[repr(C, align(16))] with lo then hi;
+    // rows has 8 elements, table has 256 elements, acc has 128 elements.
+    unsafe {
+        let rp = rows.as_ptr() as *const __m128i;
+        let r0 = _mm_loadu_si128(rp);
+        let r1 = _mm_loadu_si128(rp.add(1));
+        let r2 = _mm_loadu_si128(rp.add(2));
+        let r3 = _mm_loadu_si128(rp.add(3));
+        let r4 = _mm_loadu_si128(rp.add(4));
+        let r5 = _mm_loadu_si128(rp.add(5));
+        let r6 = _mm_loadu_si128(rp.add(6));
+        let r7 = _mm_loadu_si128(rp.add(7));
+
+        // 3-stage 8x16 byte transpose in registers:
+        // c[k] holds byte 2k of rows 0..7 in its low 8 bytes and byte 2k+1 in its high 8 bytes.
+        let a0 = _mm_unpacklo_epi8(r0, r1);
+        let a1 = _mm_unpackhi_epi8(r0, r1);
+        let a2 = _mm_unpacklo_epi8(r2, r3);
+        let a3 = _mm_unpackhi_epi8(r2, r3);
+        let a4 = _mm_unpacklo_epi8(r4, r5);
+        let a5 = _mm_unpackhi_epi8(r4, r5);
+        let a6 = _mm_unpacklo_epi8(r6, r7);
+        let a7 = _mm_unpackhi_epi8(r6, r7);
+
+        let b0 = _mm_unpacklo_epi16(a0, a2);
+        let b1 = _mm_unpackhi_epi16(a0, a2);
+        let b2 = _mm_unpacklo_epi16(a1, a3);
+        let b3 = _mm_unpackhi_epi16(a1, a3);
+        let b4 = _mm_unpacklo_epi16(a4, a6);
+        let b5 = _mm_unpackhi_epi16(a4, a6);
+        let b6 = _mm_unpacklo_epi16(a5, a7);
+        let b7 = _mm_unpackhi_epi16(a5, a7);
+
+        let cols = [
+            _mm_unpacklo_epi32(b0, b4),
+            _mm_unpackhi_epi32(b0, b4),
+            _mm_unpacklo_epi32(b1, b5),
+            _mm_unpackhi_epi32(b1, b5),
+            _mm_unpacklo_epi32(b2, b6),
+            _mm_unpackhi_epi32(b2, b6),
+            _mm_unpacklo_epi32(b3, b7),
+            _mm_unpackhi_epi32(b3, b7),
+        ];
+
+        let tbl_ptr = table.as_ptr() as *const __m128i;
+        let acc_ptr = acc.as_mut_ptr() as *mut __m128i;
+        for (k, &col_vec) in cols.iter().enumerate() {
+            let mut v = col_vec;
+            let base = k * 16;
+            for bit in (0..8).rev() {
+                let m = _mm_movemask_epi8(v) as u32;
+                let idx_lo = (m & 0xff) as usize;
+                let idx_hi = ((m >> 8) & 0xff) as usize;
+                let d0 = acc_ptr.add(base + bit);
+                let d1 = acc_ptr.add(base + 8 + bit);
+                let t0 = _mm_loadu_si128(tbl_ptr.add(idx_lo));
+                let t1 = _mm_loadu_si128(tbl_ptr.add(idx_hi));
+                _mm_storeu_si128(d0, _mm_xor_si128(_mm_loadu_si128(d0), t0));
+                _mm_storeu_si128(d1, _mm_xor_si128(_mm_loadu_si128(d1), t1));
+                v = _mm_add_epi8(v, v);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn fold_8_f128_into(rows: &[F128; 8], table: &[F128; 256], acc: &mut [F128; 128]) {
+    let mut planes = [0u8; 128];
+    for (r, word) in rows.iter().enumerate() {
+        let mask = 1u8 << r;
+        let mut lo = word.lo;
+        while lo != 0 {
+            let bit = lo.trailing_zeros() as usize;
+            planes[bit] |= mask;
+            lo &= lo - 1;
+        }
+        let mut hi = word.hi;
+        while hi != 0 {
+            let bit = hi.trailing_zeros() as usize;
+            planes[64 + bit] |= mask;
+            hi &= hi - 1;
+        }
+    }
+    for (dst, &byte) in acc.iter_mut().zip(&planes) {
+        *dst += table[byte as usize];
+    }
+}
+
+/// Build a 256-entry `eq8` sum table for group `g` (rows `8g..8g+8`), zero-padding
+/// past `eq_outer.len()` so small domains (`nu < 3`) work uniformly.
+#[inline]
+fn build_group_sum_table(eq_outer: &[F128], group: usize, table: &mut [F128; 256]) {
+    let base = group * 8;
+    if base + 8 <= eq_outer.len() {
+        build_sum_table(&eq_outer[base..base + 8], table);
+    } else {
+        let mut eq8 = [F128::ZERO; 8];
+        let avail = eq_outer.len().saturating_sub(base).min(8);
+        eq8[..avail].copy_from_slice(&eq_outer[base..base + avail]);
+        build_sum_table(&eq8, table);
+    }
+}
+
+/// Number of 8-row groups tiled per L1 pass (`4 × 4 KiB = 16 KiB` sum tables +
+/// `2 KiB` per-column accumulators stay comfortably inside 32 KiB L1d).
+const DIRECT_FOLD_TILE_G: usize = 4;
+
+/// Fold row-group range `group_start..group_end` for columns `col_start..col_end`
+/// of one slot into `out` (length `(col_end - col_start) * 128`).
+fn fold_slot_columns_range(
+    src: &[F128],
+    slot_base: usize,
+    col_stride: usize,
+    n_t: usize,
+    col_start: usize,
+    col_end: usize,
+    group_start: usize,
+    group_end: usize,
+    eq_outer: &[F128],
+    out: &mut [F128],
+) {
+    let mut tables = [[F128::ZERO; 256]; DIRECT_FOLD_TILE_G];
+    for tile_g in (group_start..group_end).step_by(DIRECT_FOLD_TILE_G) {
+        let groups = (group_end - tile_g).min(DIRECT_FOLD_TILE_G);
+        for g in 0..groups {
+            build_group_sum_table(eq_outer, tile_g + g, &mut tables[g]);
+        }
+        for rel_c in 0..(col_end - col_start) {
+            let c = col_start + rel_c;
+            let col_off = slot_base + c * col_stride;
+            let acc: &mut [F128; 128] = (&mut out[rel_c * 128..rel_c * 128 + 128])
+                .try_into()
+                .unwrap();
+            for g in 0..groups {
+                let row_base = (tile_g + g) * 8;
+                if row_base + 8 <= n_t {
+                    let rows: &[F128; 8] = src[col_off + row_base..col_off + row_base + 8]
+                        .try_into()
+                        .unwrap();
+                    fold_8_f128_into(rows, &tables[g], acc);
+                } else {
+                    let mut pad = [F128::ZERO; 8];
+                    let rem = n_t - row_base;
+                    pad[..rem].copy_from_slice(&src[col_off + row_base..col_off + n_t]);
+                    fold_8_f128_into(&pad, &tables[g], acc);
+                }
+            }
+        }
+    }
+}
+
+struct DirectSlotSpec {
+    z_vec_off: usize,
+    slot_base: usize,
+    col_stride: usize,
+    used_cols: usize,
+    useful_bits: usize,
+    n_t: usize,
+}
+
+fn direct_bitbank_fold(
+    col_vars: usize,
+    specs: &[DirectSlotSpec],
+    src: &[F128],
+    eq_outer: &[F128],
+) -> Vec<F128> {
+    let mut z_vec = vec![F128::ZERO; 1usize << col_vars];
+    let total_active_cols: usize = specs
+        .iter()
+        .filter(|s| s.n_t > 0)
+        .map(|s| s.used_cols)
+        .sum();
+    if total_active_cols == 0 {
+        return z_vec;
+    }
+    let threads = rayon::current_num_threads().max(1);
+    if total_active_cols >= threads * 4 && threads > 1 {
+        let strip_cols = (total_active_cols / (threads * 4)).clamp(16, 64);
+        struct StripTask<'a> {
+            slot_base: usize,
+            col_stride: usize,
+            n_t: usize,
+            col_start: usize,
+            col_end: usize,
+            useful_bits: usize,
+            out: &'a mut [F128],
+        }
+        let mut tasks = Vec::new();
+        let mut rest: &mut [F128] = &mut z_vec;
+        let mut cursor = 0usize;
+        for spec in specs {
+            if spec.n_t == 0 || spec.used_cols == 0 {
+                continue;
+            }
+            assert!(
+                spec.z_vec_off >= cursor,
+                "boolean slots must be offset-ascending"
+            );
+            let (_, after_gap) = rest.split_at_mut(spec.z_vec_off - cursor);
+            let slot_words = spec.used_cols * 128;
+            let (mut slot_out, tail) = after_gap.split_at_mut(slot_words);
+            rest = tail;
+            cursor = spec.z_vec_off + slot_words;
+            let mut c = 0;
+            while c < spec.used_cols {
+                let c_end = (c + strip_cols).min(spec.used_cols);
+                let (part, next) = slot_out.split_at_mut((c_end - c) * 128);
+                slot_out = next;
+                tasks.push(StripTask {
+                    slot_base: spec.slot_base,
+                    col_stride: spec.col_stride,
+                    n_t: spec.n_t,
+                    col_start: c,
+                    col_end: c_end,
+                    useful_bits: spec.useful_bits,
+                    out: part,
+                });
+                c = c_end;
+            }
+        }
+        tasks.par_iter_mut().for_each(|task| {
+            let n_groups = task.n_t.div_ceil(8);
+            fold_slot_columns_range(
+                src,
+                task.slot_base,
+                task.col_stride,
+                task.n_t,
+                task.col_start,
+                task.col_end,
+                0,
+                n_groups,
+                eq_outer,
+                task.out,
+            );
+            if task.col_end * 128 > task.useful_bits {
+                let keep = task.useful_bits.saturating_sub(task.col_start * 128);
+                task.out[keep..].fill(F128::ZERO);
+            }
+        });
+    } else {
+        for spec in specs {
+            if spec.n_t == 0 || spec.used_cols == 0 {
+                continue;
+            }
+            let n_groups = spec.n_t.div_ceil(8);
+            let slot_bits = spec.used_cols * 128;
+            let out_slice = &mut z_vec[spec.z_vec_off..spec.z_vec_off + slot_bits];
+            if threads > 1 && n_groups >= 32 {
+                let groups_per_chunk =
+                    (n_groups.div_ceil(threads * 2)).next_multiple_of(DIRECT_FOLD_TILE_G);
+                let n_chunks = n_groups.div_ceil(groups_per_chunk);
+                let folded = (0..n_chunks)
+                    .into_par_iter()
+                    .fold(
+                        || vec![F128::ZERO; slot_bits],
+                        |mut acc, chunk_idx| {
+                            let g_start = chunk_idx * groups_per_chunk;
+                            let g_end = (g_start + groups_per_chunk).min(n_groups);
+                            fold_slot_columns_range(
+                                src,
+                                spec.slot_base,
+                                spec.col_stride,
+                                spec.n_t,
+                                0,
+                                spec.used_cols,
+                                g_start,
+                                g_end,
+                                eq_outer,
+                                &mut acc,
+                            );
+                            acc
+                        },
+                    )
+                    .reduce(
+                        || vec![F128::ZERO; slot_bits],
+                        |mut a, b| {
+                            for (x, y) in a.iter_mut().zip(&b) {
+                                *x += *y;
+                            }
+                            a
+                        },
+                    );
+                out_slice.copy_from_slice(&folded);
+            } else {
+                fold_slot_columns_range(
+                    src,
+                    spec.slot_base,
+                    spec.col_stride,
+                    spec.n_t,
+                    0,
+                    spec.used_cols,
+                    0,
+                    n_groups,
+                    eq_outer,
+                    out_slice,
+                );
+            }
+            if slot_bits > spec.useful_bits {
+                out_slice[spec.useful_bits..].fill(F128::ZERO);
+            }
+        }
+    }
+    z_vec
+}
+
+impl<'a> UnionLincheckSlot<'a> {
+    /// Column bit-bank fold directly from the committed dense stack `q`.
+    /// Produces the exact same vector as [`union_bitbank_fold`] without
+    /// allocating or reading per-slot lincheck stripes.
+    pub fn bitbank_fold_from_dense_q(
+        union: &UnionInstance<'_>,
+        q: &[F128],
+        x_outer: &[F128],
+    ) -> Vec<F128> {
+        let registry = union.registry();
+        let nu = union.n_log();
+        let col_vars = union.m_bool() - nu;
+        assert_eq!(x_outer.len(), nu);
+        assert!(
+            q.len() >= union.dense_words(),
+            "dense stack q shorter than dense_words"
+        );
+        let eq_x_outer = build_eq_table(x_outer);
+        let mut cursor = 0usize;
+        let mut specs = Vec::with_capacity(registry.num_boolean());
+        for ((ty, slot), &n_t) in registry
+            .boolean_types()
+            .iter()
+            .zip(registry.slots())
+            .zip(union.counts())
+        {
+            let used_cols = ty.useful_bits.div_ceil(128).min(1usize << (ty.k_log - 7));
+            specs.push(DirectSlotSpec {
+                z_vec_off: slot.prefix << ty.k_log,
+                slot_base: cursor,
+                col_stride: n_t,
+                used_cols,
+                useful_bits: ty.useful_bits,
+                n_t,
+            });
+            cursor += used_cols * n_t;
+        }
+        direct_bitbank_fold(col_vars, &specs, q, &eq_x_outer)
+    }
+
+    /// Column bit-bank fold directly from the padded union witness buffer
+    /// `z_padded`. Produces the exact same vector as [`union_bitbank_fold`].
+    pub fn bitbank_fold_from_padded_z(
+        union: &UnionInstance<'_>,
+        z_padded: &[F128],
+        x_outer: &[F128],
+    ) -> Vec<F128> {
+        let registry = union.registry();
+        let nu = union.n_log();
+        let col_vars = union.m_bool() - nu;
+        assert_eq!(x_outer.len(), nu);
+        assert!(
+            z_padded.len() >= union.boolean_packed_len(),
+            "padded witness shorter than boolean region"
+        );
+        let eq_x_outer = build_eq_table(x_outer);
+        let col_stride = 1usize << nu;
+        let mut specs = Vec::with_capacity(registry.num_boolean());
+        for ((ty, slot), &n_t) in registry
+            .boolean_types()
+            .iter()
+            .zip(registry.slots())
+            .zip(union.counts())
+        {
+            let used_cols = ty.useful_bits.div_ceil(128).min(1usize << (ty.k_log - 7));
+            specs.push(DirectSlotSpec {
+                z_vec_off: slot.prefix << ty.k_log,
+                slot_base: slot.offset >> 7,
+                col_stride,
+                used_cols,
+                useful_bits: ty.useful_bits,
+                n_t,
+            });
+        }
+        direct_bitbank_fold(col_vars, &specs, z_padded, &eq_x_outer)
+    }
+
+    /// Prove the union-column lincheck directly from the dense stack `q`
+    /// without per-slot stripes (byte-identical to [`prove_union_capture_z_vec`]).
+    pub fn prove_union_from_dense_q<Ch: Challenger>(
+        union: &UnionInstance<'_>,
+        circuits: &[&dyn LincheckCircuit],
+        q: &[F128],
+        x_ab: &QuirkyPoint,
+        challenger: &mut Ch,
+    ) -> (LincheckProof, LincheckClaim, Vec<F128>) {
+        Self::prove_union_from_dense_q_with_grinding(
+            union,
+            circuits,
+            q,
+            x_ab,
+            LincheckGrinding::disabled(),
+            challenger,
+        )
+    }
+
+    /// [`Self::prove_union_from_dense_q`] with an explicit Fiat--Shamir
+    /// grinding policy (byte-identical to [`prove_union_capture_z_vec_with_grinding`]).
+    pub fn prove_union_from_dense_q_with_grinding<Ch: Challenger>(
+        union: &UnionInstance<'_>,
+        circuits: &[&dyn LincheckCircuit],
+        q: &[F128],
+        x_ab: &QuirkyPoint,
+        grinding: LincheckGrinding,
+        challenger: &mut Ch,
+    ) -> (LincheckProof, LincheckClaim, Vec<F128>) {
+        assert!(
+            q.len() >= union.dense_words(),
+            "dense stack q shorter than dense_words"
+        );
+        prove_union_core(union, circuits, x_ab, grinding, challenger, || {
+            Self::bitbank_fold_from_dense_q(union, q, &x_ab.x_outer)
+        })
+    }
+
+    /// Prove the union-column lincheck directly from `z_padded` with an
+    /// explicit Fiat--Shamir grinding policy.
+    pub fn prove_union_from_padded_z_with_grinding<Ch: Challenger>(
+        union: &UnionInstance<'_>,
+        circuits: &[&dyn LincheckCircuit],
+        z_padded: &[F128],
+        x_ab: &QuirkyPoint,
+        grinding: LincheckGrinding,
+        challenger: &mut Ch,
+    ) -> (LincheckProof, LincheckClaim, Vec<F128>) {
+        assert!(
+            z_padded.len() >= union.boolean_packed_len(),
+            "padded witness shorter than boolean region"
+        );
+        prove_union_core(union, circuits, x_ab, grinding, challenger, || {
+            Self::bitbank_fold_from_padded_z(union, z_padded, &x_ab.x_outer)
+        })
+    }
 }
 
 /// `Π_j eq(coords[j], bit_j(bits))` — the eq factor freezing `coords` to the
@@ -257,33 +710,56 @@ pub fn prove_union_capture_z_vec_with_grinding<Ch: Challenger>(
     challenger: &mut Ch,
 ) -> (LincheckProof, LincheckClaim, Vec<F128>) {
     let registry = union.registry();
-    let k_skip = K_SKIP;
     let nu = union.n_log();
-    let col_vars = union.m_bool() - nu;
-    let inner_rest_len = col_vars - k_skip;
     assert!(nu >= 3, "lincheck stripe fold needs n_outer ≥ 8 (nu ≥ 3)");
     assert_eq!(
         slots.len(),
         registry.num_boolean(),
         "one lincheck input per BOOLEAN registry type (element slots have their own PIOP)"
     );
-    assert_eq!(x_ab.x_inner_rest.len(), inner_rest_len);
-    assert_eq!(x_ab.x_outer.len(), nu);
     for (ty, slot_in) in registry.boolean_types().iter().zip(slots) {
-        assert_eq!(
-            slot_in.circuit.n_cols(),
-            1usize << ty.k_log,
-            "circuit width must match the registry type"
-        );
-        assert_eq!(
-            slot_in.circuit.const_pin_col(),
-            ty.const_pin,
-            "circuit const_pin must match the registry type"
-        );
         assert_eq!(
             slot_in.z_lincheck.len(),
             1usize << (nu + ty.k_log - 3),
             "slot lincheck stripe length mismatch"
+        );
+    }
+    let circuits: Vec<&dyn LincheckCircuit> = slots.iter().map(|s| s.circuit).collect();
+    prove_union_core(union, &circuits, x_ab, grinding, challenger, || {
+        union_bitbank_fold(union, slots, &x_ab.x_outer)
+    })
+}
+
+fn prove_union_core<Ch: Challenger>(
+    union: &UnionInstance<'_>,
+    circuits: &[&dyn LincheckCircuit],
+    x_ab: &QuirkyPoint,
+    grinding: LincheckGrinding,
+    challenger: &mut Ch,
+    fold_z: impl FnOnce() -> Vec<F128>,
+) -> (LincheckProof, LincheckClaim, Vec<F128>) {
+    let registry = union.registry();
+    let k_skip = K_SKIP;
+    let nu = union.n_log();
+    let col_vars = union.m_bool() - nu;
+    let inner_rest_len = col_vars - k_skip;
+    assert_eq!(
+        circuits.len(),
+        registry.num_boolean(),
+        "one lincheck input per BOOLEAN registry type (element slots have their own PIOP)"
+    );
+    assert_eq!(x_ab.x_inner_rest.len(), inner_rest_len);
+    assert_eq!(x_ab.x_outer.len(), nu);
+    for (ty, circuit) in registry.boolean_types().iter().zip(circuits) {
+        assert_eq!(
+            circuit.n_cols(),
+            1usize << ty.k_log,
+            "circuit width must match the registry type"
+        );
+        assert_eq!(
+            circuit.const_pin_col(),
+            ty.const_pin,
+            "circuit const_pin must match the registry type"
         );
     }
 
@@ -292,9 +768,9 @@ pub fn prove_union_capture_z_vec_with_grinding<Ch: Challenger>(
     let mut grinding_nonces = Vec::with_capacity(
         grinding.nonce_count(
             inner_rest_len,
-            slots
+            circuits
                 .iter()
-                .filter(|slot| slot.circuit.const_pin_col().is_some())
+                .filter(|circuit| circuit.const_pin_col().is_some())
                 .count(),
             k_skip,
         ),
@@ -330,11 +806,11 @@ pub fn prove_union_capture_z_vec_with_grinding<Ch: Challenger>(
     };
     // Per-type (ξ_A, ξ_B), kept for the matrix-eval report after the sumcheck.
     let mut split_combs: Vec<(Vec<F128>, Vec<F128>)> = Vec::with_capacity(registry.num_boolean());
-    for ((ty, slot), slot_in) in registry
+    for ((ty, slot), circuit) in registry
         .boolean_types()
         .iter()
         .zip(registry.slots())
-        .zip(slots)
+        .zip(circuits)
     {
         let inner = ty.k_log - k_skip;
         let eq_inner = build_quirky_eq_table_from_weights(
@@ -343,7 +819,7 @@ pub fn prove_union_capture_z_vec_with_grinding<Ch: Challenger>(
         );
         // Split, so the per-matrix bilinear values can be reported below.
         // Same nonzeros as the α-batched fold; only the accumulation differs.
-        let (comb_a, comb_b) = slot_in.circuit.fold_split(&eq_inner);
+        let (comb_a, comb_b) = circuit.fold_split(&eq_inner);
         let comb_t: Vec<F128> = comb_a
             .iter()
             .zip(&comb_b)
@@ -365,8 +841,8 @@ pub fn prove_union_capture_z_vec_with_grinding<Ch: Challenger>(
     //     added UNSCALED at the pin's union column. The verifier's target
     //     gains the count-derived β_t · Σ_{row<n_t} eq(x_outer, row) — see
     //     `verify_union` and the module docs.
-    for (slot, slot_in) in registry.slots().iter().zip(slots) {
-        if let Some(col) = slot_in.circuit.const_pin_col() {
+    for (slot, circuit) in registry.slots().iter().zip(circuits) {
+        if let Some(col) = circuit.const_pin_col() {
             let beta = if let Some(bits) = grinding.beta_bits() {
                 let (nonce, beta) = challenger.grind_pow_and_sample_f128(bits);
                 grinding_nonces.push(nonce);
@@ -397,7 +873,7 @@ pub fn prove_union_capture_z_vec_with_grinding<Ch: Challenger>(
     } else {
         None
     };
-    let z_vec = union_bitbank_fold(union, slots, &x_ab.x_outer);
+    let z_vec = fold_z();
 
     if let Some(t) = t_fold {
         eprintln!(
@@ -965,10 +1441,16 @@ pub fn verify_union_deferred_with_grinding<Ch: Challenger>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use crate::{
-        lincheck::union::{
-            F128, K_SKIP, Registry, build_eq_table, eq_prefix_sum, eq_prefix_weight,
-            union_comb_partial,
+        lincheck::{
+            LincheckCircuit,
+            union::{
+                F128, K_SKIP, Registry, UnionInstance, UnionLincheckSlot, build_eq_table,
+                build_sum_table, eq_prefix_sum, eq_prefix_weight, fold_8_f128_into,
+                union_bitbank_fold, union_comb_partial,
+            },
         },
         r1cs::SparseBinaryMatrix,
         schedule::{TableClass, TableType},
@@ -1067,5 +1549,245 @@ mod tests {
         }
 
         assert_eq!(union_comb_partial(&reg, &combs, &rr, k_skip), expected);
+    }
+
+    #[test]
+    fn fold_8_f128_into_matches_scalar_bit_oracle() {
+        let mut rng = Rng::new(0xF01D_8128);
+        for _ in 0..64 {
+            let eq8: [F128; 8] = std::array::from_fn(|_| rng.f128());
+            let mut table = [F128::ZERO; 256];
+            build_sum_table(&eq8, &mut table);
+            let rows: [F128; 8] = std::array::from_fn(|_| rng.f128());
+            let mut acc = [F128::ZERO; 128];
+            fold_8_f128_into(&rows, &table, &mut acc);
+            let mut expected = [F128::ZERO; 128];
+            for (r, word) in rows.iter().enumerate() {
+                for bit in 0..64 {
+                    if (word.lo >> bit) & 1 == 1 {
+                        expected[bit] += eq8[r];
+                    }
+                    if (word.hi >> bit) & 1 == 1 {
+                        expected[64 + bit] += eq8[r];
+                    }
+                }
+            }
+            assert_eq!(acc, expected);
+        }
+    }
+
+    #[test]
+    fn direct_q_and_padded_fold_match_stripe_across_shapes_and_counts() {
+        use crate::{
+            challenger::{Challenger, FsChallenger},
+            lincheck::{
+                QuirkyPoint, SkipPoint, SparseMatrixCircuit, pack_z_lincheck,
+                prove_union_capture_z_vec,
+            },
+        };
+
+        // Helper: build padded z_f128, dense q, and stripe from semantic bits.
+        let build_case = |shapes: &[(usize, usize, usize)], nu: usize, seed: u64| {
+            let mut rng = Rng::new(seed);
+            let types: Vec<TableType> = shapes
+                .iter()
+                .map(|&(k_log, useful, _)| {
+                    let k = 1usize << k_log;
+                    let empty = SparseBinaryMatrix::new(k, k, vec![Vec::new(); k]);
+                    TableType {
+                        k_log,
+                        useful_bits: useful,
+                        a_0: empty.clone(),
+                        b_0: empty.clone(),
+                        c_0: empty,
+                        const_pin: None,
+                        class: TableClass::Boolean,
+                        io_schema: Vec::new(),
+                    }
+                })
+                .collect();
+            let counts: Vec<usize> = shapes.iter().map(|&(_, _, n)| n).collect();
+            let reg = Registry::new(types, nu);
+            let union = UnionInstance::new(&reg, counts.clone());
+            let rows = 1usize << nu;
+            let mut z_padded = vec![F128::ZERO; union.packed_len()];
+            let mut stripes = Vec::new();
+            for ((t, slot), &n_t) in reg.boolean_types().iter().zip(reg.slots()).zip(&counts) {
+                let k = 1usize << t.k_log;
+                let mut z_sem = vec![false; k * rows];
+                for row in 0..n_t {
+                    for v in 0..t.useful_bits {
+                        z_sem[v + row * k] = rng.bit();
+                    }
+                }
+                stripes.push(pack_z_lincheck(&z_sem, nu + t.k_log, t.k_log));
+                let slot_word_off = slot.offset >> 7;
+                for c in 0..(k / 128) {
+                    for row in 0..n_t {
+                        let mut lo = 0u64;
+                        let mut hi = 0u64;
+                        for b in 0..64 {
+                            if z_sem[c * 128 + b + row * k] {
+                                lo |= 1u64 << b;
+                            }
+                            if z_sem[c * 128 + 64 + b + row * k] {
+                                hi |= 1u64 << b;
+                            }
+                        }
+                        z_padded[slot_word_off + (c << nu) + row] = F128::new(lo, hi);
+                    }
+                }
+            }
+            let q = union.compact_witness(&z_padded);
+            let x_outer = rng.f128_vec(nu);
+            let circuits_owned: Vec<SparseMatrixCircuit<'_>> = reg
+                .boolean_types()
+                .iter()
+                .map(|t| SparseMatrixCircuit::new(&t.a_0, &t.b_0))
+                .collect();
+            let lc_slots: Vec<UnionLincheckSlot<'_>> = stripes
+                .iter()
+                .zip(&circuits_owned)
+                .map(|(s, c)| UnionLincheckSlot {
+                    z_lincheck: s,
+                    circuit: c,
+                })
+                .collect();
+            let expected = union_bitbank_fold(&union, &lc_slots, &x_outer);
+            let from_q = UnionLincheckSlot::bitbank_fold_from_dense_q(&union, &q, &x_outer);
+            let from_z = UnionLincheckSlot::bitbank_fold_from_padded_z(&union, &z_padded, &x_outer);
+            assert_eq!(from_q, expected, "dense q fold diverged for shapes={shapes:?} nu={nu}");
+            assert_eq!(from_z, expected, "padded z fold diverged for shapes={shapes:?} nu={nu}");
+
+            // Also verify prove_union_from_dense_q matches prove_union_capture_z_vec byte-for-byte.
+            let col_vars = union.m_bool() - nu;
+            let x_ab = QuirkyPoint {
+                z_skip: SkipPoint::Phi8(rng.f128()),
+                x_inner_rest: rng.f128_vec(col_vars - K_SKIP),
+                x_outer,
+            };
+            let circuit_refs: Vec<&dyn LincheckCircuit> =
+                circuits_owned.iter().map(|c| c as &dyn LincheckCircuit).collect();
+            let mut ch1 = FsChallenger::new(b"direct-q-test");
+            let (p1, c1, z1) = prove_union_capture_z_vec(&union, &lc_slots, &x_ab, &mut ch1);
+            let mut ch2 = FsChallenger::new(b"direct-q-test");
+            let (p2, c2, z2) = UnionLincheckSlot::prove_union_from_dense_q(
+                &union,
+                &circuit_refs,
+                &q,
+                &x_ab,
+                &mut ch2,
+            );
+            assert_eq!(p1, p2);
+            assert_eq!(c1, c2);
+            assert_eq!(z1, z2);
+            assert_eq!(ch1.sample_f128(), ch2.sample_f128());
+        };
+
+        // 1. Single-slot identity compaction and partial counts across boundaries (0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 255, 256, 257).
+        for &n in &[0usize, 1, 7, 8, 9, 31, 32, 33, 63, 64, 65, 255, 256, 257, 512] {
+            build_case(&[(9, 317, n)], 9, 0x100 + n as u64);
+        }
+        // 2. Multi-slot registry with mixed widths, empty slot, partial last words, and wide column count (hits column-strip parallel path).
+        build_case(
+            &[
+                (14, 15_123, 257),
+                (13, 6_500, 65),
+                (12, 3_999, 0),
+                (10, 777, 13),
+                (8, 129, 256),
+            ],
+            9,
+            0x2026_1207,
+        );
+    }
+
+    #[test]
+    #[ignore = "dev-host timing comparison: direct dense-q fold vs stripe fold"]
+    fn direct_q_fold_bench_vs_stripe() {
+        use crate::lincheck::{SparseMatrixCircuit, pack_z_lincheck_from_packed};
+
+        let nu = 13usize; // 8,192 capacity
+        let shapes = [
+            (17usize, 110_000usize, 5_100usize),
+            (16, 52_000, 3_300),
+            (15, 28_000, 4_200),
+            (14, 15_000, 6_000),
+        ];
+        let types: Vec<TableType> = shapes.iter().map(|&(k, u, _)| ty(k, u)).collect();
+        let counts: Vec<usize> = shapes.iter().map(|&(_, _, n)| n).collect();
+        let reg = Registry::new(types, nu);
+        let union = UnionInstance::new(&reg, counts.clone());
+        let mut rng = Rng::new(0xBE4C_4001);
+        let mut z_padded = vec![F128::ZERO; union.packed_len()];
+        let mut stripes = Vec::new();
+        for ((t, slot), &n_t) in reg.boolean_types().iter().zip(reg.slots()).zip(&counts) {
+            let k = 1usize << t.k_log;
+            let used_cols = t.useful_bits.div_ceil(128);
+            let slot_word_off = slot.offset >> 7;
+            // Build row-major packed buffer for stripe generation and column-major for z_padded.
+            let mut slot_rm = vec![F128::ZERO; (k / 128) << nu];
+            for c in 0..used_cols {
+                for row in 0..n_t {
+                    let mut w = rng.f128();
+                    if (c + 1) * 128 > t.useful_bits {
+                        let rem = t.useful_bits - c * 128;
+                        if rem < 64 {
+                            w.lo &= (1u64 << rem) - 1;
+                            w.hi = 0;
+                        } else {
+                            w.hi &= (1u64 << (rem - 64)) - 1;
+                        }
+                    }
+                    z_padded[slot_word_off + (c << nu) + row] = w;
+                    slot_rm[row * (k / 128) + c] = w;
+                }
+            }
+            stripes.push(pack_z_lincheck_from_packed(&slot_rm, nu + t.k_log, t.k_log));
+        }
+        let q = union.compact_witness(&z_padded);
+        let x_outer = rng.f128_vec(nu);
+        let circuits_owned: Vec<SparseMatrixCircuit<'_>> = reg
+            .boolean_types()
+            .iter()
+            .map(|t| SparseMatrixCircuit::new(&t.a_0, &t.b_0))
+            .collect();
+        let lc_slots: Vec<UnionLincheckSlot<'_>> = stripes
+            .iter()
+            .zip(&circuits_owned)
+            .map(|(s, c)| UnionLincheckSlot {
+                z_lincheck: s,
+                circuit: c,
+            })
+            .collect();
+
+        let ref_vec = union_bitbank_fold(&union, &lc_slots, &x_outer);
+        let direct_vec = UnionLincheckSlot::bitbank_fold_from_dense_q(&union, &q, &x_outer);
+        assert_eq!(direct_vec, ref_vec);
+
+        let mut stripe_ms = Vec::new();
+        let mut q_ms = Vec::new();
+        for _ in 0..6 {
+            let t0 = Instant::now();
+            let a = union_bitbank_fold(&union, &lc_slots, &x_outer);
+            stripe_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t1 = Instant::now();
+            let b = UnionLincheckSlot::bitbank_fold_from_dense_q(&union, &q, &x_outer);
+            q_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(a, b);
+        }
+        stripe_ms.remove(0);
+        q_ms.remove(0);
+        stripe_ms.sort_by(|a, b| a.total_cmp(b));
+        q_ms.sort_by(|a, b| a.total_cmp(b));
+        let stripe_bytes: usize = stripes.iter().map(Vec::len).sum();
+        println!(
+            "BENCH_LINCHECK_FOLD threads={} stripe_bytes={} q_bytes={} stripe_median_ms={:.2} direct_q_median_ms={:.2}",
+            rayon::current_num_threads(),
+            stripe_bytes,
+            q.len() * 16,
+            stripe_ms[stripe_ms.len() / 2],
+            q_ms[q_ms.len() / 2],
+        );
     }
 }
