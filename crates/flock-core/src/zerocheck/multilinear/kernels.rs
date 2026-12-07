@@ -17,19 +17,27 @@ pub(super) mod x86_64;
     target_feature = "vpclmulqdq"
 ))]
 pub(super) mod x86_64_avx2 {
-    use core::{
-        arch::x86_64::{
-            __m128i, __m256i, _mm_extract_epi64, _mm_load_si128, _mm_loadu_si128, _mm_set_epi64x,
-            _mm_setzero_si128, _mm_xor_si128, _mm256_broadcastsi128_si256, _mm256_bslli_epi128,
-            _mm256_bsrli_epi128, _mm256_castsi128_si256, _mm256_castsi256_si128,
-            _mm256_clmulepi64_epi128, _mm256_extracti128_si256, _mm256_inserti128_si256,
-            _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_set_epi64x, _mm256_setzero_si256,
-            _mm256_storeu_si256, _mm256_xor_si256,
-        },
-        mem::transmute,
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm_extract_epi64, _mm_load_si128, _mm_loadu_si128, _mm_set_epi64x,
+        _mm_setzero_si128, _mm_xor_si128, _mm256_blend_epi32, _mm256_broadcastsi128_si256,
+        _mm256_bslli_epi128, _mm256_bsrli_epi128, _mm256_castsi128_si256, _mm256_castsi256_si128,
+        _mm256_clmulepi64_epi128, _mm256_extracti128_si256, _mm256_inserti128_si256,
+        _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_set_epi64x, _mm256_setzero_si256,
+        _mm256_storeu_si256, _mm256_xor_si256,
     };
 
     use crate::field::{F128, F256Unreduced};
+
+    #[inline(always)]
+    unsafe fn m128_to_f128(v: __m128i) -> F128 {
+        // SAFETY: SSE4.1 is implied by AVX2 (guaranteed by module cfg).
+        unsafe {
+            F128 {
+                lo: _mm_extract_epi64::<0>(v) as u64,
+                hi: _mm_extract_epi64::<1>(v) as u64,
+            }
+        }
+    }
 
     #[inline(always)]
     unsafe fn ghash_poly_x2() -> __m256i {
@@ -39,28 +47,61 @@ pub(super) mod x86_64_avx2 {
 
     /// Per-128-bit-lane reduction stage: `t0 + x^64 · t1 (mod p)` in each lane.
     #[inline(always)]
-    unsafe fn gf2_128_reduce_x2(mut t0: __m256i, t1: __m256i) -> __m256i {
+    unsafe fn gf2_128_reduce_x2(t0: __m256i, t1: __m256i, poly: __m256i) -> __m256i {
         // SAFETY: avx2 + vpclmulqdq guaranteed by module cfg.
         unsafe {
-            let poly = ghash_poly_x2();
-            t0 = _mm256_xor_si256(t0, _mm256_bslli_epi128::<8>(t1));
-            t0 = _mm256_xor_si256(t0, _mm256_clmulepi64_epi128::<0x01>(t1, poly));
-            t0
+            let shifted = _mm256_bslli_epi128::<8>(t1);
+            let red = _mm256_clmulepi64_epi128::<0x01>(t1, poly);
+            _mm256_xor_si256(_mm256_xor_si256(t0, shifted), red)
         }
     }
 
-    /// Two independent reduced GF(2^128) products in one `__m256i`.
+    /// Two independent reduced GF(2^128) products using Karatsuba (3 CLMUL) +
+    /// 2-stage `0x87` reduction (2 CLMUL) = 5 VPCLMULQDQ total, with precomputed
+    /// `y_xor = y ^ (y >> 64)` and `poly = [0x87, 0, 0x87, 0]`.
+    #[inline(always)]
+    unsafe fn ghash_mul_x2_prexor(
+        x: __m256i,
+        y: __m256i,
+        y_xor: __m256i,
+        poly: __m256i,
+    ) -> __m256i {
+        // SAFETY: avx2 + vpclmulqdq guaranteed by module cfg.
+        unsafe {
+            let d0 = _mm256_clmulepi64_epi128::<0x00>(x, y);
+            let d2 = _mm256_clmulepi64_epi128::<0x11>(x, y);
+            let x_xor = _mm256_xor_si256(x, _mm256_bsrli_epi128::<8>(x));
+            let dm = _mm256_clmulepi64_epi128::<0x00>(x_xor, y_xor);
+            let d2_red = _mm256_xor_si256(
+                _mm256_xor_si256(d2, _mm256_bslli_epi128::<8>(d2)),
+                _mm256_clmulepi64_epi128::<0x01>(d2, poly),
+            );
+            let t1 = _mm256_xor_si256(_mm256_xor_si256(dm, d0), d2_red);
+            gf2_128_reduce_x2(d0, t1, poly)
+        }
+    }
+
+    /// Two independent reduced GF(2^128) products in one `__m256i` (5 VPCLMULQDQ).
     #[inline(always)]
     pub(crate) unsafe fn ghash_mul_x2(x: __m256i, y: __m256i) -> __m256i {
         // SAFETY: avx2 + vpclmulqdq guaranteed by module cfg.
         unsafe {
-            let t1a = _mm256_clmulepi64_epi128::<0x01>(x, y);
-            let t1b = _mm256_clmulepi64_epi128::<0x10>(x, y);
-            let mut t1 = _mm256_xor_si256(t1a, t1b);
-            let t2 = _mm256_clmulepi64_epi128::<0x11>(x, y);
-            t1 = gf2_128_reduce_x2(t1, t2);
-            let t0 = _mm256_clmulepi64_epi128::<0x00>(x, y);
-            gf2_128_reduce_x2(t0, t1)
+            let poly = ghash_poly_x2();
+            let y_xor = _mm256_xor_si256(y, _mm256_bsrli_epi128::<8>(y));
+            ghash_mul_x2_prexor(x, y, y_xor, poly)
+        }
+    }
+
+    /// Reduce a 2-lane unreduced 256-bit polynomial `(lo, hi)` modulo
+    /// `x^128 + x^7 + x^2 + x + 1` in 2 VPCLMULQDQ instructions.
+    #[inline(always)]
+    unsafe fn reduce_256_to_128_x2(lo: __m256i, hi: __m256i, poly: __m256i) -> __m256i {
+        // SAFETY: avx2 + vpclmulqdq guaranteed by module cfg.
+        unsafe {
+            let a = _mm256_clmulepi64_epi128::<0x01>(hi, poly);
+            let hi_lo = _mm256_xor_si256(hi, _mm256_bsrli_epi128::<8>(a));
+            let b = _mm256_clmulepi64_epi128::<0x00>(hi_lo, poly);
+            _mm256_xor_si256(_mm256_xor_si256(lo, _mm256_bslli_epi128::<8>(a)), b)
         }
     }
 
@@ -90,8 +131,8 @@ pub(super) mod x86_64_avx2 {
     }
 
     /// 2-lane deferred-reduction GF(2^128) product accumulator using 2 YMM
-    /// registers (`lo = {r0, r1}`, `hi = {r2, r3}` per 128-bit lane) to minimize
-    /// register pressure inside multi-accumulator loops.
+    /// registers (`lo = {r0, r1}`, `hi = {r2, r3}` per 128-bit lane) with
+    /// 3-CLMUL Karatsuba accumulation.
     #[derive(Clone, Copy)]
     pub(crate) struct WideGhashX2 {
         lo: __m256i,
@@ -109,23 +150,31 @@ pub(super) mod x86_64_avx2 {
         }
 
         #[inline(always)]
-        pub(crate) unsafe fn mul_acc(&mut self, x: __m256i, y: __m256i) {
+        pub(crate) unsafe fn mul_acc_prexor(&mut self, x: __m256i, y: __m256i, y_xor: __m256i) {
             // SAFETY: avx2 + vpclmulqdq guaranteed by module cfg.
             unsafe {
-                let p0 = _mm256_clmulepi64_epi128::<0x00>(x, y);
-                let p2 = _mm256_clmulepi64_epi128::<0x11>(x, y);
-                let pm = _mm256_xor_si256(
-                    _mm256_clmulepi64_epi128::<0x01>(x, y),
-                    _mm256_clmulepi64_epi128::<0x10>(x, y),
-                );
+                let d0 = _mm256_clmulepi64_epi128::<0x00>(x, y);
+                let d2 = _mm256_clmulepi64_epi128::<0x11>(x, y);
+                let x_xor = _mm256_xor_si256(x, _mm256_bsrli_epi128::<8>(x));
+                let dm = _mm256_clmulepi64_epi128::<0x00>(x_xor, y_xor);
+                let pm = _mm256_xor_si256(_mm256_xor_si256(dm, d0), d2);
                 self.lo = _mm256_xor_si256(
                     self.lo,
-                    _mm256_xor_si256(p0, _mm256_bslli_epi128::<8>(pm)),
+                    _mm256_xor_si256(d0, _mm256_bslli_epi128::<8>(pm)),
                 );
                 self.hi = _mm256_xor_si256(
                     self.hi,
-                    _mm256_xor_si256(p2, _mm256_bsrli_epi128::<8>(pm)),
+                    _mm256_xor_si256(d2, _mm256_bsrli_epi128::<8>(pm)),
                 );
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) unsafe fn mul_acc(&mut self, x: __m256i, y: __m256i) {
+            // SAFETY: avx2 + vpclmulqdq guaranteed by module cfg.
+            unsafe {
+                let y_xor = _mm256_xor_si256(y, _mm256_bsrli_epi128::<8>(y));
+                self.mul_acc_prexor(x, y, y_xor);
             }
         }
 
@@ -164,17 +213,25 @@ pub(super) mod x86_64_avx2 {
         }
     }
 
-    /// Fold two adjacent input pairs `[x00, x01, x10, x11]` at `r` into
-    /// `[x0, x1]` directly in output lane order.
+    /// Fold two adjacent input pairs `[x00, x01, x10, x11]` at `r` (with
+    /// hoisted `r_xor` and `poly`) into `[x0, x1]` directly in output lane order.
     #[inline(always)]
-    unsafe fn fold_x2(src: *const F128, r: __m256i) -> __m256i {
+    unsafe fn fold_x2_prexor(
+        src: *const F128,
+        r: __m256i,
+        r_xor: __m256i,
+        poly: __m256i,
+    ) -> __m256i {
         // SAFETY: caller supplies 4 readable F128 values at src.
         unsafe {
             let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
             let v1 = _mm256_loadu_si256(src.add(2).cast::<__m256i>());
             let even = _mm256_permute2x128_si256::<0x20>(v0, v1);
             let odd = _mm256_permute2x128_si256::<0x31>(v0, v1);
-            _mm256_xor_si256(even, ghash_mul_x2(r, _mm256_xor_si256(even, odd)))
+            _mm256_xor_si256(
+                even,
+                ghash_mul_x2_prexor(_mm256_xor_si256(even, odd), r, r_xor, poly),
+            )
         }
     }
 
@@ -205,7 +262,9 @@ pub(super) mod x86_64_avx2 {
 
         // SAFETY: length invariants bound every load/store; cfg guarantees AVX2+VPCLMULQDQ.
         unsafe {
+            let poly = ghash_poly_x2();
             let r = _mm256_broadcastsi128_si256(f128_to_m128(r_fold));
+            let r_xor = _mm256_xor_si256(r, _mm256_bsrli_epi128::<8>(r));
             let mut p1_wide = WideGhashX2::zero();
             let mut pinf_wide = WideGhashX2::zero();
             let mut i = 0usize;
@@ -213,10 +272,10 @@ pub(super) mod x86_64_avx2 {
             while i + 2 <= n_pairs {
                 let in_off = 4 * i;
                 let out_off = 2 * i;
-                let a_lo = fold_x2(a_in.as_ptr().add(in_off), r);
-                let a_hi = fold_x2(a_in.as_ptr().add(in_off + 4), r);
-                let b_lo = fold_x2(b_in.as_ptr().add(in_off), r);
-                let b_hi = fold_x2(b_in.as_ptr().add(in_off + 4), r);
+                let a_lo = fold_x2_prexor(a_in.as_ptr().add(in_off), r, r_xor, poly);
+                let a_hi = fold_x2_prexor(a_in.as_ptr().add(in_off + 4), r, r_xor, poly);
+                let b_lo = fold_x2_prexor(b_in.as_ptr().add(in_off), r, r_xor, poly);
+                let b_hi = fold_x2_prexor(b_in.as_ptr().add(in_off + 4), r, r_xor, poly);
 
                 _mm256_storeu_si256(a_out.as_mut_ptr().add(out_off).cast::<__m256i>(), a_lo);
                 _mm256_storeu_si256(a_out.as_mut_ptr().add(out_off + 2).cast::<__m256i>(), a_hi);
@@ -231,8 +290,9 @@ pub(super) mod x86_64_avx2 {
                 let g1 = ghash_mul_x2(a1, b1);
                 let g_inf = ghash_mul_x2(_mm256_xor_si256(a0, a1), _mm256_xor_si256(b0, b1));
                 let eq = _mm256_loadu_si256(eq_lo.as_ptr().add(i).cast::<__m256i>());
-                p1_wide.mul_acc(eq, g1);
-                pinf_wide.mul_acc(eq, g_inf);
+                let eq_xor = _mm256_xor_si256(eq, _mm256_bsrli_epi128::<8>(eq));
+                p1_wide.mul_acc_prexor(g1, eq, eq_xor);
+                pinf_wide.mul_acc_prexor(g_inf, eq, eq_xor);
                 i += 2;
             }
 
@@ -242,8 +302,8 @@ pub(super) mod x86_64_avx2 {
             if i < n_pairs {
                 let in_off = 4 * i;
                 let out_off = 2 * i;
-                let a_pair = fold_x2(a_in.as_ptr().add(in_off), r);
-                let b_pair = fold_x2(b_in.as_ptr().add(in_off), r);
+                let a_pair = fold_x2_prexor(a_in.as_ptr().add(in_off), r, r_xor, poly);
+                let b_pair = fold_x2_prexor(b_in.as_ptr().add(in_off), r, r_xor, poly);
                 _mm256_storeu_si256(a_out.as_mut_ptr().add(out_off).cast::<__m256i>(), a_pair);
                 _mm256_storeu_si256(b_out.as_mut_ptr().add(out_off).cast::<__m256i>(), b_pair);
                 let a0 = a_out[out_off];
@@ -280,13 +340,12 @@ pub(super) mod x86_64_avx2 {
         (p1.reduce(), pinf.reduce())
     }
 
-    /// 8-byte row fold into a 128-bit XMM register using a balanced XOR tree
-    /// for load-level parallelism (no GPR extract).
+    /// 8-byte row fold from a register word into a 128-bit XMM register using a
+    /// balanced XOR tree for load-level parallelism.
     #[inline(always)]
-    unsafe fn fold_row_lut8_m128(table_ptr: *const F128, row_ptr: *const u8) -> __m128i {
-        // SAFETY: caller guarantees table (8 * 256 F128) and row (8 bytes).
+    unsafe fn fold_row_word_m128(table_ptr: *const F128, w: u64) -> __m128i {
+        // SAFETY: caller guarantees table (8 * 256 F128).
         unsafe {
-            let w = u64::from_le((row_ptr as *const u64).read_unaligned());
             let l0 = _mm_load_si128(table_ptr.add((w & 0xff) as usize).cast::<__m128i>());
             let l1 = _mm_load_si128(
                 table_ptr
@@ -331,14 +390,190 @@ pub(super) mod x86_64_avx2 {
         }
     }
 
-    /// 2-wide AVX2+VPCLMULQDQ Pass-1 chunk for streaming sparse R2->4.
+    #[inline(always)]
+    unsafe fn fold_row_lut8_m128(table_ptr: *const F128, row_ptr: *const u8) -> __m128i {
+        // SAFETY: caller guarantees table (8 * 256 F128) and row (8 bytes).
+        unsafe {
+            let w = u64::from_le((row_ptr as *const u64).read_unaligned());
+            fold_row_word_m128(table_ptr, w)
+        }
+    }
+
+    /// Accumulate one group's `(a01, b01, a23, b23)` weighted by `wt` into the
+    /// four parity-split `WideGhashX2` accumulators using Karatsuba (22 CLMULs).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn round23_accum_group(
+        a01: __m256i,
+        b01: __m256i,
+        a23: __m256i,
+        b23: __m256i,
+        wt: __m128i,
+        poly: __m256i,
+        acc_p1: &mut WideGhashX2,
+        acc_pinf: &mut WideGhashX2,
+        acc_w12: &mut WideGhashX2,
+        acc_w03: &mut WideGhashX2,
+    ) {
+        // SAFETY: avx2 + vpclmulqdq guaranteed by module cfg.
+        unsafe {
+            let wt2 = _mm256_broadcastsi128_si256(wt);
+            let wt2_xor = _mm256_xor_si256(wt2, _mm256_bsrli_epi128::<8>(wt2));
+            let a01w = ghash_mul_x2_prexor(a01, wt2, wt2_xor, poly);
+            let a23w = ghash_mul_x2_prexor(a23, wt2, wt2_xor, poly);
+
+            let a_02w = _mm256_permute2x128_si256::<0x20>(a01w, a23w);
+            let a_13w = _mm256_permute2x128_si256::<0x31>(a01w, a23w);
+            let b_02 = _mm256_permute2x128_si256::<0x20>(b01, b23);
+            let b_13 = _mm256_permute2x128_si256::<0x31>(b01, b23);
+
+            // (p1_even = a1w*b1, p1_odd = a3w*b3)
+            acc_p1.mul_acc(a_13w, b_13);
+            // (pinf_even = (a0w+a1w)*(b0+b1), pinf_odd = (a2w+a3w)*(b2+b3))
+            acc_pinf.mul_acc(_mm256_xor_si256(a_02w, a_13w), _mm256_xor_si256(b_02, b_13));
+
+            // (W_e = (a0w+a2w)*(b0+b2), W_o = (a1w+a3w)*(b1+b3))
+            let e_o_aw = _mm256_xor_si256(a01w, a23w);
+            let e_o_b = _mm256_xor_si256(b01, b23);
+            acc_w12.mul_acc(e_o_aw, e_o_b);
+
+            // (W_a2b2 = a2w*b2, W_eo = (e_aw+o_aw)*(e_b+o_b))
+            let eo_sum_aw = _mm256_xor_si256(
+                e_o_aw,
+                _mm256_permute2x128_si256::<0x01>(e_o_aw, e_o_aw),
+            );
+            let eo_sum_b =
+                _mm256_xor_si256(e_o_b, _mm256_permute2x128_si256::<0x01>(e_o_b, e_o_b));
+            let w03_a = _mm256_blend_epi32::<0xF0>(a23w, eo_sum_aw);
+            let w03_b = _mm256_blend_epi32::<0xF0>(b23, eo_sum_b);
+            acc_w03.mul_acc(w03_a, w03_b);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn finish_round23_accs(
+        acc_p1: WideGhashX2,
+        acc_pinf: WideGhashX2,
+        acc_w12: WideGhashX2,
+        acc_w03: WideGhashX2,
+    ) -> [F128; 8] {
+        // SAFETY: avx2 + sse4.1 guaranteed by module cfg.
+        unsafe {
+            let (p1_even, p1_odd) = acc_p1.fold_lanes();
+            let (pinf_even, pinf_odd) = acc_pinf.fold_lanes();
+            let (w1, w2) = acc_w12.fold_lanes();
+            let (w0, w3) = acc_w03.fold_lanes();
+
+            [
+                p1_even.reduce(),
+                pinf_even.reduce(),
+                p1_odd.reduce(),
+                pinf_odd.reduce(),
+                w0.reduce(),
+                w1.reduce(),
+                w2.reduce(),
+                w3.reduce(),
+            ]
+        }
+    }
+
+    /// Branchless interior Pass-1 chunk for streaming sparse R2->4 when every
+    /// group in `[pair_idx_base, pair_idx_base + 2*n_groups)` is live.
+    /// Includes exact all-zero and all-ones `b` group shortcuts.
     ///
-    /// Pairs the four `wt * a_i` scalings into 2 `ghash_mul_x2` calls and the
-    /// eight parity-split unreduced products into 4 `WideGhashX2` accumulators:
-    /// - `acc_p1`:   `(p1_even, p1_odd)`
-    /// - `acc_pinf`: `(pinf_even, pinf_odd)`
-    /// - `acc_w12`:  `(W_e, W_o)`
-    /// - `acc_w03`:  `(W_a2b2, W_eo)`
+    /// # Safety
+    /// `table_ptr` must point to `8 * 256` `F128` entries; `a_packed`/`b_packed`
+    /// must cover `[2*pair_idx_base*8, 2*(pair_idx_base+2*n_groups)*8)`;
+    /// `eq_lo` must have length `>= 2 * n_groups`.
+    pub(crate) unsafe fn round23_msgs_all_live_avx2(
+        a_packed: &[u8],
+        b_packed: &[u8],
+        table_ptr: *const F128,
+        eq_lo: &[F128],
+        n_groups: usize,
+        pair_idx_base: usize,
+    ) -> [F128; 8] {
+        debug_assert!(pair_idx_base.is_multiple_of(2));
+        debug_assert!(eq_lo.len() >= 2 * n_groups);
+
+        // SAFETY: caller guarantees packed, table, and eq_lo bounds; cfg guarantees AVX2+VPCLMULQDQ.
+        unsafe {
+            let a_pkt = a_packed.as_ptr();
+            let b_pkt = b_packed.as_ptr();
+            let poly = ghash_poly_x2();
+            let zero_x = _mm_setzero_si128();
+            let b_ones = fold_row_word_m128(table_ptr, u64::MAX);
+            let b_ones_f = m128_to_f128(b_ones);
+            let ones_is_one = b_ones_f == F128::ONE;
+
+            let mut acc_p1 = WideGhashX2::zero();
+            let mut acc_pinf = WideGhashX2::zero();
+            let mut acc_w12 = WideGhashX2::zero();
+            let mut acc_w03 = WideGhashX2::zero();
+
+            for u in 0..n_groups {
+                let byte_base = (pair_idx_base + 2 * u) * 16;
+                let bp = b_pkt.add(byte_base);
+                let b0w = u64::from_le((bp as *const u64).read_unaligned());
+                let b1w = u64::from_le((bp.add(8) as *const u64).read_unaligned());
+                let b2w = u64::from_le((bp.add(16) as *const u64).read_unaligned());
+                let b3w = u64::from_le((bp.add(24) as *const u64).read_unaligned());
+                if (b0w | b1w | b2w | b3w) == 0 {
+                    continue;
+                }
+
+                let ap = a_pkt.add(byte_base);
+                let a0w = u64::from_le((ap as *const u64).read_unaligned());
+                let a1w = u64::from_le((ap.add(8) as *const u64).read_unaligned());
+                let a2w = u64::from_le((ap.add(16) as *const u64).read_unaligned());
+                let a3w = u64::from_le((ap.add(24) as *const u64).read_unaligned());
+                if (a0w | a1w | a2w | a3w) == 0 {
+                    continue;
+                }
+
+                let wt = _mm_loadu_si128(eq_lo.as_ptr().add(2 * u + 1).cast::<__m128i>());
+                if (b0w & b1w & b2w & b3w) == u64::MAX && ones_is_one {
+                    // b == 1 across all 4 rows: pinf_even, pinf_odd, W_e, W_o, W_eo are
+                    // identically zero; only (a1, a3)*wt and (a2, 0)*wt survive.
+                    let a1 = fold_row_word_m128(table_ptr, a1w);
+                    let a2 = fold_row_word_m128(table_ptr, a2w);
+                    let a3 = fold_row_word_m128(table_ptr, a3w);
+                    let wt2 = _mm256_broadcastsi128_si256(wt);
+                    let wt2_xor = _mm256_xor_si256(wt2, _mm256_bsrli_epi128::<8>(wt2));
+                    acc_p1.mul_acc_prexor(pack_m128x2(a1, a3), wt2, wt2_xor);
+                    acc_w03.mul_acc_prexor(pack_m128x2(a2, zero_x), wt2, wt2_xor);
+                    continue;
+                }
+
+                let a0 = fold_row_word_m128(table_ptr, a0w);
+                let a1 = fold_row_word_m128(table_ptr, a1w);
+                let a2 = fold_row_word_m128(table_ptr, a2w);
+                let a3 = fold_row_word_m128(table_ptr, a3w);
+                let b0 = fold_row_word_m128(table_ptr, b0w);
+                let b1 = fold_row_word_m128(table_ptr, b1w);
+                let b2 = fold_row_word_m128(table_ptr, b2w);
+                let b3 = fold_row_word_m128(table_ptr, b3w);
+
+                round23_accum_group(
+                    pack_m128x2(a0, a1),
+                    pack_m128x2(b0, b1),
+                    pack_m128x2(a2, a3),
+                    pack_m128x2(b2, b3),
+                    wt,
+                    poly,
+                    &mut acc_p1,
+                    &mut acc_pinf,
+                    &mut acc_w12,
+                    &mut acc_w03,
+                );
+            }
+
+            finish_round23_accs(acc_p1, acc_pinf, acc_w12, acc_w03)
+        }
+    }
+
+    /// 2-wide AVX2+VPCLMULQDQ Pass-1 chunk for streaming sparse R2->4 with
+    /// per-pair liveness predicate (handles boundary groups and tests).
     ///
     /// # Safety
     /// `table_ptr` must point to `8 * 256` `F128` entries; `a_packed`/`b_packed`
@@ -361,6 +596,7 @@ pub(super) mod x86_64_avx2 {
         unsafe {
             let a_pkt = a_packed.as_ptr();
             let b_pkt = b_packed.as_ptr();
+            let poly = ghash_poly_x2();
             let zero2 = _mm256_setzero_si256();
             let mut acc_p1 = WideGhashX2::zero();
             let mut acc_pinf = WideGhashX2::zero();
@@ -399,57 +635,271 @@ pub(super) mod x86_64_avx2 {
                 };
 
                 let wt = _mm_loadu_si128(eq_lo.as_ptr().add(po).cast::<__m128i>());
-                let wt2 = _mm256_broadcastsi128_si256(wt);
-                let a01w = ghash_mul_x2(wt2, a01);
-                let a23w = ghash_mul_x2(wt2, a23);
-
-                let a_02w = _mm256_permute2x128_si256::<0x20>(a01w, a23w);
-                let a_13w = _mm256_permute2x128_si256::<0x31>(a01w, a23w);
-                let b_02 = _mm256_permute2x128_si256::<0x20>(b01, b23);
-                let b_13 = _mm256_permute2x128_si256::<0x31>(b01, b23);
-
-                // (p1_even = a1w*b1, p1_odd = a3w*b3)
-                acc_p1.mul_acc(a_13w, b_13);
-                // (pinf_even = (a0w+a1w)*(b0+b1), pinf_odd = (a2w+a3w)*(b2+b3))
-                acc_pinf.mul_acc(_mm256_xor_si256(a_02w, a_13w), _mm256_xor_si256(b_02, b_13));
-
-                // (W_e = (a0w+a2w)*(b0+b2), W_o = (a1w+a3w)*(b1+b3))
-                let e_o_aw = _mm256_xor_si256(a01w, a23w);
-                let e_o_b = _mm256_xor_si256(b01, b23);
-                acc_w12.mul_acc(e_o_aw, e_o_b);
-
-                // (W_a2b2 = a2w*b2, W_eo = (e_aw+o_aw)*(e_b+o_b))
-                let eo_sum_aw = _mm256_xor_si256(
-                    e_o_aw,
-                    _mm256_permute2x128_si256::<0x01>(e_o_aw, e_o_aw),
+                round23_accum_group(
+                    a01,
+                    b01,
+                    a23,
+                    b23,
+                    wt,
+                    poly,
+                    &mut acc_p1,
+                    &mut acc_pinf,
+                    &mut acc_w12,
+                    &mut acc_w03,
                 );
-                let eo_sum_b =
-                    _mm256_xor_si256(e_o_b, _mm256_permute2x128_si256::<0x01>(e_o_b, e_o_b));
-                let w03_a = _mm256_permute2x128_si256::<0x20>(a23w, eo_sum_aw);
-                let w03_b = _mm256_permute2x128_si256::<0x20>(b23, eo_sum_b);
-                acc_w03.mul_acc(w03_a, w03_b);
             }
 
-            let (p1_even, p1_odd) = acc_p1.fold_lanes();
-            let (pinf_even, pinf_odd) = acc_pinf.fold_lanes();
-            let (w1, w2) = acc_w12.fold_lanes();
-            let (w0, w3) = acc_w03.fold_lanes();
+            finish_round23_accs(acc_p1, acc_pinf, acc_w12, acc_w03)
+        }
+    }
 
-            [
-                p1_even.reduce(),
-                pinf_even.reduce(),
-                p1_odd.reduce(),
-                pinf_odd.reduce(),
-                w0.reduce(),
-                w1.reduce(),
-                w2.reduce(),
-                w3.reduce(),
-            ]
+    /// Fold one 4-row group (32 bytes of `a`, 32 bytes of `b`) using ONLY the
+    /// single 32 KiB base `UniSkipFoldTable` and combining the 4 rows via
+    /// `f0 + λ1*(f1+f0) + λ2*(f2+f0) + λ3*(f3+f0)` in 11 VPCLMULQDQ (3×3
+    /// Karatsuba unreduced + 1×2 reduction).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fold_group4_1tab_m256(
+        table_ptr: *const F128,
+        a_grp: *const u8,
+        b_grp: *const u8,
+        b_ones: __m128i,
+        l1: __m256i,
+        l1_xor: __m256i,
+        l2: __m256i,
+        l2_xor: __m256i,
+        l3: __m256i,
+        l3_xor: __m256i,
+        poly: __m256i,
+    ) -> (__m128i, __m128i) {
+        // SAFETY: caller guarantees table (8*256 F128) and 32-byte group bounds.
+        unsafe {
+            let zero_x = _mm_setzero_si128();
+            let a0w = u64::from_le((a_grp as *const u64).read_unaligned());
+            let a1w = u64::from_le((a_grp.add(8) as *const u64).read_unaligned());
+            let a2w = u64::from_le((a_grp.add(16) as *const u64).read_unaligned());
+            let a3w = u64::from_le((a_grp.add(24) as *const u64).read_unaligned());
+
+            let (a0, a1, a2, a3) = if (a0w | a1w | a2w | a3w) == 0 {
+                (zero_x, zero_x, zero_x, zero_x)
+            } else {
+                (
+                    fold_row_word_m128(table_ptr, a0w),
+                    fold_row_word_m128(table_ptr, a1w),
+                    fold_row_word_m128(table_ptr, a2w),
+                    fold_row_word_m128(table_ptr, a3w),
+                )
+            };
+
+            let b0w = u64::from_le((b_grp as *const u64).read_unaligned());
+            let b1w = u64::from_le((b_grp.add(8) as *const u64).read_unaligned());
+            let b2w = u64::from_le((b_grp.add(16) as *const u64).read_unaligned());
+            let b3w = u64::from_le((b_grp.add(24) as *const u64).read_unaligned());
+
+            let (b0, b1, b2, b3) = if (b0w & b1w & b2w & b3w) == u64::MAX {
+                (b_ones, b_ones, b_ones, b_ones)
+            } else if (b0w | b1w | b2w | b3w) == 0 {
+                (zero_x, zero_x, zero_x, zero_x)
+            } else {
+                (
+                    fold_row_word_m128(table_ptr, b0w),
+                    fold_row_word_m128(table_ptr, b1w),
+                    fold_row_word_m128(table_ptr, b2w),
+                    fold_row_word_m128(table_ptr, b3w),
+                )
+            };
+
+            let f0 = pack_m128x2(a0, b0);
+            let f1 = pack_m128x2(a1, b1);
+            let f2 = pack_m128x2(a2, b2);
+            let f3 = pack_m128x2(a3, b3);
+
+            let mut acc = WideGhashX2::zero();
+            acc.mul_acc_prexor(_mm256_xor_si256(f1, f0), l1, l1_xor);
+            acc.mul_acc_prexor(_mm256_xor_si256(f2, f0), l2, l2_xor);
+            acc.mul_acc_prexor(_mm256_xor_si256(f3, f0), l3, l3_xor);
+            let combined = _mm256_xor_si256(f0, reduce_256_to_128_x2(acc.lo, acc.hi, poly));
+            (
+                _mm256_castsi256_si128(combined),
+                _mm256_extracti128_si256::<1>(combined),
+            )
+        }
+    }
+
+    /// 2-wide AVX2+VPCLMULQDQ Pass-2 contiguous `all_live` run using only the
+    /// single 32 KiB `UniSkipFoldTable` (4x smaller LUT footprint than 4 scaled
+    /// tables, avoiding L1D thrashing and eliminating scaled-table setup).
+    ///
+    /// # Safety
+    /// `table_ptr` points to `8 * 256` `F128` entries; `a_pkt`/`b_pkt` cover
+    /// bytes `[64 * t, 64 * run_end)`; `a_out`/`b_out` have length `2 * (run_end - t)`;
+    /// `eq_lo` has length `>= run_end - t`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fold2_packed_all_live_1tab_avx2(
+        table_ptr: *const F128,
+        lambda1: F128,
+        lambda2: F128,
+        lambda3: F128,
+        a_pkt: *const u8,
+        b_pkt: *const u8,
+        t: usize,
+        run_end: usize,
+        a_out: &mut [F128],
+        b_out: &mut [F128],
+        eq_lo: &[F128],
+    ) -> (F256Unreduced, F256Unreduced) {
+        let n = run_end - t;
+        debug_assert_eq!(a_out.len(), 2 * n);
+        debug_assert_eq!(b_out.len(), 2 * n);
+        debug_assert!(eq_lo.len() >= n);
+
+        // SAFETY: caller guarantees LUT, packed, output, and eq_lo bounds.
+        unsafe {
+            let poly = ghash_poly_x2();
+            let b_ones = fold_row_word_m128(table_ptr, u64::MAX);
+            let l1 = _mm256_broadcastsi128_si256(f128_to_m128(lambda1));
+            let l2 = _mm256_broadcastsi128_si256(f128_to_m128(lambda2));
+            let l3 = _mm256_broadcastsi128_si256(f128_to_m128(lambda3));
+            let l1_xor = _mm256_xor_si256(l1, _mm256_bsrli_epi128::<8>(l1));
+            let l2_xor = _mm256_xor_si256(l2, _mm256_bsrli_epi128::<8>(l2));
+            let l3_xor = _mm256_xor_si256(l3, _mm256_bsrli_epi128::<8>(l3));
+
+            let mut p1_wide = WideGhashX2::zero();
+            let mut pinf_wide = WideGhashX2::zero();
+            let mut i = 0usize;
+
+            while i + 2 <= n {
+                let base0 = (t + i) * 64;
+                let (a0_0, b0_0) = fold_group4_1tab_m256(
+                    table_ptr,
+                    a_pkt.add(base0),
+                    b_pkt.add(base0),
+                    b_ones,
+                    l1,
+                    l1_xor,
+                    l2,
+                    l2_xor,
+                    l3,
+                    l3_xor,
+                    poly,
+                );
+                let (a1_0, b1_0) = fold_group4_1tab_m256(
+                    table_ptr,
+                    a_pkt.add(base0 + 32),
+                    b_pkt.add(base0 + 32),
+                    b_ones,
+                    l1,
+                    l1_xor,
+                    l2,
+                    l2_xor,
+                    l3,
+                    l3_xor,
+                    poly,
+                );
+                let (a0_1, b0_1) = fold_group4_1tab_m256(
+                    table_ptr,
+                    a_pkt.add(base0 + 64),
+                    b_pkt.add(base0 + 64),
+                    b_ones,
+                    l1,
+                    l1_xor,
+                    l2,
+                    l2_xor,
+                    l3,
+                    l3_xor,
+                    poly,
+                );
+                let (a1_1, b1_1) = fold_group4_1tab_m256(
+                    table_ptr,
+                    a_pkt.add(base0 + 96),
+                    b_pkt.add(base0 + 96),
+                    b_ones,
+                    l1,
+                    l1_xor,
+                    l2,
+                    l2_xor,
+                    l3,
+                    l3_xor,
+                    poly,
+                );
+
+                let a_lo = pack_m128x2(a0_0, a1_0);
+                let a_hi = pack_m128x2(a0_1, a1_1);
+                let b_lo = pack_m128x2(b0_0, b1_0);
+                let b_hi = pack_m128x2(b0_1, b1_1);
+
+                let out_off = 2 * i;
+                _mm256_storeu_si256(a_out.as_mut_ptr().add(out_off).cast::<__m256i>(), a_lo);
+                _mm256_storeu_si256(a_out.as_mut_ptr().add(out_off + 2).cast::<__m256i>(), a_hi);
+                _mm256_storeu_si256(b_out.as_mut_ptr().add(out_off).cast::<__m256i>(), b_lo);
+                _mm256_storeu_si256(b_out.as_mut_ptr().add(out_off + 2).cast::<__m256i>(), b_hi);
+
+                let a0 = pack_m128x2(a0_0, a0_1);
+                let a1 = pack_m128x2(a1_0, a1_1);
+                let b0 = pack_m128x2(b0_0, b0_1);
+                let b1 = pack_m128x2(b1_0, b1_1);
+
+                let g1 = ghash_mul_x2(a1, b1);
+                let g_inf = ghash_mul_x2(_mm256_xor_si256(a0, a1), _mm256_xor_si256(b0, b1));
+                let eq = _mm256_loadu_si256(eq_lo.as_ptr().add(i).cast::<__m256i>());
+                let eq_xor = _mm256_xor_si256(eq, _mm256_bsrli_epi128::<8>(eq));
+                p1_wide.mul_acc_prexor(g1, eq, eq_xor);
+                pinf_wide.mul_acc_prexor(g_inf, eq, eq_xor);
+                i += 2;
+            }
+
+            let mut p1_acc = p1_wide.fold();
+            let mut pinf_acc = pinf_wide.fold();
+
+            if i < n {
+                let base = (t + i) * 64;
+                let (a0_v, b0_v) = fold_group4_1tab_m256(
+                    table_ptr,
+                    a_pkt.add(base),
+                    b_pkt.add(base),
+                    b_ones,
+                    l1,
+                    l1_xor,
+                    l2,
+                    l2_xor,
+                    l3,
+                    l3_xor,
+                    poly,
+                );
+                let (a1_v, b1_v) = fold_group4_1tab_m256(
+                    table_ptr,
+                    a_pkt.add(base + 32),
+                    b_pkt.add(base + 32),
+                    b_ones,
+                    l1,
+                    l1_xor,
+                    l2,
+                    l2_xor,
+                    l3,
+                    l3_xor,
+                    poly,
+                );
+                let a0 = m128_to_f128(a0_v);
+                let a1 = m128_to_f128(a1_v);
+                let b0 = m128_to_f128(b0_v);
+                let b1 = m128_to_f128(b1_v);
+                let out_off = 2 * i;
+                a_out[out_off] = a0;
+                a_out[out_off + 1] = a1;
+                b_out[out_off] = b0;
+                b_out[out_off + 1] = b1;
+                let eq_l = eq_lo[i];
+                p1_acc ^= eq_l.mul_unreduced(a1 * b1);
+                pinf_acc ^= eq_l.mul_unreduced((a0 + a1) * (b0 + b1));
+            }
+
+            (p1_acc, pinf_acc)
         }
     }
 
     /// Fold one 4-row group (32 bytes of `a`, 32 bytes of `b`) directly into
-    /// two XMM registers `(a_q, b_q)`.
+    /// two XMM registers `(a_q, b_q)` using balanced XOR trees.
+    #[cfg(test)]
     #[inline(always)]
     unsafe fn fold_group4_luts_m128(
         t0: *const F128,
@@ -461,33 +911,29 @@ pub(super) mod x86_64_avx2 {
     ) -> (__m128i, __m128i) {
         // SAFETY: caller guarantees LUT and 32-byte group bounds.
         unsafe {
-            let mut acc_a = _mm_setzero_si128();
-            let mut acc_b = _mm_setzero_si128();
-            let tables = [t0, t1, t2, t3];
-            for r in 0..4usize {
-                let t = tables[r];
-                let wa = u64::from_le((a_grp.add(r * 8) as *const u64).read_unaligned());
-                let wb = u64::from_le((b_grp.add(r * 8) as *const u64).read_unaligned());
-                for j in 0..8usize {
-                    let base = t.add(j * 256);
-                    let ba = ((wa >> (8 * j)) & 0xff) as usize;
-                    let bb = ((wb >> (8 * j)) & 0xff) as usize;
-                    acc_a = _mm_xor_si128(acc_a, _mm_load_si128(base.add(ba).cast::<__m128i>()));
-                    acc_b = _mm_xor_si128(acc_b, _mm_load_si128(base.add(bb).cast::<__m128i>()));
-                }
-            }
-            (acc_a, acc_b)
+            let a0 = fold_row_lut8_m128(t0, a_grp);
+            let a1 = fold_row_lut8_m128(t1, a_grp.add(8));
+            let a2 = fold_row_lut8_m128(t2, a_grp.add(16));
+            let a3 = fold_row_lut8_m128(t3, a_grp.add(24));
+            let b0 = fold_row_lut8_m128(t0, b_grp);
+            let b1 = fold_row_lut8_m128(t1, b_grp.add(8));
+            let b2 = fold_row_lut8_m128(t2, b_grp.add(16));
+            let b3 = fold_row_lut8_m128(t3, b_grp.add(24));
+            (
+                _mm_xor_si128(_mm_xor_si128(a0, a1), _mm_xor_si128(a2, a3)),
+                _mm_xor_si128(_mm_xor_si128(b0, b1), _mm_xor_si128(b2, b3)),
+            )
         }
     }
 
-    /// 2-wide AVX2+VPCLMULQDQ Pass-2 contiguous `all_live` run: folds pairs
-    /// `[t, run_end)` from packed bytes via `t0..t3`, stores `(a_out, b_out)`,
-    /// and accumulates unreduced `(p1, pinf)`.
+    /// 2-wide AVX2+VPCLMULQDQ Pass-2 contiguous `all_live` run using four
+    /// pre-scaled LUTs (kept for unit-test coverage alongside the 1-table kernel).
     ///
     /// # Safety
     /// `t0..t3` each point to `8 * 256` `F128` entries; `a_pkt`/`b_pkt` cover
     /// bytes `[64 * t, 64 * run_end)`; `a_out`/`b_out` have length `2 * (run_end - t)`;
     /// `eq_lo` has length `>= run_end - t` (starting at `t & lo_mask`).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn fold2_packed_all_live_avx2(
         t0: *const F128,
@@ -562,8 +1008,9 @@ pub(super) mod x86_64_avx2 {
                 let g1 = ghash_mul_x2(a1, b1);
                 let g_inf = ghash_mul_x2(_mm256_xor_si256(a0, a1), _mm256_xor_si256(b0, b1));
                 let eq = _mm256_loadu_si256(eq_lo.as_ptr().add(i).cast::<__m256i>());
-                p1_wide.mul_acc(eq, g1);
-                pinf_wide.mul_acc(eq, g_inf);
+                let eq_xor = _mm256_xor_si256(eq, _mm256_bsrli_epi128::<8>(eq));
+                p1_wide.mul_acc_prexor(g1, eq, eq_xor);
+                pinf_wide.mul_acc_prexor(g_inf, eq, eq_xor);
                 i += 2;
             }
 
@@ -583,10 +1030,10 @@ pub(super) mod x86_64_avx2 {
                     a_pkt.add(base + 32),
                     b_pkt.add(base + 32),
                 );
-                let a0 = transmute::<__m128i, F128>(a0_v);
-                let a1 = transmute::<__m128i, F128>(a1_v);
-                let b0 = transmute::<__m128i, F128>(b0_v);
-                let b1 = transmute::<__m128i, F128>(b1_v);
+                let a0 = m128_to_f128(a0_v);
+                let a1 = m128_to_f128(a1_v);
+                let b0 = m128_to_f128(b0_v);
+                let b1 = m128_to_f128(b1_v);
                 let out_off = 2 * i;
                 a_out[out_off] = a0;
                 a_out[out_off + 1] = a1;
