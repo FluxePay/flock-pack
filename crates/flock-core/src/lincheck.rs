@@ -1067,7 +1067,21 @@ fn partial_fold_packed_z_rows_best(
 ) -> Vec<F128> {
     let n_outer = 1usize << (m - k_log);
     if n_rows < n_outer {
-        partial_fold_packed_z_rows_padded(z_packed, m, k_log, useful_bits, eq_outer, n_rows)
+        #[cfg(target_arch = "x86_64")]
+        {
+            kernels::partial_fold_packed_z_x86_tiled_rows_padded(
+                z_packed,
+                m,
+                k_log,
+                useful_bits,
+                eq_outer,
+                n_rows,
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            partial_fold_packed_z_rows_padded(z_packed, m, k_log, useful_bits, eq_outer, n_rows)
+        }
     } else {
         partial_fold_packed_z_best(z_packed, m, k_log, useful_bits, eq_outer)
     }

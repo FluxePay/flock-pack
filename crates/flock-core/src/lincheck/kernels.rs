@@ -5,7 +5,9 @@ pub use crate::lincheck::kernels::aarch64::{
     partial_fold_packed_z_neon_single_padded,
 };
 #[cfg(target_arch = "x86_64")]
-pub use crate::lincheck::kernels::x86_64::partial_fold_packed_z_x86_tiled_padded;
+pub use crate::lincheck::kernels::x86_64::{
+    partial_fold_packed_z_x86_tiled_padded, partial_fold_packed_z_x86_tiled_rows_padded,
+};
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 
