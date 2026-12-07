@@ -69,6 +69,31 @@ where
         if self.a.len() != s_vec.len() {
             return Err(Error::InvalidKeyLength);
         }
+        if let (Some(a), Some(b), Some(s)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&self.a),
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&self.b),
+            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(s_vec),
+        ) {
+            let (out_a, out_b) = crate::bn254::glv::scale_g1_pair(a, b, s);
+            return Ok(Self {
+                a: crate::bn254::cast_vec::<ark_bn254::G1Affine, G>(out_a).unwrap(),
+                b: crate::bn254::cast_vec::<ark_bn254::G1Affine, G>(out_b).unwrap(),
+            });
+        }
+        if let (Some(a), Some(b), Some(s)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&self.a),
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&self.b),
+            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(s_vec),
+        ) {
+            let (out_a, out_b) = rayon::join(
+                || crate::bn254::glv::scale_g2(a, s),
+                || crate::bn254::glv::scale_g2(b, s),
+            );
+            return Ok(Self {
+                a: crate::bn254::cast_vec::<ark_bn254::G2Affine, G>(out_a).unwrap(),
+                b: crate::bn254::cast_vec::<ark_bn254::G2Affine, G>(out_b).unwrap(),
+            });
+        }
         let (a, b): (Vec<G::Group>, Vec<G::Group>) = self
             .a
             .par_iter()
@@ -106,6 +131,40 @@ where
         let left = self;
         if left.a.len() != right.a.len() {
             return Err(Error::InvalidKeyLength);
+        }
+        if let (Some(la), Some(lb), Some(ra), Some(rb), Some(s)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&left.a),
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&left.b),
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&right.a),
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&right.b),
+            crate::bn254::cast_ref::<G::ScalarField, ark_bn254::Fr>(scale),
+        ) {
+            let decomp = crate::bn254::glv::G1GlvDecomp::from_scalar(s);
+            let (out_a, out_b) = rayon::join(
+                || crate::bn254::glv::fold_g1_with_decomp(la, ra, &decomp),
+                || crate::bn254::glv::fold_g1_with_decomp(lb, rb, &decomp),
+            );
+            return Ok(Self {
+                a: crate::bn254::cast_vec::<ark_bn254::G1Affine, G>(out_a).unwrap(),
+                b: crate::bn254::cast_vec::<ark_bn254::G1Affine, G>(out_b).unwrap(),
+            });
+        }
+        if let (Some(la), Some(lb), Some(ra), Some(rb), Some(s)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&left.a),
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&left.b),
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&right.a),
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&right.b),
+            crate::bn254::cast_ref::<G::ScalarField, ark_bn254::Fr>(scale),
+        ) {
+            let decomp = crate::bn254::glv::G2GlvDecomp::from_scalar(s);
+            let (out_a, out_b) = rayon::join(
+                || crate::bn254::glv::fold_g2_with_decomp(la, ra, &decomp),
+                || crate::bn254::glv::fold_g2_with_decomp(lb, rb, &decomp),
+            );
+            return Ok(Self {
+                a: crate::bn254::cast_vec::<ark_bn254::G2Affine, G>(out_a).unwrap(),
+                b: crate::bn254::cast_vec::<ark_bn254::G2Affine, G>(out_b).unwrap(),
+            });
         }
         let (a, b): (Vec<G::Group>, Vec<G::Group>) = left
             .a

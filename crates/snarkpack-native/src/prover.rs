@@ -84,12 +84,22 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     let r_inv = structured_scalar_power(proofs.len(), &r.inverse().unwrap());
 
     // B^{r}
-    let b_r = batch_into_affine(
-        &b.par_iter()
-            .zip(r_vec.par_iter())
-            .map(|(bi, ri)| mul!(bi.into_group(), ri.clone()))
-            .collect::<Vec<_>>(),
-    );
+    let b_r = if let (Some(b_bn), Some(r_bn)) = (
+        crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(&b),
+        crate::bn254::cast_slice::<E::ScalarField, ark_bn254::Fr>(&r_vec),
+    ) {
+        crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(crate::bn254::glv::scale_g2(
+            b_bn, r_bn,
+        ))
+        .unwrap()
+    } else {
+        batch_into_affine(
+            &b.par_iter()
+                .zip(r_vec.par_iter())
+                .map(|(bi, ri)| mul!(bi.into_group(), ri.clone()))
+                .collect::<Vec<_>>(),
+        )
+    };
 
     let (ip_ab, agg_c) = rayon::join(
         // compute A * B^r for the verifier
@@ -297,30 +307,96 @@ fn gipa_tipp_mipp<E: Pairing>(
         // Opposite halves use inverse folding scalars.
         let c = c_inv.inverse().unwrap();
 
-        // Set up values for next step of recursion
-        // A[:n'] + A[n':] ^ x
-        compress(&mut m_a, split, &c);
-        // B[:n'] + B[n':] ^ x^-1
-        compress(&mut m_b, split, &c_inv);
+        // Set up values for next step of recursion concurrently; on BN254,
+        // compute each round's GLV decomposition once and share it across vectors.
+        let mut next_vkey: Option<Result<VKey<E>, Error>> = None;
+        let mut next_wkey: Option<Result<WKey<E>, Error>> = None;
+        if let (Some(c_bn), Some(c_inv_bn)) = (
+            crate::bn254::cast_ref::<E::ScalarField, ark_bn254::Fr>(&c),
+            crate::bn254::cast_ref::<E::ScalarField, ark_bn254::Fr>(&c_inv),
+        ) {
+            let g1_decomp = crate::bn254::glv::G1GlvDecomp::from_scalar(c_bn);
+            let g2_decomp = crate::bn254::glv::G2GlvDecomp::from_scalar(c_inv_bn);
+            let fold_g1 = |left: &[E::G1Affine], right: &[E::G1Affine]| -> Vec<E::G1Affine> {
+                let l = crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(left).unwrap();
+                let r =
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(right).unwrap();
+                let out = crate::bn254::glv::fold_g1_with_decomp(l, r, &g1_decomp);
+                crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(out).unwrap()
+            };
+            let fold_g2 = |left: &[E::G2Affine], right: &[E::G2Affine]| -> Vec<E::G2Affine> {
+                let l = crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(left).unwrap();
+                let r =
+                    crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(right).unwrap();
+                let out = crate::bn254::glv::fold_g2_with_decomp(l, r, &g2_decomp);
+                crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(out).unwrap()
+            };
 
-        // c[:n'] + c[n':]^x
-        compress(&mut m_c, split, &c);
-        let (r_left, r_right) = m_r.split_at_mut(split);
-        r_left
-            .par_iter_mut()
-            .zip(r_right.par_iter_mut())
-            .for_each(|(r_l, r_r)| {
-                // r[:n'] + r[n':]^x^-1
-                r_r.mul_assign(&c_inv);
-                r_l.add_assign(r_r.clone());
+            let mut next_a = Vec::new();
+            let mut next_b = Vec::new();
+            let mut next_c = Vec::new();
+            let mut next_vk_a = Vec::new();
+            let mut next_vk_b = Vec::new();
+            let mut next_wk_a = Vec::new();
+            let mut next_wk_b = Vec::new();
+            let (a_l, a_r) = m_a.split_at(split);
+            let (b_l, b_r) = m_b.split_at(split);
+            let (c_l, c_r) = m_c.split_at(split);
+            let (r_left, r_right) = m_r.split_at_mut(split);
+
+            rayon::scope(|s| {
+                s.spawn(|_| next_a = fold_g1(a_l, a_r));
+                s.spawn(|_| next_b = fold_g2(b_l, b_r));
+                s.spawn(|_| next_c = fold_g1(c_l, c_r));
+                s.spawn(|_| next_vk_a = fold_g2(&vk_left.a, &vk_right.a));
+                s.spawn(|_| next_vk_b = fold_g2(&vk_left.b, &vk_right.b));
+                s.spawn(|_| next_wk_a = fold_g1(&wk_left.a, &wk_right.a));
+                s.spawn(|_| next_wk_b = fold_g1(&wk_left.b, &wk_right.b));
+                s.spawn(|_| {
+                    r_left
+                        .par_iter_mut()
+                        .zip(r_right.par_iter_mut())
+                        .for_each(|(r_l, r_r)| {
+                            r_r.mul_assign(&c_inv);
+                            r_l.add_assign(r_r.clone());
+                        });
+                });
             });
-        let len = r_left.len();
-        m_r.resize(len, E::ScalarField::zero()); // shrink to new size
 
-        // v_left + v_right^x^-1
-        vkey = vk_left.compress(&vk_right, &c_inv)?;
-        // w_left + w_right^x
-        wkey = wk_left.compress(&wk_right, &c)?;
+            m_a = next_a;
+            m_b = next_b;
+            m_c = next_c;
+            m_r.resize(split, E::ScalarField::zero());
+            next_vkey = Some(Ok(VKey::<E> {
+                a: next_vk_a,
+                b: next_vk_b,
+            }));
+            next_wkey = Some(Ok(WKey::<E> {
+                a: next_wk_a,
+                b: next_wk_b,
+            }));
+        } else {
+            let (r_left, r_right) = m_r.split_at_mut(split);
+            rayon::scope(|s| {
+                s.spawn(|_| compress(&mut m_a, split, &c));
+                s.spawn(|_| compress(&mut m_b, split, &c_inv));
+                s.spawn(|_| compress(&mut m_c, split, &c));
+                s.spawn(|_| next_vkey = Some(vk_left.compress(&vk_right, &c_inv)));
+                s.spawn(|_| next_wkey = Some(wk_left.compress(&wk_right, &c)));
+                s.spawn(|_| {
+                    r_left
+                        .par_iter_mut()
+                        .zip(r_right.par_iter_mut())
+                        .for_each(|(r_l, r_r)| {
+                            r_r.mul_assign(&c_inv);
+                            r_l.add_assign(r_r.clone());
+                        });
+                });
+            });
+            m_r.resize(split, E::ScalarField::zero());
+        }
+        vkey = next_vkey.unwrap()?;
+        wkey = next_wkey.unwrap()?;
 
         comms_ab.push((tab_l, tab_r));
         comms_c.push((tuc_l, tuc_r));
