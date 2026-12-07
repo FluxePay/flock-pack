@@ -88,7 +88,7 @@ use zerocheck::{
 };
 
 use crate::{
-    alloc_uninit_vec,
+    alloc_maybe_uninit_vec, assume_init_vec,
     challenger::Challenger,
     field::F128,
     merkle::Hash,
@@ -389,13 +389,12 @@ impl ElementTableType {
     /// Output layout matches the input: `az[(y << n_log) + j] = A_0[y]·z_j`.
     pub fn apply(&self, z: &[F128], n_log: usize) -> (Vec<F128>, Vec<F128>) {
         assert_eq!(z.len(), self.width() << n_log, "witness length");
-        // `gather_into` seeds every slot before accumulating, so uninitialized
-        // is fine here — no memset tax.
-        let mut az = alloc_uninit_vec::<F128>(z.len());
-        let mut bz = alloc_uninit_vec::<F128>(z.len());
-        gather_into(&self.a_0, z, n_log, None, None, &mut az);
-        gather_into(&self.b_0, z, n_log, None, None, &mut bz);
-        (az, bz)
+        let mut az = alloc_maybe_uninit_vec::<F128>(z.len());
+        let mut bz = alloc_maybe_uninit_vec::<F128>(z.len());
+        gather_into_uninit(&self.a_0, z, n_log, &mut az);
+        gather_into_uninit(&self.b_0, z, n_log, &mut bz);
+        // SAFETY: `gather_into_uninit` writes every element of `az` and `bz`.
+        unsafe { (assume_init_vec(az), assume_init_vec(bz)) }
     }
 
     /// `pa = A_0·z + a_const` and `pb = B_0·z + b_const` written into
@@ -481,6 +480,29 @@ fn gather_into(
         dst.fill(seed);
         for &(col, coeff) in &m.rows[y] {
             let src = &z[col << n_log..(col << n_log) + n];
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d += coeff * *s;
+            }
+        }
+    });
+}
+
+/// Uninitialized-output twin of [`gather_into`] (full rows, zero constant).
+/// Initializes every element of `out`.
+fn gather_into_uninit(
+    m: &SparseF128Matrix,
+    z: &[F128],
+    n_log: usize,
+    out: &mut [core::mem::MaybeUninit<F128>],
+) {
+    let rows = 1usize << n_log;
+    debug_assert_eq!(out.len(), m.num_rows << n_log);
+    out.par_chunks_mut(rows).enumerate().for_each(|(y, dst)| {
+        dst.fill(core::mem::MaybeUninit::new(F128::ZERO));
+        // SAFETY: every slot in `dst` was just initialized to `F128::ZERO`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<F128>(), rows) };
+        for &(col, coeff) in &m.rows[y] {
+            let src = &z[col << n_log..(col << n_log) + rows];
             for (d, s) in dst.iter_mut().zip(src) {
                 *d += coeff * *s;
             }

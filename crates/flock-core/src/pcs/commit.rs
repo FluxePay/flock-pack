@@ -25,7 +25,7 @@ use rayon::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    alloc_uninit_f128_vec,
+    alloc_maybe_uninit_vec, alloc_zeroed_vec, assume_init_vec,
     element_r1cs::Grinding,
     field::F128,
     lincheck::LincheckGrinding,
@@ -447,7 +447,7 @@ fn commit_into_pipelined(
     // hashes exactly `log2(len)` local parent levels, and the tree is
     // finished from the shallowest level any job reached.
     let job_leaves = (1usize << 10).min(n_leaves);
-    let mut tree: Vec<Hash> = crate::alloc_uninit_vec(2 * n_leaves - 1);
+    let mut tree: Vec<Hash> = alloc_zeroed_vec(2 * n_leaves - 1);
     let min_local_levels = AtomicUsize::new(usize::MAX);
 
     let t_ntt = std::time::Instant::now();
@@ -932,11 +932,13 @@ pub fn prefault_codeword_during<R>(
     scope(|s| {
         let h = s.spawn(move || {
             set_background_qos();
-            let mut buf: Vec<F128> = alloc_uninit_f128_vec(codeword_len);
+            let mut buf = alloc_maybe_uninit_vec::<F128>(codeword_len);
+            // SAFETY: `F128` is `Zeroable`; zeroing initializes every slot and
+            // faults every page.
             unsafe {
                 write_bytes(buf.as_mut_ptr(), 0u8, codeword_len);
+                assume_init_vec(buf)
             }
-            buf
         });
         let r = generate();
         (Some(h.join().unwrap()), r)

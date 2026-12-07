@@ -20,6 +20,7 @@
 use std::{
     alloc::{Layout, alloc_zeroed, handle_alloc_error},
     env::var,
+    mem::{ManuallyDrop, MaybeUninit, align_of, size_of},
     sync::OnceLock,
     thread::available_parallelism,
 };
@@ -31,7 +32,7 @@ use rayon::{ThreadPoolBuilder, current_num_threads};
 #[cfg(target_os = "linux")]
 use {std::collections::HashSet, std::fs::read_dir, std::fs::read_to_string};
 
-use crate::field::F128;
+use crate::field::{F128, F256};
 pub mod aggregate;
 pub mod bits;
 pub mod challenger;
@@ -95,40 +96,42 @@ pub fn init_perf_thread_pool() -> Option<usize> {
     }
 }
 
-/// Allocate a `Vec<T>` of length `n` whose contents are NOT zero-initialized.
-/// Caller MUST write every slot before reading it.
-///
-/// Used to skip the eager zero-init of large ping-pong buffers in hot prover
-/// paths (PCS open, Round-2 fold, NTT scratch, lincheck packing). At m=29 the
-/// zero-fill of a fresh 128 MB `vec![T::default(); n]` runs sequentially on
-/// the main thread (~22 ms), which caps the parallel speedup of those phases.
-///
-/// `T: Copy` ensures `T` has no Drop impl, so the leaked uninitialized
-/// elements are a no-op on drop.
-///
-/// # Safety contract
-///
-/// Reading uninitialized memory is UB per Rust's memory model regardless of
-/// whether all bit patterns are valid for `T`. Caller must ensure every slot
-/// is written before any read.
-// `uninit_vec` flags exactly this pattern; here it is the deliberate purpose of
-// the function (the safety contract above is what makes it sound).
-#[allow(clippy::uninit_vec)]
-pub(crate) fn alloc_uninit_vec<T: Copy>(n: usize) -> Vec<T> {
-    let mut v: Vec<T> = Vec::with_capacity(n);
-    // SAFETY:
-    // - capacity == n was just allocated, so set_len(n) is in bounds.
-    // - T: Copy implies !Drop, so leaking uninit elements is a no-op.
-    // - Caller upholds write-before-read.
+/// Allocate a `Vec<MaybeUninit<T>>` of length `n` without zero-initializing
+/// its elements. Callers initialize every slot and then convert via
+/// [`assume_init_vec`].
+pub(crate) fn alloc_maybe_uninit_vec<T>(n: usize) -> Vec<MaybeUninit<T>> {
+    let mut v: Vec<MaybeUninit<T>> = Vec::with_capacity(n);
+    // SAFETY: `MaybeUninit<T>` requires no initialization; capacity >= n was
+    // just allocated so `set_len(n)` is in bounds.
     unsafe {
         v.set_len(n);
     }
     v
 }
 
-/// Compatibility shim — same as `alloc_uninit_vec::<F128>(n)`.
-pub(crate) fn alloc_uninit_f128_vec(n: usize) -> Vec<F128> {
-    alloc_uninit_vec::<F128>(n)
+/// Convert a fully-initialized `Vec<MaybeUninit<T>>` into `Vec<T>` with zero
+/// copy or reallocation.
+///
+/// # Safety
+///
+/// Every element in `0..v.len()` must have been initialized.
+pub(crate) unsafe fn assume_init_vec<T>(v: Vec<MaybeUninit<T>>) -> Vec<T> {
+    let mut v = ManuallyDrop::new(v);
+    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
+    // SAFETY: `MaybeUninit<T>` is `#[repr(transparent)]` over `T`, so pointer
+    // alignment, element size, and allocation layout are identical. Caller
+    // guarantees all `len` elements are initialized.
+    unsafe { Vec::from_raw_parts(ptr.cast::<T>(), len, cap) }
+}
+
+/// Convert an initialized `Vec<T>` into `Vec<MaybeUninit<T>>` with zero copy,
+/// preserving length and capacity.
+pub(crate) fn vec_into_maybe_uninit<T>(v: Vec<T>) -> Vec<MaybeUninit<T>> {
+    let mut v = ManuallyDrop::new(v);
+    let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
+    // SAFETY: `MaybeUninit<T>` is `#[repr(transparent)]` over `T`, so layout
+    // is identical and initialized `T` values are valid `MaybeUninit<T>`.
+    unsafe { Vec::from_raw_parts(ptr.cast::<MaybeUninit<T>>(), len, cap) }
 }
 
 /// At/above this round width (in summed elements) a sumcheck round uses the full
@@ -232,6 +235,13 @@ unsafe impl Zeroable for u32 {}
 unsafe impl Zeroable for u64 {}
 unsafe impl Zeroable for usize {}
 unsafe impl Zeroable for F128 {}
+const _: () = {
+    assert!(size_of::<F256>() == 2 * size_of::<F128>());
+    assert!(align_of::<F256>() == align_of::<F128>());
+};
+// SAFETY: `F256` is `#[repr(C, align(16))]` with two `F128` fields and no
+// padding (asserted above); the all-zero bit pattern is `F256::ZERO`.
+unsafe impl Zeroable for F256 {}
 unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
 
 /// A length-`n` all-zero vector from `alloc_zeroed` — LAZY zero pages from

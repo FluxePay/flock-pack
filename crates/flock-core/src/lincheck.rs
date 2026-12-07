@@ -148,7 +148,7 @@ pub use crate::lincheck::union::{
     verify_union_deferred, verify_union_deferred_with_grinding, verify_union_with_grinding,
 };
 use crate::{
-    all_core_pool, alloc_uninit_vec,
+    all_core_pool, alloc_maybe_uninit_vec, assume_init_vec,
     challenger::Challenger,
     ecore_rich_topology,
     field::F128,
@@ -1128,8 +1128,7 @@ pub fn pack_z_lincheck(z_logical: &[bool], m: usize, k_log: usize) -> Vec<u8> {
     assert_eq!(n_outer % 8, 0, "need n_outer ≥ 8 for byte stripes");
     let n_stripes = n_outer / 8;
 
-    // Uninit alloc — every byte is written exactly once in the loop below.
-    let mut z_packed: Vec<u8> = alloc_uninit_vec(n_total / 8);
+    let mut z_packed = alloc_maybe_uninit_vec::<u8>(n_total / 8);
     for byte_idx in 0..n_stripes {
         for i_inner in 0..k {
             let mut byte = 0u8;
@@ -1140,10 +1139,11 @@ pub fn pack_z_lincheck(z_logical: &[bool], m: usize, k_log: usize) -> Vec<u8> {
                     byte |= 1u8 << r;
                 }
             }
-            z_packed[byte_idx * k + i_inner] = byte;
+            z_packed[byte_idx * k + i_inner].write(byte);
         }
     }
-    z_packed
+    // SAFETY: every slot `byte_idx * k + i_inner` in `0..n_total / 8` was written once.
+    unsafe { assume_init_vec(z_packed) }
 }
 
 /// Same output as [`pack_z_lincheck`] but reads bits from an F_{2^128}-packed
@@ -1156,10 +1156,7 @@ pub fn pack_z_lincheck_from_packed(z_packed_f128: &[F128], m: usize, k_log: usiz
     let n_outer = n_total / k;
     assert_eq!(n_outer % 8, 0, "need n_outer ≥ 8 for byte stripes");
 
-    // Uninit alloc — the par_chunks_mut loop below writes every byte of
-    // every k-byte stripe exactly once. Saves ~10 ms of sequential
-    // zero-fill at m=29 (64 MB byte buffer) on the main thread.
-    let mut z_packed: Vec<u8> = alloc_uninit_vec(n_total / 8);
+    let mut z_packed = alloc_maybe_uninit_vec::<u8>(n_total / 8);
     // Each stripe (byte_idx) writes a disjoint k-byte chunk — process them in
     // parallel. Inside one stripe, k independent output bytes.
     z_packed
@@ -1182,10 +1179,11 @@ pub fn pack_z_lincheck_from_packed(z_packed_f128: &[F128], m: usize, k_log: usiz
                         byte |= 1u8 << r;
                     }
                 }
-                chunk[i_inner] = byte;
+                chunk[i_inner].write(byte);
             }
         });
-    z_packed
+    // SAFETY: `par_chunks_mut(k)` partitions `0..n_total / 8` and writes every byte once.
+    unsafe { assume_init_vec(z_packed) }
 }
 
 /// A univariate-skip evaluation point in one of the two supported bases. Both

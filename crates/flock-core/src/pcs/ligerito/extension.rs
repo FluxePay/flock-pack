@@ -43,33 +43,31 @@ use crate::{
 /// Split extension values into the base-field table `g(b, x)`, with adjacent
 /// `(b=0, b=1)` values for every `x`.
 pub(super) fn split_coordinates(values: &[F256]) -> Vec<F128> {
-    // Uninitialized (every slot is written below, exact 2:1 zip), NOT pooled:
-    // see the note in `code_switch_message`.
-    let mut split: Vec<F128> = crate::alloc_uninit_vec(2 * values.len());
+    let mut split = crate::alloc_maybe_uninit_vec::<F128>(2 * values.len());
     split
         .par_chunks_exact_mut(2)
         .zip(values.par_iter())
         .for_each(|(out, value)| {
-            out[0] = value.c0;
-            out[1] = value.c1;
+            out[0].write(value.c0);
+            out[1].write(value.c1);
         });
-    split
+    // SAFETY: `par_chunks_exact_mut(2)` writes every slot of `split`.
+    unsafe { crate::assume_init_vec(split) }
 }
 
 /// Transport an extension-valued basis across the coordinate split. For each
 /// old basis value `B(x)`, the new pair is `(B(x), u B(x))`.
 pub(super) fn split_basis(values: &[F256]) -> Vec<F256> {
-    // Uninitialized (every slot is written below, exact 2:1 zip), NOT pooled:
-    // see the note in `code_switch_message`.
-    let mut split: Vec<F256> = crate::alloc_uninit_vec(2 * values.len());
+    let mut split = crate::alloc_maybe_uninit_vec::<F256>(2 * values.len());
     split
         .par_chunks_exact_mut(2)
         .zip(values.par_iter())
         .for_each(|(out, &value)| {
-            out[0] = value;
-            out[1] = F256::U * value;
+            out[0].write(value);
+            out[1].write(F256::U * value);
         });
-    split
+    // SAFETY: `par_chunks_exact_mut(2)` writes every slot of `split`.
+    unsafe { crate::assume_init_vec(split) }
 }
 
 /// Inner product after the coordinate split. This is also the final residual
@@ -1579,11 +1577,15 @@ impl SumcheckProver256 {
         // pool traffic shifts the eviction policy onto the fold's own
         // buffers (2026-09-01). Fresh allocations here are malloc-recycled
         // on warm proves and stay out of the pool's accounting.
-        let mut split_f: Vec<F256> = crate::alloc_uninit_vec(words.len());
+        let mut split_f = crate::alloc_maybe_uninit_vec::<F256>(words.len());
         split_f
             .par_iter_mut()
             .zip(words.par_iter())
-            .for_each(|(dst, &w)| *dst = F256::from(w));
+            .for_each(|(dst, &w)| {
+                dst.write(F256::from(w));
+            });
+        // SAFETY: `par_iter_mut` writes every slot of `split_f`.
+        let split_f = unsafe { crate::assume_init_vec(split_f) };
         drop(words);
         crate::scratch::give_f256(std::mem::replace(&mut self.f, split_f));
         let split_b = split_basis(&self.combined_basis);

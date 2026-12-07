@@ -248,7 +248,7 @@ fn fold_borrowed(src: &[F128], rho: F128) -> Vec<F128> {
     let half = src.len() / 2;
     let one_minus = F128::ONE + rho;
     // Pooled: every slot is written below, so the recycled buffer's stale
-    // contents are irrelevant (same contract as `alloc_uninit_f128_vec`).
+    // contents are overwritten.
     // Callers hand these back via `scratch::give_f128` once a layer is done.
     // This is resource hygiene, not a speed win — measured neutral at μ=20,
     // since the fold is bound by memory traffic rather than by the allocator.

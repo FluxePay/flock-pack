@@ -68,7 +68,7 @@ pub(crate) use crate::zerocheck::multilinear::kernels::aarch64::fold_one_row_neo
 #[cfg(all(target_arch = "aarch64", any(test, not(target_feature = "aes"))))]
 use crate::zerocheck::multilinear::kernels::aarch64::fold_one_row_neon_unchecked_8;
 use crate::{
-    alloc_uninit_f128_vec,
+    alloc_zeroed_vec,
     bits::lowest_one,
     field::{F128, F256Unreduced, PHI_8_TABLE},
     scratch::take_f128,
@@ -1080,9 +1080,8 @@ pub fn fold_and_compute_round_pair_optimized(
     r_next: &[F128],
 ) -> (Vec<F128>, Vec<F128>, F128, F128) {
     let half = a.len() / 2;
-    // Uninit alloc — `_into` writes every slot of a_new/b_new.
-    let mut a_new = alloc_uninit_f128_vec(half);
-    let mut b_new = alloc_uninit_f128_vec(half);
+    let mut a_new = alloc_zeroed_vec::<F128>(half);
+    let mut b_new = alloc_zeroed_vec::<F128>(half);
     let (m1, mi) = fold_and_compute_round_pair_into(a, b, &mut a_new, &mut b_new, r_fold, r_next);
     (a_new, b_new, m1, mi)
 }

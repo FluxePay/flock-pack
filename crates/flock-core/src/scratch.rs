@@ -9,23 +9,79 @@
 //!
 //! The pool recycles those buffers across phases and across proves: `take`
 //! hands out a previously-used buffer when one with enough capacity exists,
-//! `give` returns a buffer for later reuse. Contents are NOT cleared —
-//! `take` has the same write-before-read contract as
-//! [`crate::alloc_uninit_vec`].
+//! `give` returns a buffer for later reuse. Returned buffers are always fully
+//! initialized (recycled buffers may contain stale data from a previous use;
+//! cold misses use OS lazy zero pages), so callers still write every slot they
+//! depend on, while every returned `Vec<T>` upholds Rust's validity invariant.
 //!
 //! Steady-state retention is bounded by [`MAX_POOLED`] buffers (~640 MB for
 //! the m = 29 prove set). Call [`clear`] to release everything to the OS,
 //! e.g. after the last prove of a batch.
 
-use core::{mem::size_of, ops::Range};
+use core::{
+    mem::{MaybeUninit, size_of},
+    ops::Range,
+};
 use std::{env::var_os, mem::ManuallyDrop, ptr::write_bytes, sync::Mutex};
 
 use rayon::prelude::{IntoParallelRefMutIterator, ParallelIterator, ParallelSliceMut};
 
 use crate::{
-    alloc_uninit_vec, alloc_zeroed_vec,
+    Zeroable, alloc_maybe_uninit_vec, alloc_zeroed_vec, assume_init_vec,
     field::{F128, F256},
+    vec_into_maybe_uninit,
 };
+
+/// Pooled scratch buffer tracking its initialized prefix.
+///
+/// `buf[..init_len]` is guaranteed initialized; `buf[init_len..cap]` may be
+/// uninitialized (e.g., spare capacity from `Vec::with_capacity` or a shrunk
+/// buffer). On reuse, any gap `init_len..n` is zero-initialized before
+/// converting back to `Vec<T>`.
+struct PooledBuf<T> {
+    buf: Vec<MaybeUninit<T>>,
+    init_len: usize,
+    tag: u64,
+}
+
+impl<T: Zeroable + Send> PooledBuf<T> {
+    fn from_vec(v: Vec<T>, tag: u64) -> Self {
+        let init_len = v.len();
+        Self {
+            buf: vec_into_maybe_uninit(v),
+            init_len,
+            tag,
+        }
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Materialize a fully-initialized `Vec<T>` of length `n <= capacity()`.
+    /// Zero-initializes only `init_len..n` when `init_len < n`.
+    fn into_initialized_vec(mut self, n: usize, par_chunk: usize) -> Vec<T> {
+        debug_assert!(n <= self.buf.capacity());
+        // SAFETY: `MaybeUninit<T>` requires no initialization and `n <= cap`.
+        unsafe { self.buf.set_len(n) };
+        if self.init_len < n {
+            let gap = &mut self.buf[self.init_len..n];
+            if gap.len() >= par_chunk {
+                gap.par_chunks_mut(par_chunk).for_each(|c| {
+                    // SAFETY: `T: Zeroable`; writing zero bytes initializes every element.
+                    unsafe { write_bytes(c.as_mut_ptr(), 0u8, c.len()) };
+                });
+            } else {
+                // SAFETY: `T: Zeroable`; writing zero bytes initializes every element.
+                unsafe { write_bytes(gap.as_mut_ptr(), 0u8, gap.len()) };
+            }
+        }
+        // SAFETY: `0..min(init_len, n)` was already initialized and `init_len..n`
+        // (when non-empty) was zero-initialized above.
+        unsafe { assume_init_vec(self.buf) }
+    }
+}
 
 /// Pool entries carry a provenance tag (0 = none): a producer that returns a
 /// buffer whose byte contents it can vouch for attaches a layout-specific
@@ -34,7 +90,7 @@ use crate::{
 /// constant regions. Any other custody event — an untagged take, a
 /// different-tag take — clears the tag, so a hit can only ever alias bytes
 /// with a buffer that genuinely holds a previous run of the same layout.
-static POOL: Mutex<Vec<(Vec<F128>, u64)>> = Mutex::new(Vec::new());
+static POOL: Mutex<Vec<PooledBuf<F128>>> = Mutex::new(Vec::new());
 
 /// Max buffers retained. The m=29 prove cycle gives ~18 distinct buffers:
 /// witness z/a/b, the L0 codeword, zerocheck's 2 fold outputs + 2 ping-pong
@@ -60,16 +116,15 @@ static POOL: Mutex<Vec<(Vec<F128>, u64)>> = Mutex::new(Vec::new());
 const MAX_POOLED: usize = 48;
 
 /// Take a length-`n` `F128` vector, preferring a pooled buffer (smallest
-/// capacity ≥ `n`); falls back to a fresh uninitialized allocation.
+/// capacity ≥ `n`); falls back to a fresh OS lazy-zeroed allocation.
 ///
-/// Contents are UNINITIALIZED in both cases — recycled buffers hold stale
-/// data from a previous use. Caller MUST write every slot before reading it
-/// (same contract as [`crate::alloc_uninit_vec`]).
+/// Returned elements are always initialized, though recycled buffers hold stale
+/// data from a previous use. Callers must write every slot they depend on.
 pub fn take_f128(n: usize) -> Vec<F128> {
     if let Some(v) = try_take_f128(n) {
         return v;
     }
-    alloc_uninit_vec(n)
+    alloc_zeroed_vec(n)
 }
 
 /// Pool-only variant of [`take_f128`]: returns `None` instead of falling
@@ -78,24 +133,25 @@ pub fn take_f128(n: usize) -> Vec<F128> {
 /// supply an already-resident buffer).
 pub(crate) fn try_take_f128(n: usize) -> Option<Vec<F128>> {
     let mut pool = POOL.lock().unwrap();
-    // Prefer a buffer within a 4x capacity window; fall back to any fitting
-    // buffer. Per-take this is never worse than smallest-fitting alone: the
-    // fallback IS the old policy. Measured (attribution probe, controlled
-    // pairs): far-oversized idle buffers served small dense-domain requests
-    // several times slower than right-class cycling ones (the nu14 combine
-    // and nu18 Ligerito anomalies), while large requests still want the
-    // oversized-but-resident fallback over a fresh allocation.
+    // Prefer a buffer within a 4x capacity window (preferring `init_len >= n`
+    // to avoid zeroing spare capacity, then smallest capacity); fall back to
+    // any fitting buffer.
+    let better = |cand: &PooledBuf<F128>, cur: &PooledBuf<F128>| -> bool {
+        let cand_ready = cand.init_len >= n;
+        let cur_ready = cur.init_len >= n;
+        (cand_ready && !cur_ready) || (cand_ready == cur_ready && cand.capacity() < cur.capacity())
+    };
     let mut best: Option<usize> = None;
     let mut best_windowed: Option<usize> = None;
-    for (i, (v, _)) in pool.iter().enumerate() {
-        if v.capacity() < n {
+    for (i, entry) in pool.iter().enumerate() {
+        if entry.capacity() < n {
             continue;
         }
-        if best.is_none_or(|b: usize| v.capacity() < pool[b].0.capacity()) {
+        if best.is_none_or(|b: usize| better(entry, &pool[b])) {
             best = Some(i);
         }
-        if v.capacity() < 4 * n.max(1)
-            && best_windowed.is_none_or(|b: usize| v.capacity() < pool[b].0.capacity())
+        if entry.capacity() < 4 * n.max(1)
+            && best_windowed.is_none_or(|b: usize| better(entry, &pool[b]))
         {
             best_windowed = Some(i);
         }
@@ -103,22 +159,17 @@ pub(crate) fn try_take_f128(n: usize) -> Option<Vec<F128>> {
     let best = best_windowed.or(best);
     if let Some(i) = best {
         // Untagged custody: the tag (if any) dies here.
-        let (mut v, _) = pool.swap_remove(i);
+        let entry = pool.swap_remove(i);
         drop(pool);
         if var_os("FLOCK_POOL_TRACE").is_some() {
             eprintln!(
                 "      [pool] take_f128 n=2^{:.1} cap=2^{:.1} ({}x)",
                 (n as f64).log2(),
-                (v.capacity() as f64).log2(),
-                v.capacity() / n.max(1),
+                (entry.capacity() as f64).log2(),
+                entry.capacity() / n.max(1),
             );
         }
-        v.clear();
-        // SAFETY: capacity ≥ n was checked above; F128: Copy (no Drop), so
-        // exposing uninit/stale elements is sound to *hold* — the caller
-        // upholds write-before-read per this function's contract.
-        unsafe { v.set_len(n) };
-        return Some(v);
+        return Some(entry.into_initialized_vec(n, 1 << 16));
     }
     if var_os("FLOCK_POOL_TRACE").is_some() {
         eprintln!(
@@ -130,21 +181,7 @@ pub(crate) fn try_take_f128(n: usize) -> Option<Vec<F128>> {
 }
 
 /// Return a buffer to the pool for reuse. When the pool is full, the
-/// smallest-capacity buffer is evicted (large buffers are the expensive ones
-/// to re-fault; a run that ramps problem sizes upward must not get its big
-/// buffers crowded out by stale small ones).
-///
-/// TRIED AND REJECTED (2026-07-28): byte-budgeted eviction, largest-first, to
-/// stop zerocheck's capacity-scaled giants (12.9 GB at nu = 18) from crowding
-/// out the dense set the open cycles. A single-session A/B over budgets
-/// 4 / 12 / 24 / 512 GB moved the nu = 18 steady total by NOTHING
-/// (132.5 / 132.6 / 134.6 / 133.7; nu = 14 113.5 / 114.3 / 113.0 / 113.2).
-/// Per-phase it is a zero-sum dial — shedding the giants takes the open's
-/// oversized takes from 32-256x down to right-sized (`ligerito` -6 ms) and
-/// hands the same back to the zerocheck tail, which then re-faults them.
-/// Cross-session measurement made it look like a ~3 ms win; it is not one.
-/// The residual is the capacity-scaled buffers EXISTING, which no eviction
-/// policy can address — see the live-span note on zerocheck's fold output.
+/// smallest-capacity buffer in the most-populated log2 size class is evicted.
 pub fn give_f128(v: Vec<F128>) {
     give_f128_tagged(v, 0)
 }
@@ -153,12 +190,19 @@ pub fn give_f128(v: Vec<F128>) {
 /// when the pool held a buffer given back via [`give_f128_tagged`] with this
 /// exact `tag` and length `n` — its contents are then EXACTLY the previous
 /// producer's output, so layout-constant regions need not be rewritten.
-/// On a miss the buffer is ordinary uninitialized scratch. `tag` 0 never hits.
+/// On a miss the buffer is ordinary scratch. `tag` 0 never hits.
 pub fn take_f128_tagged(n: usize, tag: u64) -> (Vec<F128>, bool) {
     if tag != 0 {
         let mut pool = POOL.lock().unwrap();
-        if let Some(i) = pool.iter().position(|(v, t)| *t == tag && v.len() == n) {
-            let (v, _) = pool.swap_remove(i);
+        if let Some(i) = pool
+            .iter()
+            .position(|e| e.tag == tag && e.init_len == n && e.buf.len() == n)
+        {
+            let entry = pool.swap_remove(i);
+            drop(pool);
+            // SAFETY: `entry.init_len == n == entry.buf.len()`, so all `n`
+            // elements are initialized with the producer's exact contents.
+            let v = unsafe { assume_init_vec(entry.buf) };
             return (v, true);
         }
     }
@@ -171,17 +215,16 @@ pub fn give_f128_tagged(v: Vec<F128>, tag: u64) {
     if v.capacity() == 0 {
         return;
     }
+    let entry = PooledBuf::from_vec(v, tag);
     let mut pool = POOL.lock().unwrap();
-    pool.push((v, tag));
+    pool.push(entry);
     if pool.len() > MAX_POOLED {
         // Evict from the most-populated log2 size class (tie: the smallest
-        // buffer in it). Always-evict-smallest let a prewarmed set of large
-        // buffers permanently starve the actively-cycling smaller class —
-        // every give of the hot size evicted the buffer just given.
+        // buffer in it).
         let class_of = |c: usize| usize::BITS - c.leading_zeros();
         let mut counts = [0u32; 65];
-        for (b, _) in pool.iter() {
-            counts[class_of(b.capacity()) as usize] += 1;
+        for e in pool.iter() {
+            counts[class_of(e.capacity()) as usize] += 1;
         }
         let crowded = (0..counts.len())
             .max_by_key(|&k| counts[k])
@@ -189,8 +232,8 @@ pub fn give_f128_tagged(v: Vec<F128>, tag: u64) {
         let victim = pool
             .iter()
             .enumerate()
-            .filter(|(_, (b, _))| class_of(b.capacity()) as usize == crowded)
-            .min_by_key(|(_, (b, _))| b.capacity())
+            .filter(|(_, e)| class_of(e.capacity()) as usize == crowded)
+            .min_by_key(|(_, e)| e.capacity())
             .map(|(i, _)| i)
             .expect("crowded class non-empty");
         pool.swap_remove(victim);
@@ -202,28 +245,27 @@ pub fn give_f128_tagged(v: Vec<F128>, tag: u64) {
 /// align 16 — `Layout::array::<F256>(n) == Layout::array::<F128>(2n)`), so
 /// the F256 fold chain recycles the same physical buffers the F128 phases
 /// cycle (witness, codeword, ping-pong) instead of faulting fresh pages
-/// every prove. A split pool was the shape of the measured "+24% open_batch"
-/// trap in [`give_f128`]'s doc — do not separate them.
-///
-/// Same write-before-read contract as [`take_f128`].
+/// every prove.
 pub fn take_f256(n: usize) -> Vec<F256> {
-    if let Some(v) = try_take_f128(2 * n) {
+    let n2 = n.checked_mul(2).expect("F256 allocation size overflows");
+    if let Some(v) = try_take_f128(n2) {
         // Reinterpreting requires an even F128 capacity so the F256 vec's
         // drop layout (`Layout::array::<F256>(cap/2)`) matches the
         // allocation. Practically every pooled buffer is a power-of-two
-        // size; an odd-capacity stray just goes back untouched.
+        // size; an odd-capacity stray goes back untouched.
         if v.capacity().is_multiple_of(2) {
             let mut v = ManuallyDrop::new(v);
             let (ptr, cap) = (v.as_mut_ptr(), v.capacity());
-            // SAFETY: identical allocation layout (asserted even capacity);
-            // both types are Copy PODs valid for every bit pattern; len n
-            // ≤ cap/2 holds because take gave len 2n ≤ cap. Contents stay
-            // uninitialized per the take contract.
-            return unsafe { Vec::from_raw_parts(ptr as *mut F256, n, cap / 2) };
+            // SAFETY: identical allocation layout (even capacity asserted above
+            // and layout verified at compile time in `lib.rs`); both types are
+            // Copy PODs valid for every bit pattern; `try_take_f128(2 * n)`
+            // initialized all `2 * n` `F128` elements, so all `n` `F256`
+            // elements are initialized and `n <= cap / 2`.
+            return unsafe { Vec::from_raw_parts(ptr.cast::<F256>(), n, cap / 2) };
         }
         give_f128(v);
     }
-    alloc_uninit_vec(n)
+    alloc_zeroed_vec(n)
 }
 
 /// Return an `F256` buffer to the shared pool (see [`take_f256`]).
@@ -231,9 +273,9 @@ pub fn give_f256(v: Vec<F256>) {
     let mut v = ManuallyDrop::new(v);
     let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
     // SAFETY: exact inverse of the reinterpretation in [`take_f256`] —
-    // identical allocation layout, POD contents, doubled len/cap in F128
-    // units.
-    give_f128(unsafe { Vec::from_raw_parts(ptr as *mut F128, 2 * len, 2 * cap) });
+    // identical allocation layout, initialized POD contents, doubled len/cap
+    // in F128 units.
+    give_f128(unsafe { Vec::from_raw_parts(ptr.cast::<F128>(), 2 * len, 2 * cap) });
 }
 
 // ---------------------------------------------------------------------------
@@ -339,52 +381,53 @@ pub fn give_zeroed_f128(mut v: Vec<F128>, dirty: &[Range<usize>]) {
 // write (the stripe's per-group tail rows), which is a few percent.
 // ---------------------------------------------------------------------------
 
-static U8_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static U8_POOL: Mutex<Vec<PooledBuf<u8>>> = Mutex::new(Vec::new());
 
 /// Max byte buffers retained. One stripe per slot in flight, plus headroom.
 const MAX_POOLED_U8: usize = 4;
 
-/// Take a length-`n` byte vector, preferring a pooled buffer (smallest
-/// capacity ≥ `n`); falls back to a fresh zeroed allocation.
+/// Take a length-`n` byte vector, preferring a pooled buffer (preferring
+/// `init_len >= n`, then smallest capacity ≥ `n`); falls back to a fresh
+/// OS lazy-zeroed allocation.
 ///
-/// Contents are UNSPECIFIED when a pooled buffer is returned — stale bytes
-/// from a previous use. The caller MUST write or explicitly zero every byte it
-/// later reads (same contract as [`take_f128`]).
+/// Returned bytes are always initialized, though recycled buffers may hold
+/// stale bytes from a previous use. Callers must write or explicitly zero
+/// every byte they depend on.
 pub fn take_u8(n: usize) -> Vec<u8> {
     let mut pool = U8_POOL.lock().unwrap();
+    let better = |cand: &PooledBuf<u8>, cur: &PooledBuf<u8>| -> bool {
+        let cand_ready = cand.init_len >= n;
+        let cur_ready = cur.init_len >= n;
+        (cand_ready && !cur_ready) || (cand_ready == cur_ready && cand.capacity() < cur.capacity())
+    };
     let mut best: Option<usize> = None;
-    for (i, v) in pool.iter().enumerate() {
-        if v.capacity() >= n && best.is_none_or(|b| v.capacity() < pool[b].capacity()) {
+    for (i, entry) in pool.iter().enumerate() {
+        if entry.capacity() >= n && best.is_none_or(|b| better(entry, &pool[b])) {
             best = Some(i);
         }
     }
     if let Some(i) = best {
-        let mut v = pool.swap_remove(i);
+        let entry = pool.swap_remove(i);
         drop(pool);
-        v.clear();
-        // SAFETY: capacity ≥ n checked above; u8 has no Drop and every bit
-        // pattern is valid, so exposing stale bytes is sound to hold — the
-        // caller upholds write-or-zero-before-read per this contract.
-        unsafe { v.set_len(n) };
-        return v;
+        return entry.into_initialized_vec(n, 1 << 20);
     }
     drop(pool);
-    vec![0u8; n]
+    alloc_zeroed_vec(n)
 }
 
-/// Return a byte buffer for reuse. Smallest-capacity eviction, as
-/// [`give_f128`].
+/// Return a byte buffer for reuse. Smallest-capacity eviction.
 pub fn give_u8(v: Vec<u8>) {
     if v.capacity() == 0 {
         return;
     }
+    let entry = PooledBuf::from_vec(v, 0);
     let mut pool = U8_POOL.lock().unwrap();
-    pool.push(v);
+    pool.push(entry);
     if pool.len() > MAX_POOLED_U8 {
         let smallest = pool
             .iter()
             .enumerate()
-            .min_by_key(|(_, v)| v.capacity())
+            .min_by_key(|(_, e)| e.capacity())
             .map(|(i, _)| i)
             .expect("pool non-empty");
         pool.swap_remove(smallest);
@@ -434,7 +477,7 @@ const PREWARM_BUDGET_BYTES: usize = 8 << 30;
 /// would still be handed out by `take` and fault during the prove, which is
 /// exactly the cost this is trying to place off the prove path.
 fn prewarm_sets(sets: &[(usize, usize, usize)]) {
-    let mut bufs: Vec<Vec<F128>> = Vec::new();
+    let mut bufs: Vec<Vec<MaybeUninit<F128>>> = Vec::new();
     let mut budget = PREWARM_BUDGET_BYTES;
     let w = size_of::<F128>();
     for &(m, n_large, n_small) in sets {
@@ -448,20 +491,25 @@ fn prewarm_sets(sets: &[(usize, usize, usize)]) {
                     break;
                 }
                 budget -= bytes;
-                bufs.push(take_f128(len));
+                let buf = match try_take_f128(len) {
+                    Some(v) => vec_into_maybe_uninit(v),
+                    None => alloc_maybe_uninit_vec(len),
+                };
+                bufs.push(buf);
             }
         }
     }
-    // First-touch every page of every buffer, all cores. Already-resident
-    // (re-warmed) buffers cost a fast memset; fresh ones fault here, once.
+    // First-touch and zero-initialize every page of every buffer across all
+    // cores before converting to `Vec<F128>`.
     bufs.par_iter_mut().for_each(|b| {
         b.par_chunks_mut(1 << 16).for_each(|chunk| {
-            // SAFETY: F128 is plain bytes (no Drop); zero is a valid pattern.
+            // SAFETY: `F128` is `Zeroable`; writing zero bytes initializes every slot.
             unsafe { write_bytes(chunk.as_mut_ptr(), 0u8, chunk.len()) }
         });
     });
     for b in bufs {
-        give_f128(b);
+        // SAFETY: every element in `0..b.len()` was zero-initialized above.
+        give_f128(unsafe { assume_init_vec(b) });
     }
 }
 
@@ -476,8 +524,13 @@ pub fn clear() {
 mod tests {
     use std::sync::{Mutex, MutexGuard};
 
-    use crate::scratch::{
-        F128, MAX_POOLED, POOL, clear, give_f128, give_zeroed_f128, take_f128, take_zeroed_f128,
+    use crate::{
+        field::F256,
+        scratch::{
+            F128, MAX_POOLED, POOL, clear, give_f128, give_f128_tagged, give_f256, give_u8,
+            give_zeroed_f128, prewarm_sets, take_f128, take_f128_tagged, take_f256, take_u8,
+            take_zeroed_f128,
+        },
     };
 
     /// The pool is process-global and these tests `clear()` it, so they must
@@ -486,6 +539,22 @@ mod tests {
     fn serial() -> MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn cold_takes_are_initialized_and_readable() {
+        let _serial = serial();
+        clear();
+        let f128 = take_f128(1024);
+        assert_eq!(f128.len(), 1024);
+        assert!(f128.iter().all(|w| w.is_zero()));
+        let f256 = take_f256(512);
+        assert_eq!(f256.len(), 512);
+        assert!(f256.iter().all(|w| *w == F256::ZERO));
+        let bytes = take_u8(4096);
+        assert_eq!(bytes.len(), 4096);
+        assert!(bytes.iter().all(|&b| b == 0));
+        clear();
     }
 
     #[test]
@@ -498,10 +567,154 @@ mod tests {
         }
         let ptr = v.as_ptr();
         give_f128(v);
-        // Same capacity request gets the same allocation back.
+        // Smaller request within the pool window gets the same allocation back.
         let v2 = take_f128(512);
         assert_eq!(v2.as_ptr(), ptr);
         assert_eq!(v2.len(), 512);
+        assert!(v2.iter().all(|&w| w == F128 { lo: 7, hi: 9 }));
+        clear();
+    }
+
+    #[test]
+    fn shrink_then_regrow_initializes_gap() {
+        let _serial = serial();
+        clear();
+        let mut v = take_f128(1024);
+        for slot in v.iter_mut() {
+            *slot = F128 { lo: 11, hi: 22 };
+        }
+        let ptr = v.as_ptr();
+        give_f128(v);
+        // Take a smaller prefix, then give it back (recording init_len = 256).
+        let shrunk = take_f128(256);
+        assert_eq!(shrunk.as_ptr(), ptr);
+        give_f128(shrunk);
+        // Regrow to full capacity: 0..256 preserved, 256..1024 zero-initialized.
+        let regrown = take_f128(1024);
+        assert_eq!(regrown.as_ptr(), ptr);
+        assert_eq!(regrown.len(), 1024);
+        assert!(regrown[..256].iter().all(|&w| w == F128 { lo: 11, hi: 22 }));
+        assert!(regrown[256..].iter().all(|w| w.is_zero()));
+        clear();
+    }
+
+    #[test]
+    fn give_with_spare_capacity_initializes_uninit_tail() {
+        let _serial = serial();
+        clear();
+        let mut v: Vec<F128> = Vec::with_capacity(512);
+        v.push(F128 { lo: 1, hi: 2 });
+        let ptr = v.as_ptr();
+        give_f128(v);
+        let taken = take_f128(512);
+        assert_eq!(taken.as_ptr(), ptr);
+        assert_eq!(taken[0], F128 { lo: 1, hi: 2 });
+        assert!(taken[1..].iter().all(|w| w.is_zero()));
+
+        // Zero-length Vec with spare capacity.
+        let empty_cap: Vec<F128> = Vec::with_capacity(256);
+        let ptr2 = empty_cap.as_ptr();
+        give_f128(empty_cap);
+        let taken2 = take_f128(256);
+        assert_eq!(taken2.as_ptr(), ptr2);
+        assert!(taken2.iter().all(|w| w.is_zero()));
+        clear();
+    }
+
+    #[test]
+    fn take_f256_even_and_odd_capacity() {
+        let _serial = serial();
+        clear();
+        // Even capacity F128 buffer is reused for F256 and round-trips back.
+        let even = vec![F128 { lo: 3, hi: 4 }; 512];
+        let even_ptr = even.as_ptr();
+        give_f128(even);
+        let v256 = take_f256(256);
+        assert_eq!(v256.as_ptr().cast::<F128>(), even_ptr);
+        assert_eq!(v256.len(), 256);
+        assert!(v256.iter().all(|w| w.c0 == F128 { lo: 3, hi: 4 } && w.c1 == F128 { lo: 3, hi: 4 }));
+        give_f256(v256);
+        let back = take_f128(512);
+        assert_eq!(back.as_ptr(), even_ptr);
+
+        // Odd capacity F128 buffer is declined by take_f256 and returned to pool.
+        clear();
+        let mut odd = Vec::with_capacity(513);
+        odd.resize(513, F128 { lo: 5, hi: 6 });
+        let odd_ptr = odd.as_ptr();
+        assert_eq!(odd.capacity(), 513);
+        give_f128(odd);
+        let v256_fresh = take_f256(256);
+        assert_ne!(v256_fresh.as_ptr().cast::<F128>(), odd_ptr);
+        assert!(v256_fresh.iter().all(|w| *w == F256::ZERO));
+        // Odd buffer is still available for F128 takes.
+        let reclaimed = take_f128(513);
+        assert_eq!(reclaimed.as_ptr(), odd_ptr);
+        clear();
+    }
+
+    #[test]
+    fn take_f128_tagged_hit_and_miss() {
+        let _serial = serial();
+        clear();
+        let mut v = take_f128(256);
+        for (i, slot) in v.iter_mut().enumerate() {
+            *slot = F128 { lo: i as u64, hi: 99 };
+        }
+        let ptr = v.as_ptr();
+        give_f128_tagged(v, 0xCAFE);
+
+        // Wrong tag misses (and does not claim the tagged buffer as a hit).
+        let (miss_buf, hit) = take_f128_tagged(256, 0xBEEF);
+        assert!(!hit);
+        // Untagged fallback reused the buffer, stripping its tag.
+        assert_eq!(miss_buf.as_ptr(), ptr);
+        give_f128_tagged(miss_buf, 0xCAFE);
+
+        // Exact tag + exact len hits and preserves contents.
+        let (hit_buf, hit) = take_f128_tagged(256, 0xCAFE);
+        assert!(hit);
+        assert_eq!(hit_buf.as_ptr(), ptr);
+        assert_eq!(hit_buf[42], F128 { lo: 42, hi: 99 });
+
+        // Wrong length misses even with matching tag.
+        give_f128_tagged(hit_buf, 0xCAFE);
+        let (wrong_len, hit) = take_f128_tagged(128, 0xCAFE);
+        assert!(!hit);
+        assert_eq!(wrong_len.len(), 128);
+
+        // Tag 0 never hits.
+        give_f128_tagged(wrong_len, 0);
+        let (_, hit) = take_f128_tagged(128, 0);
+        assert!(!hit);
+        clear();
+    }
+
+    #[test]
+    fn take_u8_spare_capacity_initializes_tail() {
+        let _serial = serial();
+        clear();
+        let mut v: Vec<u8> = Vec::with_capacity(4096);
+        v.extend_from_slice(&[0xAB; 128]);
+        let ptr = v.as_ptr();
+        give_u8(v);
+        let taken = take_u8(4096);
+        assert_eq!(taken.as_ptr(), ptr);
+        assert_eq!(taken.len(), 4096);
+        assert!(taken[..128].iter().all(|&b| b == 0xAB));
+        assert!(taken[128..].iter().all(|&b| b == 0));
+        clear();
+    }
+
+    #[test]
+    fn prewarm_sets_initializes_buffers() {
+        let _serial = serial();
+        clear();
+        prewarm_sets(&[(10, 1, 1)]);
+        let big = take_f128(1 << 4);
+        assert!(big.iter().all(|w| w.is_zero()));
+        let small = take_f128(1 << 3);
+        assert!(small.iter().all(|w| w.is_zero()));
         clear();
     }
 

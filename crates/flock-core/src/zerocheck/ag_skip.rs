@@ -2149,7 +2149,7 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     use crate::{
-        alloc_uninit_f128_vec,
+        alloc_zeroed_vec,
         challenger::FsChallenger,
         genus95_curve_code::{
             BaseMessage, SAMPLE_ATTEMPT_BUDGET, base_evaluation_functional,
@@ -2446,14 +2446,14 @@ mod tests {
             let mut tail = friendly[i + 1..N_INNER].to_vec();
             tail.extend_from_slice(&r_outer);
             r_next[1..].copy_from_slice(&tail);
-            let mut a_gen = alloc_uninit_f128_vec(half);
-            let mut b_gen = alloc_uninit_f128_vec(half);
+            let mut a_gen = alloc_zeroed_vec::<F128>(half);
+            let mut b_gen = alloc_zeroed_vec::<F128>(half);
             let msg_gen =
                 fold_and_compute_round_pair_into(&a, &b, &mut a_gen, &mut b_gen, rho, &r_next);
 
             // Friendly-Horner kernel.
-            let mut a_fr = alloc_uninit_f128_vec(half);
-            let mut b_fr = alloc_uninit_f128_vec(half);
+            let mut a_fr = alloc_zeroed_vec::<F128>(half);
+            let mut b_fr = alloc_zeroed_vec::<F128>(half);
             let lo_size = 1usize << (N_INNER - 1 - i); // 2^{6-i}
             let c_inv = friendly_norm(i);
             let (lo, hi) = (&split.lo, &split.hi);

@@ -94,7 +94,7 @@ use rayon::prelude::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    alloc_uninit_f128_vec,
+    alloc_maybe_uninit_vec, alloc_zeroed_vec, assume_init_vec,
     bits::lowest_one,
     challenger::{Challenger, grinding_bits_for_degree},
     field::F128,
@@ -338,7 +338,7 @@ fn generate_f_and_claim(
     let eq_row = build_eq_table(z_row);
     let eq_col = build_eq_table(z_col);
     let prefix = &params.col_prefix_sums;
-    let mut b = alloc_uninit_f128_vec(len);
+    let mut b = alloc_maybe_uninit_vec::<F128>(len);
 
     if len == 1 {
         // m = 0: single element, no sumcheck rounds (and no pairs).
@@ -348,7 +348,9 @@ fn generate_f_and_claim(
             let col = prefix.partition_point(|&t| t == 0).saturating_sub(1);
             eq_row[0] * eq_col[col]
         };
-        b[0] = bi;
+        b[0].write(bi);
+        // SAFETY: `len == 1` and slot 0 was written above.
+        let b = unsafe { assume_init_vec(b) };
         return (b, q[0] * bi, F128::ZERO, F128::ZERO);
     }
 
@@ -362,7 +364,7 @@ fn generate_f_and_claim(
         .map(|(ci, b_chunk)| {
             let g0 = ci * CHUNK;
             let q_chunk = &q[g0..g0 + b_chunk.len()];
-            fill_weight_range(b_chunk, g0, area, prefix, &eq_row, &eq_col);
+            let b_chunk = fill_weight_range(b_chunk, g0, area, prefix, &eq_row, &eq_col);
             let mut acc = F128::ZERO;
             let mut m_one = F128::ZERO;
             let mut m_inf = F128::ZERO;
@@ -383,6 +385,8 @@ fn generate_f_and_claim(
             || (F128::ZERO, F128::ZERO, F128::ZERO),
             |(a, b1, c), (d, e, f)| (a + d, b1 + e, c + f),
         );
+    // SAFETY: `fill_weight_range` initializes every slot of every chunk of `b`.
+    let b = unsafe { assume_init_vec(b) };
     (b, v, g_one, g_inf)
 }
 
@@ -390,22 +394,25 @@ fn generate_f_and_claim(
 /// z_col)` for `e ∈ [g0, g0 + out.len())`, zero past `area` — the single
 /// source of truth for the weight formula, shared by the element-paired and
 /// block-paired drivers. One binary search per range, then an advancing
-/// column cursor.
+/// column cursor. Returns the initialized slice.
 #[inline]
-fn fill_weight_range(
-    out: &mut [F128],
+fn fill_weight_range<'a>(
+    out: &'a mut [core::mem::MaybeUninit<F128>],
     g0: usize,
     area: usize,
     prefix: &[u64],
     eq_row: &[F128],
     eq_col: &[F128],
-) {
+) -> &'a mut [F128] {
     if g0 >= area {
         // Wholly past the jagged area — bulk zero instead of an eq product
         // (and a column-cursor step) per element. Under the lane-major
         // commit this is the stack's zero tail, i.e. whole lanes.
-        out.fill(F128::ZERO);
-        return;
+        out.fill(core::mem::MaybeUninit::new(F128::ZERO));
+        // SAFETY: every slot of `out` was just initialized to `F128::ZERO`.
+        return unsafe {
+            core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<F128>(), out.len())
+        };
     }
     // Walk COLUMN SEGMENTS, not elements: within a column `eq_col` is constant
     // and the row index runs contiguously, so a segment is a run of `eq_row`
@@ -429,12 +436,14 @@ fn fill_weight_range(
         let ec = eq_col[col];
         let n = seg_end - i;
         for (k, slot) in out[pos..pos + n].iter_mut().enumerate() {
-            *slot = eq_row[row0 + k] * ec;
+            slot.write(eq_row[row0 + k] * ec);
         }
         pos += n;
         i = seg_end;
     }
-    out[pos..].fill(F128::ZERO);
+    out[pos..].fill(core::mem::MaybeUninit::new(F128::ZERO));
+    // SAFETY: `0..pos` was written in the segment loop and `pos..` was zeroed above.
+    unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<F128>(), out.len()) }
 }
 
 /// Prover for the jagged reduction. Given the dense multilinear `q` (length
@@ -487,10 +496,10 @@ pub(crate) fn prove_main<C: Challenger>(
     // (len/2 buffers) — the write always fits the smaller of the pair. F128
     // addition is XOR, so the parallel tree reduction is bit-identical to a
     // serial fold.
-    let mut sa = alloc_uninit_f128_vec(len / 2);
-    let mut sb = alloc_uninit_f128_vec(len / 2);
-    let mut a = alloc_uninit_f128_vec(len / 4);
-    let mut bb = alloc_uninit_f128_vec(len / 4);
+    let mut sa = alloc_zeroed_vec::<F128>(len / 2);
+    let mut sb = alloc_zeroed_vec::<F128>(len / 2);
+    let mut a = alloc_zeroed_vec::<F128>(len / 4);
+    let mut bb = alloc_zeroed_vec::<F128>(len / 4);
     let mut cur = len;
     let mut rounds = Vec::with_capacity(m);
     let mut point = Vec::with_capacity(m);
