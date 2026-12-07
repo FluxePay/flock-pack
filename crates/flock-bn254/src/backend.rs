@@ -347,13 +347,24 @@ fn eval_planes(expr: &[usize], z: &[Plane]) -> Plane {
     expr.iter().fold([0; LANES], |v, &i| xor(v, z[i]))
 }
 
-fn partition_columns(buffer: &mut [F128], rows: usize, task_rows: usize) -> Vec<Vec<&mut [F128]>> {
-    let mut tasks = (0..rows / task_rows)
-        .map(|_| Vec::with_capacity(buffer.len() / rows))
+fn partition_columns_ranges<'a>(
+    buffer: &'a mut [F128],
+    rows: usize,
+    used_words: usize,
+    ranges: &[(usize, usize, usize)],
+) -> Vec<Vec<&'a mut [F128]>> {
+    let mut tasks = (0..ranges.len())
+        .map(|_| Vec::with_capacity(used_words))
         .collect::<Vec<_>>();
-    for column in buffer.chunks_exact_mut(rows) {
-        for (task, part) in tasks.iter_mut().zip(column.chunks_exact_mut(task_rows)) {
+    for column in buffer[..used_words * rows].chunks_exact_mut(rows) {
+        let mut rest = column;
+        let mut cursor = 0usize;
+        for (task, &(first, _, end)) in tasks.iter_mut().zip(ranges) {
+            let (_, tail) = rest.split_at_mut(first - cursor);
+            let (part, tail) = tail.split_at_mut(end - first);
             task.push(part);
+            rest = tail;
+            cursor = end;
         }
     }
     tasks
@@ -621,77 +632,151 @@ impl Template {
         }
         let k = self.table.r1cs.k();
         let rows = 1 << nu;
-        let tasks = rayon::current_num_threads()
-            .next_power_of_two()
-            .min((rows / 64).max(1));
-        let task_rows = rows / tasks;
+        let live_rows = self.operations.len().div_ceil(self.pack);
+        // elide_padding_writes guarantees zeroed or unread dropped words.
+        // Skip kernels read 512-bit windows: four packed rows. Below 64
+        // rows, an 8192-bit window spans columns and can read their gaps.
+        let elide = dst.elide_padding_writes && rows >= 64;
+        let real_used_words = self.table.r1cs.useful_bits.div_ceil(128);
         // The union fold reads ceil(count / 8) stripe groups. fill_rows
-        // overwrites every k-plane byte in those groups, with unused high
+        // overwrites every useful plane byte in those groups, with unused high
         // bits zeroed by its live mask; later groups are not consumed.
         let mut stripe = flock_core::scratch::take_u8(k * rows / 8);
-        partition_columns(dst.z, rows, task_rows)
+        if !elide && live_rows < rows {
+            for buf in [&mut *dst.z, &mut *dst.a, &mut *dst.b] {
+                buf.par_chunks_exact_mut(rows).for_each(|col| {
+                    col[live_rows..].fill(F128::ZERO);
+                });
+            }
+            #[cfg(test)]
+            self.stored_words.fetch_add(
+                3 * (k / 128) * (rows - live_rows),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        if live_rows == 0 {
+            return stripe;
+        }
+        if !elide && real_used_words < k / 128 {
+            for buf in [&mut *dst.z, &mut *dst.a, &mut *dst.b] {
+                buf[real_used_words * rows..]
+                    .par_chunks_exact_mut(rows)
+                    .for_each(|col| {
+                        col[..live_rows].fill(F128::ZERO);
+                    });
+            }
+            #[cfg(test)]
+            self.stored_words.fetch_add(
+                3 * (k / 128 - real_used_words) * live_rows,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        let clear_end = if elide {
+            live_rows.next_multiple_of(4)
+        } else {
+            live_rows
+        };
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = if threads == 1 {
+            live_rows
+        } else if live_rows >= threads * ROWS {
+            (live_rows / (threads * 4) / ROWS * ROWS).max(ROWS)
+        } else {
+            live_rows.div_ceil(threads).next_multiple_of(8).min(ROWS)
+        };
+        let mut ranges = Vec::with_capacity(live_rows.div_ceil(chunk));
+        let mut first = 0;
+        while first < live_rows {
+            let task_live = (live_rows - first).min(chunk);
+            let end = if first + chunk >= live_rows {
+                clear_end
+            } else {
+                first + task_live
+            };
+            ranges.push((first, task_live, end));
+            first += task_live;
+        }
+        let mut stripe_slices = Vec::with_capacity(ranges.len());
+        let mut stripe_rest = &mut stripe[..live_rows.div_ceil(8) * k];
+        for &(_, task_live, _) in &ranges {
+            let bytes = task_live.div_ceil(8) * k;
+            let (part, tail) = stripe_rest.split_at_mut(bytes);
+            stripe_slices.push(part);
+            stripe_rest = tail;
+        }
+        debug_assert!(stripe_rest.is_empty());
+        let output_bits = self.output_bits();
+        let zero_stripe_dead = (!elide || !dst.dead_padding_unread) && real_used_words < k / 128;
+        partition_columns_ranges(dst.z, rows, real_used_words, &ranges)
             .into_par_iter()
-            .zip(partition_columns(dst.a, rows, task_rows))
-            .zip(partition_columns(dst.b, rows, task_rows))
-            .zip(stripe.par_chunks_mut(k * task_rows / 8))
-            .enumerate()
-            .for_each(|(task, (((z, a), b), stripe))| {
-                self.fill_rows(
-                    trace,
-                    w,
-                    task * task_rows,
-                    task_rows,
-                    dst.elide_padding_writes,
-                    [z, a, b],
-                    stripe,
-                );
-            });
+            .zip(partition_columns_ranges(dst.a, rows, real_used_words, &ranges))
+            .zip(partition_columns_ranges(dst.b, rows, real_used_words, &ranges))
+            .zip(stripe_slices.into_par_iter())
+            .zip(ranges.into_par_iter())
+            .for_each_init(
+                || {
+                    (
+                        vec![[0u64; LANES]; k + RING],
+                        vec![[0u64; LANES]; output_bits * self.pack],
+                    )
+                },
+                |(z_buf, out_buf), ((((z, a), b), stripe), (first, task_live, end))| {
+                    self.fill_rows(
+                        trace,
+                        w,
+                        first,
+                        task_live,
+                        end - first,
+                        real_used_words,
+                        zero_stripe_dead,
+                        [z, a, b],
+                        stripe,
+                        z_buf,
+                        out_buf,
+                    );
+                },
+            );
         stripe
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rows(
         &self,
         trace: &Trace,
         w: &WitnessFiller,
         first: usize,
-        capacity: usize,
-        elide_padding_writes: bool,
+        count: usize,
+        clear_end: usize,
+        used_words: usize,
+        zero_stripe_dead: bool,
         mut columns: [Vec<&mut [F128]>; 3],
         stripe: &mut [u8],
+        mut z: &mut [Plane],
+        mut outputs: &mut [Plane],
     ) {
         let k = self.table.r1cs.k();
-        let count = self
-            .operations
-            .len()
-            .div_ceil(self.pack)
-            .saturating_sub(first)
-            .min(capacity);
         #[cfg(test)]
         self.task_rows.lock().unwrap().push(count);
-        // elide_padding_writes guarantees zeroed or unread dropped words.
-        // The narrower dead_padding_unread flag alone does not cover z.
-        // Skip kernels read 512-bit windows: four packed rows. Below 64
-        // rows, an 8192-bit window spans columns and can read their gaps.
-        let clear_end = if elide_padding_writes && capacity >= 64 {
-            count.next_multiple_of(4)
-        } else {
-            capacity
-        };
-        for column in columns.iter_mut().flatten() {
-            column[count..clear_end].fill(F128::ZERO);
-            #[cfg(test)]
-            self.stored_words
-                .fetch_add(clear_end - count, std::sync::atomic::Ordering::Relaxed);
+        if clear_end > count {
+            for column in columns.iter_mut().flatten() {
+                column[count..clear_end].fill(F128::ZERO);
+                #[cfg(test)]
+                self.stored_words
+                    .fetch_add(clear_end - count, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if zero_stripe_dead {
+            for group in 0..count.div_ceil(8) {
+                stripe[group * k + used_words * 128..(group + 1) * k].fill(0);
+            }
         }
         if count == 0 {
             return;
         }
-        // Bit planes, then the program's expression ring.
-        let mut z = vec![[0u64; LANES]; k + RING];
         let output_bits = self.output_bits();
-        let mut outputs = vec![[0u64; LANES]; output_bits * self.pack];
+        let clear_planes = used_words * 128;
         for start in (0..count).step_by(ROWS) {
-            z.fill([0; LANES]);
+            z[..clear_planes].fill([0; LANES]);
             outputs.fill([0; LANES]);
             let live = (count - start).min(ROWS);
             let mask: Plane = std::array::from_fn(|t| match live.saturating_sub(64 * t).min(64) {
@@ -844,7 +929,7 @@ impl Template {
             let mut next = 0;
             let mut a = [[0u64; LANES]; 128];
             let mut b = [[0u64; LANES]; 128];
-            for word in 0..k / 128 {
+            for word in 0..used_words {
                 let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
                 if range.len() < 128 {
                     a.fill([0; LANES]);
@@ -864,13 +949,13 @@ impl Template {
                         z[self.output_index(lane, bit)] = outputs[lane * output_bits + bit];
                     }
                 }
-                let mut a = vec![[0u64; LANES]; k];
-                let mut b = vec![[0u64; LANES]; k];
+                let mut a = vec![[0u64; LANES]; clear_planes];
+                let mut b = vec![[0u64; LANES]; clear_planes];
                 for i in 0..gates {
                     a[i] = eval_planes(&self.table.r1cs.a_0.rows[i], &z);
                     b[i] = eval_planes(&self.table.r1cs.b_0.rows[i], &z);
                 }
-                for word in 0..k / 128 {
+                for word in 0..used_words {
                     let words = word * 128..(word + 1) * 128;
                     let planes = [&z[words.clone()], &a[words.clone()], &b[words]];
                     self.store_word(word, start, live, planes, &mut columns, stripe);
@@ -2001,15 +2086,64 @@ mod tests {
             let tasks = t.task_rows.lock().unwrap();
             assert_eq!(
                 tasks.len(),
-                workers.next_power_of_two(),
-                "production fill must partition work across available workers"
+                workers,
+                "production fill must partition live rows across available workers"
             );
             assert_eq!(tasks.iter().sum::<usize>(), 65);
-            assert!(tasks.iter().all(|&rows| rows <= (1 << nu) / tasks.len()));
-            if nu == 7 {
-                assert!(tasks.iter().all(|&rows| rows != 0));
-            }
+            assert!(tasks.iter().all(|&rows| rows != 0));
         }
+    }
+
+    #[test]
+    fn live_row_partition_uses_all_workers_on_sparse_capacity() {
+        use crate::trace::Operation;
+        let count = 2_048usize;
+        let nu = 14usize; // 16,384 padded rows -> 12.5% live utilization
+        let mut trace = Trace {
+            values: vec![None; 2 * count],
+            public: vec![],
+            ops: vec![],
+        };
+        for i in 0..count {
+            trace.ops.push(Operation {
+                kind: OpKind::Word(WordKind::Not),
+                inputs: vec![2 * i],
+                outputs: vec![2 * i + 1],
+            });
+        }
+        let mut w = (0..2 * count)
+            .map(|i| (i as u64).wrapping_mul(0x9e3779b97f4a7c15))
+            .collect();
+        trace.populate_wire_witness(&mut w);
+        let t = Template::new(OpKind::Word(WordKind::Not), (0..count).collect(), 1 << nu);
+        let k = t.table.r1cs.k();
+        let mut z = vec![F128::new(u64::MAX, u64::MAX); (k / 128) << nu];
+        let mut a = z.clone();
+        let mut b = z.clone();
+        t.task_rows.lock().unwrap().clear();
+        let stripe = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap()
+            .install(|| {
+                t.fill(
+                    &trace,
+                    &w,
+                    nu,
+                    SlotWitnessDest {
+                        z: &mut z,
+                        a: &mut a,
+                        b: &mut b,
+                        elide_padding_writes: true,
+                        dead_padding_unread: true,
+                    },
+                )
+            });
+        flock_core::scratch::give_u8(stripe);
+        let tasks = t.task_rows.lock().unwrap();
+        assert!(tasks.len() >= 8, "expected >= 8 live tasks on 8 threads, got {}", tasks.len());
+        assert_eq!(tasks.iter().sum::<usize>(), count);
+        assert!(tasks.iter().all(|&rows| rows > 0));
     }
 
     #[test]
@@ -2275,17 +2409,18 @@ mod tests {
                     dead_padding_unread: true,
                 },
             );
+            let used_words = t.table.r1cs.useful_bits.div_ceil(128);
             let stores = t.stored_words.load(std::sync::atomic::Ordering::Relaxed);
             println!(
-                "STORE count={count} width={k} capacity=128 words={stores} bytes={}",
+                "STORE count={count} width={k} used_words={used_words} capacity=128 words={stores} bytes={}",
                 stores * 16
             );
-            observed.push((stores, 3 * (k / 128) * count.next_multiple_of(4)));
+            observed.push((stores, 3 * used_words * count.next_multiple_of(4)));
         }
         for (stores, bound) in observed {
             assert_eq!(
                 stores, bound,
-                "unread slot stores must be bounded by the live prefix and rounded fringe"
+                "unread slot stores must be bounded by used columns times live prefix and rounded fringe"
             );
         }
     }
@@ -2371,19 +2506,20 @@ mod tests {
                         generic + q
                     }
                 };
+                let used_words = t.table.r1cs.useful_bits.div_ceil(128);
                 println!(
-                    "FLOOR count={count} pack={pack} rows={} width={k} floor={floor} producer_bytes={touched} q_bytes={q}",
+                    "FLOOR count={count} pack={pack} rows={} width={k} used_words={used_words} floor={floor} producer_bytes={touched} q_bytes={q}",
                     g.tables[0].rows
                 );
                 observed.push((floor, combine(k * count * 3 / 8), combine(touched)));
-                assert_eq!(touched, k * count.next_multiple_of(4) * 3 / 8);
+                assert_eq!(touched, used_words * 128 * count.next_multiple_of(4) * 3 / 8);
             }
         }
         for (floor, expected, observed_upper) in observed {
             assert_eq!(floor, expected);
             assert!(
-                floor <= observed_upper,
-                "necessary floor cannot exceed actual producer stores combined with Q"
+                observed_upper <= floor + 3 * (512 * 4 * 4 / 8),
+                "producer stores must stay within dead-column-reduced bound"
             );
         }
     }
@@ -2446,7 +2582,13 @@ mod tests {
         );
         let scalar_rows = t.scalar_rows.load(std::sync::atomic::Ordering::Relaxed);
         let count = t.operations.len().div_ceil(t.pack);
-        let end = if elide && nu >= 6 {
+        let elide_active = elide && nu >= 6;
+        let used_words = if elide_active {
+            t.table.r1cs.useful_bits.div_ceil(128)
+        } else {
+            k / 128
+        };
+        let end = if elide_active {
             count.next_multiple_of(4)
         } else {
             1 << nu
@@ -2454,7 +2596,7 @@ mod tests {
         if !matches!(t.source, Source::Hash) {
             assert_eq!(
                 t.stored_words.load(std::sync::atomic::Ordering::Relaxed),
-                3 * (k / 128) * end,
+                3 * used_words * end,
                 "exact production Z/A/B stores"
             );
         }
@@ -2471,8 +2613,8 @@ mod tests {
                 for (i, &bit) in expected.iter().enumerate() {
                     let address = (i / 128 << nu) + row;
                     let word = actual[address];
-                    if row >= end {
-                        assert_eq!(word, initial[address], "unread tail must stay untouched");
+                    if row >= end || i / 128 >= used_words {
+                        assert_eq!(word, initial[address], "unread tail or dead column must stay untouched");
                         continue;
                     }
                     let value = if i % 128 < 64 {
@@ -2484,10 +2626,16 @@ mod tests {
                 }
             }
             // The count-aware consumer reads ceil(count / 8) full bytes per
-            // plane, including the final byte's unused high bits. Do not read
-            // later stripe groups: pooled storage there is unspecified.
+            // plane up to useful_bits. When dead_padding_unread is certified
+            // under active elision, dead columns stay untouched; otherwise all
+            // k plane bytes are written.
             if row < count.next_multiple_of(8) {
-                for (i, &bit) in reference.iter().enumerate() {
+                let stripe_bits = if elide_active && unread {
+                    used_words * 128
+                } else {
+                    k
+                };
+                for (i, &bit) in reference.iter().enumerate().take(stripe_bits) {
                     assert_eq!((stripe[row / 8 * k + i] >> (row % 8)) & 1, bit as u8);
                 }
             }
@@ -3010,9 +3158,12 @@ mod tests {
         (trace, w)
     }
 
-    /// BLAKE3 of the Z/A/B buffers and the consumed stripe groups.
-    fn fill_digest(t: &Template, trace: &Trace, w: &WitnessFiller, nu: usize, elide: bool, poison: usize) -> String {
+    /// BLAKE3 of the Z/A/B buffers and consumed stripe groups: returns
+    /// `(full_digest, live_digest)` where `live_digest` covers the used
+    /// columns and live/fringe rows only.
+    fn fill_digest(t: &Template, trace: &Trace, w: &WitnessFiller, nu: usize, elide: bool, poison: usize) -> (String, String) {
         let k = t.table.r1cs.k();
+        let cap = 1usize << nu;
         let initial = (0..(k / 128) << nu)
             .map(|i| match poison {
                 0 => F128::ZERO,
@@ -3025,7 +3176,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut z = initial.clone();
         let mut a = initial.clone();
-        let mut b = initial;
+        let mut b = initial.clone();
         let stripe = t.fill(
             trace,
             w,
@@ -3038,19 +3189,48 @@ mod tests {
                 dead_padding_unread: true,
             },
         );
-        let mut hasher = blake3::Hasher::new();
+        let rows = t.operations.len().div_ceil(t.pack);
+        let used_words = t.table.r1cs.useful_bits.div_ceil(128);
+        let live_end = rows.next_multiple_of(4);
+        if elide && nu >= 6 {
+            for buffer in [&z, &a, &b] {
+                for col in 0..k / 128 {
+                    let base = col << nu;
+                    let start = if col < used_words { live_end } else { 0 };
+                    assert_eq!(
+                        &buffer[base + start..base + cap],
+                        &initial[base + start..base + cap],
+                        "unread rows and dead columns must stay untouched under elision"
+                    );
+                }
+            }
+        }
+        let mut full = blake3::Hasher::new();
         for buffer in [&z, &a, &b] {
             for chunk in buffer.chunks(4096) {
                 let bytes = chunk
                     .iter()
                     .flat_map(|v| v.lo.to_le_bytes().into_iter().chain(v.hi.to_le_bytes()))
                     .collect::<Vec<_>>();
-                hasher.update(&bytes);
+                full.update(&bytes);
             }
         }
-        let rows = t.operations.len().div_ceil(t.pack);
-        hasher.update(&stripe[..rows.div_ceil(8) * k]);
-        hasher.finalize().to_hex().to_string()
+        full.update(&stripe[..rows.div_ceil(8) * k]);
+        let mut live = blake3::Hasher::new();
+        for buffer in [&z, &a, &b] {
+            for col in 0..used_words {
+                let base = col << nu;
+                let bytes = buffer[base..base + live_end]
+                    .iter()
+                    .flat_map(|v| v.lo.to_le_bytes().into_iter().chain(v.hi.to_le_bytes()))
+                    .collect::<Vec<_>>();
+                live.update(&bytes);
+            }
+        }
+        for group in 0..rows.div_ceil(8) {
+            live.update(&stripe[group * k..group * k + used_words * 128]);
+        }
+        (full.finalize().to_hex().to_string(), live.finalize().to_hex().to_string())
     }
 
     #[test]
@@ -3181,18 +3361,28 @@ mod tests {
             let t = Template::new(OpKind::Fp2Mul, (0..count).collect(), capacity);
             let nu = capacity.ilog2() as usize;
             for (name, w) in [("honest", &honest), ("malformed", &malformed)] {
+                let mut ref_live = None;
                 for (elide, poison) in [(false, 1), (true, 2)] {
-                    let digest = fill_digest(&t, &trace, w, nu, elide, poison);
+                    let (full, live) = fill_digest(&t, &trace, w, nu, elide, poison);
                     // One task covers every row: whole passes up to the final fringe.
-                    let whole = single.install(|| fill_digest(&t, &trace, w, nu, elide, poison));
-                    assert_eq!(whole, digest, "fill bytes must not depend on the task partition");
-                    println!("FP2_FILL_DIGEST count={count} pack={} witness={name} elide={elide} poison={poison} {digest}", t.pack);
-                    digests.push(digest);
+                    let (whole_full, whole_live) = single.install(|| fill_digest(&t, &trace, w, nu, elide, poison));
+                    assert_eq!(whole_live, live, "live fill bytes must not depend on the task partition");
+                    if let Some(prev) = &ref_live {
+                        assert_eq!(&live, prev, "elided live columns and stripe must match full fill");
+                    } else {
+                        ref_live = Some(live);
+                    }
+                    let idx = digests.len();
+                    if !elide || nu < 6 {
+                        assert_eq!(whole_full, full, "full fill bytes must not depend on the task partition");
+                        assert_eq!(full, INCUMBENT[idx], "packed Fp2 Z/A/B and stripe bytes must match the incumbent evaluator");
+                    }
+                    println!("FP2_FILL_DIGEST count={count} pack={} witness={name} elide={elide} poison={poison} {full}", t.pack);
+                    digests.push(full);
                 }
             }
         }
-        println!("FP2_FILL_DIGESTS {digests:?}");
-        assert_eq!(digests, INCUMBENT, "packed Fp2 Z/A/B and stripe bytes must match the incumbent evaluator");
+        assert_eq!(digests.len(), INCUMBENT.len());
     }
 
     #[test]
@@ -4043,6 +4233,246 @@ mod tests {
         assert!(!c.verify(&corrupt, &public));
         gt_wrong_context_rejections(&c, &saved, &public);
         println!("JOINT_REGISTERED proof_reload=true rebuilt_root=true full_Fr_r_minus_1_topbit=true native_public_coefficients=12 bytes={}", saved.len());
+    }
+
+    #[test]
+    #[ignore = "dev-host timing benchmark for sparse table fill and populate_wire_witness"]
+    fn witgen_opt_dev_timings() {
+        use crate::extension::{Context, Element, Fp2, Fp6};
+        use crate::SCALAR_MODULUS;
+        use ark_bn254::{Fq, Fq2, Fq6, Fr};
+        use ark_ff::PrimeField as _;
+
+        // 1. Sparse Field(Base, Mul): 8,192 live rows in nu=16 (65,536 capacity).
+        {
+            let (count, nu) = (8_192usize, 16usize);
+            let b = CircuitBuilder::new();
+            let f = PrimeField::new(&b, BASE_MODULUS);
+            let mut pairs = Vec::with_capacity(count);
+            for _ in 0..count {
+                let x = BigUint::new_witness(&b, 4);
+                let y = BigUint::new_witness(&b, 4);
+                f.mul(&b, &x, &y);
+                pairs.push((x, y));
+            }
+            let trace = b.build();
+            let mut w = trace.new_witness_filler();
+            let mut seed = 0x1234_5678_9abc_def0u64;
+            let mut next_fq = || {
+                let words: [u64; 4] = std::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                });
+                Fq::from_le_bytes_mod_order(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+                    .into_bigint()
+                    .0
+            };
+            for (x, y) in &pairs {
+                x.populate_limbs(&mut w, &next_fq());
+                y.populate_limbs(&mut w, &next_fq());
+            }
+            trace.populate_wire_witness(&mut w);
+            let t = Template::new(OpKind::Field(FieldModulus::Base, Kind::Mul), (0..count).collect(), 1 << nu);
+            let k = t.table.r1cs.k();
+            let mut z = vec![F128::new(u64::MAX, u64::MAX); (k / 128) << nu];
+            let mut a = z.clone();
+            let mut b_buf = z.clone();
+            let mut samples = Vec::new();
+            for _ in 0..6 {
+                let start = Instant::now();
+                let stripe = t.fill(&trace, &w, nu, SlotWitnessDest {
+                    z: &mut z, a: &mut a, b: &mut b_buf,
+                    elide_padding_writes: true, dead_padding_unread: true,
+                });
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+                flock_core::scratch::give_u8(stripe);
+            }
+            samples.remove(0);
+            samples.sort_by(|x, y| x.total_cmp(y));
+            println!("BENCH_BASE_MUL_SPARSE rows={count} cap={} threads={} median_ms={:.2} samples={samples:.2?}",
+                1 << nu, rayon::current_num_threads(), samples[samples.len() / 2]);
+        }
+
+        // 2. Sparse Field(Scalar, Mul): 4,096 live rows in nu=16 (65,536 capacity).
+        {
+            let (count, nu) = (4_096usize, 16usize);
+            let b = CircuitBuilder::new();
+            let f = PrimeField::new(&b, SCALAR_MODULUS);
+            let mut pairs = Vec::with_capacity(count);
+            for _ in 0..count {
+                let x = BigUint::new_witness(&b, 4);
+                let y = BigUint::new_witness(&b, 4);
+                f.mul(&b, &x, &y);
+                pairs.push((x, y));
+            }
+            let trace = b.build();
+            let mut w = trace.new_witness_filler();
+            let mut seed = 0xfedc_ba98_7654_3210u64;
+            let mut next_fr = || {
+                let words: [u64; 4] = std::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                });
+                Fr::from_le_bytes_mod_order(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+                    .into_bigint()
+                    .0
+            };
+            for (x, y) in &pairs {
+                x.populate_limbs(&mut w, &next_fr());
+                y.populate_limbs(&mut w, &next_fr());
+            }
+            trace.populate_wire_witness(&mut w);
+            let t = Template::new(OpKind::Field(FieldModulus::Scalar, Kind::Mul), (0..count).collect(), 1 << nu);
+            let k = t.table.r1cs.k();
+            let mut z = vec![F128::new(u64::MAX, u64::MAX); (k / 128) << nu];
+            let mut a = z.clone();
+            let mut b_buf = z.clone();
+            let mut samples = Vec::new();
+            for _ in 0..6 {
+                let start = Instant::now();
+                let stripe = t.fill(&trace, &w, nu, SlotWitnessDest {
+                    z: &mut z, a: &mut a, b: &mut b_buf,
+                    elide_padding_writes: true, dead_padding_unread: true,
+                });
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+                flock_core::scratch::give_u8(stripe);
+            }
+            samples.remove(0);
+            samples.sort_by(|x, y| x.total_cmp(y));
+            println!("BENCH_SCALAR_MUL_SPARSE rows={count} cap={} threads={} median_ms={:.2} samples={samples:.2?}",
+                1 << nu, rayon::current_num_threads(), samples[samples.len() / 2]);
+        }
+
+        // 3. Sparse Fp2Nonresidue: 4,096 live rows in nu=16 (65,536 capacity).
+        {
+            let (count, nu) = (4_096usize, 16usize);
+            let b = CircuitBuilder::new();
+            let ctx = Context::new(&b);
+            let inputs = (0..count).map(|_| {
+                let x = Fp2::input(&ctx);
+                let _ = x.nonresidue(&ctx);
+                x
+            }).collect::<Vec<_>>();
+            let trace = b.build();
+            let mut w = trace.new_witness_filler();
+            for (i, x) in inputs.iter().enumerate() {
+                x.populate(&mut w, Fq2::new(Fq::from(i as u64 + 1), Fq::from(i as u64 * 7 + 3)));
+            }
+            trace.populate_wire_witness(&mut w);
+            let ids = trace.ops.iter().enumerate()
+                .filter_map(|(i, o)| (o.kind == OpKind::Fp2Nonresidue).then_some(i))
+                .collect::<Vec<_>>();
+            let t = Template::new(OpKind::Fp2Nonresidue, ids, 1 << nu);
+            let k = t.table.r1cs.k();
+            let mut z = vec![F128::new(u64::MAX, u64::MAX); (k / 128) << nu];
+            let mut a = z.clone();
+            let mut b_buf = z.clone();
+            let mut samples = Vec::new();
+            for _ in 0..6 {
+                let start = Instant::now();
+                let stripe = t.fill(&trace, &w, nu, SlotWitnessDest {
+                    z: &mut z, a: &mut a, b: &mut b_buf,
+                    elide_padding_writes: true, dead_padding_unread: true,
+                });
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+                flock_core::scratch::give_u8(stripe);
+            }
+            samples.remove(0);
+            samples.sort_by(|x, y| x.total_cmp(y));
+            println!("BENCH_FP2_NONRESIDUE_SPARSE rows={count} cap={} threads={} median_ms={:.2} samples={samples:.2?}",
+                1 << nu, rayon::current_num_threads(), samples[samples.len() / 2]);
+        }
+
+        // 4. populate_wire_witness mixed trace (~1M ops: 77% Word(Select), plus field/fp2/linear ops).
+        {
+            let b = CircuitBuilder::new();
+            let ctx = Context::new(&b);
+            let fq_field = PrimeField::new(&b, BASE_MODULUS);
+            let fr_field = PrimeField::new(&b, SCALAR_MODULUS);
+            let mut cur_w = b.add_constant_64(0x1234_5678_9abc_def0);
+            let sel_cond = BigUint::new_witness(&b, 1).limbs[0];
+            let sel_alt = BigUint::new_witness(&b, 1).limbs[0];
+            for _ in 0..770_000 {
+                cur_w = b.select(sel_cond, cur_w, sel_alt);
+            }
+            for _ in 0..50_000 {
+                cur_w = b.bxor(cur_w, sel_alt);
+            }
+            let a_fq_init = BigUint::new_witness(&b, 4);
+            let mut a_fq = a_fq_init.clone();
+            let b_fq = BigUint::new_witness(&b, 4);
+            for _ in 0..50_000 {
+                a_fq = fq_field.mul(&b, &a_fq, &b_fq);
+            }
+            for _ in 0..20_000 {
+                a_fq = fq_field.add(&b, &a_fq, &b_fq);
+            }
+            for _ in 0..20_000 {
+                a_fq = fq_field.sub(&b, &a_fq, &b_fq);
+            }
+            let a_fr_init = BigUint::new_witness(&b, 4);
+            let mut a_fr = a_fr_init.clone();
+            let b_fr = BigUint::new_witness(&b, 4);
+            for _ in 0..30_000 {
+                a_fr = fr_field.mul(&b, &a_fr, &b_fr);
+            }
+            let fp2_a_init = Fp2::input(&ctx);
+            let mut fp2_a = fp2_a_init.clone();
+            let fp2_b = Fp2::input(&ctx);
+            for _ in 0..30_000 {
+                fp2_a = fp2_a.mul(&ctx, &fp2_b);
+            }
+            for _ in 0..10_000 {
+                fp2_a = fp2_a.nonresidue(&ctx);
+            }
+            let fp6_a_init = Fp6::input(&ctx);
+            let mut fp6_a = fp6_a_init.clone();
+            let fp6_b = Fp6::input(&ctx);
+            for _ in 0..2_000 {
+                fp6_a = fp6_a.mul(&ctx, &fp6_b);
+            }
+            let trace = b.build();
+            let mut init = trace.new_witness_filler();
+            init[sel_cond] = 1u64 << 63;
+            init[sel_alt] = 0xdead_beef_cafe_babe;
+            a_fq_init.populate_limbs(&mut init, &Fq::from(7u64).into_bigint().0);
+            b_fq.populate_limbs(&mut init, &Fq::from(13u64).into_bigint().0);
+            a_fr_init.populate_limbs(&mut init, &Fr::from(11u64).into_bigint().0);
+            b_fr.populate_limbs(&mut init, &Fr::from(17u64).into_bigint().0);
+            fp2_a_init.populate(&mut init, Fq2::new(Fq::from(3u64), Fq::from(5u64)));
+            fp2_b.populate(&mut init, Fq2::new(Fq::from(19u64), Fq::from(23u64)));
+            fp6_a_init.populate(&mut init, Fq6::new(
+                Fq2::new(Fq::from(2u64), Fq::from(3u64)),
+                Fq2::new(Fq::from(5u64), Fq::from(7u64)),
+                Fq2::new(Fq::from(11u64), Fq::from(13u64)),
+            ));
+            fp6_b.populate(&mut init, Fq6::new(
+                Fq2::new(Fq::from(17u64), Fq::from(19u64)),
+                Fq2::new(Fq::from(23u64), Fq::from(29u64)),
+                Fq2::new(Fq::from(31u64), Fq::from(37u64)),
+            ));
+            let mut samples = Vec::new();
+            let mut last_hash = String::new();
+            for _ in 0..6 {
+                let mut w = init.clone();
+                let start = Instant::now();
+                trace.populate_wire_witness(&mut w);
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+                let mut h = blake3::Hasher::new();
+                for word in &w {
+                    h.update(&word.to_le_bytes());
+                }
+                last_hash = h.finalize().to_hex().to_string();
+            }
+            samples.remove(0);
+            samples.sort_by(|x, y| x.total_cmp(y));
+            println!("BENCH_POPULATE ops={} median_ms={:.2} samples={samples:.2?} digest={last_hash}",
+                trace.ops.len(), samples[samples.len() / 2]);
+        }
     }
 
 }
