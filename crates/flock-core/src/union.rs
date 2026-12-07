@@ -324,6 +324,28 @@ impl<'r> UnionInstance<'r> {
         ty.useful_bits.div_ceil(128).min(1usize << (ty.k_log - 7))
     }
 
+    /// Starting word offset in the compacted dense stack `q` for column
+    /// `word_col` of registry slot `ty_idx`, or `None` if `word_col` is
+    /// outside that type's committed `used_cols`. Live rows `0..n_t` lie
+    /// contiguously at `q[base..base + n_t]`.
+    pub fn dense_col_base(&self, ty_idx: usize, word_col: usize) -> Option<usize> {
+        let mut cursor = 0usize;
+        for (t, (ty, &n_t)) in self
+            .registry()
+            .types()
+            .iter()
+            .zip(self.counts())
+            .enumerate()
+        {
+            let used_cols = self.used_cols(ty);
+            if t == ty_idx {
+                return (word_col < used_cols).then_some(cursor + word_col * n_t);
+            }
+            cursor += used_cols * n_t;
+        }
+        None
+    }
+
     // -----------------------------------------------------------------------
     // The dense-stack commit (M4/M5): only the declared rows of the used
     // chunk-columns are committed, stacked contiguously — count-dependent.

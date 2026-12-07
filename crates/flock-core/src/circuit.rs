@@ -656,6 +656,25 @@ impl Circuit {
             && self.cells.m_words == union.m_total() - 7
     }
 
+    /// Per-gate-slot starting offsets in the union's compacted dense stack `q`,
+    /// or `None` if any gate IO column lies outside its type's committed
+    /// `used_cols`. When `Some(bases)`, gate slot `iota`'s live rows `0..n_t`
+    /// lie contiguously at `q[bases[iota]..bases[iota] + n_t]`.
+    pub fn dense_gate_bases(&self, union: &UnionInstance<'_>) -> Option<Vec<usize>> {
+        assert!(
+            self.check_instance(union),
+            "circuit and union instance must describe the same statement"
+        );
+        let mut bases = Vec::with_capacity(self.cells.num_gate_slots());
+        for slot in &self.cells.slots()[..self.cells.num_gate_slots()] {
+            let CellSlot::Gate { ty, word } = *slot else {
+                unreachable!("the first num_gate_slots cell-slots are gate slots")
+            };
+            bases.push(union.dense_col_base(ty, word.word_col)?);
+        }
+        Some(bases)
+    }
+
     /// `Σ_j eq(ρ_row, j) · public[(s << ν) + j]` — the MLE of public slot `s`'s
     /// word vector, zero on its unused rows. `O(2^ν)` per slot, so
     /// `O(#public)` over the segment.
@@ -727,6 +746,56 @@ pub fn prove_wiring_with_grinding<C: Challenger>(
     grinding: BatchedGrinding,
     ch: &mut C,
 ) -> (WiringProof, Vec<PackedDirectClaim>) {
+    let cells = circuit.cells();
+    prove_wiring_impl(
+        circuit,
+        |iota, live| {
+            let base = cells.gate_word_addr(iota, 0);
+            &packed[base..base + live]
+        },
+        public,
+        grinding,
+        ch,
+    )
+}
+
+/// [`prove_wiring_with_grinding`] reading gate IO words directly from the
+/// compacted dense stack `dense_q` instead of the padded witness buffer.
+/// Produces a bit-identical `(WiringProof, Vec<PackedDirectClaim>)` while
+/// allowing the caller to release the padded witness buffer before wiring runs.
+pub fn prove_wiring_from_dense_with_grinding<C: Challenger>(
+    circuit: &Circuit,
+    union: &UnionInstance<'_>,
+    dense_q: &[F128],
+    public: &[F128],
+    grinding: BatchedGrinding,
+    ch: &mut C,
+) -> (WiringProof, Vec<PackedDirectClaim>) {
+    let bases = circuit
+        .dense_gate_bases(union)
+        .expect("every gate IO column must lie within union used_cols");
+    prove_wiring_impl(
+        circuit,
+        |iota, live| {
+            let base = bases[iota];
+            &dense_q[base..base + live]
+        },
+        public,
+        grinding,
+        ch,
+    )
+}
+
+fn prove_wiring_impl<'a, C: Challenger, F>(
+    circuit: &Circuit,
+    gate_slice: F,
+    public: &[F128],
+    grinding: BatchedGrinding,
+    ch: &mut C,
+) -> (WiringProof, Vec<PackedDirectClaim>)
+where
+    F: Fn(usize, usize) -> &'a [F128] + Sync,
+{
     assert_eq!(
         public.len(),
         circuit.num_public(),
@@ -742,13 +811,8 @@ pub fn prove_wiring_with_grinding<C: Challenger>(
     let t = Instant::now();
 
     // ---- w over the cell space. Gate cells read the committed buffer; public
-    // cells take the statement words; dummy cells are zero (pooled buffers come
-    // back dirty, so every slot is written).
-    // LIVE PREFIXES ONLY: the grouped GKR's leaves and the live gather
-    // never read a dead cell, so the pooled buffer's dead regions stay
-    // untouched — they are SEMANTICALLY zero (the committed data's dead
-    // rows are honest zeros; the buffer's are simply never read). This
-    // makes the w materialization live-proportional.
+    // cells take the statement words; dummy cells are semantically zero and
+    // unread by the grouped GKR.
     let mask = circuit.live_mask();
     let n_cells = 1usize << mu;
     let live_total: usize = mask.counts.iter().sum();
@@ -761,8 +825,7 @@ pub fn prove_wiring_with_grinding<C: Challenger>(
         let live = mask.counts[iota];
         match cells.slots()[iota] {
             CellSlot::Gate { .. } => {
-                let base = cells.gate_word_addr(iota, 0);
-                dst[..live].copy_from_slice(&packed[base..base + live]);
+                dst[..live].copy_from_slice(gate_slice(iota, live));
             }
             CellSlot::Public { s } => {
                 let base = s << nu;
@@ -798,7 +861,6 @@ pub fn prove_wiring_with_grinding<C: Challenger>(
     let mut gather = Vec::with_capacity(cells.num_gate_slots());
     let mut claims = Vec::with_capacity(cells.num_gate_slots());
     for iota in 0..cells.num_gate_slots() {
-        let base = cells.gate_word_addr(iota, 0);
         let CellSlot::Gate { ty, .. } = cells.slots()[iota] else {
             unreachable!("the first num_gate_slots cell-slots are gate slots")
         };
@@ -808,9 +870,10 @@ pub fn prove_wiring_with_grinding<C: Challenger>(
         // independent of whatever a pooled buffer's dead tail holds,
         // instead of relying on it being clean.
         let live = circuit.counts()[ty].min(rows);
+        let src = gate_slice(iota, live);
         let mut v = F128::ZERO;
         for (j, &e) in eq_row.iter().take(live).enumerate() {
-            v += e * packed[base + j];
+            v += e * src[j];
         }
         let point = cells.gate_claim_point(iota, &claim.rho[..nu]);
         gather.push(v);
@@ -1825,5 +1888,47 @@ mod tests {
         .unwrap();
         let mut ch = FsChallenger::new(b"circuit-unit");
         assert!(verify_wiring(&other, &public, &proof, &mut ch).is_err());
+    }
+
+    #[test]
+    fn prove_wiring_from_dense_matches_padded_bit_identical() {
+        let nu = 3;
+        let reg = mixed_registry(nu);
+        for counts in [vec![5, 4, 6], vec![8, 0, 8], vec![8, 8, 8]] {
+            let wires = if counts[1] > 0 {
+                vec![vec![Cell::new(2, 0), Cell::new(4, 1), Cell::new(8, 0)]]
+            } else {
+                vec![vec![Cell::new(2, 0), Cell::new(8, 0)]]
+            };
+            let circuit = Circuit::new(&reg, counts.clone(), 9, wires).unwrap();
+            let union = UnionInstance::new(&reg, counts);
+            let mut rng = Rng::new(0xDE45_E001);
+            let (packed, public) = buffer_for(&reg, &circuit, &mut rng);
+            let dense_q = union.compact_witness(&packed);
+
+            let mut ch1 = FsChallenger::new(b"circuit-dense-eq");
+            let (p_pad, c_pad) = crate::circuit::prove_wiring_with_grinding(
+                &circuit,
+                &packed,
+                &public,
+                crate::product_gkr::BatchedGrinding::disabled(),
+                &mut ch1,
+            );
+            let mut ch2 = FsChallenger::new(b"circuit-dense-eq");
+            let (p_dense, c_dense) = crate::circuit::prove_wiring_from_dense_with_grinding(
+                &circuit,
+                &union,
+                &dense_q,
+                &public,
+                crate::product_gkr::BatchedGrinding::disabled(),
+                &mut ch2,
+            );
+            assert_eq!(p_dense, p_pad, "dense wiring proof must match padded");
+            assert_eq!(c_dense.len(), c_pad.len());
+            for (d, p) in c_dense.iter().zip(&c_pad) {
+                assert_eq!(d.point, p.point);
+                assert_eq!(d.value, p.value);
+            }
+        }
     }
 }

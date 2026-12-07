@@ -29,7 +29,9 @@ use core::mem::size_of;
 use std::{env::var, mem::size_of_val, slice::from_raw_parts, sync::Arc, time::Instant};
 
 use flock_core::{
-    circuit::{Circuit, WiringProof, prove_wiring_with_grinding},
+    circuit::{
+        Circuit, WiringProof, prove_wiring_from_dense_with_grinding, prove_wiring_with_grinding,
+    },
     element_r1cs::{
         ElementTableType,
         union::{
@@ -46,7 +48,7 @@ use flock_core::{
     },
     r1cs::{BlockR1cs, WitnessLayout},
     schedule::TableClass,
-    scratch::{give_f128, give_u8},
+    scratch::{give_f128, give_u8, release_f128},
     union::{SlotWitness, SlotWitnessDest, UnionInstance, WitnessBufMode},
     zerocheck,
 };
@@ -61,7 +63,6 @@ use pcs::{
     open_batch_merged, open_batch_mixed_ligerito_with_precomputed_s_hat_v_and_grinding,
     ring_switch::s_hat_v_from_z_vec,
 };
-use rayon::join;
 use zerocheck::{PaddingSpec, ZerocheckProof, prove_packed_padded_capture_s_hat_v_c_with_grinding};
 #[cfg(target_arch = "aarch64")]
 use {
@@ -1066,263 +1067,261 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
         );
     }
 
+    let gb_words = z_packed.len();
+    let mut z_packed_opt = Some(z_packed);
     // ---- The boolean class's PIOP pair, over the prefix subcube.
     //
-    // FORK/JOIN transcript — THE protocol for a circuit binding, not an
-    // option: the boolean PIOP and the wiring argument run CONCURRENTLY on
-    // domain-separated chains, merged before anything downstream samples (the
-    // element PIOP, the opening's γ's). Sound because both the zerocheck's r
-    // and the wiring's α/β bind only the commitment+statement prefix, which
-    // the fork point already covers; lincheck-after-zerocheck and
-    // gather-after-GKR are data orderings WITHIN their own forks. The
-    // verifier forks identically, and the recursion circuit binds both chains
-    // (`merge_chain` in the tower's tape tests).
+    // FORK/MERGE transcript for circuit bindings: the wiring child transcript
+    // is forked BEFORE the boolean PIOP so both branches bind the identical
+    // commitment+statement prefix, and merged right after the boolean PIOP
+    // (before the element PIOP and opening). Executing the boolean PIOP and
+    // wiring sequentially avoids overlapping their multi-GiB working sets while
+    // producing a bit-identical transcript and proof.
     let par_transcript =
         matches!(&binding, UnionProveBinding::Circuit(_)) && union.num_boolean() > 0;
+    let ch_w = par_transcript.then(|| challenger.fork(b"flock-par-wiring-v1"));
     let t_bool = Instant::now();
-    let run_boolean = |challenger: &mut Ch| {
-        (union.num_boolean() > 0).then(|| {
-            let (zc_proof, z_skip, mlv_challenges, zc_r_rest, zc_c_eval, s_hat_v_c) = {
-                // Zero-cost &[u8] views of the F128 buffers; c aliases z (C = I).
-                let view = |v: &[F128]| -> &[u8] {
-                    unsafe {
-                        from_raw_parts(v.as_ptr() as *const u8, bool_words * size_of::<F128>())
-                    }
-                };
-                let a_packed = view(&a_packed_f128);
-                let b_packed = view(&b_packed_f128);
-                let c_packed = view(&z_packed);
-                match bool_zc {
-                    BooleanZcKind::Rs => {
-                        let (p, cl, sv) = prove_packed_padded_capture_s_hat_v_c_with_grinding(
-                            a_packed,
-                            b_packed,
-                            c_packed,
-                            m_bool,
-                            &bool_padding,
-                            pcs_params.zerocheck_grinding(),
-                            challenger,
-                        );
-                        (
-                            UnionZcProof::Rs(p),
-                            SkipPoint::Phi8(cl.z),
-                            cl.mlv_challenges,
-                            cl.r_rest,
-                            cl.c_eval,
-                            sv,
-                        )
-                    }
-                    #[cfg(target_arch = "aarch64")]
-                    BooleanZcKind::Ag => {
-                        // Run-list-gated like the RS twin: round 1 and the
-                        // fold skip Dead code blocks and cleanse Partial
-                        // ones, reading no declared-dead bit — PooledDirty
-                        // witnesses are legal here too.
-                        let (p, cl, sv) = prove_capture_s_hat_v_c_with_grinding(
-                            a_packed,
-                            b_packed,
-                            c_packed,
-                            m_bool,
-                            &bool_padding,
-                            pcs_params.zerocheck_grinding(),
-                            challenger,
-                        );
-                        (
-                            UnionZcProof::Ag(p),
-                            SkipPoint::Ag(cl.r1),
-                            cl.mlv_challenges,
-                            cl.r_rest,
-                            cl.c_eval,
-                            sv,
-                        )
-                    }
+    let boolean = if union.num_boolean() > 0 {
+        let (zc_proof, z_skip, mlv_challenges, zc_r_rest, zc_c_eval, s_hat_v_c) = {
+            // Zero-cost &[u8] views of the F128 buffers; c aliases z (C = I).
+            let view = |v: &[F128]| -> &[u8] {
+                unsafe {
+                    from_raw_parts(v.as_ptr() as *const u8, bool_words * size_of::<F128>())
                 }
             };
-
-            let x_ab = union.x_ab_from_multilinear_values(z_skip, &mlv_challenges);
-
-            // M2: the union-column lincheck — one sumcheck over the boolean
-            // column domain against the per-slot stripes and circuits. On the M1
-            // single-type registries it is byte-identical to invoking the slot's
-            // own lincheck (the union of one slot has m = M_bool = M).
-            let lc_slots: Vec<lincheck::UnionLincheckSlot<'_>> = linchecks
-                .iter()
-                .map(|(stripe, circuit)| lincheck::UnionLincheckSlot {
-                    z_lincheck: stripe,
-                    circuit: *circuit,
-                })
-                .collect();
-            let (lc_proof, lc_claim, z_vec_pre) = lincheck::prove_union_capture_z_vec_with_grinding(
-                union,
-                &lc_slots,
-                &x_ab,
-                pcs_params.lincheck_grinding(),
-                challenger,
-            );
-
-            let ab = ZClaim {
-                point: union.ab_claim_point(
-                    lc_claim.r_inner_skip,
-                    &lc_claim.r_inner_rest,
-                    &x_ab.x_outer,
-                ),
-                value: lc_claim.w,
-            };
-            let c = ZClaim {
-                point: union.c_claim_point(z_skip, &zc_r_rest),
-                value: zc_c_eval,
-            };
-
-            // `s_hat_v_from_z_vec` needs `z_vec.len() = 2^LOG_PACKING · 2^tail`;
-            // the boolean fold has `len = 2^(M_bool−ν)` and
-            // `tail = M_bool−ν−LOG_PACKING`, so the condition is
-            // `M_bool−ν ≥ LOG_PACKING` — for a single-type registry exactly the
-            // old `k_log ≥ LOG_PACKING`, and always true for real registries
-            // (every `k_log ≥ 7`).
-            //
-            // The precomputed value stays honest even though the AB claim's point
-            // now carries `M − M_bool` frozen ZERO high coordinates:
-            // `s_hat_v[b] = Σ_j eq(suffix, j)·bit_b(w[j])` and those zeros kill
-            // every `j` outside the boolean region, so the full-buffer fold equals
-            // this boolean-region one term for term.
-            let s_hat_v_ab = if m_bool - union.n_log() >= LOG_PACKING {
-                let t_sv = Instant::now();
-                let sv = Some(s_hat_v_from_z_vec(&z_vec_pre, &lc_claim.r_inner_rest[1..]));
-                if var("PCS_TRACE").is_ok() {
-                    eprintln!(
-                        "  [prove_union] s_hat_v_ab fold (z_vec 2^{}): {:6.2} ms",
-                        m_bool - union.n_log(),
-                        t_sv.elapsed().as_secs_f64() * 1e3
+            let z_ref = z_packed_opt.as_deref().expect("z_packed live for zerocheck");
+            let a_packed = view(&a_packed_f128);
+            let b_packed = view(&b_packed_f128);
+            let c_packed = view(z_ref);
+            match bool_zc {
+                BooleanZcKind::Rs => {
+                    let (p, cl, sv) = prove_packed_padded_capture_s_hat_v_c_with_grinding(
+                        a_packed,
+                        b_packed,
+                        c_packed,
+                        m_bool,
+                        &bool_padding,
+                        pcs_params.zerocheck_grinding(),
+                        challenger,
                     );
+                    (
+                        UnionZcProof::Rs(p),
+                        SkipPoint::Phi8(cl.z),
+                        cl.mlv_challenges,
+                        cl.r_rest,
+                        cl.c_eval,
+                        sv,
+                    )
                 }
-                sv
-            } else {
-                None
-            };
-            let piop = match zc_proof {
-                UnionZcProof::Rs(zerocheck) => UnionBooleanProof::Rs(BooleanPiopProof {
-                    zerocheck,
-                    lincheck: lc_proof,
-                }),
                 #[cfg(target_arch = "aarch64")]
-                UnionZcProof::Ag(ag) => UnionBooleanProof::Ag(BooleanPiopProofAg {
-                    ag,
-                    lincheck: lc_proof,
-                }),
-            };
-            // Block-first transport inputs (`pcs::open_batch_merged`): the
-            // column bit-banks at both ring-switch claims' row points. AB's is
-            // the lincheck's own fold; C's row point is the zerocheck's, so it
-            // costs one more stripe fold — spent only when the open will use it.
-            let nu = union.n_log();
-            let banks = if pcs::rectangular_prefix_columns(&union.jagged_heights(), nu).is_some() {
-                let t_b = std::time::Instant::now();
-                assert!(zc_r_rest.len() > nu, "C claim point too short");
-                let bank_c = lincheck::union_bitbank_fold(union, &lc_slots, &zc_r_rest[1..1 + nu]);
-                if std::env::var("PCS_TRACE").is_ok() {
-                    eprintln!(
-                        "  [prove_union] C-claim bit-bank fold: {:6.2} ms",
-                        t_b.elapsed().as_secs_f64() * 1e3
+                BooleanZcKind::Ag => {
+                    let (p, cl, sv) = prove_capture_s_hat_v_c_with_grinding(
+                        a_packed,
+                        b_packed,
+                        c_packed,
+                        m_bool,
+                        &bool_padding,
+                        pcs_params.zerocheck_grinding(),
+                        challenger,
                     );
+                    (
+                        UnionZcProof::Ag(p),
+                        SkipPoint::Ag(cl.r1),
+                        cl.mlv_challenges,
+                        cl.r_rest,
+                        cl.c_eval,
+                        sv,
+                    )
                 }
-                Some((z_vec_pre, bank_c))
-            } else {
-                None
-            };
-            (piop, R1csClaim { ab, c }, s_hat_v_ab, s_hat_v_c, banks)
-        })
-    };
-    let (boolean, wiring_pre) = if par_transcript {
-        let UnionProveBinding::Circuit(ci) = &binding else {
-            unreachable!("par_transcript requires a circuit binding");
+            }
         };
-        // ONE-SIDED fork: only the wiring leaves the main chain — the
-        // boolean PIOP continues on the parent transcript exactly as in
-        // the sequential protocol. The child's seed sample advances the
-        // parent BEFORE the zerocheck begins, so both branches bind the
-        // same commitment+statement prefix; the merge (the child's closing
-        // digest) lands after the boolean PIOP, before anything samples
-        // against the wiring's messages. In the chained-BLAKE3 discipline
-        // the circuit-side cost of this shape is ~one compression row: the
-        // child chain can continue from the fork-point CV under a domain
-        // byte, and the merge absorbs its 256-bit final CV in one block.
-        //
-        // The ZERO-row alternative — one shared chain interleaving both
-        // protocols' absorbs, each shared point squeezing both challenges —
-        // is equally sound (challenges bind a superset) but trades the one
-        // row for a SCHEDULE: the GKR keeps one squeeze point per message
-        // (~231) against the zerocheck's ~26, naive alignment overlaps only
-        // the GKR's tiny layers, and a work-balanced interleave becomes
-        // part of the protocol (tape + circuit, per (m, μ) shape) with a
-        // rendezvous at every shared point. One row buys free-running and
-        // two clean tape segments.
-        let mut ch_w = challenger.fork(b"flock-par-wiring-v1");
-        let (boolean, w) = join(
-            || run_boolean(challenger),
-            || {
-                let r = prove_wiring_with_grinding(
-                    ci.circuit,
-                    &z_packed,
-                    ci.public,
-                    pcs_params.product_gkr_grinding(),
-                    &mut ch_w,
-                );
-                (r, ch_w)
-            },
+
+        // Zerocheck has consumed a/b; discard physical pages and recycle them
+        // before lincheck, wiring, and opening allocate.
+        if give_back {
+            release_f128(a_packed_f128);
+            release_f128(b_packed_f128);
+        } else {
+            union.release_witness_buffer(a_packed_f128);
+            union.release_witness_buffer(b_packed_f128);
+        }
+
+        let x_ab = union.x_ab_from_multilinear_values(z_skip, &mlv_challenges);
+
+        let lc_slots: Vec<lincheck::UnionLincheckSlot<'_>> = linchecks
+            .iter()
+            .map(|(stripe, circuit)| lincheck::UnionLincheckSlot {
+                z_lincheck: stripe,
+                circuit: *circuit,
+            })
+            .collect();
+        let (lc_proof, lc_claim, z_vec_pre) = lincheck::prove_union_capture_z_vec_with_grinding(
+            union,
+            &lc_slots,
+            &x_ab,
+            pcs_params.lincheck_grinding(),
+            challenger,
         );
-        let (wiring, ch_w) = w;
-        challenger.merge_child(ch_w);
-        (boolean, Some(wiring))
+
+        let ab = ZClaim {
+            point: union.ab_claim_point(
+                lc_claim.r_inner_skip,
+                &lc_claim.r_inner_rest,
+                &x_ab.x_outer,
+            ),
+            value: lc_claim.w,
+        };
+        let c = ZClaim {
+            point: union.c_claim_point(z_skip, &zc_r_rest),
+            value: zc_c_eval,
+        };
+
+        let s_hat_v_ab = if m_bool - union.n_log() >= LOG_PACKING {
+            let t_sv = Instant::now();
+            let sv = Some(s_hat_v_from_z_vec(&z_vec_pre, &lc_claim.r_inner_rest[1..]));
+            if var("PCS_TRACE").is_ok() {
+                eprintln!(
+                    "  [prove_union] s_hat_v_ab fold (z_vec 2^{}): {:6.2} ms",
+                    m_bool - union.n_log(),
+                    t_sv.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            sv
+        } else {
+            None
+        };
+        let piop = match zc_proof {
+            UnionZcProof::Rs(zerocheck) => UnionBooleanProof::Rs(BooleanPiopProof {
+                zerocheck,
+                lincheck: lc_proof,
+            }),
+            #[cfg(target_arch = "aarch64")]
+            UnionZcProof::Ag(ag) => UnionBooleanProof::Ag(BooleanPiopProofAg {
+                ag,
+                lincheck: lc_proof,
+            }),
+        };
+        let nu = union.n_log();
+        let banks = if pcs::rectangular_prefix_columns(&union.jagged_heights(), nu).is_some() {
+            let t_b = std::time::Instant::now();
+            assert!(zc_r_rest.len() > nu, "C claim point too short");
+            let bank_c = lincheck::union_bitbank_fold(union, &lc_slots, &zc_r_rest[1..1 + nu]);
+            if std::env::var("PCS_TRACE").is_ok() {
+                eprintln!(
+                    "  [prove_union] C-claim bit-bank fold: {:6.2} ms",
+                    t_b.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Some((z_vec_pre, bank_c))
+        } else {
+            None
+        };
+        Some((piop, R1csClaim { ab, c }, s_hat_v_ab, s_hat_v_c, banks))
     } else {
-        (run_boolean(challenger), None)
+        if give_back {
+            release_f128(a_packed_f128);
+            release_f128(b_packed_f128);
+        } else {
+            union.release_witness_buffer(a_packed_f128);
+            union.release_witness_buffer(b_packed_f128);
+        }
+        None
     };
 
     if trace && union.num_boolean() > 0 {
         eprintln!(
-            "  [prove_union] boolean zerocheck + lincheck (M_bool = {}){}: {:7.2} ms",
+            "  [prove_union] boolean zerocheck + lincheck (M_bool = {}): {:7.2} ms",
             union.m_bool(),
-            if par_transcript { " ∥ wiring" } else { "" },
             t_bool.elapsed().as_secs_f64() * 1e3
         );
     }
-    // a/b are consumed; recycle the buffers as in `prove_fast_core`. The
-    // FreshZeroed (all-zero) ones return to the ZERO pool with their slot
-    // areas re-zeroed rather than being dropped — unmapping multi-GiB per
-    // prove is what turned late-process `alloc_zeroed` into a real memset
-    // (level-2 witgen 35 → 590 ms before this).
-    if give_back {
-        give_f128(a_packed_f128);
-        give_f128(b_packed_f128);
-    } else {
-        union.give_back_witness_buffer(a_packed_f128);
-        union.give_back_witness_buffer(b_packed_f128);
-    }
-    // Recycle the stripes (as large as the witness itself) rather than
-    // unmapping them — the drivers take them from the same pool. Mode-
-    // independent: the byte pool's write-or-zero-before-read contract does
-    // not care how the witness buffers were sourced.
+    // Recycle the lincheck stripes right after lincheck finishes.
     for (stripe, _) in linchecks {
         give_u8(stripe);
     }
 
+    let all_rs_precomputed = match &boolean {
+        Some((_, _, s_hat_v_ab, _, _)) => s_hat_v_ab.is_some(),
+        None => true,
+    };
+    let wiring_can_use_dense = match &binding {
+        UnionProveBinding::Circuit(ci) => ci.circuit.dense_gate_bases(union).is_some(),
+        UnionProveBinding::Mixed => true,
+    };
+    let release_z = |zp: Vec<F128>| {
+        if give_back {
+            release_f128(zp);
+        } else {
+            union.release_witness_buffer(zp);
+        }
+    };
+    // When `z_packed` is distinct from `q`, there is no element region, all
+    // ring-switch claims are precomputed, and wiring reads from `q`, `z_packed`
+    // is dead right here — release its physical pages BEFORE wiring allocates.
+    if q_owned.is_some()
+        && !union.has_element()
+        && all_rs_precomputed
+        && wiring_can_use_dense
+        && let Some(zp) = z_packed_opt.take()
+    {
+        release_z(zp);
+    }
+
+    let wiring_pre = if let Some(mut ch_w) = ch_w {
+        let UnionProveBinding::Circuit(ci) = &binding else {
+            unreachable!("par_transcript requires a circuit binding");
+        };
+        let t_w = Instant::now();
+        let w = if wiring_can_use_dense {
+            let q_ref = q_owned
+                .as_deref()
+                .unwrap_or_else(|| z_packed_opt.as_deref().expect("aliased z_packed"));
+            prove_wiring_from_dense_with_grinding(
+                ci.circuit,
+                union,
+                q_ref,
+                ci.public,
+                pcs_params.product_gkr_grinding(),
+                &mut ch_w,
+            )
+        } else {
+            prove_wiring_with_grinding(
+                ci.circuit,
+                z_packed_opt.as_deref().expect("z_packed live for wiring"),
+                ci.public,
+                pcs_params.product_gkr_grinding(),
+                &mut ch_w,
+            )
+        };
+        challenger.merge_child(ch_w);
+        if trace {
+            eprintln!(
+                "  [prove_union] wiring GKR + gather (μ = {}, {} claims): {:7.2} ms",
+                binding_circuit_mu(&binding),
+                w.1.len(),
+                t_w.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Some(w)
+    } else {
+        None
+    };
+
     // ---- The element class's PIOP pair, over the element region. Runs AFTER
-    // the boolean pair, so its τ' is drawn from a transcript that already
-    // absorbed every boolean message (and vice versa is impossible).
+    // the boolean pair (and merged wiring fork), so its τ' is drawn from a
+    // transcript that already absorbed every earlier message.
     let t = Instant::now();
     let element = element_ab.map(|(pa, pb)| {
         let r = union.element_word_range();
+        let z_ref = z_packed_opt.as_deref().expect("z_packed live for element");
         let out = prove_with_grinding(
             union,
-            &z_packed[r],
+            &z_ref[r],
             &pa,
             &pb,
             pcs_params.element_grinding(),
             challenger,
         );
-        // Recycle the region pair (the PIOP borrows, never writes): the live
-        // arm's buffers came from the zero pool via `copy_live_region` and
-        // return there with only their live spans dirty; the dense arm's
-        // faithful full copies go to the dirty pool.
         if live_arm {
             give_back_live_region(union, pa, pb);
         } else {
@@ -1339,34 +1338,63 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
         );
     }
 
-    // ---- The wiring argument over the circuit's cell space, AFTER both
-    // classes' PIOPs (so its α, β come from a transcript that already absorbed
-    // every class message) and BEFORE the opening its gather claims join.
-    //
-    // It reads `z_packed` — the padded buffer the commitment was built from,
-    // whose dummy rows are zero by the union's witness contract, which is what
-    // makes the dummy cells' `w = 0` honest.
+    // Element region is done; release `z_packed` before non-fork wiring and
+    // before `open_batch_merged` whenever downstream consumers do not read it.
+    if q_owned.is_some()
+        && all_rs_precomputed
+        && wiring_can_use_dense
+        && let Some(zp) = z_packed_opt.take()
+    {
+        release_z(zp);
+    }
+
+    // ---- The wiring argument for element-only circuit bindings (where the
+    // boolean fork did not run).
     let t = Instant::now();
     let wiring = match (wiring_pre, &binding) {
-        // FORK/JOIN variant: the wiring already ran concurrently with the
-        // boolean PIOP on its own child transcript; only the claims flow on.
         (Some(w), _) => Some(w),
-        (None, UnionProveBinding::Circuit(ci)) => Some(prove_wiring_with_grinding(
-            ci.circuit,
-            &z_packed,
-            ci.public,
-            pcs_params.product_gkr_grinding(),
-            challenger,
-        )),
+        (None, UnionProveBinding::Circuit(ci)) => {
+            let w = if wiring_can_use_dense {
+                let q_ref = q_owned
+                    .as_deref()
+                    .unwrap_or_else(|| z_packed_opt.as_deref().expect("aliased z_packed"));
+                prove_wiring_from_dense_with_grinding(
+                    ci.circuit,
+                    union,
+                    q_ref,
+                    ci.public,
+                    pcs_params.product_gkr_grinding(),
+                    challenger,
+                )
+            } else {
+                prove_wiring_with_grinding(
+                    ci.circuit,
+                    z_packed_opt.as_deref().expect("z_packed live for wiring"),
+                    ci.public,
+                    pcs_params.product_gkr_grinding(),
+                    challenger,
+                )
+            };
+            if trace {
+                eprintln!(
+                    "  [prove_union] wiring GKR + gather (μ = {}, {} claims): {:7.2} ms",
+                    binding_circuit_mu(&binding),
+                    w.1.len(),
+                    t.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Some(w)
+        }
         (None, _) => None,
     };
-    if trace && let Some((_, claims)) = &wiring {
-        eprintln!(
-            "  [prove_union] wiring GKR + gather (μ = {}, {} claims): {:7.2} ms",
-            binding_circuit_mu(&binding),
-            claims.len(),
-            t.elapsed().as_secs_f64() * 1e3
-        );
+
+    // If wiring fell back to `z_packed` but all ring-switch claims are
+    // precomputed, release `z_packed` now before `open_batch_merged`.
+    if q_owned.is_some()
+        && all_rs_precomputed
+        && let Some(zp) = z_packed_opt.take()
+    {
+        release_z(zp);
     }
 
     // ---- One opening over every claim: the boolean pair ring-switched (as
@@ -1417,16 +1445,24 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
         .collect();
     let x_refs: Vec<&[F128]> = x_fulls.iter().map(|v| v.as_slice()).collect();
     // Under the alias, `z_packed` IS `q`: hand it over and let the open serve
-    // the padded witness from it. Otherwise the two are distinct buffers and
-    // the padded one stays borrowed.
-    let gb_words = z_packed.len();
-    let (open_witness, padded_owner) = match q_owned {
-        Some(v) => (v, Some(z_packed)),
-        None => (z_packed, None),
+    // the padded witness from it (`padded_witness = None`). Otherwise `q_owned`
+    // is moved in; if `z_packed` was already released (all ring-switch claims
+    // precomputed), pass `Some(&[])` so `open_batch_merged` never touches it.
+    let (open_witness, padded_owner, padded_slice): (
+        Vec<F128>,
+        Option<Vec<F128>>,
+        Option<&[F128]>,
+    ) = match q_owned {
+        Some(v) => match z_packed_opt {
+            Some(zp) => (v, Some(zp), None),
+            None => (v, None, Some(&[])),
+        },
+        None => (z_packed_opt.expect("aliased z_packed"), None, None),
     };
+    let padded_arg = padded_owner.as_deref().or(padded_slice);
     let pcs_open = open_batch_merged(
         open_witness,
-        padded_owner.as_deref(),
+        padded_arg,
         &prover_data,
         &commitment,
         &x_refs,
@@ -1441,15 +1477,8 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
         challenger,
     );
     let t_gb = Instant::now();
-    // Under the alias there is nothing left to hand back: the open consumed
-    // the one buffer and the Ligerito sumcheck's Drop already returned it to
-    // `scratch`, which is where this arm would have sent it anyway.
     if let Some(zp) = padded_owner {
-        if give_back {
-            give_f128(zp);
-        } else {
-            union.give_back_witness_buffer(zp);
-        }
+        release_z(zp);
     }
     if trace {
         eprintln!(
@@ -1891,4 +1920,224 @@ pub fn prove_fast_ligerito_union_mixed_class<Ch: Challenger>(
             element: el_claim,
         },
     )
+}
+
+#[cfg(test)]
+mod scratch_mem_pin_tests {
+    use std::{array::from_fn, time::Instant};
+
+    use flock_core::{
+        circuit::{Cell, Circuit},
+        field::F128,
+        pcs::{
+            PcsParams,
+            ligerito::{LigeritoProfile, embedded_initial_k_or_default},
+        },
+        schedule::{IoWord, Registry, TableType},
+        scratch,
+        test_rng::Rng,
+        union::UnionInstance,
+        verifier::verify_ligerito_union_circuit,
+    };
+    use flock_transcript::challenger::FsChallenger;
+    use sha2::{Digest, Sha256};
+
+    use super::{UnionSlotProverInput, prove_fast_ligerito_union_circuit};
+    use crate::r1cs_hashes::sha2::{
+        SHA256_IV, build_block_r1cs, generate_witness_batch_major_partial_into, sha256_compress,
+    };
+
+    /// Pinned SHA-256 of the serialized `(proof, commitment.cap)` on `base` (`b042850`).
+    const EXPECTED_SMALL_SHA256: &str =
+        "ddae1eabe55f4a96449d3a6e0f394cfcd55317c6b5f95922053066b23ec798d6";
+    const EXPECTED_MEDIUM_SHA256: &str =
+        "1ab31c51e19c19f9c445ff105b7c1b695f61350a489eff3c69a2a6af6a25cb4c";
+
+    fn sha2_schema() -> Vec<IoWord> {
+        vec![
+            IoWord::input(0),
+            IoWord::input(1),
+            IoWord::input(4),
+            IoWord::input(5),
+            IoWord::input(6),
+            IoWord::input(7),
+            IoWord::output(2),
+            IoWord::output(3),
+        ]
+    }
+
+    fn pack_u32_words(u32s: &[u32]) -> Vec<F128> {
+        u32s.chunks(4)
+            .map(|c| {
+                F128::new(
+                    c[0] as u64 | ((c[1] as u64) << 32),
+                    c[2] as u64 | ((c[3] as u64) << 32),
+                )
+            })
+            .collect()
+    }
+
+    fn run_sha2_tree_circuit(nu: usize, k_leaves: usize) -> (String, usize, f64) {
+        let leaves = 1usize << k_leaves;
+        let n_gates = 2 * leaves - 1;
+        let mut rng = Rng::new(0x5C8A_7C40 ^ ((nu as u64) << 16) ^ (k_leaves as u64));
+        let mut compressions: Vec<([u32; 8], [u32; 16])> = Vec::with_capacity(n_gates);
+        let mut out: Vec<[u32; 8]> = Vec::with_capacity(n_gates);
+        let mut public: Vec<F128> = pack_u32_words(&SHA256_IV);
+        let iv_cells = 2;
+        for _ in 0..leaves {
+            let m: [u32; 16] = from_fn(|_| rng.next_u32());
+            public.extend(pack_u32_words(&m));
+            out.push(sha256_compress(&SHA256_IV, &m));
+            compressions.push((SHA256_IV, m));
+        }
+        let mut level_start = 0usize;
+        let mut level_len = leaves;
+        let mut children = Vec::with_capacity(leaves - 1);
+        while level_len > 1 {
+            for i in 0..level_len / 2 {
+                let (l, r) = (level_start + 2 * i, level_start + 2 * i + 1);
+                let mut m = [0u32; 16];
+                m[..8].copy_from_slice(&out[l]);
+                m[8..].copy_from_slice(&out[r]);
+                out.push(sha256_compress(&SHA256_IV, &m));
+                compressions.push((SHA256_IV, m));
+                children.push((l, r));
+            }
+            level_start += level_len;
+            level_len /= 2;
+        }
+        public.extend(pack_u32_words(&out[n_gates - 1]));
+
+        const PUB_SLOT: usize = 8;
+        let pub_cell = |p: usize| Cell::new(PUB_SLOT + (p >> nu), p & ((1 << nu) - 1));
+        let mut wires: Vec<Vec<Cell>> = Vec::new();
+        for (w, slot) in [(0usize, 0usize), (1, 1)] {
+            let mut class = vec![pub_cell(w)];
+            class.extend((0..n_gates).map(|g| Cell::new(slot, g)));
+            wires.push(class);
+        }
+        for i in 0..leaves {
+            for w in 0..4 {
+                wires.push(vec![pub_cell(iv_cells + 4 * i + w), Cell::new(2 + w, i)]);
+            }
+        }
+        for (p, &(l, r)) in children.iter().enumerate() {
+            let gate = leaves + p;
+            wires.push(vec![Cell::new(6, l), Cell::new(2, gate)]);
+            wires.push(vec![Cell::new(7, l), Cell::new(3, gate)]);
+            wires.push(vec![Cell::new(6, r), Cell::new(4, gate)]);
+            wires.push(vec![Cell::new(7, r), Cell::new(5, gate)]);
+        }
+        let out_base = iv_cells + 4 * leaves;
+        wires.push(vec![Cell::new(6, n_gates - 1), pub_cell(out_base)]);
+        wires.push(vec![Cell::new(7, n_gates - 1), pub_cell(out_base + 1)]);
+
+        let r1cs = build_block_r1cs(nu);
+        let registry = Registry::new(
+            vec![TableType::from_block_r1cs(&r1cs).with_io_schema(sha2_schema())],
+            nu,
+        );
+        let circuit = Circuit::new(&registry, vec![n_gates], public.len(), wires).unwrap();
+        let union = UnionInstance::new(&registry, vec![n_gates]);
+        let log_batch_size = embedded_initial_k_or_default(union.dense_m(), LigeritoProfile::Fast);
+        let pcs_params = PcsParams {
+            m: union.dense_m(),
+            log_inv_rate: 1,
+            log_batch_size,
+            profile: LigeritoProfile::Fast,
+            num_lanes: union.commit_lanes(log_batch_size),
+            merkle_hash: Default::default(),
+        };
+        let lc_circuit = r1cs.csc_lincheck_circuit();
+        let slot = UnionSlotProverInput::in_place(
+            |dst| generate_witness_batch_major_partial_into(&compressions, nu, dst),
+            lc_circuit,
+        );
+        let mut ch = FsChallenger::new(b"flock-scratch-mem-pin-v1");
+        let t = Instant::now();
+        let (proof, commitment, claims) = prove_fast_ligerito_union_circuit(
+            &union,
+            &circuit,
+            &public,
+            &pcs_params,
+            vec![slot],
+            Vec::new(),
+            &mut ch,
+        );
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+
+        let mut ch_v = FsChallenger::new(b"flock-scratch-mem-pin-v1");
+        let v_claims = verify_ligerito_union_circuit(
+            &union,
+            &circuit,
+            &public,
+            &[lc_circuit],
+            &commitment,
+            &proof,
+            &pcs_params,
+            &mut ch_v,
+        )
+        .expect("circuit proof must verify");
+        assert_eq!(v_claims, claims);
+
+        let bytes = bincode::serialize(&(&proof, &commitment.cap)).unwrap();
+        let digest = Sha256::digest(&bytes);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        (hex, bytes.len(), ms)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_mem_kib() -> (u64, u64) {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let mut hwm = 0u64;
+        let mut rss = 0u64;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                hwm = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+                rss = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+            }
+        }
+        (hwm, rss)
+    }
+
+    #[test]
+    fn circuit_wiring_proof_digest_pin() {
+        scratch::clear();
+        let (hex, len, ms) = run_sha2_tree_circuit(7, 5);
+        println!("PIN_SMALL sha256={hex} bytes={len} ms={ms:.2}");
+        assert_eq!(hex, EXPECTED_SMALL_SHA256, "proof bytes diverged from pinned baseline");
+    }
+
+    #[test]
+    #[ignore]
+    fn medium_sparse_union_wiring_rss_bench() {
+        scratch::clear();
+        let (hex1, len1, ms1) = run_sha2_tree_circuit(16, 10);
+        #[cfg(target_os = "linux")]
+        let (hwm1, rss1) = proc_mem_kib();
+        let (hex2, len2, ms2) = run_sha2_tree_circuit(16, 10);
+        #[cfg(target_os = "linux")]
+        let (hwm2, rss2) = proc_mem_kib();
+        assert_eq!(hex1, EXPECTED_MEDIUM_SHA256, "cold proof diverged from pinned baseline");
+        assert_eq!(hex2, EXPECTED_MEDIUM_SHA256, "warm proof diverged from pinned baseline");
+        assert_eq!(len1, len2);
+        #[cfg(target_os = "linux")]
+        println!(
+            "BENCH_MEDIUM nu=16 k_leaves=10 sha256={hex1} bytes={len1} cold_ms={ms1:.2} warm_ms={ms2:.2} hwm1_mib={:.1} rss1_mib={:.1} hwm2_mib={:.1} rss2_mib={:.1}",
+            hwm1 as f64 / 1024.0,
+            rss1 as f64 / 1024.0,
+            hwm2 as f64 / 1024.0,
+            rss2 as f64 / 1024.0,
+        );
+    }
 }

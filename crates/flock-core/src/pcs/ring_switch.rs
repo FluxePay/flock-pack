@@ -2367,16 +2367,27 @@ fn prove_batched_padded_with_precomputed_and_grinding_impl<Ch: Challenger>(
     assert!(!x_outers.is_empty());
     let trace = var("PCS_TRACE").is_ok();
     let n = x_outers.len();
-    let l = packed_witness.len();
-    for x in x_outers {
-        assert!(!x.is_empty());
-        assert_eq!(l, 1 << (x.len() - 1));
-    }
     assert!(
         precomputed_s_hat_v.is_empty() || precomputed_s_hat_v.len() == n,
         "precomputed_s_hat_v: must be empty or length {n}, got {}",
         precomputed_s_hat_v.len(),
     );
+    let all_precomputed =
+        precomputed_s_hat_v.len() == n && precomputed_s_hat_v.iter().all(Option::is_some);
+    let l = if packed_witness.is_empty() {
+        assert!(
+            all_precomputed,
+            "empty packed_witness requires every ring-switch claim to supply precomputed s_hat_v"
+        );
+        assert!(!x_outers[0].is_empty());
+        1usize << (x_outers[0].len() - 1)
+    } else {
+        packed_witness.len()
+    };
+    for x in x_outers {
+        assert!(!x.is_empty());
+        assert_eq!(l, 1 << (x.len() - 1));
+    }
     let n_packed = 1usize << LOG_PACKING;
     for p in precomputed_s_hat_v.iter().flatten() {
         assert_eq!(
@@ -2507,6 +2518,12 @@ fn prove_batched_padded_with_precomputed_and_grinding_impl<Ch: Challenger>(
         }
     }
     // Run the kernel only on claims that genuinely need fold_1b_rows.
+    if !dense_needs_fold.is_empty() || !sparse_needs_fold.is_empty() {
+        assert!(
+            !packed_witness.is_empty(),
+            "packed_witness is required when any claim lacks precomputed s_hat_v"
+        );
+    }
     if use_split {
         match dense_needs_fold.len() {
             0 => {}
