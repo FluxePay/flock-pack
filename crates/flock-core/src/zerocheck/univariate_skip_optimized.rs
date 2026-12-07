@@ -541,8 +541,11 @@ struct WorkerStateWithSHatV {
     allow(dead_code)
 )]
 impl WorkerStateWithSHatV {
-    fn new() -> Self {
-        Self {
+    /// Heap-allocate zeroed worker state outside Rayon's recursive split frames
+    /// (`#[inline(never)]` prevents ThinLTO from inflating `bridge_producer_consumer` stacks).
+    #[inline(never)]
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
             partial_ab: [F128::ZERO; ELL],
             partial_c_0: [F128::ZERO; ELL],
             partial_c_1: [F128::ZERO; ELL],
@@ -553,7 +556,7 @@ impl WorkerStateWithSHatV {
             local_res_ab: [F128::ZERO; ELL],
             local_res_c_s_0: [F128::ZERO; ELL],
             local_res_c_s_1: [F128::ZERO; ELL],
-        }
+        })
     }
 }
 
@@ -678,6 +681,9 @@ struct WorkerStateWideAvx2 {
     not(target_feature = "avx512f")
 ))]
 impl WorkerStateWideAvx2 {
+    /// Heap-allocate zeroed worker state outside Rayon's recursive split frames
+    /// (`#[inline(never)]` prevents ThinLTO from inflating `bridge_producer_consumer` stacks).
+    #[inline(never)]
     fn new_boxed() -> Box<Self> {
         let z = kernels::x86_64::WideAccX2::zero();
         Box::new(Self {
@@ -1742,7 +1748,7 @@ fn round1_with_s_hat_v_impl(
             {
                 crate::run_hetero_chunks_stateful(
                     tasks.len(),
-                    || Box::new(WorkerStateWithSHatV::new()),
+                    WorkerStateWithSHatV::new_boxed,
                     |state, task_idx| {
                         process_r1_task_generic(
                             &pieces[tasks[task_idx].clone()],
@@ -1781,7 +1787,7 @@ fn round1_with_s_hat_v_impl(
                 tasks
                     .into_par_iter()
                     .fold(
-                        || Box::new(WorkerStateWithSHatV::new()),
+                        WorkerStateWithSHatV::new_boxed,
                         |mut state, t_range| {
                             process_r1_task_generic(
                                 &pieces[t_range],
