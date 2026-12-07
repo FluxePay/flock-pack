@@ -344,6 +344,15 @@ pub(super) fn accumulate_convert(
 }
 
 /// AB-only drain (C banks come from the lincheck-stripe fold).
+#[cfg_attr(
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ),
+    allow(dead_code)
+)]
 #[inline]
 pub(super) fn accumulate_convert_ab_only(
     chunk_ab_bytes: &[[u8; 64]; 16],
@@ -394,6 +403,15 @@ pub(super) fn accumulate_convert_ab_only(
     accumulate_convert_ab_only_portable(chunk_ab_bytes, n_b_med, convert, eq_lo_val, partial_ab);
 }
 
+#[cfg_attr(
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ),
+    allow(dead_code)
+)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn accumulate_convert_with_s_hat_v(

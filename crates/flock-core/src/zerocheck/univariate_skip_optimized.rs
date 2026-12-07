@@ -253,6 +253,14 @@ pub fn bit_transpose_64bytes(input: &[u8; 64], output: &mut [u8; 64]) {
 // Output `out[lane]` is the F_8 representative of Σ_K x^K · y_K[lane] mod p.
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "gfni")
+    ),
+    allow(dead_code)
+)]
 fn shift_reduce_inner_ab(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -317,7 +325,23 @@ struct WorkerState {
     partial_c: [F128; ELL],
     chunk_ab_bytes: [[u8; 64]; 1 << N_MEDIUM],
     chunk_c_bytes: [[u8; 64]; 1 << N_MEDIUM],
+    #[cfg_attr(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "gfni")
+        ),
+        allow(dead_code)
+    )]
     a_col: [F8; ELL],
+    #[cfg_attr(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "gfni")
+        ),
+        allow(dead_code)
+    )]
     b_col: [F8; ELL],
     local_res_ab: [F128; ELL],
     local_res_c_s: [F128; ELL],
@@ -373,6 +397,13 @@ fn process_one_x_hi(
 
     let n_lo = n_lo_and_inner - N_INNER;
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "gfni")
+    ))]
+    let tower = kernels::x86_64::tower_inv_table_for(inv_table);
+
     for x_outer_lo in 0..big_lo_size {
         let x_outer = x_outer_lo | (x_hi << n_lo);
         let within_hash_outer = x_outer & within_outer_mask;
@@ -385,72 +416,55 @@ fn process_one_x_hi(
 
         let eq_lo_val = eq_lo_scaled[x_outer_lo];
 
-        // Two paths: when n_b_med == 16 (the full case — true for every
-        // x_outer_lo on the dense path, and for most of them on the padded
-        // path too), use compile-time loop bounds so the SIMD XOR chain
-        // unrolls. The slow path handles the rare boundary window where
-        // n_b_med < 16.
-        if n_b_med == (1 << N_MEDIUM) {
-            for b_med in 0..(1 << N_MEDIUM) {
-                shift_reduce_inner_ab(
-                    a_packed,
-                    b_packed,
-                    inv_table,
-                    chunk_byte_base,
-                    b_med,
+        for b_med in 0..n_b_med {
+            let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                not(target_feature = "gfni")
+            ))]
+            // SAFETY: AVX2 enabled; caller asserted `a_packed`/`b_packed` lengths cover `2^m / 8`.
+            unsafe {
+                let tables = kernels::x86_64::Gf8TowerTablesAvx2::load();
+                kernels::x86_64::shift_reduce_inner_ab_x86_avx2_with_tower(
+                    a_packed.as_ptr().add(byte_base_b),
+                    b_packed.as_ptr().add(byte_base_b),
+                    inv_table.data_ptr(),
+                    tower.as_ptr(),
+                    &tables,
                     &mut state.chunk_ab_bytes[b_med],
-                    &mut state.a_col,
-                    &mut state.b_col,
                 );
-                let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
-                let c_in: &[u8; 64] = (&c_packed[byte_base_b..byte_base_b + 64])
-                    .try_into()
-                    .expect("64 c-bytes per medium position");
-                bit_transpose_64bytes(c_in, &mut state.chunk_c_bytes[b_med]);
             }
-
-            accumulate_convert(
-                &state.chunk_ab_bytes,
-                &state.chunk_c_bytes,
-                1 << N_MEDIUM,
-                convert,
-                eq_lo_val,
-                &mut state.partial_ab,
-                &mut state.partial_c,
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                not(target_feature = "gfni")
+            )))]
+            shift_reduce_inner_ab(
+                a_packed,
+                b_packed,
+                inv_table,
+                chunk_byte_base,
+                b_med,
+                &mut state.chunk_ab_bytes[b_med],
+                &mut state.a_col,
+                &mut state.b_col,
             );
-        } else {
-            // Partial path: n_b_med ∈ (0, 1 << N_MEDIUM). At most one
-            // within_hash_outer value per [`PaddingSpec`] lands here (the
-            // window straddling the useful/padding boundary), so the tighter
-            // loop wins despite losing the SIMD chain unroll.
-            for b_med in 0..n_b_med {
-                shift_reduce_inner_ab(
-                    a_packed,
-                    b_packed,
-                    inv_table,
-                    chunk_byte_base,
-                    b_med,
-                    &mut state.chunk_ab_bytes[b_med],
-                    &mut state.a_col,
-                    &mut state.b_col,
-                );
-                let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
-                let c_in: &[u8; 64] = (&c_packed[byte_base_b..byte_base_b + 64])
-                    .try_into()
-                    .expect("64 c-bytes per medium position");
-                bit_transpose_64bytes(c_in, &mut state.chunk_c_bytes[b_med]);
-            }
-
-            accumulate_convert(
-                &state.chunk_ab_bytes,
-                &state.chunk_c_bytes,
-                n_b_med,
-                convert,
-                eq_lo_val,
-                &mut state.partial_ab,
-                &mut state.partial_c,
-            );
+            let c_in: &[u8; 64] = (&c_packed[byte_base_b..byte_base_b + 64])
+                .try_into()
+                .expect("64 c-bytes per medium position");
+            bit_transpose_64bytes(c_in, &mut state.chunk_c_bytes[b_med]);
         }
+
+        accumulate_convert(
+            &state.chunk_ab_bytes,
+            &state.chunk_c_bytes,
+            n_b_med,
+            convert,
+            eq_lo_val,
+            &mut state.partial_ab,
+            &mut state.partial_c,
+        );
     }
 
     // Outer fold by eq_hi.
@@ -479,19 +493,53 @@ fn process_one_x_hi(
 /// Per-worker scratch + local accumulator for the two-bank C variant.
 /// Identical to [`WorkerState`] except `partial_c` and `local_res_c_s` are
 /// split into bank 0 / bank 1.
+#[cfg_attr(
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ),
+    allow(dead_code)
+)]
 struct WorkerStateWithSHatV {
     partial_ab: [F128; ELL],
     partial_c_0: [F128; ELL],
     partial_c_1: [F128; ELL],
     chunk_ab_bytes: [[u8; 64]; 1 << N_MEDIUM],
     chunk_c_bytes: [[u8; 64]; 1 << N_MEDIUM],
+    #[cfg_attr(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "gfni")
+        ),
+        allow(dead_code)
+    )]
     a_col: [F8; ELL],
+    #[cfg_attr(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(target_feature = "gfni")
+        ),
+        allow(dead_code)
+    )]
     b_col: [F8; ELL],
     local_res_ab: [F128; ELL],
     local_res_c_s_0: [F128; ELL],
     local_res_c_s_1: [F128; ELL],
 }
 
+#[cfg_attr(
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ),
+    allow(dead_code)
+)]
 impl WorkerStateWithSHatV {
     fn new() -> Self {
         Self {
@@ -509,14 +557,325 @@ impl WorkerStateWithSHatV {
     }
 }
 
-/// Two-bank C variant of [`process_one_x_hi`]. AB-side and witness traffic
-/// unchanged; the only modification is the C-side inner loop now maintains
-/// `cf_c_0` and `cf_c_1` via masked convert-table lookups.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn process_one_x_hi_with_s_hat_v(
+/// Contiguous run of live `x_outer_lo` windows within a single `x_hi` slice.
+#[derive(Clone, Copy)]
+struct R1Piece {
     x_hi: usize,
+    lo_start: usize,
+    lo_end: usize,
+}
+
+/// Partition live round-1 windows (`b_med_counts[...] > 0`) into balanced tasks
+/// of roughly uniform live window count. Dead windows and dead `x_hi` blocks
+/// are omitted completely; each piece stays inside one `x_hi` so the worker
+/// hoists `eq_hi[x_hi]` over the piece.
+fn build_r1_live_tasks(
+    hi_size: usize,
     big_lo_size: usize,
+    n_lo: usize,
+    within_outer_mask: usize,
+    b_med_counts: &[u8],
+) -> (Vec<R1Piece>, Vec<std::ops::Range<usize>>) {
+    let mut raw_runs: Vec<R1Piece> = Vec::new();
+    let mut total_live = 0usize;
+    let all_nonzero = b_med_counts.iter().all(|&c| c > 0);
+    if all_nonzero {
+        total_live = hi_size * big_lo_size;
+        raw_runs.reserve(hi_size);
+        for x_hi in 0..hi_size {
+            raw_runs.push(R1Piece {
+                x_hi,
+                lo_start: 0,
+                lo_end: big_lo_size,
+            });
+        }
+    } else {
+        for x_hi in 0..hi_size {
+            let hi_base = x_hi << n_lo;
+            let mut lo = 0usize;
+            while lo < big_lo_size {
+                if b_med_counts[(lo | hi_base) & within_outer_mask] == 0 {
+                    lo += 1;
+                    continue;
+                }
+                let start = lo;
+                lo += 1;
+                while lo < big_lo_size && b_med_counts[(lo | hi_base) & within_outer_mask] != 0 {
+                    lo += 1;
+                }
+                total_live += lo - start;
+                raw_runs.push(R1Piece {
+                    x_hi,
+                    lo_start: start,
+                    lo_end: lo,
+                });
+            }
+        }
+    }
+    if total_live == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let threads = rayon::current_num_threads().max(1);
+    let target = (total_live / (4 * threads)).clamp(16, 256);
+
+    let mut pieces: Vec<R1Piece> = Vec::with_capacity(raw_runs.len());
+    for run in raw_runs {
+        let mut cur = run.lo_start;
+        while cur < run.lo_end {
+            let next = (cur + target).min(run.lo_end);
+            pieces.push(R1Piece {
+                x_hi: run.x_hi,
+                lo_start: cur,
+                lo_end: next,
+            });
+            cur = next;
+        }
+    }
+
+    let mut tasks: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 0usize;
+    for (i, p) in pieces.iter().enumerate() {
+        acc += p.lo_end - p.lo_start;
+        if acc >= target {
+            tasks.push(start..i + 1);
+            start = i + 1;
+            acc = 0;
+        }
+    }
+    if start < pieces.len() {
+        tasks.push(start..pieces.len());
+    }
+    (pieces, tasks)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+struct WorkerStateWideAvx2 {
+    partial_ab: [kernels::x86_64::WideAccX2; ELL / 2],
+    partial_c_0: [kernels::x86_64::WideAccX2; ELL / 2],
+    partial_c_1: [kernels::x86_64::WideAccX2; ELL / 2],
+    chunk_ab_bytes: [[u8; 64]; 1 << N_MEDIUM],
+    c_pad: [[u8; 64]; 1 << N_MEDIUM],
+    #[cfg(target_feature = "gfni")]
+    a_col: [F8; ELL],
+    #[cfg(target_feature = "gfni")]
+    b_col: [F8; ELL],
+    local_res_ab: [F128; ELL],
+    local_res_c_s_0: [F128; ELL],
+    local_res_c_s_1: [F128; ELL],
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+impl WorkerStateWideAvx2 {
+    fn new_boxed() -> Box<Self> {
+        let z = kernels::x86_64::WideAccX2::zero();
+        Box::new(Self {
+            partial_ab: [z; ELL / 2],
+            partial_c_0: [z; ELL / 2],
+            partial_c_1: [z; ELL / 2],
+            chunk_ab_bytes: [[0u8; 64]; 1 << N_MEDIUM],
+            c_pad: [[0u8; 64]; 1 << N_MEDIUM],
+            #[cfg(target_feature = "gfni")]
+            a_col: [F8::ZERO; ELL],
+            #[cfg(target_feature = "gfni")]
+            b_col: [F8::ZERO; ELL],
+            local_res_ab: [F128::ZERO; ELL],
+            local_res_c_s_0: [F128::ZERO; ELL],
+            local_res_c_s_1: [F128::ZERO; ELL],
+        })
+    }
+}
+
+/// Process one balanced task of live round-1 pieces on AVX2+VPCLMULQDQ using
+/// hoisted GF(2^8) tower tables, direct bit-sliced `c_packed` two-bank folding,
+/// deferred unreduced `WideAccX2` accumulation, and per-`x_hi` reduction flush.
+/// Marked `#[inline(never)]` for ThinLTO stack safety inside Rayon workers.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+unsafe fn process_r1_task_avx2(
+    task_pieces: &[R1Piece],
+    n_lo_and_inner: usize,
+    within_outer_mask: usize,
+    b_med_counts: &[u8],
+    a_packed: &[u8],
+    b_packed: &[u8],
+    c_packed: &[u8],
+    inv_table: &InvNttTableByteSingleGf8,
+    #[cfg(not(target_feature = "gfni"))] tower_ptr: *const u8,
+    eq_lo_scaled: &[F128],
+    eq_hi: &[F128],
+    state: &mut WorkerStateWideAvx2,
+    compute_c: bool,
+    ab_pre: Option<&Round1AbPre>,
+) {
+    // SAFETY: cfg guarantees avx2+vpclmulqdq; callers validate all slice lengths.
+    unsafe {
+        #[cfg(not(target_feature = "gfni"))]
+        let gf8_tables = kernels::x86_64::Gf8TowerTablesAvx2::load();
+        #[cfg(not(target_feature = "gfni"))]
+        let raw_base = inv_table.data_ptr();
+        let a_base = a_packed.as_ptr();
+        let b_base = b_packed.as_ptr();
+        let c_base = c_packed.as_ptr();
+        let n_lo = n_lo_and_inner - N_INNER;
+
+        let mut active_x_hi: Option<usize> = None;
+
+        for piece in task_pieces {
+            if let Some(prev) = active_x_hi
+                && prev != piece.x_hi
+            {
+                let eq_h = eq_hi[prev];
+                kernels::x86_64::flush_wide_x2_to_res(
+                    &mut state.partial_ab,
+                    eq_h,
+                    &mut state.local_res_ab,
+                );
+                if compute_c {
+                    kernels::x86_64::flush_wide_x2_to_res_strided8(
+                        &mut state.partial_c_0,
+                        eq_h,
+                        &mut state.local_res_c_s_0,
+                    );
+                    kernels::x86_64::flush_wide_x2_to_res_strided8(
+                        &mut state.partial_c_1,
+                        eq_h,
+                        &mut state.local_res_c_s_1,
+                    );
+                }
+            }
+            active_x_hi = Some(piece.x_hi);
+            let x_hi = piece.x_hi;
+            let hi_outer = x_hi << n_lo;
+            let hi_chunk_base = (x_hi << n_lo_and_inner) * N_CHUNKS;
+
+            for x_outer_lo in piece.lo_start..piece.lo_end {
+                let x_outer = x_outer_lo | hi_outer;
+                let n_b_med = b_med_counts[x_outer & within_outer_mask] as usize;
+                debug_assert!(n_b_med > 0 && n_b_med <= (1 << N_MEDIUM));
+
+                let chunk_byte_base = hi_chunk_base + ((x_outer_lo << N_INNER) * N_CHUNKS);
+                let eq_lo_val = *eq_lo_scaled.get_unchecked(x_outer_lo);
+
+                if ab_pre.is_none() {
+                    for b_med in 0..n_b_med {
+                        let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
+                        #[cfg(not(target_feature = "gfni"))]
+                        kernels::x86_64::shift_reduce_inner_ab_x86_avx2_with_tower(
+                            a_base.add(byte_base_b),
+                            b_base.add(byte_base_b),
+                            raw_base,
+                            tower_ptr,
+                            &gf8_tables,
+                            state.chunk_ab_bytes.get_unchecked_mut(b_med),
+                        );
+                        #[cfg(target_feature = "gfni")]
+                        shift_reduce_inner_ab(
+                            a_packed,
+                            b_packed,
+                            inv_table,
+                            chunk_byte_base,
+                            b_med,
+                            state.chunk_ab_bytes.get_unchecked_mut(b_med),
+                            &mut state.a_col,
+                            &mut state.b_col,
+                        );
+                    }
+                }
+
+                let ab_src = match ab_pre {
+                    Some(pre) => pre.outer(x_outer),
+                    None => &state.chunk_ab_bytes,
+                };
+                if compute_c {
+                    let c_rows: &[[u8; ELL]; 1 << N_MEDIUM] = if n_b_med == (1 << N_MEDIUM) {
+                        &*(c_base.add(chunk_byte_base) as *const [[u8; ELL]; 1 << N_MEDIUM])
+                    } else {
+                        core::ptr::copy_nonoverlapping(
+                            c_base.add(chunk_byte_base),
+                            state.c_pad.as_mut_ptr() as *mut u8,
+                            n_b_med * ELL,
+                        );
+                        core::ptr::write_bytes(
+                            (state.c_pad.as_mut_ptr() as *mut u8).add(n_b_med * ELL),
+                            0,
+                            ((1 << N_MEDIUM) - n_b_med) * ELL,
+                        );
+                        &state.c_pad
+                    };
+                    kernels::x86_64::accumulate_ab_and_c_packed_wide_x86_avx2(
+                        ab_src,
+                        c_rows,
+                        n_b_med,
+                        eq_lo_val,
+                        &mut state.partial_ab,
+                        &mut state.partial_c_0,
+                        &mut state.partial_c_1,
+                    );
+                } else {
+                    kernels::x86_64::accumulate_convert_ab_only_wide_x86_avx2(
+                        ab_src,
+                        n_b_med,
+                        eq_lo_val,
+                        &mut state.partial_ab,
+                    );
+                }
+            }
+        }
+
+        if let Some(last) = active_x_hi {
+            let eq_h = eq_hi[last];
+            kernels::x86_64::flush_wide_x2_to_res(
+                &mut state.partial_ab,
+                eq_h,
+                &mut state.local_res_ab,
+            );
+            if compute_c {
+                kernels::x86_64::flush_wide_x2_to_res_strided8(
+                    &mut state.partial_c_0,
+                    eq_h,
+                    &mut state.local_res_c_s_0,
+                );
+                kernels::x86_64::flush_wide_x2_to_res_strided8(
+                    &mut state.partial_c_1,
+                    eq_h,
+                    &mut state.local_res_c_s_1,
+                );
+            }
+        }
+    }
+}
+
+/// Process one balanced task of live round-1 pieces on non-AVX2 architectures.
+/// Marked `#[inline(never)]` for ThinLTO stack safety inside Rayon workers.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+)))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn process_r1_task_generic(
+    task_pieces: &[R1Piece],
     n_lo_and_inner: usize,
     within_outer_mask: usize,
     b_med_counts: &[u8],
@@ -525,131 +884,144 @@ fn process_one_x_hi_with_s_hat_v(
     c_packed: &[u8],
     inv_table: &InvNttTableByteSingleGf8,
     eq_lo_scaled: &[F128],
-    eq_hi_val: F128,
+    eq_hi: &[F128],
     convert: &[F128],
     state: &mut WorkerStateWithSHatV,
     compute_c: bool,
     ab_pre: Option<&Round1AbPre>,
 ) {
-    state.partial_ab.iter_mut().for_each(|p| *p = F128::ZERO);
-    state.partial_c_0.iter_mut().for_each(|p| *p = F128::ZERO);
-    state.partial_c_1.iter_mut().for_each(|p| *p = F128::ZERO);
-
     let n_lo = n_lo_and_inner - N_INNER;
-
-    for x_outer_lo in 0..big_lo_size {
-        let x_outer = x_outer_lo | (x_hi << n_lo);
-        let within_hash_outer = x_outer & within_outer_mask;
-        let n_b_med = b_med_counts[within_hash_outer] as usize;
-        if n_b_med == 0 {
-            continue;
+    let flush = |x_hi: usize, state: &mut WorkerStateWithSHatV| {
+        let eq_hi_val = eq_hi[x_hi];
+        for lane in 0..ELL {
+            state.local_res_ab[lane] += eq_hi_val * state.partial_ab[lane];
+            state.partial_ab[lane] = F128::ZERO;
         }
+        if compute_c {
+            for lane in 0..ELL {
+                state.local_res_c_s_0[lane] += eq_hi_val * state.partial_c_0[lane];
+                state.local_res_c_s_1[lane] += eq_hi_val * state.partial_c_1[lane];
+                state.partial_c_0[lane] = F128::ZERO;
+                state.partial_c_1[lane] = F128::ZERO;
+            }
+        }
+    };
 
-        let chunk_byte_base = ((x_outer_lo << N_INNER) | (x_hi << n_lo_and_inner)) * N_CHUNKS;
-        let eq_lo_val = eq_lo_scaled[x_outer_lo];
+    let mut active_x_hi: Option<usize> = None;
+    for piece in task_pieces {
+        if let Some(prev) = active_x_hi
+            && prev != piece.x_hi
+        {
+            flush(prev, state);
+        }
+        active_x_hi = Some(piece.x_hi);
+        let x_hi = piece.x_hi;
 
-        if n_b_med == (1 << N_MEDIUM) {
-            for b_med in 0..(1 << N_MEDIUM) {
-                if ab_pre.is_none() {
-                    shift_reduce_inner_ab(
-                        a_packed,
-                        b_packed,
-                        inv_table,
-                        chunk_byte_base,
-                        b_med,
-                        &mut state.chunk_ab_bytes[b_med],
-                        &mut state.a_col,
-                        &mut state.b_col,
+        for x_outer_lo in piece.lo_start..piece.lo_end {
+            let x_outer = x_outer_lo | (x_hi << n_lo);
+            let n_b_med = b_med_counts[x_outer & within_outer_mask] as usize;
+            let chunk_byte_base = ((x_outer_lo << N_INNER) | (x_hi << n_lo_and_inner)) * N_CHUNKS;
+            let eq_lo_val = eq_lo_scaled[x_outer_lo];
+
+            if n_b_med == (1 << N_MEDIUM) {
+                for b_med in 0..(1 << N_MEDIUM) {
+                    if ab_pre.is_none() {
+                        shift_reduce_inner_ab(
+                            a_packed,
+                            b_packed,
+                            inv_table,
+                            chunk_byte_base,
+                            b_med,
+                            &mut state.chunk_ab_bytes[b_med],
+                            &mut state.a_col,
+                            &mut state.b_col,
+                        );
+                    }
+                    if compute_c {
+                        let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
+                        let c_in: &[u8; 64] = (&c_packed[byte_base_b..byte_base_b + 64])
+                            .try_into()
+                            .expect("64 c-bytes per medium position");
+                        bit_transpose_64bytes(c_in, &mut state.chunk_c_bytes[b_med]);
+                    }
+                }
+
+                let ab_src = match ab_pre {
+                    Some(pre) => pre.outer(x_outer),
+                    None => &state.chunk_ab_bytes,
+                };
+                if compute_c {
+                    kernels::accumulate_convert_with_s_hat_v(
+                        ab_src,
+                        &state.chunk_c_bytes,
+                        1 << N_MEDIUM,
+                        convert,
+                        eq_lo_val,
+                        &mut state.partial_ab,
+                        &mut state.partial_c_0,
+                        &mut state.partial_c_1,
+                    );
+                } else {
+                    kernels::accumulate_convert_ab_only(
+                        ab_src,
+                        1 << N_MEDIUM,
+                        convert,
+                        eq_lo_val,
+                        &mut state.partial_ab,
                     );
                 }
-                if compute_c {
-                    let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
-                    let c_in: &[u8; 64] = (&c_packed[byte_base_b..byte_base_b + 64])
-                        .try_into()
-                        .expect("64 c-bytes per medium position");
-                    bit_transpose_64bytes(c_in, &mut state.chunk_c_bytes[b_med]);
-                }
-            }
-
-            let ab_src = match ab_pre {
-                Some(pre) => pre.outer(x_outer),
-                None => &state.chunk_ab_bytes,
-            };
-            if compute_c {
-                kernels::accumulate_convert_with_s_hat_v(
-                    ab_src,
-                    &state.chunk_c_bytes,
-                    1 << N_MEDIUM,
-                    convert,
-                    eq_lo_val,
-                    &mut state.partial_ab,
-                    &mut state.partial_c_0,
-                    &mut state.partial_c_1,
-                );
             } else {
-                kernels::accumulate_convert_ab_only(
-                    ab_src,
-                    1 << N_MEDIUM,
-                    convert,
-                    eq_lo_val,
-                    &mut state.partial_ab,
-                );
-            }
-        } else {
-            for b_med in 0..n_b_med {
-                if ab_pre.is_none() {
-                    shift_reduce_inner_ab(
-                        a_packed,
-                        b_packed,
-                        inv_table,
-                        chunk_byte_base,
-                        b_med,
-                        &mut state.chunk_ab_bytes[b_med],
-                        &mut state.a_col,
-                        &mut state.b_col,
+                for b_med in 0..n_b_med {
+                    if ab_pre.is_none() {
+                        shift_reduce_inner_ab(
+                            a_packed,
+                            b_packed,
+                            inv_table,
+                            chunk_byte_base,
+                            b_med,
+                            &mut state.chunk_ab_bytes[b_med],
+                            &mut state.a_col,
+                            &mut state.b_col,
+                        );
+                    }
+                    if compute_c {
+                        let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
+                        let c_in: &[u8; 64] = (&c_packed[byte_base_b..byte_base_b + 64])
+                            .try_into()
+                            .expect("64 c-bytes per medium position");
+                        bit_transpose_64bytes(c_in, &mut state.chunk_c_bytes[b_med]);
+                    }
+                }
+
+                let ab_src = match ab_pre {
+                    Some(pre) => pre.outer(x_outer),
+                    None => &state.chunk_ab_bytes,
+                };
+                if compute_c {
+                    kernels::accumulate_convert_with_s_hat_v(
+                        ab_src,
+                        &state.chunk_c_bytes,
+                        n_b_med,
+                        convert,
+                        eq_lo_val,
+                        &mut state.partial_ab,
+                        &mut state.partial_c_0,
+                        &mut state.partial_c_1,
+                    );
+                } else {
+                    kernels::accumulate_convert_ab_only(
+                        ab_src,
+                        n_b_med,
+                        convert,
+                        eq_lo_val,
+                        &mut state.partial_ab,
                     );
                 }
-                if compute_c {
-                    let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
-                    let c_in: &[u8; 64] = (&c_packed[byte_base_b..byte_base_b + 64])
-                        .try_into()
-                        .expect("64 c-bytes per medium position");
-                    bit_transpose_64bytes(c_in, &mut state.chunk_c_bytes[b_med]);
-                }
-            }
-
-            let ab_src = match ab_pre {
-                Some(pre) => pre.outer(x_outer),
-                None => &state.chunk_ab_bytes,
-            };
-            if compute_c {
-                kernels::accumulate_convert_with_s_hat_v(
-                    ab_src,
-                    &state.chunk_c_bytes,
-                    n_b_med,
-                    convert,
-                    eq_lo_val,
-                    &mut state.partial_ab,
-                    &mut state.partial_c_0,
-                    &mut state.partial_c_1,
-                );
-            } else {
-                kernels::accumulate_convert_ab_only(
-                    ab_src,
-                    n_b_med,
-                    convert,
-                    eq_lo_val,
-                    &mut state.partial_ab,
-                );
             }
         }
     }
-
-    // Outer fold by eq_hi (per bank).
-    for lane in 0..ELL {
-        state.local_res_ab[lane] += eq_hi_val * state.partial_ab[lane];
-        state.local_res_c_s_0[lane] += eq_hi_val * state.partial_c_0[lane];
-        state.local_res_c_s_1[lane] += eq_hi_val * state.partial_c_1[lane];
+    if let Some(last) = active_x_hi {
+        flush(last, state);
     }
 }
 
@@ -718,8 +1090,8 @@ impl Round1AbPre {
 
 /// Run the challenge-independent AB transform over the whole witness.
 ///
-/// Mirrors the prep half of [`process_one_x_hi_with_s_hat_v`] exactly,
-/// including the `b_med` padding skip, so the drain sees identical bytes.
+/// Mirrors the prep half of round 1 exactly, including the `b_med` padding
+/// skip, so the drain sees identical bytes.
 pub fn precompute_round1_ab(
     a_packed: &[u8],
     b_packed: &[u8],
@@ -733,9 +1105,11 @@ pub fn precompute_round1_ab(
     assert_eq!(k_skip, K_SKIP, "precompute is k_skip=6 only");
     assert!(m >= k_skip + N_INNER);
     let n_outer = 1usize << (m - k_skip - N_INNER);
+    let total = n_outer * AB_PRE_PER_OUTER;
+    assert_eq!(a_packed.len(), total);
+    assert_eq!(b_packed.len(), total);
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding, m);
 
-    let total = n_outer * AB_PRE_PER_OUTER;
     debug_assert_eq!(total % core::mem::size_of::<F128>(), 0);
     let mut storage = crate::scratch::take_f128(total / core::mem::size_of::<F128>());
     // SAFETY: F128 is plain bytes; the byte view covers exactly the buffer.
@@ -744,6 +1118,54 @@ pub fn precompute_round1_ab(
     let bytes: &mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(storage.as_mut_ptr() as *mut u8, total) };
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "gfni")
+    ))]
+    {
+        let tower = kernels::x86_64::tower_inv_table_for(inv_table);
+        let tower_addr = tower.as_ptr() as usize;
+        let raw_addr = inv_table.data_ptr() as usize;
+        bytes
+            .par_chunks_mut(AB_PRE_PER_OUTER)
+            .enumerate()
+            .for_each(|(x_outer, out)| {
+                let n_b_med = b_med_counts[x_outer & within_outer_mask] as usize;
+                if n_b_med == 0 {
+                    return;
+                }
+                let chunk_byte_base = (x_outer << N_INNER) * N_CHUNKS;
+                // SAFETY: AVX2 enabled by cfg; `a_packed`/`b_packed` lengths asserted above;
+                // `tower_addr` and `raw_addr` outlive the parallel loop.
+                unsafe {
+                    let gf8_tables = kernels::x86_64::Gf8TowerTablesAvx2::load();
+                    let raw_base = raw_addr as *const u8;
+                    let tower_base = tower_addr as *const u8;
+                    for b_med in 0..n_b_med {
+                        let byte_base_b = chunk_byte_base + b_med * N_CHUNKS * 8;
+                        let dst: &mut [u8; AB_PRE_CHUNK] = (&mut out
+                            [b_med * AB_PRE_CHUNK..(b_med + 1) * AB_PRE_CHUNK])
+                            .try_into()
+                            .expect("AB_PRE_CHUNK bytes");
+                        kernels::x86_64::shift_reduce_inner_ab_x86_avx2_with_tower(
+                            a_packed.as_ptr().add(byte_base_b),
+                            b_packed.as_ptr().add(byte_base_b),
+                            raw_base,
+                            tower_base,
+                            &gf8_tables,
+                            dst,
+                        );
+                    }
+                }
+            });
+    }
+
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "gfni")
+    )))]
     bytes
         .par_chunks_mut(AB_PRE_PER_OUTER)
         .enumerate()
@@ -1238,53 +1660,163 @@ fn round1_with_s_hat_v_impl(
 
     let d_inv_val = d_inv();
     let eq_lo_scaled: Vec<F128> = eq.lo.iter().map(|v| *v * d_inv_val).collect();
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    )))]
     let convert = convert_table();
     let eq_hi = &eq.hi;
 
     let (within_outer_mask, b_med_counts) = build_b_med_counts(padding, m);
+    let (pieces, tasks) =
+        build_r1_live_tasks(hi_size, big_lo_size, eq.n_lo, within_outer_mask, &b_med_counts);
 
     let r1_trace = std::env::var("FLOCK_ZC_TIMING").is_ok();
+    let compute_c = stripe_c.is_none();
 
-    // Hetero drain: the gather/PMULL-bound x_hi chunks pull from one shared
-    // queue drained by the rayon pool AND the utility-QoS E-core helpers
-    // (the whole-prove epool pattern; the E-cores hold at most the chunk
-    // they're on, so the merge never gates on them for long). Values are
-    // identical under any work distribution: per-worker partials are F128
-    // sums, order-free.
-    let (res_ab, res_c_s_0, res_c_s_1) =
-        crate::run_hetero_chunks_stateful(hi_size, WorkerStateWithSHatV::new, |state, x_hi| {
-            let eq_hi_val = eq_hi[x_hi];
-            process_one_x_hi_with_s_hat_v(
-                x_hi,
-                big_lo_size,
-                n_lo_and_inner,
-                within_outer_mask,
-                &b_med_counts,
-                a_packed,
-                b_packed,
-                c_packed,
-                inv_table,
-                &eq_lo_scaled,
-                eq_hi_val,
-                convert,
-                state,
-                stripe_c.is_none(),
-                ab_pre,
-            );
-        })
-        .into_iter()
-        .map(|s| (s.local_res_ab, s.local_res_c_s_0, s.local_res_c_s_1))
-        .fold(
-            ([F128::ZERO; ELL], [F128::ZERO; ELL], [F128::ZERO; ELL]),
-            |(mut ab1, mut c0_1, mut c1_1), (ab2, c0_2, c1_2)| {
-                for i in 0..ELL {
-                    ab1[i] += ab2[i];
-                    c0_1[i] += c0_2[i];
-                    c1_1[i] += c1_2[i];
-                }
-                (ab1, c0_1, c1_1)
-            },
-        );
+    let (res_ab, res_c_s_0, res_c_s_1) = if tasks.is_empty() {
+        ([F128::ZERO; ELL], [F128::ZERO; ELL], [F128::ZERO; ELL])
+    } else {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        ))]
+        {
+            #[cfg(not(target_feature = "gfni"))]
+            let tower = kernels::x86_64::tower_inv_table_for(inv_table);
+            #[cfg(not(target_feature = "gfni"))]
+            let tower_addr = tower.as_ptr() as usize;
+
+            tasks
+                .into_par_iter()
+                .fold(WorkerStateWideAvx2::new_boxed, |mut state, t_range| {
+                    // SAFETY: cfg guarantees avx2+vpclmulqdq; all slice lengths asserted above
+                    // and `tower` outlives the parallel fold.
+                    unsafe {
+                        process_r1_task_avx2(
+                            &pieces[t_range],
+                            n_lo_and_inner,
+                            within_outer_mask,
+                            &b_med_counts,
+                            a_packed,
+                            b_packed,
+                            c_packed,
+                            inv_table,
+                            #[cfg(not(target_feature = "gfni"))]
+                            (tower_addr as *const u8),
+                            &eq_lo_scaled,
+                            eq_hi,
+                            &mut state,
+                            compute_c,
+                            ab_pre,
+                        );
+                    }
+                    state
+                })
+                .map(|s| (s.local_res_ab, s.local_res_c_s_0, s.local_res_c_s_1))
+                .reduce(
+                    || ([F128::ZERO; ELL], [F128::ZERO; ELL], [F128::ZERO; ELL]),
+                    |(mut ab1, mut c0_1, mut c1_1), (ab2, c0_2, c1_2)| {
+                        for i in 0..ELL {
+                            ab1[i] += ab2[i];
+                            c0_1[i] += c0_2[i];
+                            c1_1[i] += c1_2[i];
+                        }
+                        (ab1, c0_1, c1_1)
+                    },
+                )
+        }
+
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        )))]
+        {
+            #[cfg(target_os = "macos")]
+            {
+                crate::run_hetero_chunks_stateful(
+                    tasks.len(),
+                    || Box::new(WorkerStateWithSHatV::new()),
+                    |state, task_idx| {
+                        process_r1_task_generic(
+                            &pieces[tasks[task_idx].clone()],
+                            n_lo_and_inner,
+                            within_outer_mask,
+                            &b_med_counts,
+                            a_packed,
+                            b_packed,
+                            c_packed,
+                            inv_table,
+                            &eq_lo_scaled,
+                            eq_hi,
+                            convert,
+                            state,
+                            compute_c,
+                            ab_pre,
+                        );
+                    },
+                )
+                .into_iter()
+                .map(|s| (s.local_res_ab, s.local_res_c_s_0, s.local_res_c_s_1))
+                .fold(
+                    ([F128::ZERO; ELL], [F128::ZERO; ELL], [F128::ZERO; ELL]),
+                    |(mut ab1, mut c0_1, mut c1_1), (ab2, c0_2, c1_2)| {
+                        for i in 0..ELL {
+                            ab1[i] += ab2[i];
+                            c0_1[i] += c0_2[i];
+                            c1_1[i] += c1_2[i];
+                        }
+                        (ab1, c0_1, c1_1)
+                    },
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                tasks
+                    .into_par_iter()
+                    .fold(
+                        || Box::new(WorkerStateWithSHatV::new()),
+                        |mut state, t_range| {
+                            process_r1_task_generic(
+                                &pieces[t_range],
+                                n_lo_and_inner,
+                                within_outer_mask,
+                                &b_med_counts,
+                                a_packed,
+                                b_packed,
+                                c_packed,
+                                inv_table,
+                                &eq_lo_scaled,
+                                eq_hi,
+                                convert,
+                                &mut state,
+                                compute_c,
+                                ab_pre,
+                            );
+                            state
+                        },
+                    )
+                    .map(|s| (s.local_res_ab, s.local_res_c_s_0, s.local_res_c_s_1))
+                    .reduce(
+                        || ([F128::ZERO; ELL], [F128::ZERO; ELL], [F128::ZERO; ELL]),
+                        |(mut ab1, mut c0_1, mut c1_1), (ab2, c0_2, c1_2)| {
+                            for i in 0..ELL {
+                                ab1[i] += ab2[i];
+                                c0_1[i] += c0_2[i];
+                                c1_1[i] += c1_2[i];
+                            }
+                            (ab1, c0_1, c1_1)
+                        },
+                    )
+            }
+        }
+    };
 
     // With a stripe, the C banks come from the multilinear fold; the workers
     // above ran AB-only and left their C accumulators zero.

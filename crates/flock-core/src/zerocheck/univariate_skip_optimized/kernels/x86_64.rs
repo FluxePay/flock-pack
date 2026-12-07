@@ -31,9 +31,7 @@ use crate::field::gf2_128::x86_64::{f128x4_set, ghash_mul_x4};
     target_feature = "vpclmulqdq",
     not(target_feature = "avx512f")
 ))]
-use crate::field::gf2_128::x86_64::{
-    f128x2_broadcast, f128x2_loadu, f128x2_set, f128x2_storeu, ghash_mul_x2,
-};
+use crate::field::gf2_128::x86_64::{f128x2_broadcast, f128x2_loadu, f128x2_storeu, ghash_mul_x2};
 #[cfg(all(
     target_feature = "vpclmulqdq",
     any(target_feature = "avx512f", target_feature = "avx2")
@@ -123,12 +121,13 @@ pub(crate) unsafe fn shift_reduce_inner_ab_x86_sse2(
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
 use core::arch::x86_64::{
     __m256i, _mm256_add_epi8, _mm256_adds_epi8, _mm256_and_si256, _mm256_cmpgt_epi8,
-    _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
-    _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_xor_si256,
+    _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+    _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_srli_epi16, _mm256_storeu_si256,
+    _mm256_sub_epi8, _mm256_xor_si256,
 };
 
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
-#[inline]
+#[inline(always)]
 unsafe fn xtime_avx2(a: __m256i) -> __m256i {
     unsafe {
         let high = _mm256_cmpgt_epi8(_mm256_setzero_si256(), a);
@@ -139,14 +138,147 @@ unsafe fn xtime_avx2(a: __m256i) -> __m256i {
     }
 }
 
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+const FWD_LO_16: [u8; 16] = [
+    0x00, 0x01, 0x20, 0x21, 0x46, 0x47, 0x66, 0x67, 0x4c, 0x4d, 0x6c, 0x6d, 0x0a, 0x0b, 0x2a, 0x2b,
+];
+
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+const FWD_HI_16: [u8; 16] = [
+    0x00, 0x3c, 0xd5, 0xe9, 0x34, 0x08, 0xe1, 0xdd, 0xe5, 0xd9, 0x30, 0x0c, 0xd1, 0xed, 0x04, 0x38,
+];
+
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+#[inline]
+const fn tower_fwd_byte(x: u8) -> u8 {
+    FWD_LO_16[(x & 0x0f) as usize] ^ FWD_HI_16[(x >> 4) as usize]
+}
+
+/// Tower-basis transformed copy of a 16 KiB `k_skip = 6` inverse-NTT table.
+/// Because the AES-to-tower isomorphism is F2-linear, pre-transforming the
+/// table eliminates both forward-isomorphism steps per K-row multiply.
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+pub(crate) enum TowerInvTable {
+    Static(&'static [u8; 256 * 64]),
+    Owned(Box<[u8; 256 * 64]>),
+}
+
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+impl TowerInvTable {
+    #[inline(always)]
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Static(t) => t.as_ptr(),
+            Self::Owned(t) => t.as_ptr(),
+        }
+    }
+}
+
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+fn build_tower_table_from_ptr(src: *const u8) -> Box<[u8; 256 * 64]> {
+    let mut out = vec![0u8; 256 * 64].into_boxed_slice();
+    // SAFETY: `src` points to `256 * 64` bytes from a validated `k_skip=6` table.
+    let raw = unsafe { core::slice::from_raw_parts(src, 256 * 64) };
+    for (dst, &b) in out.iter_mut().zip(raw.iter()) {
+        *dst = tower_fwd_byte(b);
+    }
+    out.try_into().expect("256 * 64 bytes")
+}
+
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+pub(crate) fn tower_inv_table_for(inv_table: &InvNttTableByteSingleGf8) -> TowerInvTable {
+    use std::sync::OnceLock;
+    assert_eq!(inv_table.ell, 64);
+    assert_eq!(inv_table.n_chunks, 8);
+    let cached = crate::zerocheck::univariate_skip_optimized::cached_inv_table_k6();
+    let ptr = inv_table.data_ptr();
+    let cached_ptr = cached.data_ptr();
+    // SAFETY: both tables have `ell = 64`, `n_chunks = 8`, hence `256 * 64` bytes.
+    let matches_cached = core::ptr::eq(ptr, cached_ptr)
+        || unsafe {
+            core::slice::from_raw_parts(ptr, 256 * 64)
+                == core::slice::from_raw_parts(cached_ptr, 256 * 64)
+        };
+    if matches_cached {
+        static CACHED_TOWER_K6: OnceLock<Box<[u8; 256 * 64]>> = OnceLock::new();
+        let t = CACHED_TOWER_K6.get_or_init(|| build_tower_table_from_ptr(cached_ptr));
+        TowerInvTable::Static(t.as_ref())
+    } else {
+        TowerInvTable::Owned(build_tower_table_from_ptr(ptr))
+    }
+}
+
+/// Apply an 8-byte packed word through a 64-byte-per-row table (`256 × 64` bytes)
+/// using the AVX2 commuting lane-swap / half-swap tree, extracting all 8 byte
+/// indices once from a single register word.
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+#[inline(always)]
+unsafe fn apply_word_avx2(base: *const u8, word: u64) -> (__m256i, __m256i) {
+    // SAFETY: caller guarantees `base` points to `256 * 64` readable bytes and AVX2 is enabled.
+    unsafe {
+        let r0 = base.add(((word & 0xff) as usize) * 64);
+        let r1 = base.add((((word >> 8) & 0xff) as usize) * 64);
+        let r2 = base.add((((word >> 16) & 0xff) as usize) * 64);
+        let r3 = base.add((((word >> 24) & 0xff) as usize) * 64);
+        let r4 = base.add((((word >> 32) & 0xff) as usize) * 64);
+        let r5 = base.add((((word >> 40) & 0xff) as usize) * 64);
+        let r6 = base.add((((word >> 48) & 0xff) as usize) * 64);
+        let r7 = base.add((((word >> 56) & 0xff) as usize) * 64);
+
+        let e0_lo = _mm256_xor_si256(
+            _mm256_loadu_si256(r0 as *const __m256i),
+            _mm256_loadu_si256(r4.add(32) as *const __m256i),
+        );
+        let e0_hi = _mm256_xor_si256(
+            _mm256_loadu_si256(r0.add(32) as *const __m256i),
+            _mm256_loadu_si256(r4 as *const __m256i),
+        );
+
+        let e1_lo = _mm256_xor_si256(
+            _mm256_loadu_si256(r1 as *const __m256i),
+            _mm256_loadu_si256(r5.add(32) as *const __m256i),
+        );
+        let e1_hi = _mm256_xor_si256(
+            _mm256_loadu_si256(r1.add(32) as *const __m256i),
+            _mm256_loadu_si256(r5 as *const __m256i),
+        );
+
+        let e2_lo = _mm256_xor_si256(
+            _mm256_loadu_si256(r2 as *const __m256i),
+            _mm256_loadu_si256(r6.add(32) as *const __m256i),
+        );
+        let e2_hi = _mm256_xor_si256(
+            _mm256_loadu_si256(r2.add(32) as *const __m256i),
+            _mm256_loadu_si256(r6 as *const __m256i),
+        );
+
+        let e3_lo = _mm256_xor_si256(
+            _mm256_loadu_si256(r3 as *const __m256i),
+            _mm256_loadu_si256(r7.add(32) as *const __m256i),
+        );
+        let e3_hi = _mm256_xor_si256(
+            _mm256_loadu_si256(r3.add(32) as *const __m256i),
+            _mm256_loadu_si256(r7 as *const __m256i),
+        );
+
+        let even_lo = _mm256_xor_si256(e0_lo, _mm256_permute2x128_si256::<0x01>(e2_lo, e2_lo));
+        let even_hi = _mm256_xor_si256(e0_hi, _mm256_permute2x128_si256::<0x01>(e2_hi, e2_hi));
+
+        let odd_lo = _mm256_xor_si256(e1_lo, _mm256_permute2x128_si256::<0x01>(e3_lo, e3_lo));
+        let odd_hi = _mm256_xor_si256(e1_hi, _mm256_permute2x128_si256::<0x01>(e3_hi, e3_hi));
+
+        let lo = _mm256_xor_si256(even_lo, _mm256_shuffle_epi32::<0x4E>(odd_lo));
+        let hi = _mm256_xor_si256(even_hi, _mm256_shuffle_epi32::<0x4E>(odd_hi));
+        (lo, hi)
+    }
+}
+
 /// Tower-field `GF(2^8) ≅ GF((2^4)^2)` `vpshufb` lookup tables for AES-basis
 /// `GF(2^8)` (`x^8 + x^4 + x^3 + x + 1`). Subfield `GF(2^4) = F_2[t]/(t^4+t+1)`
 /// embedded via `w = 0x5c`, quadratic extension `Y^2 + Y + ν = 0` with `ν = 8`,
 /// `Y = 0xa2`. Every 16-byte table is duplicated across both 128-bit lanes.
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
-struct Gf8TowerTablesAvx2 {
-    fwd_lo: __m256i,
-    fwd_hi: __m256i,
+pub(crate) struct Gf8TowerTablesAvx2 {
     inv_lo: __m256i,
     inv_hi: __m256i,
     log: __m256i,
@@ -154,24 +286,13 @@ struct Gf8TowerTablesAvx2 {
     exp_nu: __m256i,
     mask_0f: __m256i,
     c14: __m256i,
-    c15: __m256i,
 }
 
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
 impl Gf8TowerTablesAvx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn load() -> Self {
-        #[rustfmt::skip]
-        const FWD_LO: [u8; 32] = [
-            0x00, 0x01, 0x20, 0x21, 0x46, 0x47, 0x66, 0x67, 0x4c, 0x4d, 0x6c, 0x6d, 0x0a, 0x0b, 0x2a, 0x2b,
-            0x00, 0x01, 0x20, 0x21, 0x46, 0x47, 0x66, 0x67, 0x4c, 0x4d, 0x6c, 0x6d, 0x0a, 0x0b, 0x2a, 0x2b,
-        ];
-        #[rustfmt::skip]
-        const FWD_HI: [u8; 32] = [
-            0x00, 0x3c, 0xd5, 0xe9, 0x34, 0x08, 0xe1, 0xdd, 0xe5, 0xd9, 0x30, 0x0c, 0xd1, 0xed, 0x04, 0x38,
-            0x00, 0x3c, 0xd5, 0xe9, 0x34, 0x08, 0xe1, 0xdd, 0xe5, 0xd9, 0x30, 0x0c, 0xd1, 0xed, 0x04, 0x38,
-        ];
+    pub(crate) unsafe fn load() -> Self {
         #[rustfmt::skip]
         const INV_LO: [u8; 32] = [
             0x00, 0x01, 0x5c, 0x5d, 0xe0, 0xe1, 0xbc, 0xbd, 0x50, 0x51, 0x0c, 0x0d, 0xb0, 0xb1, 0xec, 0xed,
@@ -200,8 +321,6 @@ impl Gf8TowerTablesAvx2 {
         // SAFETY: constant 32-byte arrays; AVX2 enabled by target_feature.
         unsafe {
             Self {
-                fwd_lo: _mm256_loadu_si256(FWD_LO.as_ptr().cast()),
-                fwd_hi: _mm256_loadu_si256(FWD_HI.as_ptr().cast()),
                 inv_lo: _mm256_loadu_si256(INV_LO.as_ptr().cast()),
                 inv_hi: _mm256_loadu_si256(INV_HI.as_ptr().cast()),
                 log: _mm256_loadu_si256(LOG.as_ptr().cast()),
@@ -209,66 +328,94 @@ impl Gf8TowerTablesAvx2 {
                 exp_nu: _mm256_loadu_si256(EXP_NU.as_ptr().cast()),
                 mask_0f: _mm256_set1_epi8(0x0f),
                 c14: _mm256_set1_epi8(14),
-                c15: _mm256_set1_epi8(15),
             }
         }
     }
 
-    /// 32-wide parallel `GF(2^8)` multiplication via `GF((2^4)^2)` tower field
-    /// and `vpshufb` discrete log/exp tables in `GF(2^4)`.
+    /// 32-wide parallel `GF(2^8)` multiplication from packed tower inputs
+    /// `(at, bt)` directly to AES-basis output.
+    ///
+    /// For `s = adds_epi8(la, lb)`: zero-operand sums stay negative (bit 7 = 1,
+    /// mapped to 0 by `vpshufb`), sums in `0..=14` index directly, and sums in
+    /// `15..=28` have `wrap = cmpgt(s, 14) = 0xFF`, so `s - wrap = s + 1 ∈ 16..=29`
+    /// has bit 7 = 0 and low nibble `(s + 1) & 0x0f = s - 15`, which `vpshufb`
+    /// uses directly.
+    #[inline(always)]
+    unsafe fn mul_tower_to_aes(&self, at: __m256i, bt: __m256i) -> __m256i {
+        // SAFETY: AVX2 enabled by cfg.
+        unsafe {
+            let a0 = _mm256_and_si256(at, self.mask_0f);
+            let a1 = _mm256_and_si256(_mm256_srli_epi16::<4>(at), self.mask_0f);
+            let am = _mm256_xor_si256(a0, a1);
+
+            let b0 = _mm256_and_si256(bt, self.mask_0f);
+            let b1 = _mm256_and_si256(_mm256_srli_epi16::<4>(bt), self.mask_0f);
+            let bm = _mm256_xor_si256(b0, b1);
+
+            let la0 = _mm256_shuffle_epi8(self.log, a0);
+            let la1 = _mm256_shuffle_epi8(self.log, a1);
+            let lam = _mm256_shuffle_epi8(self.log, am);
+            let lb0 = _mm256_shuffle_epi8(self.log, b0);
+            let lb1 = _mm256_shuffle_epi8(self.log, b1);
+            let lbm = _mm256_shuffle_epi8(self.log, bm);
+
+            let s0 = _mm256_adds_epi8(la0, lb0);
+            let s1 = _mm256_adds_epi8(la1, lb1);
+            let sm = _mm256_adds_epi8(lam, lbm);
+
+            let i0 = _mm256_sub_epi8(s0, _mm256_cmpgt_epi8(s0, self.c14));
+            let i1 = _mm256_sub_epi8(s1, _mm256_cmpgt_epi8(s1, self.c14));
+            let im = _mm256_sub_epi8(sm, _mm256_cmpgt_epi8(sm, self.c14));
+
+            let p0 = _mm256_shuffle_epi8(self.exp, i0);
+            let p1_nu = _mm256_shuffle_epi8(self.exp_nu, i1);
+            let pm = _mm256_shuffle_epi8(self.exp, im);
+
+            let r0 = _mm256_xor_si256(p0, p1_nu);
+            let r1 = _mm256_xor_si256(pm, p0);
+
+            _mm256_xor_si256(
+                _mm256_shuffle_epi8(self.inv_lo, r0),
+                _mm256_shuffle_epi8(self.inv_hi, r1),
+            )
+        }
+    }
+
+    /// 32-wide parallel `GF(2^8)` multiplication from AES-basis inputs.
+    #[cfg(test)]
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn mul(&self, a: __m256i, b: __m256i) -> __m256i {
-        // Forward isomorphism: AES basis -> packed tower (hi << 4 | lo).
-        let a_lo_n = _mm256_and_si256(a, self.mask_0f);
-        let a_hi_n = _mm256_and_si256(_mm256_srli_epi16::<4>(a), self.mask_0f);
-        let at = _mm256_xor_si256(
-            _mm256_shuffle_epi8(self.fwd_lo, a_lo_n),
-            _mm256_shuffle_epi8(self.fwd_hi, a_hi_n),
-        );
-
-        let b_lo_n = _mm256_and_si256(b, self.mask_0f);
-        let b_hi_n = _mm256_and_si256(_mm256_srli_epi16::<4>(b), self.mask_0f);
-        let bt = _mm256_xor_si256(
-            _mm256_shuffle_epi8(self.fwd_lo, b_lo_n),
-            _mm256_shuffle_epi8(self.fwd_hi, b_hi_n),
-        );
-
-        let a0 = _mm256_and_si256(at, self.mask_0f);
-        let a1 = _mm256_and_si256(_mm256_srli_epi16::<4>(at), self.mask_0f);
-        let am = _mm256_xor_si256(a0, a1);
-
-        let b0 = _mm256_and_si256(bt, self.mask_0f);
-        let b1 = _mm256_and_si256(_mm256_srli_epi16::<4>(bt), self.mask_0f);
-        let bm = _mm256_xor_si256(b0, b1);
-
-        // GF(2^4) logs: 0 -> -128 (0x80), nonzero -> 0..=14.
-        let la0 = _mm256_shuffle_epi8(self.log, a0);
-        let la1 = _mm256_shuffle_epi8(self.log, a1);
-        let lam = _mm256_shuffle_epi8(self.log, am);
-        let lb0 = _mm256_shuffle_epi8(self.log, b0);
-        let lb1 = _mm256_shuffle_epi8(self.log, b1);
-        let lbm = _mm256_shuffle_epi8(self.log, bm);
-
-        // Signed saturating add keeps any zero-operand sum negative (bit 7 = 1),
-        // which `vpshufb` maps to 0; nonzero sums in 15..=28 wrap mod 15.
-        let reduce_mod15 = |s: __m256i| {
-            let wrap = _mm256_cmpgt_epi8(s, self.c14);
-            _mm256_sub_epi8(s, _mm256_and_si256(wrap, self.c15))
-        };
-
-        let p0 = _mm256_shuffle_epi8(self.exp, reduce_mod15(_mm256_adds_epi8(la0, lb0)));
-        let p1_nu = _mm256_shuffle_epi8(self.exp_nu, reduce_mod15(_mm256_adds_epi8(la1, lb1)));
-        let pm = _mm256_shuffle_epi8(self.exp, reduce_mod15(_mm256_adds_epi8(lam, lbm)));
-
-        let r0 = _mm256_xor_si256(p0, p1_nu);
-        let r1 = _mm256_xor_si256(pm, p0);
-
-        // Inverse isomorphism directly from separate nibbles (r0, r1).
-        _mm256_xor_si256(
-            _mm256_shuffle_epi8(self.inv_lo, r0),
-            _mm256_shuffle_epi8(self.inv_hi, r1),
-        )
+        #[rustfmt::skip]
+        const FWD_LO: [u8; 32] = [
+            0x00, 0x01, 0x20, 0x21, 0x46, 0x47, 0x66, 0x67, 0x4c, 0x4d, 0x6c, 0x6d, 0x0a, 0x0b, 0x2a, 0x2b,
+            0x00, 0x01, 0x20, 0x21, 0x46, 0x47, 0x66, 0x67, 0x4c, 0x4d, 0x6c, 0x6d, 0x0a, 0x0b, 0x2a, 0x2b,
+        ];
+        #[rustfmt::skip]
+        const FWD_HI: [u8; 32] = [
+            0x00, 0x3c, 0xd5, 0xe9, 0x34, 0x08, 0xe1, 0xdd, 0xe5, 0xd9, 0x30, 0x0c, 0xd1, 0xed, 0x04, 0x38,
+            0x00, 0x3c, 0xd5, 0xe9, 0x34, 0x08, 0xe1, 0xdd, 0xe5, 0xd9, 0x30, 0x0c, 0xd1, 0xed, 0x04, 0x38,
+        ];
+        // SAFETY: constant 32-byte arrays; AVX2 enabled by target_feature.
+        unsafe {
+            let fwd_lo = _mm256_loadu_si256(FWD_LO.as_ptr().cast());
+            let fwd_hi = _mm256_loadu_si256(FWD_HI.as_ptr().cast());
+            let at = _mm256_xor_si256(
+                _mm256_shuffle_epi8(fwd_lo, _mm256_and_si256(a, self.mask_0f)),
+                _mm256_shuffle_epi8(
+                    fwd_hi,
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(a), self.mask_0f),
+                ),
+            );
+            let bt = _mm256_xor_si256(
+                _mm256_shuffle_epi8(fwd_lo, _mm256_and_si256(b, self.mask_0f)),
+                _mm256_shuffle_epi8(
+                    fwd_hi,
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(b), self.mask_0f),
+                ),
+            );
+            self.mul_tower_to_aes(at, bt)
+        }
     }
 }
 
@@ -278,6 +425,130 @@ impl Gf8TowerTablesAvx2 {
 unsafe fn mul_gf8_avx2(a: __m256i, b: __m256i) -> __m256i {
     // SAFETY: AVX2 enabled by target_feature.
     unsafe { Gf8TowerTablesAvx2::load().mul(a, b) }
+}
+
+/// Thirty-two parallel byte-field products accumulated by Horner evaluation at x,
+/// using a pre-transformed tower-basis inverse-NTT table, hoisted tower LUTs,
+/// and exact zero / all-ones structured-operand shortcuts.
+///
+/// # Safety
+/// Caller guarantees `a_ptr` and `b_ptr` each expose 64 readable bytes,
+/// `raw_base` and `tower_base` each point to `256 * 64` readable bytes,
+/// and AVX2 is enabled.
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn shift_reduce_inner_ab_x86_avx2_with_tower(
+    a_ptr: *const u8,
+    b_ptr: *const u8,
+    raw_base: *const u8,
+    tower_base: *const u8,
+    tables: &Gf8TowerTablesAvx2,
+    out: &mut [u8; 64],
+) {
+    // SAFETY: AVX2 enabled; caller guarantees 64 readable bytes at a_ptr/b_ptr
+    // and 256*64-byte raw/tower tables.
+    unsafe {
+        let mut bw = [0u64; 8];
+        let mut b_or = 0u64;
+        let mut b_and = u64::MAX;
+        for k in 0..8 {
+            let w = u64::from_le((b_ptr.add(k * 8) as *const u64).read_unaligned());
+            bw[k] = w;
+            b_or |= w;
+            b_and &= w;
+        }
+        let zero = _mm256_setzero_si256();
+        if b_or == 0 {
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), zero);
+            _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), zero);
+            return;
+        }
+
+        let mut aw = [0u64; 8];
+        let mut a_or = 0u64;
+        for k in 0..8 {
+            let w = u64::from_le((a_ptr.add(k * 8) as *const u64).read_unaligned());
+            aw[k] = w;
+            a_or |= w;
+        }
+        if a_or == 0 {
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), zero);
+            _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), zero);
+            return;
+        }
+
+        // All-ones b block: NTT(0xFF..FF) = 0x01 in every lane, so y_k = ntt_a.
+        if b_and == u64::MAX {
+            let mut acc0 = zero;
+            let mut acc1 = zero;
+            for k in (0..8).rev() {
+                if k < 7 {
+                    acc0 = xtime_avx2(acc0);
+                    acc1 = xtime_avx2(acc1);
+                }
+                if aw[k] != 0 {
+                    let (a0, a1) = apply_word_avx2(raw_base, aw[k]);
+                    acc0 = _mm256_xor_si256(acc0, a0);
+                    acc1 = _mm256_xor_si256(acc1, a1);
+                }
+            }
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), acc0);
+            _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), acc1);
+            return;
+        }
+
+        // Single-K0 shortcut: rows 1..7 have b = 0 and contribute nothing.
+        if (bw[1] | bw[2] | bw[3] | bw[4] | bw[5] | bw[6] | bw[7]) == 0 {
+            let (acc0, acc1) = if aw[0] == 0 {
+                (zero, zero)
+            } else if bw[0] == u64::MAX {
+                apply_word_avx2(raw_base, aw[0])
+            } else if aw[0] == u64::MAX {
+                apply_word_avx2(raw_base, bw[0])
+            } else {
+                let (a0, a1) = apply_word_avx2(tower_base, aw[0]);
+                let (b0, b1) = apply_word_avx2(tower_base, bw[0]);
+                (
+                    tables.mul_tower_to_aes(a0, b0),
+                    tables.mul_tower_to_aes(a1, b1),
+                )
+            };
+            _mm256_storeu_si256(out.as_mut_ptr().cast(), acc0);
+            _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), acc1);
+            return;
+        }
+
+        let mut acc0 = zero;
+        let mut acc1 = zero;
+        for k in (0..8).rev() {
+            if k < 7 {
+                acc0 = xtime_avx2(acc0);
+                acc1 = xtime_avx2(acc1);
+            }
+            let ak = aw[k];
+            let bk = bw[k];
+            if ak == 0 || bk == 0 {
+                continue;
+            }
+            if bk == u64::MAX {
+                let (a0, a1) = apply_word_avx2(raw_base, ak);
+                acc0 = _mm256_xor_si256(acc0, a0);
+                acc1 = _mm256_xor_si256(acc1, a1);
+            } else if ak == u64::MAX {
+                let (b0, b1) = apply_word_avx2(raw_base, bk);
+                acc0 = _mm256_xor_si256(acc0, b0);
+                acc1 = _mm256_xor_si256(acc1, b1);
+            } else {
+                let (a0, a1) = apply_word_avx2(tower_base, ak);
+                let (b0, b1) = apply_word_avx2(tower_base, bk);
+                acc0 = _mm256_xor_si256(acc0, tables.mul_tower_to_aes(a0, b0));
+                acc1 = _mm256_xor_si256(acc1, tables.mul_tower_to_aes(a1, b1));
+            }
+        }
+        _mm256_storeu_si256(out.as_mut_ptr().cast(), acc0);
+        _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), acc1);
+    }
 }
 
 /// Thirty-two parallel byte-field products, accumulated by Horner evaluation at x.
@@ -301,21 +572,18 @@ pub(crate) unsafe fn shift_reduce_inner_ab_x86_avx2(
     let base = chunk_byte_base + b_med * N_CHUNKS * 8;
     let end = base + 8 * N_CHUNKS;
     assert!(end <= a_packed.len() && end <= b_packed.len());
-    // SAFETY: AVX2 is enabled; bounds for all 8 k-rows are checked above, and
-    // `out` covers two 32-byte stores.
+    let tower = tower_inv_table_for(inv_table);
+    // SAFETY: AVX2 is enabled; bounds for all 8 k-rows are checked above.
     unsafe {
         let tables = Gf8TowerTablesAvx2::load();
-        let mut acc0 = _mm256_setzero_si256();
-        let mut acc1 = _mm256_setzero_si256();
-        for k in (0..8).rev() {
-            let offset = base + k * N_CHUNKS;
-            let (a0, a1) = inv_table.apply_x86_avx2_register_unchecked(a_packed.as_ptr().add(offset));
-            let (b0, b1) = inv_table.apply_x86_avx2_register_unchecked(b_packed.as_ptr().add(offset));
-            acc0 = _mm256_xor_si256(xtime_avx2(acc0), tables.mul(a0, b0));
-            acc1 = _mm256_xor_si256(xtime_avx2(acc1), tables.mul(a1, b1));
-        }
-        _mm256_storeu_si256(out.as_mut_ptr().cast(), acc0);
-        _mm256_storeu_si256(out.as_mut_ptr().add(32).cast(), acc1);
+        shift_reduce_inner_ab_x86_avx2_with_tower(
+            a_packed.as_ptr().add(base),
+            b_packed.as_ptr().add(base),
+            inv_table.data_ptr(),
+            tower.as_ptr(),
+            &tables,
+            out,
+        );
     }
 }
 
@@ -641,6 +909,199 @@ pub(crate) unsafe fn accumulate_convert_with_s_hat_v_x86_avx512(
     }
 }
 
+/// 2-lane deferred-reduction GF(2^128) accumulator stored as two YMM vectors
+/// (`lo = {r0, r1}`, `hi = {r2, r3}` per 128-bit lane).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+pub(crate) struct WideAccX2 {
+    pub(crate) lo: core::arch::x86_64::__m256i,
+    pub(crate) hi: core::arch::x86_64::__m256i,
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+impl WideAccX2 {
+    #[inline(always)]
+    pub(crate) fn zero() -> Self {
+        // SAFETY: avx2 enabled by cfg.
+        unsafe {
+            let z = core::arch::x86_64::_mm256_setzero_si256();
+            Self { lo: z, hi: z }
+        }
+    }
+}
+
+/// Pack two 128-bit XMM vectors into one 256-bit YMM vector.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(always)]
+unsafe fn pack_xmm_x2(
+    lo: core::arch::x86_64::__m128i,
+    hi: core::arch::x86_64::__m128i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::{_mm256_castsi128_si256, _mm256_inserti128_si256};
+    // SAFETY: avx2 guaranteed by cfg.
+    unsafe { _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi) }
+}
+
+/// 3-CLMUL Karatsuba unreduced product accumulation into `acc` using a
+/// precomputed `eq_xor = eq ^ (eq >> 64)`.
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(always)]
+unsafe fn wide_mul_acc_prexor(
+    acc: &mut WideAccX2,
+    x: core::arch::x86_64::__m256i,
+    eq: core::arch::x86_64::__m256i,
+    eq_xor: core::arch::x86_64::__m256i,
+) {
+    use core::arch::x86_64::{
+        _mm256_bslli_epi128, _mm256_bsrli_epi128, _mm256_clmulepi64_epi128, _mm256_xor_si256,
+    };
+    // SAFETY: avx2+vpclmulqdq guaranteed by cfg.
+    unsafe {
+        let d0 = _mm256_clmulepi64_epi128::<0x00>(x, eq);
+        let d2 = _mm256_clmulepi64_epi128::<0x11>(x, eq);
+        let x_xor = _mm256_xor_si256(x, _mm256_bsrli_epi128::<8>(x));
+        let dm = _mm256_clmulepi64_epi128::<0x00>(x_xor, eq_xor);
+        let d1 = _mm256_xor_si256(_mm256_xor_si256(dm, d0), d2);
+        acc.lo = _mm256_xor_si256(
+            acc.lo,
+            _mm256_xor_si256(d0, _mm256_bslli_epi128::<8>(d1)),
+        );
+        acc.hi = _mm256_xor_si256(
+            acc.hi,
+            _mm256_xor_si256(d2, _mm256_bsrli_epi128::<8>(d1)),
+        );
+    }
+}
+
+/// Reduce a 2-lane unreduced 256-bit polynomial `(lo, hi)` modulo
+/// `x^128 + x^7 + x^2 + x + 1` in 2 VPCLMULQDQ instructions.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(always)]
+unsafe fn reduce_256_to_128_x2(
+    lo: core::arch::x86_64::__m256i,
+    hi: core::arch::x86_64::__m256i,
+    poly: core::arch::x86_64::__m256i,
+) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::{
+        _mm256_bslli_epi128, _mm256_bsrli_epi128, _mm256_clmulepi64_epi128, _mm256_xor_si256,
+    };
+    // SAFETY: avx2+vpclmulqdq guaranteed by cfg.
+    unsafe {
+        let a = _mm256_clmulepi64_epi128::<0x01>(hi, poly);
+        let hi_lo = _mm256_xor_si256(hi, _mm256_bsrli_epi128::<8>(a));
+        let b = _mm256_clmulepi64_epi128::<0x00>(hi_lo, poly);
+        _mm256_xor_si256(_mm256_xor_si256(lo, _mm256_bslli_epi128::<8>(a)), b)
+    }
+}
+
+/// Reduce 32 `WideAccX2` pairs, multiply each by `eq_hi_val`, XOR into `dst`,
+/// and zero `wide` for reuse by the next `x_hi`.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub(crate) unsafe fn flush_wide_x2_to_res(
+    wide: &mut [WideAccX2; ELL / 2],
+    eq_hi_val: F128,
+    dst: &mut [F128; ELL],
+) {
+    use core::arch::x86_64::{_mm256_set_epi64x, _mm256_setzero_si256, _mm256_xor_si256};
+    // SAFETY: fixed-size arrays cover all 32 2-lane operations; cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        let eq_hi = f128x2_broadcast(eq_hi_val);
+        let poly = _mm256_set_epi64x(0, 0x87, 0, 0x87);
+        let z = _mm256_setzero_si256();
+        let zero_acc = WideAccX2 { lo: z, hi: z };
+        let dst_ptr = dst.as_mut_ptr();
+        for i in 0..(ELL / 2) {
+            let acc = wide[i];
+            wide[i] = zero_acc;
+            let reduced = reduce_256_to_128_x2(acc.lo, acc.hi, poly);
+            let scaled = ghash_mul_x2(reduced, eq_hi);
+            let p = dst_ptr.add(2 * i);
+            f128x2_storeu(p, _mm256_xor_si256(f128x2_loadu(p), scaled));
+        }
+    }
+}
+
+/// Reduce 32 `WideAccX2` pairs whose lanes are paired at stride 8
+/// (`idx = p*8 + t` holds lanes `(p*16 + t, p*16 + 8 + t)` for `p in 0..4, t in 0..8`),
+/// multiply each by `eq_hi_val`, XOR into `dst`, and zero `wide` for reuse.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub(crate) unsafe fn flush_wide_x2_to_res_strided8(
+    wide: &mut [WideAccX2; ELL / 2],
+    eq_hi_val: F128,
+    dst: &mut [F128; ELL],
+) {
+    use core::arch::x86_64::{
+        __m128i, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128, _mm256_castsi256_si128,
+        _mm256_extracti128_si256, _mm256_set_epi64x, _mm256_setzero_si256,
+    };
+    // SAFETY: fixed-size arrays cover all 32 2-lane ops; cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        let eq_hi = f128x2_broadcast(eq_hi_val);
+        let poly = _mm256_set_epi64x(0, 0x87, 0, 0x87);
+        let z = _mm256_setzero_si256();
+        let zero_acc = WideAccX2 { lo: z, hi: z };
+        let dst_ptr = dst.as_mut_ptr();
+        for p in 0..4usize {
+            for t in 0..8usize {
+                let idx = p * 8 + t;
+                let acc = wide[idx];
+                wide[idx] = zero_acc;
+                let reduced = reduce_256_to_128_x2(acc.lo, acc.hi, poly);
+                let scaled = ghash_mul_x2(reduced, eq_hi);
+                let p_lo = dst_ptr.add(p * 16 + t).cast::<__m128i>();
+                let p_hi = dst_ptr.add(p * 16 + 8 + t).cast::<__m128i>();
+                _mm_storeu_si128(
+                    p_lo,
+                    _mm_xor_si128(_mm_loadu_si128(p_lo), _mm256_castsi256_si128(scaled)),
+                );
+                _mm_storeu_si128(
+                    p_hi,
+                    _mm_xor_si128(_mm_loadu_si128(p_hi), _mm256_extracti128_si256::<1>(scaled)),
+                );
+            }
+        }
+    }
+}
+
 /// x86 AVX2+VPCLMULQDQ convert-table fold (standard AB + C path).
 #[cfg(all(
     target_arch = "x86_64",
@@ -658,25 +1119,50 @@ pub(crate) unsafe fn accumulate_convert_x86_avx2(
     partial_ab: &mut [F128; ELL],
     partial_c: &mut [F128; ELL],
 ) {
-    debug_assert!(n_b_med <= 1 << N_MEDIUM);
+    use core::arch::x86_64::{
+        __m128i, _mm_load_si128, _mm_setzero_si128, _mm_xor_si128, _mm256_xor_si256,
+    };
+    assert!(n_b_med <= 1 << N_MEDIUM);
+    assert!(convert.len() >= n_b_med * 256);
     debug_assert_eq!(ELL % 2, 0);
-    // SAFETY: fixed-size arrays cover all 2-lane loads/stores; cfg guarantees avx2+vpclmulqdq.
+    // SAFETY: bounds checked above; fixed-size arrays cover all 2-lane ops; cfg guarantees avx2+vpclmulqdq.
     unsafe {
         let eq = f128x2_broadcast(eq_lo_val);
+        let base_ptr = convert.as_ptr();
         for lane in (0..ELL).step_by(2) {
-            let mut cf_ab0 = F128::ZERO;
-            let mut cf_ab1 = F128::ZERO;
-            let mut cf_c0 = F128::ZERO;
-            let mut cf_c1 = F128::ZERO;
+            let mut ab0 = _mm_setzero_si128();
+            let mut ab1 = _mm_setzero_si128();
+            let mut c0 = _mm_setzero_si128();
+            let mut c1 = _mm_setzero_si128();
             for b_med in 0..n_b_med {
-                let table_base = b_med * 256;
-                cf_ab0 += convert[table_base + chunk_ab_bytes[b_med][lane] as usize];
-                cf_ab1 += convert[table_base + chunk_ab_bytes[b_med][lane + 1] as usize];
-                cf_c0 += convert[table_base + chunk_c_bytes[b_med][lane] as usize];
-                cf_c1 += convert[table_base + chunk_c_bytes[b_med][lane + 1] as usize];
+                let tb = base_ptr.add(b_med * 256);
+                let ra = chunk_ab_bytes.get_unchecked(b_med);
+                let rc = chunk_c_bytes.get_unchecked(b_med);
+                ab0 = _mm_xor_si128(
+                    ab0,
+                    _mm_load_si128(tb.add(*ra.get_unchecked(lane) as usize).cast::<__m128i>()),
+                );
+                ab1 = _mm_xor_si128(
+                    ab1,
+                    _mm_load_si128(
+                        tb.add(*ra.get_unchecked(lane + 1) as usize)
+                            .cast::<__m128i>(),
+                    ),
+                );
+                c0 = _mm_xor_si128(
+                    c0,
+                    _mm_load_si128(tb.add(*rc.get_unchecked(lane) as usize).cast::<__m128i>()),
+                );
+                c1 = _mm_xor_si128(
+                    c1,
+                    _mm_load_si128(
+                        tb.add(*rc.get_unchecked(lane + 1) as usize)
+                            .cast::<__m128i>(),
+                    ),
+                );
             }
-            let scaled_ab = ghash_mul_x2(f128x2_set(cf_ab0, cf_ab1), eq);
-            let scaled_c = ghash_mul_x2(f128x2_set(cf_c0, cf_c1), eq);
+            let scaled_ab = ghash_mul_x2(pack_xmm_x2(ab0, ab1), eq);
+            let scaled_c = ghash_mul_x2(pack_xmm_x2(c0, c1), eq);
             let ab_ptr = partial_ab.as_mut_ptr().add(lane);
             let c_ptr = partial_c.as_mut_ptr().add(lane);
             f128x2_storeu(ab_ptr, _mm256_xor_si256(f128x2_loadu(ab_ptr), scaled_ab));
@@ -700,23 +1186,416 @@ pub(crate) unsafe fn accumulate_convert_ab_only_x86_avx2(
     eq_lo_val: F128,
     partial_ab: &mut [F128; ELL],
 ) {
-    debug_assert!(n_b_med <= 1 << N_MEDIUM);
+    use core::arch::x86_64::{
+        __m128i, _mm_load_si128, _mm_setzero_si128, _mm_xor_si128, _mm256_xor_si256,
+    };
+    assert!(n_b_med <= 1 << N_MEDIUM);
+    assert!(convert.len() >= n_b_med * 256);
     debug_assert_eq!(ELL % 2, 0);
-    // SAFETY: fixed-size arrays cover all 2-lane loads/stores; cfg guarantees avx2+vpclmulqdq.
+    // SAFETY: bounds checked above; fixed-size arrays cover all 2-lane ops; cfg guarantees avx2+vpclmulqdq.
     unsafe {
         let eq = f128x2_broadcast(eq_lo_val);
+        let base_ptr = convert.as_ptr();
         for lane in (0..ELL).step_by(2) {
-            let mut cf_ab0 = F128::ZERO;
-            let mut cf_ab1 = F128::ZERO;
+            let mut ab0 = _mm_setzero_si128();
+            let mut ab1 = _mm_setzero_si128();
             for b_med in 0..n_b_med {
-                let table_base = b_med * 256;
-                cf_ab0 += convert[table_base + chunk_ab_bytes[b_med][lane] as usize];
-                cf_ab1 += convert[table_base + chunk_ab_bytes[b_med][lane + 1] as usize];
+                let tb = base_ptr.add(b_med * 256);
+                let ra = chunk_ab_bytes.get_unchecked(b_med);
+                ab0 = _mm_xor_si128(
+                    ab0,
+                    _mm_load_si128(tb.add(*ra.get_unchecked(lane) as usize).cast::<__m128i>()),
+                );
+                ab1 = _mm_xor_si128(
+                    ab1,
+                    _mm_load_si128(
+                        tb.add(*ra.get_unchecked(lane + 1) as usize)
+                            .cast::<__m128i>(),
+                    ),
+                );
             }
-            let scaled_ab = ghash_mul_x2(f128x2_set(cf_ab0, cf_ab1), eq);
+            let scaled_ab = ghash_mul_x2(pack_xmm_x2(ab0, ab1), eq);
             let ab_ptr = partial_ab.as_mut_ptr().add(lane);
             f128x2_storeu(ab_ptr, _mm256_xor_si256(f128x2_loadu(ab_ptr), scaled_ab));
         }
+    }
+}
+
+/// Transpose a `16 × 16` byte block `bytes[0..16][col..col+16]` into eight
+/// YMM vectors, where entry `j` holds `[col(2j)(b=0..16) | col(2j+1)(b=0..16)]`.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(always)]
+unsafe fn transpose_16x16_pairs(
+    bytes: &[[u8; ELL]; 1 << N_MEDIUM],
+    col: usize,
+) -> [core::arch::x86_64::__m256i; 8] {
+    use core::arch::x86_64::{
+        __m128i, _mm256_loadu2_m128i, _mm256_permute4x64_epi64, _mm256_unpackhi_epi8,
+        _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
+        _mm256_unpacklo_epi32,
+    };
+    // SAFETY: caller guarantees `col + 16 <= ELL` and AVX2 is enabled by cfg.
+    unsafe {
+        let row = |r: usize| bytes.get_unchecked(r).as_ptr().add(col) as *const __m128i;
+        let y0 = _mm256_loadu2_m128i(row(8), row(0));
+        let y1 = _mm256_loadu2_m128i(row(9), row(1));
+        let y2 = _mm256_loadu2_m128i(row(10), row(2));
+        let y3 = _mm256_loadu2_m128i(row(11), row(3));
+        let y4 = _mm256_loadu2_m128i(row(12), row(4));
+        let y5 = _mm256_loadu2_m128i(row(13), row(5));
+        let y6 = _mm256_loadu2_m128i(row(14), row(6));
+        let y7 = _mm256_loadu2_m128i(row(15), row(7));
+
+        let a0 = _mm256_unpacklo_epi8(y0, y1);
+        let a1 = _mm256_unpackhi_epi8(y0, y1);
+        let a2 = _mm256_unpacklo_epi8(y2, y3);
+        let a3 = _mm256_unpackhi_epi8(y2, y3);
+        let a4 = _mm256_unpacklo_epi8(y4, y5);
+        let a5 = _mm256_unpackhi_epi8(y4, y5);
+        let a6 = _mm256_unpacklo_epi8(y6, y7);
+        let a7 = _mm256_unpackhi_epi8(y6, y7);
+
+        let b0 = _mm256_unpacklo_epi16(a0, a2);
+        let b1 = _mm256_unpackhi_epi16(a0, a2);
+        let b2 = _mm256_unpacklo_epi16(a1, a3);
+        let b3 = _mm256_unpackhi_epi16(a1, a3);
+        let b4 = _mm256_unpacklo_epi16(a4, a6);
+        let b5 = _mm256_unpackhi_epi16(a4, a6);
+        let b6 = _mm256_unpacklo_epi16(a5, a7);
+        let b7 = _mm256_unpackhi_epi16(a5, a7);
+
+        let c0 = _mm256_unpacklo_epi32(b0, b4);
+        let c1 = _mm256_unpackhi_epi32(b0, b4);
+        let c2 = _mm256_unpacklo_epi32(b1, b5);
+        let c3 = _mm256_unpackhi_epi32(b1, b5);
+        let c4 = _mm256_unpacklo_epi32(b2, b6);
+        let c5 = _mm256_unpackhi_epi32(b2, b6);
+        let c6 = _mm256_unpacklo_epi32(b3, b7);
+        let c7 = _mm256_unpackhi_epi32(b3, b7);
+
+        [
+            _mm256_permute4x64_epi64::<0xD8>(c0),
+            _mm256_permute4x64_epi64::<0xD8>(c1),
+            _mm256_permute4x64_epi64::<0xD8>(c2),
+            _mm256_permute4x64_epi64::<0xD8>(c3),
+            _mm256_permute4x64_epi64::<0xD8>(c4),
+            _mm256_permute4x64_epi64::<0xD8>(c5),
+            _mm256_permute4x64_epi64::<0xD8>(c6),
+            _mm256_permute4x64_epi64::<0xD8>(c7),
+        ]
+    }
+}
+
+/// Expand a 32-bit `vpmovmskb` mask `[hi16 | lo16]` into `[0, hi16, 0, lo16]`
+/// (two 128-bit lanes whose low 64-bit halves hold the 16-bit bit-planes).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(always)]
+unsafe fn expand_u16_pair(m: u32) -> core::arch::x86_64::__m256i {
+    use core::arch::x86_64::{_mm_cvtsi32_si128, _mm256_cvtepu16_epi64, _mm256_permute4x64_epi64};
+    // SAFETY: avx2 enabled by cfg.
+    unsafe {
+        _mm256_permute4x64_epi64::<0xDC>(_mm256_cvtepu16_epi64(_mm_cvtsi32_si128(m as i32)))
+    }
+}
+
+/// Merge an unreduced 16-bit × 128-bit product `(sum_lo: bits 0..79, sum_hi: bits 64..142)`
+/// into a 2-lane deferred-reduction `WideAccX2` (`lo: bits 0..127, hi: bits 128..255`).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(always)]
+unsafe fn wide_add_16x128(
+    acc: &mut WideAccX2,
+    sum_lo: core::arch::x86_64::__m256i,
+    sum_hi: core::arch::x86_64::__m256i,
+) {
+    use core::arch::x86_64::{_mm256_bslli_epi128, _mm256_bsrli_epi128, _mm256_xor_si256};
+    // SAFETY: avx2 enabled by cfg.
+    unsafe {
+        acc.lo = _mm256_xor_si256(
+            acc.lo,
+            _mm256_xor_si256(sum_lo, _mm256_bslli_epi128::<8>(sum_hi)),
+        );
+        acc.hi = _mm256_xor_si256(acc.hi, _mm256_bsrli_epi128::<8>(sum_hi));
+    }
+}
+
+/// Precompute `[eq_lo_val * φ_8(2^k), eq_lo_val * φ_8(2^k)]` for `k = 0..8`
+/// once per medium window, eliminating per-lane `eq_lo` multiplies and reductions.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(always)]
+unsafe fn precompute_psi_x2(eq_lo_val: F128) -> [core::arch::x86_64::__m256i; 8] {
+    use crate::field::PHI_8_TABLE;
+    use core::arch::x86_64::_mm256_permute2x128_si256;
+    // SAFETY: avx2 + vpclmulqdq enabled by cfg.
+    unsafe {
+        let eq = f128x2_broadcast(eq_lo_val);
+        let b12 = [PHI_8_TABLE[1 << 1], PHI_8_TABLE[1 << 2]];
+        let b34 = [PHI_8_TABLE[1 << 3], PHI_8_TABLE[1 << 4]];
+        let b56 = [PHI_8_TABLE[1 << 5], PHI_8_TABLE[1 << 6]];
+        let b70 = [PHI_8_TABLE[1 << 7], F128::ZERO];
+        let p12 = ghash_mul_x2(eq, f128x2_loadu(b12.as_ptr()));
+        let p34 = ghash_mul_x2(eq, f128x2_loadu(b34.as_ptr()));
+        let p56 = ghash_mul_x2(eq, f128x2_loadu(b56.as_ptr()));
+        let p70 = ghash_mul_x2(eq, f128x2_loadu(b70.as_ptr()));
+        [
+            eq,
+            _mm256_permute2x128_si256::<0x00>(p12, p12),
+            _mm256_permute2x128_si256::<0x11>(p12, p12),
+            _mm256_permute2x128_si256::<0x00>(p34, p34),
+            _mm256_permute2x128_si256::<0x11>(p34, p34),
+            _mm256_permute2x128_si256::<0x00>(p56, p56),
+            _mm256_permute2x128_si256::<0x11>(p56, p56),
+            _mm256_permute2x128_si256::<0x00>(p70, p70),
+        ]
+    }
+}
+
+/// Accumulate `Σ_{b=0..n_b_med} x^b · eq_lo · φ_8(ab[b][lane])` into `partial_ab`
+/// using pre-scaled basis `psi[k] = eq_lo * φ_8(2^k)` with zero table lookups,
+/// zero per-lane reductions, and zero per-lane `eq_lo` multiplies.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(always)]
+unsafe fn accumulate_ab_with_psi_wide_avx2(
+    chunk_ab_bytes: &[[u8; ELL]; 1 << N_MEDIUM],
+    mask32: u32,
+    psi: &[core::arch::x86_64::__m256i; 8],
+    partial_ab: &mut [WideAccX2; ELL / 2],
+) {
+    use core::arch::x86_64::{
+        _mm256_add_epi8, _mm256_clmulepi64_epi128, _mm256_movemask_epi8, _mm256_setzero_si256,
+        _mm256_xor_si256,
+    };
+    // SAFETY: fixed-size arrays cover all 4 × 16-lane blocks; cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        for blk in 0..4usize {
+            let ab_pairs = transpose_16x16_pairs(chunk_ab_bytes, blk * 16);
+            for j in 0..8usize {
+                let mut v = ab_pairs[j];
+                let mut sum_lo = _mm256_setzero_si256();
+                let mut sum_hi = _mm256_setzero_si256();
+                for k in (0..8usize).rev() {
+                    let m = (_mm256_movemask_epi8(v) as u32) & mask32;
+                    if k > 0 {
+                        v = _mm256_add_epi8(v, v);
+                    }
+                    let q = expand_u16_pair(m);
+                    let pk = psi[k];
+                    sum_lo = _mm256_xor_si256(sum_lo, _mm256_clmulepi64_epi128::<0x00>(q, pk));
+                    sum_hi = _mm256_xor_si256(sum_hi, _mm256_clmulepi64_epi128::<0x10>(q, pk));
+                }
+                wide_add_16x128(partial_ab.get_unchecked_mut(blk * 8 + j), sum_lo, sum_hi);
+            }
+        }
+    }
+}
+
+/// Accumulate both C banks directly from raw `c_packed` rows (16 rows × 64 bytes,
+/// zero-padded for `b_med >= n_b_med`) using pre-scaled `psi[k] = eq_lo * φ_8(2^k)`.
+/// Eliminates `bit_transpose_64bytes_avx2`, `chunk_c_bytes`, convert-table lookups,
+/// per-lane reductions, and per-lane `eq_lo` multiplies.
+///
+/// Output accumulators use stride-8 lane pairing: `idx = p*8 + t` holds lanes
+/// `(p*16 + t, p*16 + 8 + t)` for `p in 0..4, t in 0..8`; flush with
+/// [`flush_wide_x2_to_res_strided8`].
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline(always)]
+unsafe fn accumulate_c_packed_with_psi_wide_avx2(
+    c_rows: &[[u8; ELL]; 1 << N_MEDIUM],
+    psi: &[core::arch::x86_64::__m256i; 8],
+    partial_c_0: &mut [WideAccX2; ELL / 2],
+    partial_c_1: &mut [WideAccX2; ELL / 2],
+) {
+    use core::arch::x86_64::{
+        _mm256_add_epi8, _mm256_clmulepi64_epi128, _mm256_movemask_epi8, _mm256_xor_si256,
+    };
+    // SAFETY: fixed-size arrays cover all 4 × 16-byte K-pair blocks; cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        // Each `c_rows[b]` holds 8 K-rows of 8 bytes (`col = K*8 + b_chunk`).
+        // `c_t[blk][p]` (`p in 0..4`) = [K=2*blk, b_chunk=2*p (b=0..16) | b_chunk=2*p+1 (b=0..16)].
+        // `c_t[blk][4+p]` (`p in 0..4`) = same for K=2*blk+1.
+        let c_t = [
+            transpose_16x16_pairs(c_rows, 0),
+            transpose_16x16_pairs(c_rows, 16),
+            transpose_16x16_pairs(c_rows, 32),
+            transpose_16x16_pairs(c_rows, 48),
+        ];
+
+        let p0 = psi[0];
+        let p2 = psi[2];
+        let p4 = psi[4];
+        let p6 = psi[6];
+        let p1 = psi[1];
+        let p3 = psi[3];
+        let p5 = psi[5];
+        let p7 = psi[7];
+
+        for p in 0..4usize {
+            // Bank 0: even K in {0, 2, 4, 6}.
+            let mut e0 = c_t[0][p];
+            let mut e1 = c_t[1][p];
+            let mut e2 = c_t[2][p];
+            let mut e3 = c_t[3][p];
+            for t in (0..8usize).rev() {
+                let q0 = expand_u16_pair(_mm256_movemask_epi8(e0) as u32);
+                let q1 = expand_u16_pair(_mm256_movemask_epi8(e1) as u32);
+                let q2 = expand_u16_pair(_mm256_movemask_epi8(e2) as u32);
+                let q3 = expand_u16_pair(_mm256_movemask_epi8(e3) as u32);
+                if t > 0 {
+                    e0 = _mm256_add_epi8(e0, e0);
+                    e1 = _mm256_add_epi8(e1, e1);
+                    e2 = _mm256_add_epi8(e2, e2);
+                    e3 = _mm256_add_epi8(e3, e3);
+                }
+                let lo01 = _mm256_xor_si256(
+                    _mm256_clmulepi64_epi128::<0x00>(q0, p0),
+                    _mm256_clmulepi64_epi128::<0x00>(q1, p2),
+                );
+                let hi01 = _mm256_xor_si256(
+                    _mm256_clmulepi64_epi128::<0x10>(q0, p0),
+                    _mm256_clmulepi64_epi128::<0x10>(q1, p2),
+                );
+                let lo23 = _mm256_xor_si256(
+                    _mm256_clmulepi64_epi128::<0x00>(q2, p4),
+                    _mm256_clmulepi64_epi128::<0x00>(q3, p6),
+                );
+                let hi23 = _mm256_xor_si256(
+                    _mm256_clmulepi64_epi128::<0x10>(q2, p4),
+                    _mm256_clmulepi64_epi128::<0x10>(q3, p6),
+                );
+                wide_add_16x128(
+                    partial_c_0.get_unchecked_mut(p * 8 + t),
+                    _mm256_xor_si256(lo01, lo23),
+                    _mm256_xor_si256(hi01, hi23),
+                );
+            }
+
+            // Bank 1: odd K in {1, 3, 5, 7}.
+            let mut o0 = c_t[0][4 + p];
+            let mut o1 = c_t[1][4 + p];
+            let mut o2 = c_t[2][4 + p];
+            let mut o3 = c_t[3][4 + p];
+            for t in (0..8usize).rev() {
+                let q0 = expand_u16_pair(_mm256_movemask_epi8(o0) as u32);
+                let q1 = expand_u16_pair(_mm256_movemask_epi8(o1) as u32);
+                let q2 = expand_u16_pair(_mm256_movemask_epi8(o2) as u32);
+                let q3 = expand_u16_pair(_mm256_movemask_epi8(o3) as u32);
+                if t > 0 {
+                    o0 = _mm256_add_epi8(o0, o0);
+                    o1 = _mm256_add_epi8(o1, o1);
+                    o2 = _mm256_add_epi8(o2, o2);
+                    o3 = _mm256_add_epi8(o3, o3);
+                }
+                let lo01 = _mm256_xor_si256(
+                    _mm256_clmulepi64_epi128::<0x00>(q0, p1),
+                    _mm256_clmulepi64_epi128::<0x00>(q1, p3),
+                );
+                let hi01 = _mm256_xor_si256(
+                    _mm256_clmulepi64_epi128::<0x10>(q0, p1),
+                    _mm256_clmulepi64_epi128::<0x10>(q1, p3),
+                );
+                let lo23 = _mm256_xor_si256(
+                    _mm256_clmulepi64_epi128::<0x00>(q2, p5),
+                    _mm256_clmulepi64_epi128::<0x00>(q3, p7),
+                );
+                let hi23 = _mm256_xor_si256(
+                    _mm256_clmulepi64_epi128::<0x10>(q2, p5),
+                    _mm256_clmulepi64_epi128::<0x10>(q3, p7),
+                );
+                wide_add_16x128(
+                    partial_c_1.get_unchecked_mut(p * 8 + t),
+                    _mm256_xor_si256(lo01, lo23),
+                    _mm256_xor_si256(hi01, hi23),
+                );
+            }
+        }
+    }
+}
+
+/// x86 AVX2+VPCLMULQDQ convert fold (AB-only drain) using pre-scaled
+/// `psi[k] = eq_lo * φ_8(2^k)` bit-slicing and deferred unreduced accumulation.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub(crate) unsafe fn accumulate_convert_ab_only_wide_x86_avx2(
+    chunk_ab_bytes: &[[u8; ELL]; 1 << N_MEDIUM],
+    n_b_med: usize,
+    eq_lo_val: F128,
+    partial_ab: &mut [WideAccX2; ELL / 2],
+) {
+    assert!(n_b_med <= 1 << N_MEDIUM);
+    let mask16 = ((1u32 << n_b_med) - 1) & 0xFFFF;
+    let mask32 = mask16 | (mask16 << 16);
+    // SAFETY: cfg guarantees avx2+vpclmulqdq; fixed-size arrays match `ELL`/`N_MEDIUM`.
+    unsafe {
+        let psi = precompute_psi_x2(eq_lo_val);
+        accumulate_ab_with_psi_wide_avx2(chunk_ab_bytes, mask32, &psi, partial_ab);
+    }
+}
+
+/// x86 AVX2+VPCLMULQDQ fused AB + direct-`c_packed` two-bank C fold using
+/// shared pre-scaled `psi[k] = eq_lo * φ_8(2^k)` bit-slicing.
+///
+/// `c_rows` holds the raw `c_packed` rows for this window (`n_b_med` live rows
+/// followed by zero rows for `n_b_med..16`). `partial_c_0`/`partial_c_1` use
+/// stride-8 lane pairing and must be flushed via [`flush_wide_x2_to_res_strided8`].
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub(crate) unsafe fn accumulate_ab_and_c_packed_wide_x86_avx2(
+    chunk_ab_bytes: &[[u8; ELL]; 1 << N_MEDIUM],
+    c_rows: &[[u8; ELL]; 1 << N_MEDIUM],
+    n_b_med: usize,
+    eq_lo_val: F128,
+    partial_ab: &mut [WideAccX2; ELL / 2],
+    partial_c_0: &mut [WideAccX2; ELL / 2],
+    partial_c_1: &mut [WideAccX2; ELL / 2],
+) {
+    assert!(n_b_med <= 1 << N_MEDIUM);
+    let mask16 = ((1u32 << n_b_med) - 1) & 0xFFFF;
+    let mask32 = mask16 | (mask16 << 16);
+    // SAFETY: cfg guarantees avx2+vpclmulqdq; fixed-size arrays match `ELL`/`N_MEDIUM`.
+    unsafe {
+        let psi = precompute_psi_x2(eq_lo_val);
+        accumulate_ab_with_psi_wide_avx2(chunk_ab_bytes, mask32, &psi, partial_ab);
+        accumulate_c_packed_with_psi_wide_avx2(c_rows, &psi, partial_c_0, partial_c_1);
     }
 }
 
@@ -727,6 +1606,7 @@ pub(crate) unsafe fn accumulate_convert_ab_only_x86_avx2(
     target_feature = "vpclmulqdq",
     not(target_feature = "avx512f")
 ))]
+#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,vpclmulqdq")]
 pub(crate) unsafe fn accumulate_convert_with_s_hat_v_x86_avx2(
     chunk_ab_bytes: &[[u8; ELL]; 1 << N_MEDIUM],
@@ -738,34 +1618,48 @@ pub(crate) unsafe fn accumulate_convert_with_s_hat_v_x86_avx2(
     partial_c_0: &mut [F128; ELL],
     partial_c_1: &mut [F128; ELL],
 ) {
-    debug_assert!(n_b_med <= 1 << N_MEDIUM);
+    use core::arch::x86_64::{
+        __m128i, _mm_load_si128, _mm_setzero_si128, _mm_xor_si128, _mm256_xor_si256,
+    };
+    assert!(n_b_med <= 1 << N_MEDIUM);
+    assert!(convert.len() >= n_b_med * 256);
     debug_assert_eq!(ELL % 2, 0);
-    // SAFETY: fixed-size arrays cover all 2-lane loads/stores; cfg guarantees avx2+vpclmulqdq.
+    // SAFETY: bounds checked above; fixed-size arrays cover all 2-lane ops; cfg guarantees avx2+vpclmulqdq.
     unsafe {
         let eq = f128x2_broadcast(eq_lo_val);
+        let base_ptr = convert.as_ptr();
         for lane in (0..ELL).step_by(2) {
-            let mut cf_ab0 = F128::ZERO;
-            let mut cf_ab1 = F128::ZERO;
-            let mut cf_c0_0 = F128::ZERO;
-            let mut cf_c0_1 = F128::ZERO;
-            let mut cf_c1_0 = F128::ZERO;
-            let mut cf_c1_1 = F128::ZERO;
+            let mut ab0 = _mm_setzero_si128();
+            let mut ab1 = _mm_setzero_si128();
+            let mut c0_0 = _mm_setzero_si128();
+            let mut c0_1 = _mm_setzero_si128();
+            let mut c1_0 = _mm_setzero_si128();
+            let mut c1_1 = _mm_setzero_si128();
             for b_med in 0..n_b_med {
-                let table_base = b_med * 256;
-                let v_ab0 = chunk_ab_bytes[b_med][lane] as usize;
-                let v_ab1 = chunk_ab_bytes[b_med][lane + 1] as usize;
-                let v_c0 = chunk_c_bytes[b_med][lane] as usize;
-                let v_c1 = chunk_c_bytes[b_med][lane + 1] as usize;
-                cf_ab0 += convert[table_base + v_ab0];
-                cf_ab1 += convert[table_base + v_ab1];
-                cf_c0_0 += convert[table_base + (v_c0 & 0x55)];
-                cf_c0_1 += convert[table_base + (v_c1 & 0x55)];
-                cf_c1_0 += convert[table_base + (v_c0 & 0xAA)];
-                cf_c1_1 += convert[table_base + (v_c1 & 0xAA)];
+                let tb = base_ptr.add(b_med * 256);
+                let ra = chunk_ab_bytes.get_unchecked(b_med);
+                let rc = chunk_c_bytes.get_unchecked(b_med);
+                let vc0 = *rc.get_unchecked(lane) as usize;
+                let vc1 = *rc.get_unchecked(lane + 1) as usize;
+                ab0 = _mm_xor_si128(
+                    ab0,
+                    _mm_load_si128(tb.add(*ra.get_unchecked(lane) as usize).cast::<__m128i>()),
+                );
+                ab1 = _mm_xor_si128(
+                    ab1,
+                    _mm_load_si128(
+                        tb.add(*ra.get_unchecked(lane + 1) as usize)
+                            .cast::<__m128i>(),
+                    ),
+                );
+                c0_0 = _mm_xor_si128(c0_0, _mm_load_si128(tb.add(vc0 & 0x55).cast::<__m128i>()));
+                c0_1 = _mm_xor_si128(c0_1, _mm_load_si128(tb.add(vc1 & 0x55).cast::<__m128i>()));
+                c1_0 = _mm_xor_si128(c1_0, _mm_load_si128(tb.add(vc0 & 0xAA).cast::<__m128i>()));
+                c1_1 = _mm_xor_si128(c1_1, _mm_load_si128(tb.add(vc1 & 0xAA).cast::<__m128i>()));
             }
-            let scaled_ab = ghash_mul_x2(f128x2_set(cf_ab0, cf_ab1), eq);
-            let scaled_c_0 = ghash_mul_x2(f128x2_set(cf_c0_0, cf_c0_1), eq);
-            let scaled_c_1 = ghash_mul_x2(f128x2_set(cf_c1_0, cf_c1_1), eq);
+            let scaled_ab = ghash_mul_x2(pack_xmm_x2(ab0, ab1), eq);
+            let scaled_c_0 = ghash_mul_x2(pack_xmm_x2(c0_0, c0_1), eq);
+            let scaled_c_1 = ghash_mul_x2(pack_xmm_x2(c1_0, c1_1), eq);
 
             let ab_ptr = partial_ab.as_mut_ptr().add(lane);
             let c0_ptr = partial_c_0.as_mut_ptr().add(lane);
@@ -773,6 +1667,128 @@ pub(crate) unsafe fn accumulate_convert_with_s_hat_v_x86_avx2(
             f128x2_storeu(ab_ptr, _mm256_xor_si256(f128x2_loadu(ab_ptr), scaled_ab));
             f128x2_storeu(c0_ptr, _mm256_xor_si256(f128x2_loadu(c0_ptr), scaled_c_0));
             f128x2_storeu(c1_ptr, _mm256_xor_si256(f128x2_loadu(c1_ptr), scaled_c_1));
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+mod avx2_convert_tests {
+    use super::*;
+    use crate::test_rng::Rng;
+
+    #[test]
+    fn wide_reduce_matches_scalar() {
+        let mut rng = Rng::new(0xC047_E172);
+        // SAFETY: test cfg guarantees avx2+vpclmulqdq.
+        unsafe {
+            let mut wide = [WideAccX2::zero(); ELL / 2];
+            let mut ref_acc = [F128::ZERO; ELL];
+            for _ in 0..17 {
+                let eq_lo = rng.f128();
+                let eq = f128x2_broadcast(eq_lo);
+                let eq_xor = core::arch::x86_64::_mm256_xor_si256(
+                    eq,
+                    core::arch::x86_64::_mm256_bsrli_epi128::<8>(eq),
+                );
+                for lp in 0..(ELL / 2) {
+                    let x0 = rng.f128();
+                    let x1 = rng.f128();
+                    wide_mul_acc_prexor(
+                        &mut wide[lp],
+                        f128x2_loadu([x0, x1].as_ptr()),
+                        eq,
+                        eq_xor,
+                    );
+                    ref_acc[2 * lp] += x0 * eq_lo;
+                    ref_acc[2 * lp + 1] += x1 * eq_lo;
+                }
+            }
+            let eq_hi = rng.f128();
+            let mut dst = [F128::ZERO; ELL];
+            flush_wide_x2_to_res(&mut wide, eq_hi, &mut dst);
+            for i in 0..ELL {
+                assert_eq!(dst[i], eq_hi * ref_acc[i], "wide reduce mismatch at lane {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn bit_sliced_convert_matches_table_reference() {
+        use crate::zerocheck::univariate_skip_optimized::convert_table;
+        let convert = convert_table();
+        let mut rng = Rng::new(0xB175_11CE);
+        for n_b_med in [1usize, 3, 7, 15, 16] {
+            let mut ab_bytes = [[0u8; ELL]; 1 << N_MEDIUM];
+            let mut c_packed_rows = [[0u8; ELL]; 1 << N_MEDIUM];
+            let mut c_bytes = [[0u8; ELL]; 1 << N_MEDIUM];
+            for b in 0..(1 << N_MEDIUM) {
+                rng.fill_bytes(&mut ab_bytes[b]);
+                if b < n_b_med {
+                    rng.fill_bytes(&mut c_packed_rows[b]);
+                    // SAFETY: test cfg guarantees avx2.
+                    unsafe { bit_transpose_64bytes_avx2(&c_packed_rows[b], &mut c_bytes[b]) };
+                }
+            }
+            let eq_lo = rng.f128();
+            let eq_hi = rng.f128();
+            let mut ref_ab = [F128::ZERO; ELL];
+            let mut ref_c0 = [F128::ZERO; ELL];
+            let mut ref_c1 = [F128::ZERO; ELL];
+            for lane in 0..ELL {
+                let mut sab = F128::ZERO;
+                let mut sc0 = F128::ZERO;
+                let mut sc1 = F128::ZERO;
+                for b in 0..n_b_med {
+                    let tb = b * 256;
+                    sab += convert[tb + ab_bytes[b][lane] as usize];
+                    let vc = c_bytes[b][lane] as usize;
+                    sc0 += convert[tb + (vc & 0x55)];
+                    sc1 += convert[tb + (vc & 0xAA)];
+                }
+                ref_ab[lane] = eq_hi * (sab * eq_lo);
+                ref_c0[lane] = eq_hi * (sc0 * eq_lo);
+                ref_c1[lane] = eq_hi * (sc1 * eq_lo);
+            }
+
+            let mut w_ab = [WideAccX2::zero(); ELL / 2];
+            let mut w_c0 = [WideAccX2::zero(); ELL / 2];
+            let mut w_c1 = [WideAccX2::zero(); ELL / 2];
+            let mut got_ab = [F128::ZERO; ELL];
+            let mut got_c0 = [F128::ZERO; ELL];
+            let mut got_c1 = [F128::ZERO; ELL];
+            // SAFETY: test cfg guarantees avx2+vpclmulqdq.
+            unsafe {
+                accumulate_ab_and_c_packed_wide_x86_avx2(
+                    &ab_bytes,
+                    &c_packed_rows,
+                    n_b_med,
+                    eq_lo,
+                    &mut w_ab,
+                    &mut w_c0,
+                    &mut w_c1,
+                );
+                flush_wide_x2_to_res(&mut w_ab, eq_hi, &mut got_ab);
+                flush_wide_x2_to_res_strided8(&mut w_c0, eq_hi, &mut got_c0);
+                flush_wide_x2_to_res_strided8(&mut w_c1, eq_hi, &mut got_c1);
+            }
+            assert_eq!(got_ab, ref_ab, "bit-sliced AB mismatch at n_b_med={n_b_med}");
+            assert_eq!(got_c0, ref_c0, "direct-C C0 mismatch at n_b_med={n_b_med}");
+            assert_eq!(got_c1, ref_c1, "direct-C C1 mismatch at n_b_med={n_b_med}");
+
+            let mut w_ab2 = [WideAccX2::zero(); ELL / 2];
+            let mut got_ab2 = [F128::ZERO; ELL];
+            // SAFETY: test cfg guarantees avx2+vpclmulqdq.
+            unsafe {
+                accumulate_convert_ab_only_wide_x86_avx2(&ab_bytes, n_b_med, eq_lo, &mut w_ab2);
+                flush_wide_x2_to_res(&mut w_ab2, eq_hi, &mut got_ab2);
+            }
+            assert_eq!(got_ab2, ref_ab, "AB-only mismatch at n_b_med={n_b_med}");
         }
     }
 }
