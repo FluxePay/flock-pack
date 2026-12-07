@@ -34,8 +34,16 @@ use crate::{
 
 /// Element-count threshold (`1 << 20` `F128`s = 16 MiB) above which pooled
 /// buffers enforce a tight 1.5× capacity window (never hijacked by smaller
-/// requests) and support page-level OS release (`MADV_DONTNEED`).
+/// requests) and [`drop_and_purge_f128`] discards pages on drop.
 const LARGE_F128_THRESHOLD: usize = 1 << 20;
+
+/// Element-count threshold (`1 << 26` `F128`s = 1 GiB) above which
+/// [`release_f128`] and [`release_zeroed_f128`] immediately discard physical
+/// backing pages via `MADV_DONTNEED` before parking the virtual mapping in the
+/// pool. Keeping sub-GiB buffers resident preserves warm-prove page reuse at
+/// M <= 32, while multi-GiB buffers (e.g., 64 GiB sparse witnesses and 1–4 GiB
+/// GKR layers at N = 65,536) drop their physical RSS immediately.
+const PURGE_F128_THRESHOLD: usize = 1 << 26;
 
 /// Element-count floor (`1 << 16` `F128`s = 1 MiB) below which untagged buffers
 /// are treated as tiny: they are not pooled once large buffers are present and
@@ -151,14 +159,15 @@ pub fn take_zeroed_f128_nohuge(n: usize) -> Vec<F128> {
     v
 }
 
-/// Discard the physical backing pages of a large `F128` buffer (`>= 16 MiB`)
-/// via `MADV_DONTNEED` on Linux while leaving its virtual allocation intact.
-/// Returns the purged interior byte offsets `(head_bytes, tail_start_bytes)`
-/// relative to `v.as_ptr()` when purging succeeded.
+/// Discard the physical backing pages of an `F128` buffer whose capacity is at
+/// least `min_elems` via `MADV_DONTNEED` on Linux while leaving its virtual
+/// allocation intact. Returns the purged interior byte offsets
+/// `(head_bytes, tail_start_bytes)` relative to `v.as_ptr()` when purging
+/// succeeded.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn purge_f128_pages(v: &mut Vec<F128>) -> Option<(usize, usize)> {
+fn purge_f128_pages(v: &mut Vec<F128>, min_elems: usize) -> Option<(usize, usize)> {
     let cap_bytes = v.capacity().saturating_mul(size_of::<F128>());
-    if v.capacity() < LARGE_F128_THRESHOLD || cap_bytes == 0 {
+    if v.capacity() < min_elems || cap_bytes == 0 {
         return None;
     }
     // SAFETY: `v` is uniquely owned and `F128: Zeroable`, so replacing strictly
@@ -166,13 +175,12 @@ fn purge_f128_pages(v: &mut Vec<F128>) -> Option<(usize, usize)> {
     unsafe { os_mem::purge_interior(v.as_mut_ptr().cast::<u8>(), cap_bytes) }
 }
 
-/// Release a buffer back to the scratch pool after discarding its physical
-/// backing pages (`MADV_DONTNEED` on Linux for buffers `>= 16 MiB`) so peak
-/// RSS drops immediately while preserving virtual mappings (and `NOHUGEPAGE`
-/// flags) for later phases.
+/// Release a buffer back to the scratch pool, discarding physical backing pages
+/// (`MADV_DONTNEED` on Linux) for multi-GiB buffers (`>= 1 GiB`) so peak RSS
+/// drops immediately while sub-GiB buffers stay resident for warm-prove reuse.
 pub fn release_f128(mut v: Vec<F128>) {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = purge_f128_pages(&mut v);
+    let _ = purge_f128_pages(&mut v, PURGE_F128_THRESHOLD);
     give_f128(v);
 }
 
@@ -182,12 +190,12 @@ pub fn release_f128(mut v: Vec<F128>) {
 /// virtual segment.
 pub fn drop_and_purge_f128(mut v: Vec<F128>) {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = purge_f128_pages(&mut v);
+    let _ = purge_f128_pages(&mut v, LARGE_F128_THRESHOLD);
     drop(v);
 }
 
 /// Release a `ZERO_POOL` buffer whose live writes fell inside `dirty`: for
-/// large buffers (`>= 16 MiB`) on Linux, discards physical backing pages via
+/// multi-GiB buffers (`>= 1 GiB`) on Linux, discards physical backing pages via
 /// `MADV_DONTNEED` and zeroes only the unaligned `< 1 page` head/tail edges so
 /// physical RSS drops immediately and the entire buffer remains all-zero;
 /// otherwise delegates to [`give_zeroed_f128`].
@@ -196,7 +204,7 @@ pub fn release_zeroed_f128(mut v: Vec<F128>, dirty: &[Range<usize>]) {
         return;
     }
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    if let Some((head_bytes, tail_start_bytes)) = purge_f128_pages(&mut v) {
+    if let Some((head_bytes, tail_start_bytes)) = purge_f128_pages(&mut v, PURGE_F128_THRESHOLD) {
         let len = v.len();
         let elem = size_of::<F128>();
         let head_elems = head_bytes.div_ceil(elem).min(len);
@@ -1138,11 +1146,14 @@ mod tests {
         advise_nohugepage(&v);
         v[0] = F128 { lo: 1, hi: 2 };
         v[LARGE_F128_THRESHOLD / 2] = F128 { lo: 3, hi: 4 };
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            assert!(crate::scratch::purge_f128_pages(&mut v, LARGE_F128_THRESHOLD).is_some());
+            assert_eq!(v[LARGE_F128_THRESHOLD / 2], F128::ZERO);
+        }
         release_f128(v);
         let v2 = take_f128(LARGE_F128_THRESHOLD);
-        // Interior page was purged on Linux (now zero) and remains valid F128.
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-        assert_eq!(v2[LARGE_F128_THRESHOLD / 2], F128::ZERO);
+        assert_eq!(v2.len(), LARGE_F128_THRESHOLD);
         drop_and_purge_f128(v2);
 
         // Zero-pool purge release keeps entire buffer all-zero.
