@@ -982,32 +982,40 @@ impl GVec {
         let total = *self.offsets.last().unwrap_or(&0);
         GView {
             buf: &self.buf[..total],
-            lens: self.lens.clone(),
-            offsets: self.offsets.clone(),
+            meta: GViewMeta::Borrowed {
+                lens: &self.lens,
+                offsets: &self.offsets,
+                off_base: 0,
+            },
             rows: self.rows,
         }
     }
 
     /// The top-bit split into two halves (the batched sumcheck's `V(·,0)`,
     /// `V(·,1)`): multi-group layers split on the top GROUP bit; a
-    /// single-group layer splits its rows. Zero-copy on compact storage.
+    /// single-group layer splits its rows. Zero-copy and zero-allocation.
     fn split(&self) -> (GView<'_>, GView<'_>) {
         if self.lens.len() >= 2 {
             let gh = self.lens.len() / 2;
             let mid = self.offsets[gh];
             let total = *self.offsets.last().unwrap();
-            let hi_offsets: Vec<usize> = self.offsets[gh..].iter().map(|&o| o - mid).collect();
             (
                 GView {
                     buf: &self.buf[..mid],
-                    lens: self.lens[..gh].to_vec(),
-                    offsets: self.offsets[..=gh].to_vec(),
+                    meta: GViewMeta::Borrowed {
+                        lens: &self.lens[..gh],
+                        offsets: &self.offsets[..=gh],
+                        off_base: 0,
+                    },
                     rows: self.rows,
                 },
                 GView {
                     buf: &self.buf[mid..total],
-                    lens: self.lens[gh..].to_vec(),
-                    offsets: hi_offsets,
+                    meta: GViewMeta::Borrowed {
+                        lens: &self.lens[gh..],
+                        offsets: &self.offsets[gh..],
+                        off_base: mid,
+                    },
                     rows: self.rows,
                 },
             )
@@ -1019,14 +1027,12 @@ impl GVec {
             (
                 GView {
                     buf: &self.buf[..lo_len],
-                    lens: vec![lo_len],
-                    offsets: vec![0, lo_len],
+                    meta: GViewMeta::Single { len: [lo_len] },
                     rows: h,
                 },
                 GView {
                     buf: &self.buf[lo_len..lo_len + hi_len],
-                    lens: vec![hi_len],
-                    offsets: vec![0, hi_len],
+                    meta: GViewMeta::Single { len: [hi_len] },
                     rows: h,
                 },
             )
@@ -1034,21 +1040,40 @@ impl GVec {
     }
 }
 
+enum GViewMeta<'a> {
+    Borrowed {
+        lens: &'a [usize],
+        offsets: &'a [usize],
+        off_base: usize,
+    },
+    Single {
+        len: [usize; 1],
+    },
+}
+
 /// A borrowed compact grouped slice (a split half, or a folded working vector
-/// seen through its owner).
+/// seen through its owner), with zero heap allocation.
 struct GView<'a> {
     buf: &'a [F128],
-    lens: Vec<usize>,
-    offsets: Vec<usize>,
+    meta: GViewMeta<'a>,
     rows: usize,
 }
 
 impl GView<'_> {
     #[inline]
+    fn lens(&self) -> &[usize] {
+        match &self.meta {
+            GViewMeta::Borrowed { lens, .. } => lens,
+            GViewMeta::Single { len } => len,
+        }
+    }
+
+    #[inline]
     fn val(&self, x: usize) -> F128 {
         let (g, r) = (x / self.rows, x % self.rows);
-        if r < self.lens[g] {
-            self.buf[self.offsets[g] + r]
+        let slice = self.group(g);
+        if r < slice.len() {
+            slice[r]
         } else {
             F128::ONE
         }
@@ -1056,7 +1081,15 @@ impl GView<'_> {
 
     #[inline]
     fn group(&self, g: usize) -> &[F128] {
-        &self.buf[self.offsets[g]..self.offsets[g + 1]]
+        match &self.meta {
+            GViewMeta::Borrowed {
+                offsets, off_base, ..
+            } => &self.buf[offsets[g] - *off_base..offsets[g + 1] - *off_base],
+            GViewMeta::Single { len } => {
+                debug_assert_eq!(g, 0);
+                &self.buf[..len[0]]
+            }
+        }
     }
 }
 
@@ -1261,7 +1294,7 @@ fn fold_compact_chunk(
         let take = (offsets_out[g + 1] - pos).min(chunk_end - pos);
         let in_g_end = in_g_start + take;
 
-        let len = v.lens[g];
+        let len = v.lens()[g];
         let full = len / 2;
         let src = v.group(g);
         let p_end = in_g_end.min(full);
@@ -1285,8 +1318,9 @@ fn gv_fold4(vs: [&GView<'_>; 4], rho: F128) -> [GVec; 4] {
     let rows = vs[0].rows;
     debug_assert!(rows >= 2 && vs.iter().all(|v| v.rows == rows));
     let rows_out = rows / 2;
-    let ng = vs[0].lens.len();
-    let lens_out: [Vec<usize>; 4] = from_fn(|j| vs[j].lens.iter().map(|l| l.div_ceil(2)).collect());
+    let ng = vs[0].lens().len();
+    let lens_out: [Vec<usize>; 4] =
+        from_fn(|j| vs[j].lens().iter().map(|l| l.div_ceil(2)).collect());
     let offsets_out: [Vec<usize>; 4] = from_fn(|j| prefix_offsets(&lens_out[j]));
     let totals: [usize; 4] = from_fn(|j| offsets_out[j][ng]);
     let mut bufs: [Vec<F128>; 4] = from_fn(|j| {
@@ -1349,10 +1383,11 @@ fn gv_fold4(vs: [&GView<'_>; 4], rho: F128) -> [GVec; 4] {
 }
 
 fn gv_fold(v: &GView<'_>, rho: F128) -> GVec {
+    let vlens = v.lens();
     if v.rows >= 2 {
         let rows = v.rows / 2;
-        let ng = v.lens.len();
-        let lens: Vec<usize> = v.lens.iter().map(|l| l.div_ceil(2)).collect();
+        let ng = vlens.len();
+        let lens: Vec<usize> = vlens.iter().map(|l| l.div_ceil(2)).collect();
         let offsets = prefix_offsets(&lens);
         let total = offsets[ng];
         if total == 0 {
@@ -1381,11 +1416,11 @@ fn gv_fold(v: &GView<'_>, rho: F128) -> GVec {
             rows,
         }
     } else {
-        let gh = v.lens.len() / 2;
+        let gh = vlens.len() / 2;
         let mut lens = Vec::with_capacity(gh);
         let mut buf = Vec::with_capacity(gh);
         for j in 0..gh {
-            if v.lens[2 * j] == 0 && v.lens[2 * j + 1] == 0 {
+            if vlens[2 * j] == 0 && vlens[2 * j + 1] == 0 {
                 lens.push(0);
             } else {
                 let a = v.val(2 * j);
@@ -1530,7 +1565,7 @@ fn gv_message(
 ) -> (F128, F128) {
     let (lo, hi) = (&eq.lo, &eq.hi);
     let rows = vs[0].rows;
-    let ng = vs[0].lens.len();
+    let ng = vs[0].lens().len();
     let one_plus_lambda = F128::ONE + lambda;
     if rows >= 2 {
         let pr = rows / 2;
@@ -1539,10 +1574,10 @@ fn gv_message(
         let mut tail_mass = F128::ZERO;
         pair_offsets.push(0);
         for g in 0..ng {
-            let lmax = vs[0].lens[g]
-                .max(vs[1].lens[g])
-                .max(vs[2].lens[g])
-                .max(vs[3].lens[g]);
+            let lmax = vs[0].lens()[g]
+                .max(vs[1].lens()[g])
+                .max(vs[2].lens()[g])
+                .max(vs[3].lens()[g]);
             let lp = lmax.div_ceil(2).min(pr);
             total_pairs += lp;
             pair_offsets.push(total_pairs);
@@ -1585,6 +1620,295 @@ fn gv_message(
         }
         (one_l + lambda * one_r, inf_l + lambda * inf_r)
     }
+}
+
+/// Fused chunk kernel for `gv_fold4_and_message`: folds all four compact
+/// grouped views across output pair range `[pair_start..pair_end)` into
+/// disjoint L2-hot output slices `dst[0..4]`, and immediately accumulates the
+/// next round's `(one_l, inf_l, one_r, inf_r)` message from those freshly
+/// folded slices without re-reading them from DRAM.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn gv_fold4_and_message_chunk(
+    vs: [&GView<'_>; 4],
+    lens_out: &[Vec<usize>; 4],
+    pair_offsets: &[usize],
+    pr_out: usize,
+    rho: F128,
+    lo: &[F128],
+    hi: &[F128],
+    pair_start: usize,
+    pair_end: usize,
+    dst: [&mut [F128]; 4],
+) -> (F128, F128, F128, F128) {
+    let bsz = lo.len();
+    debug_assert!(bsz.is_power_of_two());
+    let (bmask, bshift) = (bsz - 1, bsz.trailing_zeros() as usize);
+    #[inline]
+    fn rd(s: &[F128], r: usize) -> F128 {
+        if r < s.len() { s[r] } else { F128::ONE }
+    }
+
+    let (mut p_one_l, mut p_inf_l, mut p_one_r, mut p_inf_r) =
+        (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO);
+    let mut out_off = [0usize; 4];
+    let mut pos = pair_start;
+    let mut g = pair_offsets.partition_point(|&o| o <= pos) - 1;
+    while pos < pair_end {
+        while pair_offsets[g + 1] <= pos {
+            g += 1;
+        }
+        let x_start = pos - pair_offsets[g];
+        let take = (pair_offsets[g + 1] - pos).min(pair_end - pos);
+        let x_end = x_start + take;
+
+        let mut slice_ranges = [(0usize, 0usize); 4];
+        for j in 0..4usize {
+            let len_out = lens_out[j][g];
+            let e_start = (2 * x_start).min(len_out);
+            let e_end = (2 * x_end).min(len_out);
+            let e_cnt = e_end - e_start;
+            let base_out = out_off[j];
+            if e_cnt > 0 {
+                let src = vs[j].group(g);
+                let src_len = src.len();
+                let full_pairs = src_len / 2;
+                let p_end = e_end.min(full_pairs);
+                if e_start < p_end {
+                    fold_pairs(
+                        src,
+                        e_start,
+                        &mut dst[j][base_out..base_out + (p_end - e_start)],
+                        rho,
+                    );
+                }
+                if e_end > full_pairs {
+                    let a = src[src_len - 1];
+                    dst[j][base_out + (full_pairs - e_start)] = a + (a + F128::ONE) * rho;
+                }
+            }
+            slice_ranges[j] = (base_out, base_out + e_cnt);
+            out_off[j] += e_cnt;
+        }
+
+        let s0 = &dst[0][slice_ranges[0].0..slice_ranges[0].1];
+        let s1 = &dst[1][slice_ranges[1].0..slice_ranges[1].1];
+        let s2 = &dst[2][slice_ranges[2].0..slice_ranges[2].1];
+        let s3 = &dst[3][slice_ranges[3].0..slice_ranges[3].1];
+        let bulk_end = (s0.len().min(s1.len()).min(s2.len()).min(s3.len()) / 2).min(take);
+
+        let mut lx = 0usize;
+        while lx < bulk_end {
+            let flat = g * pr_out + (x_start + lx);
+            let blk = flat >> bshift;
+            let lo_start = flat & bmask;
+            let run = (bsz - lo_start).min(bulk_end - lx);
+            let (ol, il, or_, ir) = gv_message_bulk_block(s0, s1, s2, s3, lo, lx, lo_start, run);
+            let eh = hi[blk];
+            p_one_l += eh * ol;
+            p_inf_l += eh * il;
+            p_one_r += eh * or_;
+            p_inf_r += eh * ir;
+            lx += run;
+        }
+
+        while lx < take {
+            let flat = g * pr_out + (x_start + lx);
+            let blk = flat >> bshift;
+            let lo_start = flat & bmask;
+            let run = (bsz - lo_start).min(take - lx);
+            let (mut ol, mut il, mut or_, mut ir) =
+                (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO);
+            for t in 0..run {
+                let xt = lx + t;
+                let (r0, r1) = (2 * xt, 2 * xt + 1);
+                let (a0, a1) = (rd(s0, r0), rd(s0, r1));
+                let (b0, b1) = (rd(s1, r0), rd(s1, r1));
+                let (c0, c1) = (rd(s2, r0), rd(s2, r1));
+                let (d0, d1) = (rd(s3, r0), rd(s3, r1));
+                let el = lo[lo_start + t];
+                ol += el * (a1 * b1);
+                il += el * ((a0 + a1) * (b0 + b1));
+                or_ += el * (c1 * d1);
+                ir += el * ((c0 + c1) * (d0 + d1));
+            }
+            let eh = hi[blk];
+            p_one_l += eh * ol;
+            p_inf_l += eh * il;
+            p_one_r += eh * or_;
+            p_inf_r += eh * ir;
+            lx += run;
+        }
+
+        pos += take;
+        g += 1;
+    }
+    for j in 0..4 {
+        debug_assert_eq!(out_off[j], dst[j].len());
+    }
+    (p_one_l, p_inf_l, p_one_r, p_inf_r)
+}
+
+/// Fused fold + next-round message for four compact grouped views (`rows >= 4`,
+/// so folded `rows_out = rows / 2 >= 2`). Halves DRAM reads and Rayon barriers
+/// across `prove_batched_grouped` layer sumchecks; bit-identical to separate
+/// `gv_fold4` + `gv_message`.
+fn gv_fold4_and_message(
+    vs: [&GView<'_>; 4],
+    rho: F128,
+    lambda: F128,
+    eq_next: &SplitEqGhash,
+    plo_next: &[F128],
+    phi_next: &[F128],
+) -> ([GVec; 4], (F128, F128)) {
+    let rows = vs[0].rows;
+    debug_assert!(rows >= 4 && vs.iter().all(|v| v.rows == rows));
+    let rows_out = rows / 2;
+    let pr_out = rows_out / 2;
+    let ng = vs[0].lens().len();
+    let lens_out: [Vec<usize>; 4] =
+        from_fn(|j| vs[j].lens().iter().map(|l| l.div_ceil(2)).collect());
+    let offsets_out: [Vec<usize>; 4] = from_fn(|j| prefix_offsets(&lens_out[j]));
+    let totals: [usize; 4] = from_fn(|j| offsets_out[j][ng]);
+    let mut bufs: [Vec<F128>; 4] = from_fn(|j| {
+        if totals[j] == 0 {
+            Vec::new()
+        } else {
+            take_f128(totals[j])
+        }
+    });
+
+    let (lo, hi) = (&eq_next.lo, &eq_next.hi);
+    let one_plus_lambda = F128::ONE + lambda;
+    let mut pair_offsets = Vec::with_capacity(ng + 1);
+    let mut total_pairs = 0usize;
+    let mut tail_mass = F128::ZERO;
+    pair_offsets.push(0);
+    for g in 0..ng {
+        let lmax = lens_out[0][g]
+            .max(lens_out[1][g])
+            .max(lens_out[2][g])
+            .max(lens_out[3][g]);
+        let lp = lmax.div_ceil(2).min(pr_out);
+        total_pairs += lp;
+        pair_offsets.push(total_pairs);
+        tail_mass += range_eq_sum(lo, hi, plo_next, phi_next, g * pr_out + lp, (g + 1) * pr_out);
+    }
+
+    let (one_l, inf_l, one_r, inf_r) = if total_pairs == 0 {
+        (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO)
+    } else if total_pairs >= par_threshold() {
+        // 8192 pairs -> at most 16384 elements (256 KiB/buf), L2-hot per core.
+        const CHUNK_PAIRS: usize = GKR_PAR_CHUNK / 2;
+        let elem_bound = |j: usize, pos: usize| -> usize {
+            if pos >= total_pairs {
+                totals[j]
+            } else {
+                let g = pair_offsets.partition_point(|&o| o <= pos) - 1;
+                let x = pos - pair_offsets[g];
+                offsets_out[j][g] + (2 * x).min(lens_out[j][g])
+            }
+        };
+        let n_chunks = total_pairs.div_ceil(CHUNK_PAIRS);
+        let [b0, b1, b2, b3] = &mut bufs;
+        let mut rem: [&mut [F128]; 4] = [
+            &mut b0[..totals[0]],
+            &mut b1[..totals[1]],
+            &mut b2[..totals[2]],
+            &mut b3[..totals[3]],
+        ];
+        let mut prev_bounds = [0usize; 4];
+        let mut tasks: Vec<(usize, usize, [&mut [F128]; 4])> = Vec::with_capacity(n_chunks);
+        for ci in 0..n_chunks {
+            let pair_a = ci * CHUNK_PAIRS;
+            let pair_b = (pair_a + CHUNK_PAIRS).min(total_pairs);
+            let next_bounds: [usize; 4] = from_fn(|j| elem_bound(j, pair_b));
+            let [r0, r1, r2, r3] = &mut rem;
+            let (c0, t0) = take(r0).split_at_mut(next_bounds[0] - prev_bounds[0]);
+            let (c1, t1) = take(r1).split_at_mut(next_bounds[1] - prev_bounds[1]);
+            let (c2, t2) = take(r2).split_at_mut(next_bounds[2] - prev_bounds[2]);
+            let (c3, t3) = take(r3).split_at_mut(next_bounds[3] - prev_bounds[3]);
+            rem = [t0, t1, t2, t3];
+            prev_bounds = next_bounds;
+            tasks.push((pair_a, pair_b, [c0, c1, c2, c3]));
+        }
+        tasks
+            .into_par_iter()
+            .map(|(pair_a, pair_b, dst)| {
+                gv_fold4_and_message_chunk(
+                    vs,
+                    &lens_out,
+                    &pair_offsets,
+                    pr_out,
+                    rho,
+                    lo,
+                    hi,
+                    pair_a,
+                    pair_b,
+                    dst,
+                )
+            })
+            .reduce(
+                || (F128::ZERO, F128::ZERO, F128::ZERO, F128::ZERO),
+                |(a0, a1, a2, a3), (b0, b1, b2, b3)| (a0 + b0, a1 + b1, a2 + b2, a3 + b3),
+            )
+    } else {
+        let [b0, b1, b2, b3] = &mut bufs;
+        gv_fold4_and_message_chunk(
+            vs,
+            &lens_out,
+            &pair_offsets,
+            pr_out,
+            rho,
+            lo,
+            hi,
+            0,
+            total_pairs,
+            [
+                &mut b0[..totals[0]],
+                &mut b1[..totals[1]],
+                &mut b2[..totals[2]],
+                &mut b3[..totals[3]],
+            ],
+        )
+    };
+
+    let msg = (
+        one_l + lambda * one_r + one_plus_lambda * tail_mass,
+        inf_l + lambda * inf_r,
+    );
+    let [b0, b1, b2, b3] = bufs;
+    let [l0, l1, l2, l3] = lens_out;
+    let [o0, o1, o2, o3] = offsets_out;
+    (
+        [
+            GVec {
+                buf: b0,
+                lens: l0,
+                offsets: o0,
+                rows: rows_out,
+            },
+            GVec {
+                buf: b1,
+                lens: l1,
+                offsets: o1,
+                rows: rows_out,
+            },
+            GVec {
+                buf: b2,
+                lens: l2,
+                offsets: o2,
+                rows: rows_out,
+            },
+            GVec {
+                buf: b3,
+                lens: l3,
+                offsets: o3,
+                rows: rows_out,
+            },
+        ],
+        msg,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2288,6 +2612,22 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
     let (mut claim_l, mut claim_r) = (F128::ZERO, F128::ZERO);
     let (mut d_eq, mut d_msg, mut d_fold) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let t_sc_total = Instant::now();
+    let build_eq_prefix = |pt: &[F128]| -> (SplitEqGhash, Vec<F128>, Vec<F128>) {
+        let eq = SplitEqGhash::new(pt);
+        let mut plo = Vec::with_capacity(eq.lo.len() + 1);
+        plo.push(F128::ZERO);
+        for &e in &eq.lo {
+            let last = *plo.last().unwrap();
+            plo.push(last + e);
+        }
+        let mut phi = Vec::with_capacity(eq.hi.len() + 1);
+        phi.push(F128::ZERO);
+        for &e in &eq.hi {
+            let last = *phi.last().unwrap();
+            phi.push(last + e);
+        }
+        (eq, plo, phi)
+    };
     for k in 0..mu {
         let lambda = grind_sample(ch, grinding_nonces, grinding.lambda_bits);
         let mut rounds = Vec::with_capacity(k);
@@ -2297,39 +2637,40 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
         let (l0v, l1v) = layer_l.split();
         let (r0v, r1v) = layer_r.split();
         let mut cur: Option<[GVec; 4]> = None;
-        for i in 0..k {
+        let mut pending = if k > 0 {
             let t_ph = Instant::now();
-            let eq = SplitEqGhash::new(&r_pt[i + 1..k]);
-            let mut plo = Vec::with_capacity(eq.lo.len() + 1);
-            plo.push(F128::ZERO);
-            for &e in &eq.lo {
-                let last = *plo.last().unwrap();
-                plo.push(last + e);
-            }
-            let mut phi = Vec::with_capacity(eq.hi.len() + 1);
-            phi.push(F128::ZERO);
-            for &e in &eq.hi {
-                let last = *phi.last().unwrap();
-                phi.push(last + e);
-            }
-            let t_ph = {
-                d_eq += t_ph.elapsed();
-                Instant::now()
+            let (eq, plo, phi) = build_eq_prefix(&r_pt[1..k]);
+            d_eq += t_ph.elapsed();
+            let t_ph = Instant::now();
+            let msg = gv_message([&l0v, &l1v, &r0v, &r1v], lambda, &eq, &plo, &phi);
+            d_msg += t_ph.elapsed();
+            Some(msg)
+        } else {
+            None
+        };
+        for i in 0..k {
+            let msg = match pending.take() {
+                Some(m) => m,
+                None => {
+                    let t_ph = Instant::now();
+                    let (eq, plo, phi) = build_eq_prefix(&r_pt[i + 1..k]);
+                    d_eq += t_ph.elapsed();
+                    let t_ph = Instant::now();
+                    let m = match &cur {
+                        None => gv_message([&l0v, &l1v, &r0v, &r1v], lambda, &eq, &plo, &phi),
+                        Some([a, b, c, d]) => gv_message(
+                            [&a.view(), &b.view(), &c.view(), &d.view()],
+                            lambda,
+                            &eq,
+                            &plo,
+                            &phi,
+                        ),
+                    };
+                    d_msg += t_ph.elapsed();
+                    m
+                }
             };
-            let msg = match &cur {
-                None => gv_message([&l0v, &l1v, &r0v, &r1v], lambda, &eq, &plo, &phi),
-                Some([a, b, c, d]) => gv_message(
-                    [&a.view(), &b.view(), &c.view(), &d.view()],
-                    lambda,
-                    &eq,
-                    &plo,
-                    &phi,
-                ),
-            };
-            let t_ph = {
-                d_msg += t_ph.elapsed();
-                Instant::now()
-            };
+            let t_ph = Instant::now();
             ch.observe_f128(msg.0);
             ch.observe_f128(msg.1);
             let rho = grind_sample(ch, grinding_nonces, grinding.round_bits);
@@ -2339,7 +2680,31 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
                 None => l0v.rows,
                 Some([a, ..]) => a.rows,
             };
-            let next = if cur_rows >= 2 {
+            let next = if i + 1 < k && cur_rows >= 4 {
+                let t_eq = Instant::now();
+                let (eq_next, plo_next, phi_next) = build_eq_prefix(&r_pt[i + 2..k]);
+                d_eq += t_eq.elapsed();
+                let (nxt, nxt_msg) = match &cur {
+                    None => gv_fold4_and_message(
+                        [&l0v, &l1v, &r0v, &r1v],
+                        rho,
+                        lambda,
+                        &eq_next,
+                        &plo_next,
+                        &phi_next,
+                    ),
+                    Some([a, b, c, d]) => gv_fold4_and_message(
+                        [&a.view(), &b.view(), &c.view(), &d.view()],
+                        rho,
+                        lambda,
+                        &eq_next,
+                        &plo_next,
+                        &phi_next,
+                    ),
+                };
+                pending = Some(nxt_msg);
+                nxt
+            } else if cur_rows >= 2 {
                 match &cur {
                     None => gv_fold4([&l0v, &l1v, &r0v, &r1v], rho),
                     Some([a, b, c, d]) => {

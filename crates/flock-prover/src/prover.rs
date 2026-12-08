@@ -1233,29 +1233,76 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
             unreachable!("par_transcript requires a circuit binding");
         };
         let mut ch_w = challenger.fork(b"flock-par-wiring-v1");
-        let (b, w) = rayon::join(
-            || run_boolean(challenger),
-            || {
-                if wiring_can_use_dense {
-                    prove_wiring_from_dense_with_grinding(
-                        ci.circuit,
-                        union,
-                        q_ref_outer,
-                        ci.public,
-                        pcs_params.product_gkr_grinding(),
-                        &mut ch_w,
-                    )
-                } else {
-                    prove_wiring_with_grinding(
-                        ci.circuit,
-                        z_ref_outer,
-                        ci.public,
-                        pcs_params.product_gkr_grinding(),
-                        &mut ch_w,
-                    )
-                }
-            },
-        );
+        #[inline(never)]
+        fn run_wiring<C: flock_core::challenger::Challenger>(
+            wiring_can_use_dense: bool,
+            ci: &CircuitProverInput<'_>,
+            union: &UnionInstance<'_>,
+            q_ref_outer: &[F128],
+            z_ref_outer: &[F128],
+            grinding: flock_core::product_gkr::BatchedGrinding,
+            ch_w: &mut C,
+        ) -> (WiringProof, Vec<flock_core::pcs::PackedDirectClaim>) {
+            if wiring_can_use_dense {
+                prove_wiring_from_dense_with_grinding(
+                    ci.circuit,
+                    union,
+                    q_ref_outer,
+                    ci.public,
+                    grinding,
+                    ch_w,
+                )
+            } else {
+                prove_wiring_with_grinding(ci.circuit, z_ref_outer, ci.public, grinding, ch_w)
+            }
+        }
+        let gkr_grinding = pcs_params.product_gkr_grinding();
+        let global_threads = rayon::current_num_threads();
+        let (b, w) = if global_threads <= 1 {
+            let b = run_boolean(challenger);
+            let w = run_wiring(
+                wiring_can_use_dense,
+                ci,
+                union,
+                q_ref_outer,
+                z_ref_outer,
+                gkr_grinding,
+                &mut ch_w,
+            );
+            (b, w)
+        } else {
+            // Dedicated small Rayon pool for Product-GKR wiring so its ~50
+            // per-layer barriers never experience Rayon work-stealing latch
+            // contamination from zerocheck's coarse parallel tasks.
+            static WIRING_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+            let pool = WIRING_POOL.get_or_init(|| {
+                let n = (global_threads / 5).clamp(2, 6);
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .stack_size(8 << 20)
+                    .thread_name(|i| format!("flock-wiring-{i}"))
+                    .build()
+                    .expect("build dedicated wiring rayon pool")
+            });
+            std::thread::scope(|s| {
+                let handle = s.spawn(|| {
+                    pool.install(|| {
+                        run_wiring(
+                            wiring_can_use_dense,
+                            ci,
+                            union,
+                            q_ref_outer,
+                            z_ref_outer,
+                            gkr_grinding,
+                            &mut ch_w,
+                        )
+                    })
+                });
+                let b = run_boolean(challenger);
+                let w = handle.join().expect("wiring prover thread panicked");
+                (b, w)
+            })
+        };
         challenger.merge_child(ch_w);
         (b, Some(w))
     } else {
