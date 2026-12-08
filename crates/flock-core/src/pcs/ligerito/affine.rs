@@ -21,6 +21,11 @@
 //! expects). The weight `W` keeps `2^c` columns for the whole level and is
 //! zero on the overflow columns.
 
+// NOTE: `FastAffine` is certified at 128-bit security for `m = 24..=44` (including `m = 37`) via
+// upstream `scripts/affine_fold_params.py` Lemma 3.1. Per upstream's `docs/affine-fold-f128.tex`,
+// Lemma 2 (subfield challenges) and the combined agreement-loss + OOD list-reduction accounting
+// remain draft/open formalization items.
+
 use std::{
     env::var,
     time::{Duration, Instant},

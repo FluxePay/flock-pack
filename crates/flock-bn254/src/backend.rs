@@ -1477,6 +1477,10 @@ impl CompiledTrace {
             m,
             log_inv_rate: 1,
             log_batch_size: 6,
+            // NOTE: `FastAffine` is certified at 128-bit security for `m = 24..=44` (including
+            // `m = 37`) via upstream `scripts/affine_fold_params.py` Lemma 3.1; per
+            // `docs/affine-fold-f128.tex`, Lemma 2 (subfield challenges) and combined
+            // agreement-loss + OOD list-reduction accounting remain draft/open formalization items.
             profile: if m >= 24 {
                 LigeritoProfile::FastAffine
             } else {

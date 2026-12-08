@@ -125,6 +125,10 @@ pub enum LigeritoProfile {
     /// opening (`ligerito::affine`): shares `Fast`'s commitment, transport,
     /// and outer grinding, with a certified affine ladder from
     /// [`affine::affine_ladder_for`].
+    // NOTE: Certified at 128-bit security for `m = 24..=44` (including `m = 37`) via upstream
+    // `scripts/affine_fold_params.py` Lemma 3.1; per `docs/affine-fold-f128.tex`, Lemma 2
+    // (subfield challenges) and combined agreement-loss + OOD list-reduction accounting remain
+    // draft/open formalization items.
     FastAffine,
     /// `Slim` with the affine F128 inner opening.
     SlimAffine,
