@@ -1965,6 +1965,220 @@ fn merged_sumcheck_rounds<Ch: Challenger>(
     out
 }
 
+/// 2-round virtual-`W` merged product sumcheck over `(q, W)` (LSB-first pairs)
+/// without materializing `W` (`2^m`) or `W_1` (`2^{m-1}`):
+/// - Pass 1 streams `W` in L1 tiles against `q` to compute round-0 prime `(u0, u2)`.
+/// - Pass 2 (`n_rounds >= 3`) folds only `q -> a1_buf` (`l / 2`) while streaming
+///   algebraically folded `W_1` in L1 tiles for round-1's message.
+/// - Pass 3 folds `a1_buf -> s2[..l/4]` and materializes `W_2` directly at
+///   quarter size into `s2[l/4..l/2]` (`l / 2` total), fused with round-2's message.
+/// - Rounds `2..n_rounds` ping-pong `s2` (`l / 2`) against `a1_buf` (`l / 2`),
+///   requiring zero `2^m` scratch buffers (`l` total vs `2·l`, -16 GiB at `m = 30`).
+#[allow(clippy::too_many_arguments)]
+fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
+    q: &[F128],
+    params: &JaggedParams,
+    weight_claims: &[MergedWeightClaim<'_>],
+    target: F128,
+    seed_len: usize,
+    grinding: OpeningGrinding,
+    challenger: &mut Ch,
+    merged_rounds: &mut Vec<(F128, F128)>,
+    merged_round_nonces: &mut Vec<u64>,
+    rho: &mut Vec<F128>,
+    trace: bool,
+) -> (F128, F128, Option<Vec<F128>>) {
+    let t0 = Instant::now();
+    let l = q.len();
+    let n_rounds = l.trailing_zeros() as usize;
+    debug_assert_eq!(1usize << n_rounds, l);
+    let stream = jagged::MergedWeightStream::new(params, weight_claims);
+    if n_rounds == 0 {
+        return (q[0], stream.eval_single(0), None);
+    }
+    let (u0, u2) = stream.round0_prime(q);
+    if trace {
+        eprintln!(
+            "  [open_merged] W virtual round-0 prime (2^{} words): {:6.2} ms",
+            n_rounds,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    let (g_one_0, g_inf_0) = (target + u0, u2);
+    challenger.observe_f128(g_one_0);
+    challenger.observe_f128(g_inf_0);
+    let r0 = if grinding.merged_round_bits != 0 {
+        let (nonce, r) = challenger.grind_pow_and_sample_f128(grinding.merged_round_bits);
+        merged_round_nonces.push(nonce);
+        r
+    } else {
+        challenger.sample_f128()
+    };
+    merged_rounds.push((g_one_0, g_inf_0));
+    rho.push(r0);
+    if n_rounds == 1 {
+        let w0 = stream.eval_single(0);
+        let w1 = stream.eval_single(1);
+        return (q[0] + r0 * (q[0] + q[1]), w0 + r0 * (w0 + w1), None);
+    }
+
+    let area = (params.area() as usize).min(l);
+    let mid = l / 2;
+    let mut seeded_stats: Option<Vec<F128>> = None;
+
+    if n_rounds == 2 {
+        // Tiny `l == 4` case: 1-round virtual materialize + final fold.
+        let mut s = take_f128(l);
+        let (g_one_1, g_inf_1) = {
+            let (da, db) = s.split_at_mut(mid);
+            stream.fold0_and_round1(q, r0, da, db)
+        };
+        challenger.observe_f128(g_one_1);
+        challenger.observe_f128(g_inf_1);
+        let r1 = if grinding.merged_round_bits != 0 {
+            let (nonce, r) = challenger.grind_pow_and_sample_f128(grinding.merged_round_bits);
+            merged_round_nonces.push(nonce);
+            r
+        } else {
+            challenger.sample_f128()
+        };
+        merged_rounds.push((g_one_1, g_inf_1));
+        rho.push(r1);
+        if mid == seed_len && seed_len < l {
+            seeded_stats = Some(s[..mid].to_vec());
+        }
+        let qa = s[0] + r1 * (s[0] + s[1]);
+        let wb = s[mid] + r1 * (s[mid] + s[mid + 1]);
+        give_f128(s);
+        return (qa, wb, seeded_stats);
+    }
+
+    // 2-round virtual-W path (`n_rounds >= 3`, `l >= 8`):
+    // - Round 0 folds ONLY `q -> a1_buf` (`l / 2`), keeping `W_1` virtual in L1.
+    // - Round 1 folds `a1_buf -> s2[..l/4]` and materializes `W_2` directly at
+    //   quarter size into `s2[l/4..l/2]` (`l / 2` total).
+    // - Rounds 2..n_rounds ping-pong between `s2` (`l / 2`) and `a1_buf` (`l / 2`),
+    //   needing ZERO `2^m` scratch buffers (-16 GiB peak RSS at `m = 30`).
+    let live0 = area.next_multiple_of(4).clamp(4, l);
+    let lhalf0 = live0 / 2;
+    let mut a1_buf = take_f128(mid);
+    let (r1_state, (g_one_1, g_inf_1)) =
+        stream.fold0_q_and_round1_virtual(q, r0, &mut a1_buf[..lhalf0]);
+    let live1 = lhalf0.next_multiple_of(4).min(mid).max(lhalf0);
+    a1_buf[lhalf0..live1].fill(F128::ZERO);
+    let lquarter0 = live1 / 2;
+    if mid == seed_len && seed_len < l {
+        let mut g = a1_buf[..live1.min(mid)].to_vec();
+        g.resize(mid, F128::ZERO);
+        seeded_stats = Some(g);
+    }
+
+    challenger.observe_f128(g_one_1);
+    challenger.observe_f128(g_inf_1);
+    let r1 = if grinding.merged_round_bits != 0 {
+        let (nonce, r) = challenger.grind_pow_and_sample_f128(grinding.merged_round_bits);
+        merged_round_nonces.push(nonce);
+        r
+    } else {
+        challenger.sample_f128()
+    };
+    merged_rounds.push((g_one_1, g_inf_1));
+    rho.push(r1);
+
+    let mid2 = mid / 2; // `l / 4`
+    let mut s2 = take_f128(mid);
+    let (mut g_one, mut g_inf) = {
+        let (da2, db2) = s2.split_at_mut(mid2);
+        let msg = r1_state.fold1_and_round2(
+            &a1_buf[..live1],
+            r1,
+            &mut da2[..lquarter0],
+            &mut db2[..lquarter0],
+        );
+        let next = lquarter0.next_multiple_of(4).min(mid2).max(lquarter0);
+        da2[lquarter0..next].fill(F128::ZERO);
+        db2[lquarter0..next].fill(F128::ZERO);
+        msg
+    };
+    let mut live = lquarter0.next_multiple_of(4).min(mid2).max(lquarter0);
+    let mut cur = mid2;
+
+    for round in 2..n_rounds {
+        let half = cur / 2;
+        challenger.observe_f128(g_one);
+        challenger.observe_f128(g_inf);
+        let r = if grinding.merged_round_bits != 0 {
+            let (nonce, r) = challenger.grind_pow_and_sample_f128(grinding.merged_round_bits);
+            merged_round_nonces.push(nonce);
+            r
+        } else {
+            challenger.sample_f128()
+        };
+        merged_rounds.push((g_one, g_inf));
+        rho.push(r);
+        if cur == seed_len && seed_len < l {
+            let lv = live.min(cur);
+            let a_src = if round % 2 == 0 {
+                &s2[..lv]
+            } else {
+                &a1_buf[..lv]
+            };
+            let mut g = a_src.to_vec();
+            g.resize(cur, F128::ZERO);
+            seeded_stats = Some(g);
+        }
+        let fold_step = |a_src: &[F128],
+                         b_src: &[F128],
+                         da: &mut [F128],
+                         db: &mut [F128],
+                         live: &mut usize,
+                         g_one: &mut F128,
+                         g_inf: &mut F128| {
+            if cur > 2 {
+                let lv = (*live).min(cur);
+                let lhalf = lv / 2;
+                (*g_one, *g_inf) = jagged::fold_and_round_oop_par(
+                    &a_src[..lv],
+                    &b_src[..lv],
+                    r,
+                    &mut da[..lhalf],
+                    &mut db[..lhalf],
+                );
+                let next = lhalf.next_multiple_of(4).min(half).max(lhalf);
+                da[lhalf..next].fill(F128::ZERO);
+                db[lhalf..next].fill(F128::ZERO);
+                *live = next;
+            } else {
+                jagged::fold_oop_par(
+                    &a_src[..cur],
+                    &b_src[..cur],
+                    r,
+                    &mut da[..half],
+                    &mut db[..half],
+                );
+            }
+        };
+        if round % 2 == 0 {
+            let (sa, sb) = (&s2[..cur], &s2[mid2..mid2 + cur]);
+            let (da, db) = a1_buf.split_at_mut(mid2);
+            fold_step(sa, sb, da, db, &mut live, &mut g_one, &mut g_inf);
+        } else {
+            let (ba, bb) = (&a1_buf[..cur], &a1_buf[mid2..mid2 + cur]);
+            let (da, db) = s2.split_at_mut(mid2);
+            fold_step(ba, bb, da, db, &mut live, &mut g_one, &mut g_inf);
+        }
+        cur = half;
+    }
+    let out = if n_rounds % 2 == 0 {
+        (s2[0], s2[mid2], seeded_stats)
+    } else {
+        (a1_buf[0], a1_buf[mid2], seeded_stats)
+    };
+    give_f128(s2);
+    give_f128(a1_buf);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn open_batch_merged<Ch: Challenger>(
     q: Vec<F128>,
@@ -2213,34 +2427,20 @@ pub fn open_batch_merged<Ch: Challenger>(
         rho.rotate_left(k_cols - 1);
         (q_eval, w_eval, None)
     } else {
-        // The twisted weight over the dense cube (count-proportional
-        // Φ-pass; zero tail past the jagged area).
-        let (mut w, (u0, u2)) = jagged::build_merged_weight_and_prime(&params, &weight_claims, &q);
-        if trace {
-            eprintln!(
-                "  [open_merged] W build + round-0 prime (2^{} words): {:6.2} ms",
-                dense_log,
-                t.elapsed().as_secs_f64() * 1e3
-            );
-        }
-        let l = q.len();
-        let area = (params.area() as usize).min(l);
-        let live = area.next_multiple_of(4).clamp(4, l);
-        for slot in &mut w[area..live] {
-            *slot = F128::ZERO;
-        }
-        merged_sumcheck_rounds(
+        // 2-round streaming virtual-W merged sumcheck: never materializes the
+        // 2^m weight W or half-size W_1; materializes W_2 at quarter size.
+        merged_sumcheck_rounds_virtual(
             &q,
-            w,
-            live,
-            target + u0,
-            u2,
+            &params,
+            &weight_claims,
+            target,
             seed_len,
             grinding,
             challenger,
             &mut merged_rounds,
             &mut merged_round_nonces,
             &mut rho,
+            trace,
         )
     };
     if trace {

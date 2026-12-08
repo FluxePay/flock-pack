@@ -1571,6 +1571,7 @@ fn build_eq_pooled(r: &[F128]) -> Vec<F128> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn build_merged_weight_and_prime(
     params: &JaggedParams,
     claims: &[MergedWeightClaim<'_>],
@@ -1580,30 +1581,37 @@ pub(crate) fn build_merged_weight_and_prime(
     let n_total = 1usize << params.m;
     enum ColSide<'a> {
         /// A ring-switched claim's fold map with the column factor baked in:
-        /// `Ψ_c = φ ∘ (x ↦ eq_col[c]·x)`. On AVX2 each column stores an 8 KiB
-        /// (512-word) transposed 4-bit nibble table for 32-wide `vpshufb`
-        /// evaluation; on portable targets each column stores a 64 KiB
-        /// (4096-word) byte lookup table built from its 128 basis images.
-        Baked(Vec<F128>),
+        /// `Ψ_c = φ ∘ (x ↦ eq_col[c]·x)`. On AVX2 each non-empty column stores
+        /// an 8 KiB (512-word) transposed 4-bit nibble table for `vpshufb`
+        /// evaluation; on portable targets each stores a 64 KiB byte table.
+        Baked {
+            tables: Vec<F128>,
+            col_map: Vec<u32>,
+        },
         Combined(&'a [F128]),
     }
     use crate::pcs::ring_switch::fold_one_slot;
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     const COL_TAB_WORDS: usize = simd::LINEAR_SIMD_WORDS;
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    const COL_TAB_WORDS: usize =
-        crate::pcs::ring_switch::FOLD_N_BYTES * crate::pcs::ring_switch::FOLD_TABLE_SIZE;
+    const COL_TAB_WORDS: usize = simd::LINEAR_BYTE_WORDS;
 
     let ps_ref = &params.col_prefix_sums;
+    let n_cols = ps_ref.len() - 1;
+    let mut non_empty_cols: Vec<usize> = Vec::new();
+    let mut col_map = vec![u32::MAX; n_cols];
+    for c in 0..n_cols {
+        if ps_ref[c + 1] > ps_ref[c] {
+            col_map[c] = non_empty_cols.len() as u32;
+            non_empty_cols.push(c);
+        }
+    }
     let bake = |eq_c: &[F128], tab: &[F128]| -> Vec<F128> {
-        let n_cols = ps_ref.len() - 1;
-        let mut out = take_f128(n_cols * COL_TAB_WORDS);
+        let mut out = take_f128(non_empty_cols.len() * COL_TAB_WORDS);
         out.par_chunks_mut(COL_TAB_WORDS)
             .enumerate()
-            .for_each(|(c, t)| {
-                if ps_ref[c + 1] == ps_ref[c] {
-                    return; // empty column: never visited
-                }
+            .for_each(|(slot_idx, t)| {
+                let c = non_empty_cols[slot_idx];
                 let cf = eq_c[c];
                 let mut images = [F128::ZERO; 128];
                 for (b, slot) in images.iter_mut().enumerate() {
@@ -1612,18 +1620,7 @@ pub(crate) fn build_merged_weight_and_prime(
                 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
                 simd::build_linear_simd_table(&images, t);
                 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-                {
-                    use crate::pcs::ring_switch::{FOLD_N_BYTES, FOLD_TABLE_SIZE};
-                    for k in 0..FOLD_N_BYTES {
-                        let base = k * FOLD_TABLE_SIZE;
-                        t[base] = F128::ZERO;
-                        for v in 1..FOLD_TABLE_SIZE {
-                            let low = lowest_one(v);
-                            t[base + v] =
-                                t[base + (v ^ low)] + images[8 * k + low.trailing_zeros() as usize];
-                        }
-                    }
-                }
+                simd::build_linear_byte_table_flat(&images, t);
             });
         out
     };
@@ -1639,7 +1636,13 @@ pub(crate) fn build_merged_weight_and_prime(
                 let eq_c = build_eq_pooled(z_col);
                 let baked = bake(&eq_c, table);
                 give_f128(eq_c);
-                (eq_r, ColSide::Baked(baked))
+                (
+                    eq_r,
+                    ColSide::Baked {
+                        tables: baked,
+                        col_map: col_map.clone(),
+                    },
+                )
             }
             MergedWeightClaim::Scalar { z_row, cols } => {
                 (build_eq_pooled(z_row), ColSide::Combined(cols))
@@ -1681,22 +1684,13 @@ pub(crate) fn build_merged_weight_and_prime(
                 let dst = &mut out[(e - base) as usize..(seg_end - base) as usize];
                 let rows = &eq_r[row0..row0 + dst.len()];
                 match side {
-                    ColSide::Baked(all) => {
-                        let tab_c = &all[col * COL_TAB_WORDS..(col + 1) * COL_TAB_WORDS];
+                    ColSide::Baked { tables, col_map } => {
+                        let slot = col_map[col] as usize;
+                        let tab_c = &tables[slot * COL_TAB_WORDS..(slot + 1) * COL_TAB_WORDS];
                         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
                         simd::apply_linear_slice(tab_c, rows, dst, !first_claim);
                         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-                        {
-                            if first_claim {
-                                for (slot, &r) in dst.iter_mut().zip(rows) {
-                                    *slot = fold_one_slot(r, tab_c);
-                                }
-                            } else {
-                                for (slot, &r) in dst.iter_mut().zip(rows) {
-                                    *slot += fold_one_slot(r, tab_c);
-                                }
-                            }
-                        }
+                        simd::apply_linear_byte_slice(tab_c, rows, dst, !first_claim);
                     }
                     ColSide::Combined(cols) => {
                         simd::scale_slice(rows, cols[col], dst, first_claim);
@@ -1740,11 +1734,1229 @@ pub(crate) fn build_merged_weight_and_prime(
     };
     for (eq_r, side) in tabs {
         give_f128(eq_r);
-        if let ColSide::Baked(v) = side {
-            give_f128(v);
+        if let ColSide::Baked { tables, .. } = side {
+            give_f128(tables);
         }
     }
     (w, prime)
+}
+
+/// Streaming (virtual-`W`) merged-weight evaluator for `pcs::open_batch_merged`:
+/// eliminates materializing the full `2^m` weight vector `W` in DRAM.
+///
+/// - [`Self::round0_prime`] streams `W` in L1-resident tiles against `q` to
+///   produce the round-0 message prime `(u0, u2)` with zero `W` DRAM writes.
+/// - [`Self::fold0_and_round1`] bakes the round-0 folded `F₂`-linear column
+///   maps `Ψ'_c(x) = Ψ_c((1 + z₀)·x) + r₀·Ψ_c(x)` (and folded scalar factors
+///   `(1 + z₀ + r₀)·cols[c]`) so every even-start column interior materializes
+///   directly at half size (`live / 2`) with half as many linear-map evaluations
+///   and zero `fold_pairs` on `W`, fused with `q`'s fold, non-temporal stores
+///   above L3, and the round-1 sumcheck message. Odd-start columns and
+///   column-straddling boundary pairs fall back to L1-tiled `tab0` + `fold_pairs`
+///   for bit-identical output on every jagged shape.
+pub(crate) struct MergedWeightStream<'a> {
+    params: &'a JaggedParams,
+    col_map: Vec<u32>,
+    non_empty_cols: Vec<usize>,
+    claims: Vec<StreamClaim<'a>>,
+}
+
+enum StreamClaim<'a> {
+    Folded {
+        z_row: &'a [F128],
+        eq_r: Vec<F128>,
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        eq_r_t: Vec<F128>,
+        eq_c: Vec<F128>,
+        base_table: &'a [F128],
+        /// Cached basis images `Ψ_c(2^b)` per non-empty column (`128` words/col,
+        /// flat pooled buffer), avoiding recomputing `Ψ_c` when baking `Ψ'_c`.
+        images0: Vec<F128>,
+        tab0: Vec<F128>,
+    },
+    Scalar {
+        z_row: &'a [F128],
+        eq_r: Vec<F128>,
+        cols: &'a [F128],
+    },
+}
+
+impl Drop for MergedWeightStream<'_> {
+    fn drop(&mut self) {
+        for cl in self.claims.drain(..) {
+            match cl {
+                StreamClaim::Folded {
+                    eq_r,
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    eq_r_t,
+                    eq_c,
+                    images0,
+                    tab0,
+                    ..
+                } => {
+                    give_f128(eq_r);
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    give_f128(eq_r_t);
+                    give_f128(eq_c);
+                    give_f128(images0);
+                    give_f128(tab0);
+                }
+                StreamClaim::Scalar { eq_r, .. } => {
+                    give_f128(eq_r);
+                }
+            }
+        }
+    }
+}
+
+impl<'a> MergedWeightStream<'a> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    const TAB_WORDS: usize = simd::LINEAR_SIMD_WORDS;
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    const TAB_WORDS: usize = simd::LINEAR_BYTE_WORDS;
+
+    pub(crate) fn new(params: &'a JaggedParams, claims: &[MergedWeightClaim<'a>]) -> Self {
+        use crate::pcs::ring_switch::fold_one_slot;
+        let ps = &params.col_prefix_sums;
+        let n_cols = ps.len() - 1;
+        let mut non_empty_cols = Vec::new();
+        let mut col_map = vec![u32::MAX; n_cols];
+        for c in 0..n_cols {
+            if ps[c + 1] > ps[c] {
+                col_map[c] = non_empty_cols.len() as u32;
+                non_empty_cols.push(c);
+            }
+        }
+        let tw = Self::TAB_WORDS;
+        let stream_claims: Vec<StreamClaim<'a>> = claims
+            .iter()
+            .map(|c| match *c {
+                MergedWeightClaim::Folded {
+                    z_row,
+                    z_col,
+                    table,
+                } => {
+                    let eq_r = build_eq_pooled(z_row);
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    let eq_r_t = {
+                        let mut t = take_f128(eq_r.len());
+                        simd::pretranspose_blocks(&eq_r, &mut t);
+                        t
+                    };
+                    let eq_c = build_eq_pooled(z_col);
+                    let mut tab0 = take_f128(non_empty_cols.len() * tw);
+                    let mut images0 = take_f128(non_empty_cols.len() * 128);
+                    if !non_empty_cols.is_empty() {
+                        tab0.par_chunks_mut(tw)
+                            .zip(images0.par_chunks_mut(128))
+                            .enumerate()
+                            .for_each(|(slot_idx, (t, imgs))| {
+                                let col = non_empty_cols[slot_idx];
+                                let cf = eq_c[col];
+                                let mut arr = [F128::ZERO; 128];
+                                for (b, slot) in arr.iter_mut().enumerate() {
+                                    *slot = fold_one_slot(basis_elem(b) * cf, table);
+                                }
+                                imgs.copy_from_slice(&arr);
+                                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                                simd::build_linear_simd_table(&arr, t);
+                                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+                                simd::build_linear_byte_table_flat(&arr, t);
+                            });
+                    }
+                    StreamClaim::Folded {
+                        z_row,
+                        eq_r,
+                        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                        eq_r_t,
+                        eq_c,
+                        base_table: table,
+                        images0,
+                        tab0,
+                    }
+                }
+                MergedWeightClaim::Scalar { z_row, cols } => StreamClaim::Scalar {
+                    z_row,
+                    eq_r: build_eq_pooled(z_row),
+                    cols,
+                },
+            })
+            .collect();
+
+        Self {
+            params,
+            col_map,
+            non_empty_cols,
+            claims: stream_claims,
+        }
+    }
+
+    #[inline]
+    fn tab_words(&self) -> usize {
+        Self::TAB_WORDS
+    }
+
+    #[inline]
+    fn apply_tab(&self, tab_c: &[F128], src: &[F128], dst: &mut [F128], add: bool) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        simd::apply_linear_slice(tab_c, src, dst, add);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        simd::apply_linear_byte_slice(tab_c, src, dst, add);
+    }
+
+    /// Evaluate `W[idx]` at a single dense index (for tiny `m <= 1` edge cases).
+    pub(crate) fn eval_single(&self, idx: usize) -> F128 {
+        let area = self.params.area() as usize;
+        if idx >= area || self.claims.is_empty() {
+            return F128::ZERO;
+        }
+        let mut out = [F128::ZERO; 1];
+        let mut col = self
+            .params
+            .col_prefix_sums
+            .partition_point(|&t| t <= idx as u64)
+            - 1;
+        self.fill_range_tab0(idx as u64, idx as u64 + 1, &mut col, &mut out);
+        out[0]
+    }
+
+    /// Fill `dst` with `W[e0..e0 + dst.len()]` (zero past `area`), advancing
+    /// `col_cursor` across column boundaries.
+    #[inline]
+    fn fill_range_tab0(
+        &self,
+        e0: u64,
+        area: u64,
+        col_cursor: &mut usize,
+        dst: &mut [F128],
+    ) {
+        let len = dst.len();
+        if len == 0 {
+            return;
+        }
+        if e0 >= area || self.claims.is_empty() {
+            dst.fill(F128::ZERO);
+            return;
+        }
+        let e1 = e0 + len as u64;
+        let live_end = e1.min(area);
+        let live_len = (live_end - e0) as usize;
+        if live_len < len {
+            dst[live_len..].fill(F128::ZERO);
+        }
+        let ps = &self.params.col_prefix_sums;
+        let tw = self.tab_words();
+        while ps[*col_cursor + 1] <= e0 {
+            *col_cursor += 1;
+        }
+        let start_col = *col_cursor;
+        // Fast path: the entire live range lies inside a single column.
+        if live_end <= ps[start_col + 1] {
+            let row0 = (e0 - ps[start_col]) as usize;
+            let live_dst = &mut dst[..live_len];
+            let mut start_idx = 0usize;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if (row0 & 31) == 0
+                && live_len >= 32
+                && (live_len & 31) == 0
+                && self.claims.len() >= 2
+                && let (
+                    StreamClaim::Folded {
+                        eq_r_t: t0,
+                        tab0: tb0,
+                        ..
+                    },
+                    StreamClaim::Folded {
+                        eq_r_t: t1,
+                        tab0: tb1,
+                        ..
+                    },
+                ) = (&self.claims[0], &self.claims[1])
+            {
+                let slot = self.col_map[start_col] as usize;
+                simd::apply_linear_2claims_pretransposed(
+                    &tb0[slot * tw..(slot + 1) * tw],
+                    &t0[row0..row0 + live_len],
+                    &tb1[slot * tw..(slot + 1) * tw],
+                    &t1[row0..row0 + live_len],
+                    live_dst,
+                    false,
+                );
+                start_idx = 2;
+            }
+            for (ci, cl) in self.claims.iter().enumerate().skip(start_idx) {
+                let first = ci == 0;
+                match cl {
+                    StreamClaim::Folded { eq_r, tab0, .. } => {
+                        let slot = self.col_map[start_col] as usize;
+                        let tab_c = &tab0[slot * tw..(slot + 1) * tw];
+                        self.apply_tab(tab_c, &eq_r[row0..row0 + live_len], live_dst, !first);
+                    }
+                    StreamClaim::Scalar { eq_r, cols, .. } => {
+                        simd::scale_slice(
+                            &eq_r[row0..row0 + live_len],
+                            cols[start_col],
+                            live_dst,
+                            first,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        // General path: walk column segments across `[e0, live_end)`.
+        let mut last_col = start_col;
+        for (ci, cl) in self.claims.iter().enumerate() {
+            let first = ci == 0;
+            let mut col = start_col;
+            let mut e = e0;
+            while e < live_end {
+                while ps[col + 1] <= e {
+                    col += 1;
+                }
+                let seg_end = ps[col + 1].min(live_end);
+                let row0 = (e - ps[col]) as usize;
+                let seg_dst = &mut dst[(e - e0) as usize..(seg_end - e0) as usize];
+                match cl {
+                    StreamClaim::Folded { eq_r, tab0, .. } => {
+                        let slot = self.col_map[col] as usize;
+                        let tab_c = &tab0[slot * tw..(slot + 1) * tw];
+                        self.apply_tab(tab_c, &eq_r[row0..row0 + seg_dst.len()], seg_dst, !first);
+                    }
+                    StreamClaim::Scalar { eq_r, cols, .. } => {
+                        simd::scale_slice(
+                            &eq_r[row0..row0 + seg_dst.len()],
+                            cols[col],
+                            seg_dst,
+                            first,
+                        );
+                    }
+                }
+                e = seg_end;
+            }
+            last_col = col;
+        }
+        *col_cursor = last_col;
+    }
+
+    #[inline(never)]
+    fn round0_prime_chunk_worker(
+        &self,
+        q: &[F128],
+        base: u64,
+        chunk_end: u64,
+        area: u64,
+    ) -> (F256Unreduced, F256Unreduced) {
+        const TILE: usize = 256;
+        let live_end = chunk_end.min(area);
+        let ps = &self.params.col_prefix_sums;
+        let mut col = ps.partition_point(|&t| t <= base) - 1;
+        let mut w_tile = [F128::ZERO; TILE];
+        let mut u0 = F256Unreduced::ZERO;
+        let mut u2 = F256Unreduced::ZERO;
+        let mut t0 = base;
+        while t0 < live_end {
+            let t1 = (t0 + TILE as u64).min(live_end);
+            let tlen = (t1 - t0) as usize;
+            self.fill_range_tab0(t0, area, &mut col, &mut w_tile[..tlen]);
+            let prime_len = if tlen & 1 == 1 {
+                w_tile[tlen] = F128::ZERO;
+                tlen + 1
+            } else {
+                tlen
+            };
+            let qc = &q[t0 as usize..t0 as usize + prime_len];
+            let (d0, d2) = simd::round0_prime_chunk(qc, &w_tile[..prime_len]);
+            u0 ^= d0;
+            u2 ^= d2;
+            t0 = t1;
+        }
+        (u0, u2)
+    }
+
+    /// Streamed round-0 prime `(u0, u2) = (Σ q[2j]·W[2j], Σ (q[2j]+q[2j+1])·(W[2j]+W[2j+1]))`
+    /// without allocating or writing the `2^m` weight vector `W`.
+    pub(crate) fn round0_prime(&self, q: &[F128]) -> (F128, F128) {
+        let n_total = 1usize << self.params.m;
+        assert_eq!(q.len(), n_total);
+        let area = self.params.area();
+        if area == 0 || self.claims.is_empty() || n_total < 2 {
+            return (F128::ZERO, F128::ZERO);
+        }
+        const CHUNK: usize = 1 << 14;
+        let n_chunks = (area as usize).div_ceil(CHUNK);
+        let states = crate::run_hetero_chunks_stateful(
+            n_chunks,
+            || (F256Unreduced::ZERO, F256Unreduced::ZERO),
+            |s: &mut (F256Unreduced, F256Unreduced), ci| {
+                let base = (ci * CHUNK) as u64;
+                let chunk_end = (base + CHUNK as u64).min(n_total as u64);
+                let (a, b) = self.round0_prime_chunk_worker(q, base, chunk_end, area);
+                s.0 ^= a;
+                s.1 ^= b;
+            },
+        );
+        let (u0, u2) = states.into_iter().fold(
+            (F256Unreduced::ZERO, F256Unreduced::ZERO),
+            |(a, b), (c, d)| (a ^ c, b ^ d),
+        );
+        (u0.reduce(), u2.reduce())
+    }
+
+    /// Odd-start column / boundary-straddling fallback for [`Self::fold0_and_round1`]:
+    /// kept `#[inline(never)]` so the 4 KiB stack tile never inflates Rayon worker frames.
+    #[inline(never)]
+    fn fold_fallback_pairs(
+        &self,
+        ej: u64,
+        area: u64,
+        col: &mut usize,
+        r0: F128,
+        dst: &mut [F128],
+    ) {
+        let run = dst.len();
+        debug_assert!(run >= 1 && run <= 128);
+        let mut w_pair_buf = [F128::ZERO; 256];
+        self.fill_range_tab0(ej, area, col, &mut w_pair_buf[..2 * run]);
+        if run == 1 {
+            dst[0] = w_pair_buf[0] + r0 * (w_pair_buf[0] + w_pair_buf[1]);
+        } else {
+            f128_slice::fold_pairs(&w_pair_buf[..2 * run], 0, dst, r0);
+        }
+    }
+
+    /// Fused round-0 fold `(q, W) -> (da, db)` at `r0` + round-1 sumcheck message
+    /// `(g1, gi)`, materializing `W_1` directly at half size (`da.len()`) via the
+    /// algebraically folded column maps `Ψ'_c` on all even-start column interiors.
+    pub(crate) fn fold0_and_round1(
+        mut self,
+        q: &[F128],
+        r0: F128,
+        da: &mut [F128],
+        db: &mut [F128],
+    ) -> (F128, F128) {
+        use crate::pcs::ring_switch::fold_one_slot;
+        let lhalf = da.len();
+        assert_eq!(db.len(), lhalf);
+        assert!(lhalf >= 2 && lhalf.is_multiple_of(2));
+        assert!(q.len() >= 2 * lhalf);
+
+        let ps = &self.params.col_prefix_sums;
+        let n_cols = ps.len() - 1;
+        let area = self.params.area();
+        let tw = self.tab_words();
+
+        // Identify even-start columns with at least one interior pair `[ps[c], ps[c+1] & !1)`.
+        let mut even_cols = Vec::new();
+        let mut even_col_map = vec![u32::MAX; n_cols];
+        let mut all_even_aligned = true;
+        for &c in &self.non_empty_cols {
+            let (s, e) = (ps[c], ps[c + 1]);
+            if (s & 1) == 0 && e - s >= 2 {
+                even_col_map[c] = even_cols.len() as u32;
+                even_cols.push(c);
+            }
+            if (s & 1) != 0 || (e & 1) != 0 {
+                all_even_aligned = false;
+            }
+        }
+
+        enum FoldedClaim<'b> {
+            Folded {
+                eq_r_hi: Vec<F128>,
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                eq_r_hi_t: Vec<F128>,
+                tab1: Vec<F128>,
+            },
+            Scalar {
+                eq_r_hi: Vec<F128>,
+                cols: &'b [F128],
+                factor: F128,
+            },
+        }
+
+        let folded_claims: Vec<FoldedClaim<'_>> = if even_cols.is_empty() {
+            Vec::new()
+        } else {
+            let col_map = &self.col_map;
+            self.claims
+                .iter_mut()
+                .map(|cl| match cl {
+                    StreamClaim::Folded {
+                        z_row,
+                        eq_c,
+                        base_table,
+                        images0,
+                        tab0,
+                        ..
+                    } => {
+                        let eq_r_hi = build_eq_pooled(&z_row[1..]);
+                        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                        let eq_r_hi_t = {
+                            let mut t = take_f128(eq_r_hi.len());
+                            simd::pretranspose_blocks(&eq_r_hi, &mut t);
+                            t
+                        };
+                        let one_plus_z0 = F128::ONE + z_row[0];
+                        let mut tab1 = if all_even_aligned {
+                            // Every non-empty column is even-aligned: `tab0` is never read
+                            // during Pass 2, so overwrite it in-place for zero extra alloc.
+                            std::mem::take(tab0)
+                        } else {
+                            take_f128(even_cols.len() * tw)
+                        };
+                        let images0_ref: &[F128] = images0;
+                        tab1.par_chunks_mut(tw)
+                            .enumerate()
+                            .for_each(|(eslot, t)| {
+                                let col = even_cols[eslot];
+                                let cf0 = eq_c[col] * one_plus_z0;
+                                let oslot = col_map[col] as usize;
+                                let imgs0 = &images0_ref[oslot * 128..(oslot + 1) * 128];
+                                let mut images = [F128::ZERO; 128];
+                                for (b, slot) in images.iter_mut().enumerate() {
+                                    *slot = fold_one_slot(basis_elem(b) * cf0, base_table)
+                                        + r0 * imgs0[b];
+                                }
+                                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                                simd::build_linear_simd_table(&images, t);
+                                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+                                simd::build_linear_byte_table_flat(&images, t);
+                            });
+                        FoldedClaim::Folded {
+                            eq_r_hi,
+                            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                            eq_r_hi_t,
+                            tab1,
+                        }
+                    }
+                    StreamClaim::Scalar { z_row, cols, .. } => FoldedClaim::Scalar {
+                        eq_r_hi: build_eq_pooled(&z_row[1..]),
+                        cols,
+                        factor: F128::ONE + z_row[0] + r0,
+                    },
+                })
+                .collect()
+        };
+
+        let fill_folded_run = |col: usize, row_hi0: usize, dst: &mut [F128]| {
+            let len = dst.len();
+            let eslot = even_col_map[col] as usize;
+            let mut start_idx = 0usize;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if (row_hi0 & 31) == 0
+                && len >= 32
+                && (len & 31) == 0
+                && folded_claims.len() >= 2
+                && let (
+                    FoldedClaim::Folded {
+                        eq_r_hi_t: t0,
+                        tab1: tb0,
+                        ..
+                    },
+                    FoldedClaim::Folded {
+                        eq_r_hi_t: t1,
+                        tab1: tb1,
+                        ..
+                    },
+                ) = (&folded_claims[0], &folded_claims[1])
+            {
+                simd::apply_linear_2claims_pretransposed(
+                    &tb0[eslot * tw..(eslot + 1) * tw],
+                    &t0[row_hi0..row_hi0 + len],
+                    &tb1[eslot * tw..(eslot + 1) * tw],
+                    &t1[row_hi0..row_hi0 + len],
+                    dst,
+                    false,
+                );
+                start_idx = 2;
+            }
+            for (ci, fc) in folded_claims.iter().enumerate().skip(start_idx) {
+                let first = ci == 0;
+                match fc {
+                    FoldedClaim::Folded { eq_r_hi, tab1, .. } => {
+                        let tab_c = &tab1[eslot * tw..(eslot + 1) * tw];
+                        self.apply_tab(tab_c, &eq_r_hi[row_hi0..row_hi0 + len], dst, !first);
+                    }
+                    FoldedClaim::Scalar {
+                        eq_r_hi,
+                        cols,
+                        factor,
+                    } => {
+                        simd::scale_slice(
+                            &eq_r_hi[row_hi0..row_hi0 + len],
+                            cols[col] * *factor,
+                            dst,
+                            first,
+                        );
+                    }
+                }
+            }
+        };
+
+        const CO: usize = 1 << 13;
+        const NT_MIN_OUT: usize = 1 << 23;
+        let use_nt = lhalf >= NT_MIN_OUT;
+
+        let run_chunk = |j_base: usize, oa: &mut [F128], ob: &mut [F128]| -> (F256Unreduced, F256Unreduced) {
+            let e_base = (2 * j_base) as u64;
+            let mut col = if e_base < area {
+                ps.partition_point(|&t| t <= e_base) - 1
+            } else {
+                n_cols
+            };
+            let q_in = &q[2 * j_base..2 * (j_base + oa.len())];
+            simd::fold0_virtual_chunk(q_in, r0, oa, ob, use_nt, |off, b_dst| {
+                let tlen = b_dst.len();
+                let j0 = j_base + off;
+                let e0 = (2 * j0) as u64;
+                if e0 >= area || self.claims.is_empty() {
+                    b_dst.fill(F128::ZERO);
+                    return;
+                }
+                while col < n_cols && ps[col + 1] <= e0 {
+                    col += 1;
+                }
+                let e1 = e0 + (2 * tlen) as u64;
+                // Fast path: entire tile lies in a single even-start column.
+                if col < n_cols && e1 <= ps[col + 1] && (ps[col] & 1) == 0 {
+                    let row_hi0 = ((e0 - ps[col]) >> 1) as usize;
+                    fill_folded_run(col, row_hi0, b_dst);
+                    return;
+                }
+                // General path: handle mixed even-start interiors, odd-start
+                // columns, boundary-straddling pairs, and area tail.
+                let mut k = 0usize;
+                while k < tlen {
+                    let ej = (2 * (j0 + k)) as u64;
+                    if ej >= area {
+                        b_dst[k..].fill(F128::ZERO);
+                        break;
+                    }
+                    while col < n_cols && ps[col + 1] <= ej {
+                        col += 1;
+                    }
+                    let col_end = ps[col + 1];
+                    if (ps[col] & 1) == 0 && ej + 2 <= col_end {
+                        let max_pairs = ((col_end - ej) >> 1) as usize;
+                        let run = max_pairs.min(tlen - k);
+                        let row_hi0 = ((ej - ps[col]) >> 1) as usize;
+                        fill_folded_run(col, row_hi0, &mut b_dst[k..k + run]);
+                        k += run;
+                    } else {
+                        // Odd-start column interior or single straddling/tail pair.
+                        let run = if (ps[col] & 1) != 0 && ej + 2 <= col_end {
+                            (((col_end - ej) >> 1) as usize).min(tlen - k).min(128)
+                        } else {
+                            1
+                        };
+                        self.fold_fallback_pairs(ej, area, &mut col, r0, &mut b_dst[k..k + run]);
+                        k += run;
+                    }
+                }
+            })
+        };
+
+        let (g1, gi) = if lhalf <= CO {
+            run_chunk(0, da, db)
+        } else {
+            da.par_chunks_mut(CO)
+                .zip(db.par_chunks_mut(CO))
+                .enumerate()
+                .map(|(ci, (oa, ob))| run_chunk(ci * CO, oa, ob))
+                .reduce(
+                    || (F256Unreduced::ZERO, F256Unreduced::ZERO),
+                    |(p, q1), (s, t)| (p ^ s, q1 ^ t),
+                )
+        };
+
+        for fc in folded_claims {
+            match fc {
+                FoldedClaim::Folded {
+                    eq_r_hi,
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    eq_r_hi_t,
+                    tab1,
+                } => {
+                    give_f128(eq_r_hi);
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    give_f128(eq_r_hi_t);
+                    give_f128(tab1);
+                }
+                FoldedClaim::Scalar { eq_r_hi, .. } => {
+                    give_f128(eq_r_hi);
+                }
+            }
+        }
+        // `self` drops here and returns all `eq_r`, `eq_c`, and any remaining `tab0`.
+        (g1.reduce(), gi.reduce())
+    }
+
+    /// Odd/non-4-aligned fallback for [`MergedWeightStreamR1::fold1_and_round2`]:
+    /// evaluates `4 * dst.len()` inputs from `tab0` and folds through `r0` then `r1`.
+    /// Marked `#[inline(never)]` so stack tiles never inflate Rayon worker frames.
+    #[inline(never)]
+    fn fold1_fallback_quads(
+        &self,
+        ej: u64,
+        area: u64,
+        col: &mut usize,
+        r0: F128,
+        r1: F128,
+        dst: &mut [F128],
+    ) {
+        let run = dst.len();
+        debug_assert!((1..=64).contains(&run));
+        let mut w4 = [F128::ZERO; 256];
+        let mut w2 = [F128::ZERO; 128];
+        self.fill_range_tab0(ej, area, col, &mut w4[..4 * run]);
+        f128_slice::fold_pairs(&w4[..4 * run], 0, &mut w2[..2 * run], r0);
+        f128_slice::fold_pairs(&w2[..2 * run], 0, dst, r1);
+    }
+
+    /// 2-round virtual-`W` Pass 2: folds ONLY `q -> da1` at `r0`, streaming
+    /// `W_1` in L1 tiles (never materializing `W_1` in DRAM!) to compute the
+    /// round-1 message `(g1_1, gi_1)`. Returns a [`MergedWeightStreamR1`] ready
+    /// to materialize `W_2` at quarter size (`live / 4`).
+    pub(crate) fn fold0_q_and_round1_virtual(
+        self,
+        q: &[F128],
+        r0: F128,
+        da1: &mut [F128],
+    ) -> (MergedWeightStreamR1<'a>, (F128, F128)) {
+        use crate::pcs::ring_switch::fold_one_slot;
+        let lhalf = da1.len();
+        assert!(lhalf >= 2 && lhalf.is_multiple_of(2));
+        assert!(q.len() >= 2 * lhalf);
+
+        let ps = &self.params.col_prefix_sums;
+        let n_cols = ps.len() - 1;
+        let area = self.params.area();
+        let tw = self.tab_words();
+
+        let mut even_cols = Vec::new();
+        let mut even_col_map = vec![u32::MAX; n_cols];
+        for &c in &self.non_empty_cols {
+            let (s, e) = (ps[c], ps[c + 1]);
+            if (s & 1) == 0 && e - s >= 2 {
+                even_col_map[c] = even_cols.len() as u32;
+                even_cols.push(c);
+            }
+        }
+
+        enum FoldedClaimR1<'b> {
+            Folded {
+                eq_r_hi: Vec<F128>,
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                eq_r_hi_t: Vec<F128>,
+                tab1: Vec<F128>,
+            },
+            Scalar {
+                eq_r_hi: Vec<F128>,
+                cols: &'b [F128],
+                factor: F128,
+            },
+        }
+
+        let mut images1_per_claim: Vec<Vec<F128>> = Vec::with_capacity(self.claims.len());
+        let folded_claims: Vec<FoldedClaimR1<'_>> = if even_cols.is_empty() {
+            Vec::new()
+        } else {
+            let col_map = &self.col_map;
+            self.claims
+                .iter()
+                .map(|cl| match cl {
+                    StreamClaim::Folded {
+                        z_row,
+                        eq_c,
+                        base_table,
+                        images0,
+                        ..
+                    } => {
+                        let eq_r_hi = build_eq_pooled(&z_row[1..]);
+                        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                        let eq_r_hi_t = {
+                            let mut t = take_f128(eq_r_hi.len());
+                            simd::pretranspose_blocks(&eq_r_hi, &mut t);
+                            t
+                        };
+                        let one_plus_z0 = F128::ONE + z_row[0];
+                        let mut tab1 = take_f128(even_cols.len() * tw);
+                        let mut imgs1 = take_f128(even_cols.len() * 128);
+                        let images0_ref: &[F128] = images0;
+                        tab1.par_chunks_mut(tw)
+                            .zip(imgs1.par_chunks_mut(128))
+                            .enumerate()
+                            .for_each(|(eslot, (t, img_out))| {
+                                let col = even_cols[eslot];
+                                let cf0 = eq_c[col] * one_plus_z0;
+                                let oslot = col_map[col] as usize;
+                                let imgs0 = &images0_ref[oslot * 128..(oslot + 1) * 128];
+                                let mut arr = [F128::ZERO; 128];
+                                for (b, slot) in arr.iter_mut().enumerate() {
+                                    *slot = fold_one_slot(basis_elem(b) * cf0, base_table)
+                                        + r0 * imgs0[b];
+                                }
+                                img_out.copy_from_slice(&arr);
+                                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                                simd::build_linear_simd_table(&arr, t);
+                                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+                                simd::build_linear_byte_table_flat(&arr, t);
+                            });
+                        images1_per_claim.push(imgs1);
+                        FoldedClaimR1::Folded {
+                            eq_r_hi,
+                            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                            eq_r_hi_t,
+                            tab1,
+                        }
+                    }
+                    StreamClaim::Scalar { z_row, cols, .. } => {
+                        images1_per_claim.push(Vec::new());
+                        FoldedClaimR1::Scalar {
+                            eq_r_hi: build_eq_pooled(&z_row[1..]),
+                            cols,
+                            factor: F128::ONE + z_row[0] + r0,
+                        }
+                    }
+                })
+                .collect()
+        };
+
+        let fill_folded_run = |col: usize, row_hi0: usize, dst: &mut [F128]| {
+            let len = dst.len();
+            let eslot = even_col_map[col] as usize;
+            let mut start_idx = 0usize;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if (row_hi0 & 31) == 0
+                && len >= 32
+                && (len & 31) == 0
+                && folded_claims.len() >= 2
+                && let (
+                    FoldedClaimR1::Folded {
+                        eq_r_hi_t: t0,
+                        tab1: tb0,
+                        ..
+                    },
+                    FoldedClaimR1::Folded {
+                        eq_r_hi_t: t1,
+                        tab1: tb1,
+                        ..
+                    },
+                ) = (&folded_claims[0], &folded_claims[1])
+            {
+                simd::apply_linear_2claims_pretransposed(
+                    &tb0[eslot * tw..(eslot + 1) * tw],
+                    &t0[row_hi0..row_hi0 + len],
+                    &tb1[eslot * tw..(eslot + 1) * tw],
+                    &t1[row_hi0..row_hi0 + len],
+                    dst,
+                    false,
+                );
+                start_idx = 2;
+            }
+            for (ci, fc) in folded_claims.iter().enumerate().skip(start_idx) {
+                let first = ci == 0;
+                match fc {
+                    FoldedClaimR1::Folded { eq_r_hi, tab1, .. } => {
+                        let tab_c = &tab1[eslot * tw..(eslot + 1) * tw];
+                        self.apply_tab(tab_c, &eq_r_hi[row_hi0..row_hi0 + len], dst, !first);
+                    }
+                    FoldedClaimR1::Scalar {
+                        eq_r_hi,
+                        cols,
+                        factor,
+                    } => {
+                        simd::scale_slice(
+                            &eq_r_hi[row_hi0..row_hi0 + len],
+                            cols[col] * *factor,
+                            dst,
+                            first,
+                        );
+                    }
+                }
+            }
+        };
+
+        const CO: usize = 1 << 13;
+        // Single output buffer `da1` (`lhalf * 16` bytes) > 128 MiB L3 -> NT stores.
+        const NT_MIN_OUT: usize = 1 << 23;
+        let use_nt = lhalf >= NT_MIN_OUT;
+
+        let run_chunk = |j_base: usize, oa: &mut [F128]| -> (F256Unreduced, F256Unreduced) {
+            let e_base = (2 * j_base) as u64;
+            let mut col = if e_base < area {
+                ps.partition_point(|&t| t <= e_base) - 1
+            } else {
+                n_cols
+            };
+            let q_in = &q[2 * j_base..2 * (j_base + oa.len())];
+            simd::fold0_q_virtual_chunk(q_in, r0, oa, use_nt, |off, b_dst| {
+                let tlen = b_dst.len();
+                let j0 = j_base + off;
+                let e0 = (2 * j0) as u64;
+                if e0 >= area || self.claims.is_empty() {
+                    b_dst.fill(F128::ZERO);
+                    return;
+                }
+                while col < n_cols && ps[col + 1] <= e0 {
+                    col += 1;
+                }
+                let e1 = e0 + (2 * tlen) as u64;
+                if col < n_cols && e1 <= ps[col + 1] && (ps[col] & 1) == 0 {
+                    let row_hi0 = ((e0 - ps[col]) >> 1) as usize;
+                    fill_folded_run(col, row_hi0, b_dst);
+                    return;
+                }
+                let mut k = 0usize;
+                while k < tlen {
+                    let ej = (2 * (j0 + k)) as u64;
+                    if ej >= area {
+                        b_dst[k..].fill(F128::ZERO);
+                        break;
+                    }
+                    while col < n_cols && ps[col + 1] <= ej {
+                        col += 1;
+                    }
+                    let col_end = ps[col + 1];
+                    if (ps[col] & 1) == 0 && ej + 2 <= col_end {
+                        let max_pairs = ((col_end - ej) >> 1) as usize;
+                        let run = max_pairs.min(tlen - k);
+                        let row_hi0 = ((ej - ps[col]) >> 1) as usize;
+                        fill_folded_run(col, row_hi0, &mut b_dst[k..k + run]);
+                        k += run;
+                    } else {
+                        let run = if (ps[col] & 1) != 0 && ej + 2 <= col_end {
+                            (((col_end - ej) >> 1) as usize).min(tlen - k).min(128)
+                        } else {
+                            1
+                        };
+                        self.fold_fallback_pairs(ej, area, &mut col, r0, &mut b_dst[k..k + run]);
+                        k += run;
+                    }
+                }
+            })
+        };
+
+        let (g1, gi) = if lhalf <= CO {
+            run_chunk(0, da1)
+        } else {
+            da1.par_chunks_mut(CO)
+                .enumerate()
+                .map(|(ci, oa)| run_chunk(ci * CO, oa))
+                .reduce(
+                    || (F256Unreduced::ZERO, F256Unreduced::ZERO),
+                    |(p, q1), (s, t)| (p ^ s, q1 ^ t),
+                )
+        };
+
+        for fc in folded_claims {
+            match fc {
+                FoldedClaimR1::Folded {
+                    eq_r_hi,
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    eq_r_hi_t,
+                    tab1,
+                } => {
+                    give_f128(eq_r_hi);
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    give_f128(eq_r_hi_t);
+                    give_f128(tab1);
+                }
+                FoldedClaimR1::Scalar { eq_r_hi, .. } => {
+                    give_f128(eq_r_hi);
+                }
+            }
+        }
+
+        let r1_state = MergedWeightStreamR1 {
+            stream: self,
+            r0,
+            even_col_map,
+            images1: images1_per_claim,
+        };
+        (r1_state, (g1.reduce(), gi.reduce()))
+    }
+}
+
+/// Intermediate state after round 0 of the 2-round virtual-`W` merged sumcheck:
+/// holds `r0` and the round-1 folded basis images so [`Self::fold1_and_round2`]
+/// can materialize `W_2` directly at quarter size (`live / 4`).
+pub(crate) struct MergedWeightStreamR1<'a> {
+    stream: MergedWeightStream<'a>,
+    r0: F128,
+    even_col_map: Vec<u32>,
+    images1: Vec<Vec<F128>>,
+}
+
+impl Drop for MergedWeightStreamR1<'_> {
+    fn drop(&mut self) {
+        for v in self.images1.drain(..) {
+            give_f128(v);
+        }
+    }
+}
+
+impl<'a> MergedWeightStreamR1<'a> {
+    /// 2-round virtual-`W` Pass 3: folds `a1 -> da2` at `r1`, materializes `W_2 -> db2`
+    /// directly at quarter size (`da2.len()`) via 2-round folded maps `Ψ^{(2)}_c` on
+    /// every 4-aligned column interior, and accumulates the round-2 message `(g1_2, gi_2)`.
+    pub(crate) fn fold1_and_round2(
+        self,
+        a1: &[F128],
+        r1: F128,
+        da2: &mut [F128],
+        db2: &mut [F128],
+    ) -> (F128, F128) {
+        use crate::pcs::ring_switch::fold_one_slot;
+        let lq = da2.len();
+        assert_eq!(db2.len(), lq);
+        assert!(lq >= 2 && lq.is_multiple_of(2));
+        assert!(a1.len() >= 2 * lq);
+
+        let stream = &self.stream;
+        let r0 = self.r0;
+        let ps = &stream.params.col_prefix_sums;
+        let n_cols = ps.len() - 1;
+        let area = stream.params.area();
+        let tw = stream.tab_words();
+
+        let mut mult4_cols = Vec::new();
+        let mut mult4_col_map = vec![u32::MAX; n_cols];
+        for &c in &stream.non_empty_cols {
+            let (s, e) = (ps[c], ps[c + 1]);
+            if (s & 3) == 0 && e - s >= 4 {
+                mult4_col_map[c] = mult4_cols.len() as u32;
+                mult4_cols.push(c);
+            }
+        }
+
+        enum FoldedClaimR2<'b> {
+            Folded {
+                eq_r_hi2: Vec<F128>,
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                eq_r_hi2_t: Vec<F128>,
+                tab2: Vec<F128>,
+            },
+            Scalar {
+                eq_r_hi2: Vec<F128>,
+                cols: &'b [F128],
+                factor2: F128,
+            },
+        }
+
+        let folded_claims: Vec<FoldedClaimR2<'_>> = if mult4_cols.is_empty() {
+            Vec::new()
+        } else {
+            let even_col_map = &self.even_col_map;
+            stream
+                .claims
+                .iter()
+                .enumerate()
+                .map(|(ci, cl)| match cl {
+                    StreamClaim::Folded {
+                        z_row,
+                        eq_c,
+                        base_table,
+                        ..
+                    } => {
+                        let eq_r_hi2 = build_eq_pooled(&z_row[2..]);
+                        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                        let eq_r_hi2_t = {
+                            let mut t = take_f128(eq_r_hi2.len());
+                            simd::pretranspose_blocks(&eq_r_hi2, &mut t);
+                            t
+                        };
+                        let one_plus_z0 = F128::ONE + z_row[0];
+                        let one_plus_z1 = F128::ONE + z_row[1];
+                        let c01 = one_plus_z0 * one_plus_z1;
+                        let imgs1_all: &[F128] = &self.images1[ci];
+                        let mut tab2 = take_f128(mult4_cols.len() * tw);
+                        tab2.par_chunks_mut(tw)
+                            .enumerate()
+                            .for_each(|(m4slot, t)| {
+                                let col = mult4_cols[m4slot];
+                                let cf = eq_c[col];
+                                let cf01 = cf * c01;
+                                let cf1 = cf * one_plus_z1;
+                                let eslot = even_col_map[col] as usize;
+                                let imgs1 = &imgs1_all[eslot * 128..(eslot + 1) * 128];
+                                let mut images = [F128::ZERO; 128];
+                                for (b, slot) in images.iter_mut().enumerate() {
+                                    let be = basis_elem(b);
+                                    *slot = fold_one_slot(be * cf01, base_table)
+                                        + r0 * fold_one_slot(be * cf1, base_table)
+                                        + r1 * imgs1[b];
+                                }
+                                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                                simd::build_linear_simd_table(&images, t);
+                                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+                                simd::build_linear_byte_table_flat(&images, t);
+                            });
+                        FoldedClaimR2::Folded {
+                            eq_r_hi2,
+                            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                            eq_r_hi2_t,
+                            tab2,
+                        }
+                    }
+                    StreamClaim::Scalar { z_row, cols, .. } => FoldedClaimR2::Scalar {
+                        eq_r_hi2: build_eq_pooled(&z_row[2..]),
+                        cols,
+                        factor2: (F128::ONE + z_row[0] + r0) * (F128::ONE + z_row[1] + r1),
+                    },
+                })
+                .collect()
+        };
+
+        let fill_folded2_run = |col: usize, row_hi2_0: usize, dst: &mut [F128]| {
+            let len = dst.len();
+            let m4slot = mult4_col_map[col] as usize;
+            let mut start_idx = 0usize;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            if (row_hi2_0 & 31) == 0
+                && len >= 32
+                && (len & 31) == 0
+                && folded_claims.len() >= 2
+                && let (
+                    FoldedClaimR2::Folded {
+                        eq_r_hi2_t: t0,
+                        tab2: tb0,
+                        ..
+                    },
+                    FoldedClaimR2::Folded {
+                        eq_r_hi2_t: t1,
+                        tab2: tb1,
+                        ..
+                    },
+                ) = (&folded_claims[0], &folded_claims[1])
+            {
+                simd::apply_linear_2claims_pretransposed(
+                    &tb0[m4slot * tw..(m4slot + 1) * tw],
+                    &t0[row_hi2_0..row_hi2_0 + len],
+                    &tb1[m4slot * tw..(m4slot + 1) * tw],
+                    &t1[row_hi2_0..row_hi2_0 + len],
+                    dst,
+                    false,
+                );
+                start_idx = 2;
+            }
+            for (ci, fc) in folded_claims.iter().enumerate().skip(start_idx) {
+                let first = ci == 0;
+                match fc {
+                    FoldedClaimR2::Folded { eq_r_hi2, tab2, .. } => {
+                        let tab_c = &tab2[m4slot * tw..(m4slot + 1) * tw];
+                        stream.apply_tab(tab_c, &eq_r_hi2[row_hi2_0..row_hi2_0 + len], dst, !first);
+                    }
+                    FoldedClaimR2::Scalar {
+                        eq_r_hi2,
+                        cols,
+                        factor2,
+                    } => {
+                        simd::scale_slice(
+                            &eq_r_hi2[row_hi2_0..row_hi2_0 + len],
+                            cols[col] * *factor2,
+                            dst,
+                            first,
+                        );
+                    }
+                }
+            }
+        };
+
+        const CO: usize = 1 << 13;
+        const NT_MIN_OUT: usize = 1 << 23;
+        let use_nt = lq >= NT_MIN_OUT;
+
+        let run_chunk = |j_base: usize, oa: &mut [F128], ob: &mut [F128]| -> (F256Unreduced, F256Unreduced) {
+            let e_base = (4 * j_base) as u64;
+            let mut col = if e_base < area {
+                ps.partition_point(|&t| t <= e_base) - 1
+            } else {
+                n_cols
+            };
+            let a1_in = &a1[2 * j_base..2 * (j_base + oa.len())];
+            simd::fold0_virtual_chunk(a1_in, r1, oa, ob, use_nt, |off, b_dst| {
+                let tlen = b_dst.len();
+                let j0 = j_base + off;
+                let e0 = (4 * j0) as u64;
+                if e0 >= area || stream.claims.is_empty() {
+                    b_dst.fill(F128::ZERO);
+                    return;
+                }
+                while col < n_cols && ps[col + 1] <= e0 {
+                    col += 1;
+                }
+                let e1 = e0 + (4 * tlen) as u64;
+                if col < n_cols && e1 <= ps[col + 1] && (ps[col] & 3) == 0 {
+                    let row_hi2_0 = ((e0 - ps[col]) >> 2) as usize;
+                    fill_folded2_run(col, row_hi2_0, b_dst);
+                    return;
+                }
+                let mut k = 0usize;
+                while k < tlen {
+                    let ej = (4 * (j0 + k)) as u64;
+                    if ej >= area {
+                        b_dst[k..].fill(F128::ZERO);
+                        break;
+                    }
+                    while col < n_cols && ps[col + 1] <= ej {
+                        col += 1;
+                    }
+                    let col_end = ps[col + 1];
+                    if (ps[col] & 3) == 0 && ej + 4 <= col_end {
+                        let max_quads = ((col_end - ej) >> 2) as usize;
+                        let run = max_quads.min(tlen - k);
+                        let row_hi2_0 = ((ej - ps[col]) >> 2) as usize;
+                        fill_folded2_run(col, row_hi2_0, &mut b_dst[k..k + run]);
+                        k += run;
+                    } else {
+                        let run = if (ps[col] & 3) != 0 && ej + 4 <= col_end {
+                            (((col_end - ej) >> 2) as usize).min(tlen - k).min(64)
+                        } else {
+                            1
+                        };
+                        stream.fold1_fallback_quads(ej, area, &mut col, r0, r1, &mut b_dst[k..k + run]);
+                        k += run;
+                    }
+                }
+            })
+        };
+
+        let (g1, gi) = if lq <= CO {
+            run_chunk(0, da2, db2)
+        } else {
+            da2.par_chunks_mut(CO)
+                .zip(db2.par_chunks_mut(CO))
+                .enumerate()
+                .map(|(ci, (oa, ob))| run_chunk(ci * CO, oa, ob))
+                .reduce(
+                    || (F256Unreduced::ZERO, F256Unreduced::ZERO),
+                    |(p, q1), (s, t)| (p ^ s, q1 ^ t),
+                )
+        };
+
+        for fc in folded_claims {
+            match fc {
+                FoldedClaimR2::Folded {
+                    eq_r_hi2,
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    eq_r_hi2_t,
+                    tab2,
+                } => {
+                    give_f128(eq_r_hi2);
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                    give_f128(eq_r_hi2_t);
+                    give_f128(tab2);
+                }
+                FoldedClaimR2::Scalar { eq_r_hi2, .. } => {
+                    give_f128(eq_r_hi2);
+                }
+            }
+        }
+        // `self.stream` drops here and returns all `eq_r`, `eq_r_t`, `eq_c`, `tab0`.
+        (g1.reduce(), gi.reduce())
+    }
 }
 
 /// One ring-switch claim's inputs to the Frobenius assist: the word-level
@@ -3916,15 +5128,20 @@ fn fold_and_round_virtual_par(
     debug_assert_eq!(a.len(), 2 * ao.len());
     debug_assert!(a.len() >= 4 && a.len().is_multiple_of(4));
     const CO: usize = 1 << 13;
+    // Non-temporal stores when single output exceeds 128 MiB (L3 capacity).
+    const NT_MIN_OUT: usize = 1 << 23;
+    let use_nt = ao.len() >= NT_MIN_OUT;
     if ao.len() <= CO {
-        let (g1, gi) = simd::fold_and_round_virtual_chunk(a, r, ao, 0, partner, eq);
+        let (g1, gi) = simd::fold_and_round_virtual_chunk_nt(a, r, ao, 0, partner, eq, false);
         return (g1.reduce(), gi.reduce());
     }
     let (g1, gi) = ao
         .par_chunks_mut(CO)
         .zip(a.par_chunks(2 * CO))
         .enumerate()
-        .map(|(ci, (oa, ain))| simd::fold_and_round_virtual_chunk(ain, r, oa, ci * CO, partner, eq))
+        .map(|(ci, (oa, ain))| {
+            simd::fold_and_round_virtual_chunk_nt(ain, r, oa, ci * CO, partner, eq, use_nt)
+        })
         .reduce(
             || (F256Unreduced::ZERO, F256Unreduced::ZERO),
             |(p, q), (s, t)| (p ^ s, q ^ t),
@@ -4501,7 +5718,8 @@ impl LazyRsPair {
         let half = cur / 2;
         self.partner.advance(self.rho[0], r);
         let eq = SplitEq::new(&self.rho[1..]);
-        let mut buf = take_f128(half + half / 2);
+        let mut buf = crate::scratch::try_take_f128(cur)
+            .unwrap_or_else(|| take_f128(half + half / 2));
         let written = (self.area as usize).div_ceil(2).min(half);
         const CO: usize = 1 << 13;
         let (u1, ui) = buf[..written]
@@ -4979,7 +6197,8 @@ pub(crate) fn round_message_pairs_par(a: &[F128], b: &[F128]) -> (F128, F128) {
 
 /// Parallel **fused** round: out-of-place fold at `r` + the next round's message
 /// in one pass. Requires `a.len() >= 4`. Vectorized with AVX2+VPCLMULQDQ `x2`
-/// folds and deferred `WideGhashX2` message accumulation when available.
+/// folds (hoisted `r_xor` + optional non-temporal stores above L3) and
+/// persistent chunk-wide `WideGhashX2` message accumulation when available.
 pub(crate) fn fold_and_round_oop_par(
     a: &[F128],
     b: &[F128],
@@ -4991,8 +6210,13 @@ pub(crate) fn fold_and_round_oop_par(
     debug_assert_eq!(b.len(), 2 * bo.len());
     debug_assert!(a.len() >= 4);
     const CO: usize = 1 << 13;
+    // Use non-temporal stores when combined output (`2 * ao.len() * 16` bytes)
+    // exceeds 256 MiB (2× Zen 3 4-CCD L3 capacity), avoiding RFO write traffic
+    // while keeping L3-fitting rounds cached for the next round.
+    const NT_MIN_OUT: usize = 1 << 23;
+    let use_nt = ao.len() >= NT_MIN_OUT;
     if ao.len() <= CO {
-        let (g1, gi) = simd::fold_and_round_chunk(a, b, r, ao, bo);
+        let (g1, gi) = simd::fold_and_round_chunk_nt(a, b, r, ao, bo, false);
         return (g1.reduce(), gi.reduce());
     }
     let (g1, gi) = ao
@@ -5000,7 +6224,7 @@ pub(crate) fn fold_and_round_oop_par(
         .zip(bo.par_chunks_mut(CO))
         .zip(a.par_chunks(2 * CO))
         .zip(b.par_chunks(2 * CO))
-        .map(|(((oa, ob), ain), bin)| simd::fold_and_round_chunk(ain, bin, r, oa, ob))
+        .map(|(((oa, ob), ain), bin)| simd::fold_and_round_chunk_nt(ain, bin, r, oa, ob, use_nt))
         .reduce(
             || (F256Unreduced::ZERO, F256Unreduced::ZERO),
             |(p, q), (s, t)| (p ^ s, q ^ t),
@@ -5022,7 +6246,10 @@ mod simd {
         target_feature = "avx2",
         target_feature = "vpclmulqdq"
     ))]
-    use core::arch::x86_64::_mm256_permute2x128_si256;
+    use core::arch::x86_64::{
+        _mm_sfence, _mm256_bslli_epi128, _mm256_bsrli_epi128, _mm256_clmulepi64_epi128,
+        _mm256_permute2x128_si256, _mm256_set_epi64x, _mm256_stream_si256,
+    };
 
     #[cfg(all(
         target_arch = "x86_64",
@@ -5032,10 +6259,76 @@ mod simd {
     use crate::field::gf2_128::x86_64::{
         WideGhashX2, f128x2_broadcast, f128x2_loadu, f128x2_storeu, ghash_mul_x2,
     };
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    use crate::field::f128_slice;
     use crate::{
-        field::{F128, F256Unreduced, f128_slice},
+        field::{F128, F256Unreduced},
         pcs::jagged::{Partner, SplitEq},
     };
+
+    /// Size in `F128` words (64 KiB) of the 16×256 byte lookup table used on
+    /// non-AVX2 targets to evaluate an `F₂`-linear map `F128 → F128`.
+    #[allow(dead_code)]
+    pub(super) const LINEAR_BYTE_WORDS: usize = 16 * 256;
+
+    /// Build a 64 KiB (4096-word) byte lookup table from 128 basis images
+    /// `L(2^b)` into `out[..LINEAR_BYTE_WORDS]`.
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn build_linear_byte_table_flat(images: &[F128; 128], out: &mut [F128]) {
+        assert!(out.len() >= LINEAR_BYTE_WORDS);
+        for k in 0..16usize {
+            let base = k * 256;
+            out[base] = F128::ZERO;
+            for b in 0..8usize {
+                let img = images[8 * k + b];
+                let step = 1usize << b;
+                for v in 0..step {
+                    out[base + step + v] = out[base + v] + img;
+                }
+            }
+        }
+    }
+
+    /// Evaluate a 64 KiB byte lookup table across `src -> dst` (overwriting
+    /// when `!add`, XOR-accumulating when `add`). Portable fallback for targets
+    /// without AVX2 32-wide `vpshufb`.
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn apply_linear_byte_slice(
+        tab: &[F128],
+        src: &[F128],
+        dst: &mut [F128],
+        add: bool,
+    ) {
+        use crate::pcs::ring_switch::fold_one_slot;
+        assert!(tab.len() >= LINEAR_BYTE_WORDS);
+        assert_eq!(src.len(), dst.len());
+        if add {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d += fold_one_slot(s, tab);
+            }
+        } else {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = fold_one_slot(s, tab);
+            }
+        }
+    }
+
+    /// Apply a 64 KiB byte lookup table in-place across `buf` (portable fallback).
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn apply_linear_byte_slice_in_place(tab: &[F128], buf: &mut [F128]) {
+        use crate::pcs::ring_switch::fold_one_slot;
+        assert!(tab.len() >= LINEAR_BYTE_WORDS);
+        for slot in buf.iter_mut() {
+            *slot = fold_one_slot(*slot, tab);
+        }
+    }
 
     /// Size in `F128` words (8 KiB) of the transposed 4-bit nibble lookup table
     /// for 32-wide AVX2 `vpshufb` evaluation of an `F₂`-linear map `F128 → F128`.
@@ -5122,23 +6415,20 @@ mod simd {
         out
     }
 
-    /// Evaluate 8 output byte planes across 32 inputs from one 4 KiB half-table
-    /// (`tab_ptr` points to 256 contiguous `__m128i` nibble LUTs).
+    /// Evaluate 8 output byte planes across 32 pre-transposed input byte planes
+    /// (`planes`), XOR-accumulating into `acc` when `add` is true (or overwriting).
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn eval_8_planes_avx2(planes: &[__m256i; 16], tab_ptr: *const __m128i) -> [__m256i; 8] {
+    unsafe fn eval_8_planes_acc_avx2(
+        planes: &[__m256i; 16],
+        tab_ptr: *const __m128i,
+        init: [__m256i; 8],
+    ) -> [__m256i; 8] {
         // SAFETY: caller guarantees `tab_ptr` has at least 256 readable `__m128i`s and AVX2.
         unsafe {
             let mask = _mm256_set1_epi8(0x0f);
-            let mut a0 = _mm256_setzero_si256();
-            let mut a1 = _mm256_setzero_si256();
-            let mut a2 = _mm256_setzero_si256();
-            let mut a3 = _mm256_setzero_si256();
-            let mut a4 = _mm256_setzero_si256();
-            let mut a5 = _mm256_setzero_si256();
-            let mut a6 = _mm256_setzero_si256();
-            let mut a7 = _mm256_setzero_si256();
+            let [mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7] = init;
             for b in 0..16usize {
                 let v = planes[b];
                 let lo = _mm256_and_si256(v, mask);
@@ -5254,6 +6544,186 @@ mod simd {
                 );
             }
             [a0, a1, a2, a3, a4, a5, a6, a7]
+        }
+    }
+
+    /// Evaluate 8 output byte planes across 32 inputs from one 4 KiB half-table
+    /// (`tab_ptr` points to 256 contiguous `__m128i` nibble LUTs).
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn eval_8_planes_avx2(planes: &[__m256i; 16], tab_ptr: *const __m128i) -> [__m256i; 8] {
+        // SAFETY: caller guarantees `tab_ptr` has 256 readable `__m128i`s and AVX2.
+        unsafe {
+            let z = _mm256_setzero_si256();
+            eval_8_planes_acc_avx2(planes, tab_ptr, [z; 8])
+        }
+    }
+
+    /// Pre-transpose `src` in 32-element (512-byte) blocks into `out` (same
+    /// length, pooled). Each block `k` in `out[32*k..32*(k+1)]` holds the 16
+    /// transposed byte planes of `src[32*k..32*(k+1)]`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    pub(super) fn pretranspose_blocks(src: &[F128], out: &mut [F128]) {
+        assert_eq!(src.len(), out.len());
+        let n32 = src.len() & !31;
+        if n32 == 0 {
+            return;
+        }
+        // SAFETY: cfg gate guarantees AVX2; `n32 <= src.len() == out.len()`.
+        let run = |s: &[F128], d: &mut [F128]| unsafe { pretranspose_blocks_avx2(s, d) };
+        if n32 >= (1 << 12) {
+            use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSlice, ParallelSliceMut};
+            src[..n32]
+                .par_chunks(1 << 10)
+                .zip(out[..n32].par_chunks_mut(1 << 10))
+                .for_each(|(sc, dc)| run(sc, dc));
+        } else {
+            run(&src[..n32], &mut out[..n32]);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn pretranspose_blocks_avx2(src: &[F128], out: &mut [F128]) {
+        // SAFETY: caller guarantees `src.len() == out.len()` is a multiple of 32 and AVX2.
+        unsafe {
+            let sp = src.as_ptr() as *const __m256i;
+            let dp = out.as_mut_ptr() as *mut __m256i;
+            let blocks = src.len() / 32;
+            for b in 0..blocks {
+                let s = sp.add(b * 16);
+                let raw = [
+                    _mm256_loadu_si256(s),
+                    _mm256_loadu_si256(s.add(1)),
+                    _mm256_loadu_si256(s.add(2)),
+                    _mm256_loadu_si256(s.add(3)),
+                    _mm256_loadu_si256(s.add(4)),
+                    _mm256_loadu_si256(s.add(5)),
+                    _mm256_loadu_si256(s.add(6)),
+                    _mm256_loadu_si256(s.add(7)),
+                    _mm256_loadu_si256(s.add(8)),
+                    _mm256_loadu_si256(s.add(9)),
+                    _mm256_loadu_si256(s.add(10)),
+                    _mm256_loadu_si256(s.add(11)),
+                    _mm256_loadu_si256(s.add(12)),
+                    _mm256_loadu_si256(s.add(13)),
+                    _mm256_loadu_si256(s.add(14)),
+                    _mm256_loadu_si256(s.add(15)),
+                ];
+                let planes = transpose_16x16_x2(raw);
+                let d = dp.add(b * 16);
+                for r in 0..16 {
+                    _mm256_storeu_si256(d.add(r), planes[r]);
+                }
+            }
+        }
+    }
+
+    /// Fused 2-claim evaluation from pre-transposed 32-element blocks:
+    /// `dst = L0(src0) ^ L1(src1)` (or XORed into `dst` when `add`), skipping
+    /// both input transposes and sharing a single output transpose.
+    /// Requires `row0` to be a multiple of 32 and `dst.len()` to be a multiple of 32.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline]
+    pub(super) fn apply_linear_2claims_pretransposed(
+        tab0: &[F128],
+        planes0: &[F128],
+        tab1: &[F128],
+        planes1: &[F128],
+        dst: &mut [F128],
+        add: bool,
+    ) {
+        assert!(tab0.len() >= LINEAR_SIMD_WORDS && tab1.len() >= LINEAR_SIMD_WORDS);
+        assert_eq!(planes0.len(), dst.len());
+        assert_eq!(planes1.len(), dst.len());
+        assert!(dst.len().is_multiple_of(32));
+        // SAFETY: cfg gate guarantees AVX2; slice lengths asserted above.
+        unsafe {
+            apply_linear_2claims_pretransposed_avx2(tab0, planes0, tab1, planes1, dst, add);
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn apply_linear_2claims_pretransposed_avx2(
+        tab0: &[F128],
+        planes0: &[F128],
+        tab1: &[F128],
+        planes1: &[F128],
+        dst: &mut [F128],
+        add: bool,
+    ) {
+        // SAFETY: caller guarantees lengths and AVX2.
+        unsafe {
+            let t0 = tab0.as_ptr() as *const __m128i;
+            let t1 = tab1.as_ptr() as *const __m128i;
+            let p0_base = planes0.as_ptr() as *const __m256i;
+            let p1_base = planes1.as_ptr() as *const __m256i;
+            let dp_base = dst.as_mut_ptr() as *mut __m256i;
+            let blocks = dst.len() / 32;
+            for blk in 0..blocks {
+                let s0 = p0_base.add(blk * 16);
+                let s1 = p1_base.add(blk * 16);
+                let pl0 = [
+                    _mm256_loadu_si256(s0),
+                    _mm256_loadu_si256(s0.add(1)),
+                    _mm256_loadu_si256(s0.add(2)),
+                    _mm256_loadu_si256(s0.add(3)),
+                    _mm256_loadu_si256(s0.add(4)),
+                    _mm256_loadu_si256(s0.add(5)),
+                    _mm256_loadu_si256(s0.add(6)),
+                    _mm256_loadu_si256(s0.add(7)),
+                    _mm256_loadu_si256(s0.add(8)),
+                    _mm256_loadu_si256(s0.add(9)),
+                    _mm256_loadu_si256(s0.add(10)),
+                    _mm256_loadu_si256(s0.add(11)),
+                    _mm256_loadu_si256(s0.add(12)),
+                    _mm256_loadu_si256(s0.add(13)),
+                    _mm256_loadu_si256(s0.add(14)),
+                    _mm256_loadu_si256(s0.add(15)),
+                ];
+                let pl1 = [
+                    _mm256_loadu_si256(s1),
+                    _mm256_loadu_si256(s1.add(1)),
+                    _mm256_loadu_si256(s1.add(2)),
+                    _mm256_loadu_si256(s1.add(3)),
+                    _mm256_loadu_si256(s1.add(4)),
+                    _mm256_loadu_si256(s1.add(5)),
+                    _mm256_loadu_si256(s1.add(6)),
+                    _mm256_loadu_si256(s1.add(7)),
+                    _mm256_loadu_si256(s1.add(8)),
+                    _mm256_loadu_si256(s1.add(9)),
+                    _mm256_loadu_si256(s1.add(10)),
+                    _mm256_loadu_si256(s1.add(11)),
+                    _mm256_loadu_si256(s1.add(12)),
+                    _mm256_loadu_si256(s1.add(13)),
+                    _mm256_loadu_si256(s1.add(14)),
+                    _mm256_loadu_si256(s1.add(15)),
+                ];
+                let lo8 = eval_8_planes_acc_avx2(&pl1, t1, eval_8_planes_avx2(&pl0, t0));
+                let hi8 = eval_8_planes_acc_avx2(
+                    &pl1,
+                    t1.add(256),
+                    eval_8_planes_avx2(&pl0, t0.add(256)),
+                );
+                let out_planes = [
+                    lo8[0], lo8[1], lo8[2], lo8[3], lo8[4], lo8[5], lo8[6], lo8[7], hi8[0], hi8[1],
+                    hi8[2], hi8[3], hi8[4], hi8[5], hi8[6], hi8[7],
+                ];
+                let y = transpose_16x16_x2(out_planes);
+                let d = dp_base.add(blk * 16);
+                if add {
+                    for r in 0..16 {
+                        let cur = _mm256_loadu_si256(d.add(r));
+                        _mm256_storeu_si256(d.add(r), _mm256_xor_si256(cur, y[r]));
+                    }
+                } else {
+                    for r in 0..16 {
+                        _mm256_storeu_si256(d.add(r), y[r]);
+                    }
+                }
+            }
         }
     }
 
@@ -5715,11 +7185,653 @@ mod simd {
         }
     }
 
+    /// Multiply 2 `F128` lanes by a pre-broadcast constant `(r_bcast, r_xor, poly)`
+    /// using Karatsuba (3 VPCLMULQDQ) + 2-stage `0x87` reduction (2 VPCLMULQDQ).
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[inline]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn ghash_mul_const_x2(
+        x: __m256i,
+        r_bcast: __m256i,
+        r_xor: __m256i,
+        poly: __m256i,
+    ) -> __m256i {
+        let d0 = _mm256_clmulepi64_epi128::<0x00>(x, r_bcast);
+        let d2 = _mm256_clmulepi64_epi128::<0x11>(x, r_bcast);
+        let x_xor = _mm256_xor_si256(x, _mm256_bsrli_epi128::<8>(x));
+        let dm = _mm256_clmulepi64_epi128::<0x00>(x_xor, r_xor);
+        let d2_red = _mm256_xor_si256(
+            _mm256_xor_si256(d2, _mm256_bslli_epi128::<8>(d2)),
+            _mm256_clmulepi64_epi128::<0x01>(d2, poly),
+        );
+        let t1 = _mm256_xor_si256(_mm256_xor_si256(dm, d0), d2_red);
+        let shifted = _mm256_bslli_epi128::<8>(t1);
+        let red = _mm256_clmulepi64_epi128::<0x01>(t1, poly);
+        _mm256_xor_si256(_mm256_xor_si256(d0, shifted), red)
+    }
+
+    /// Fold `2 * n` inputs from `src` at hoisted `(r_bcast, r_xor, poly)` into
+    /// `dst[..n]` (writing normally). `n` must be a multiple of 2.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[inline]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn fold_tile_x2(
+        src: *const F128,
+        dst: *mut F128,
+        n: usize,
+        r_bcast: __m256i,
+        r_xor: __m256i,
+        poly: __m256i,
+    ) {
+        // SAFETY: caller guarantees `src` has `2 * n`, `dst` has `n`, `n` is even.
+        unsafe {
+            let mut t = 0usize;
+            while t + 4 <= n {
+                let s = 2 * t;
+                let v0 = f128x2_loadu(src.add(s));
+                let v1 = f128x2_loadu(src.add(s + 2));
+                let v2 = f128x2_loadu(src.add(s + 4));
+                let v3 = f128x2_loadu(src.add(s + 6));
+                let even0 = _mm256_permute2x128_si256::<0x20>(v0, v1);
+                let odd0 = _mm256_permute2x128_si256::<0x31>(v0, v1);
+                let even1 = _mm256_permute2x128_si256::<0x20>(v2, v3);
+                let odd1 = _mm256_permute2x128_si256::<0x31>(v2, v3);
+                let res0 = _mm256_xor_si256(
+                    even0,
+                    ghash_mul_const_x2(_mm256_xor_si256(even0, odd0), r_bcast, r_xor, poly),
+                );
+                let res1 = _mm256_xor_si256(
+                    even1,
+                    ghash_mul_const_x2(_mm256_xor_si256(even1, odd1), r_bcast, r_xor, poly),
+                );
+                f128x2_storeu(dst.add(t), res0);
+                f128x2_storeu(dst.add(t + 2), res1);
+                t += 4;
+            }
+            if t + 2 <= n {
+                let s = 2 * t;
+                let v0 = f128x2_loadu(src.add(s));
+                let v1 = f128x2_loadu(src.add(s + 2));
+                let even0 = _mm256_permute2x128_si256::<0x20>(v0, v1);
+                let odd0 = _mm256_permute2x128_si256::<0x31>(v0, v1);
+                let res0 = _mm256_xor_si256(
+                    even0,
+                    ghash_mul_const_x2(_mm256_xor_si256(even0, odd0), r_bcast, r_xor, poly),
+                );
+                f128x2_storeu(dst.add(t), res0);
+            }
+        }
+    }
+
+    /// Fold `2 * n` inputs from `src` into both L1-resident `l1_dst[..n]` and
+    /// non-temporal DRAM `nt_dst[..n]`. `nt_dst` must be 32-byte aligned and
+    /// `n` must be a multiple of 2.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[inline]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn fold_tile_nt_x2(
+        src: *const F128,
+        nt_dst: *mut F128,
+        l1_dst: *mut F128,
+        n: usize,
+        r_bcast: __m256i,
+        r_xor: __m256i,
+        poly: __m256i,
+    ) {
+        // SAFETY: caller guarantees `nt_dst` is 32-byte aligned, `src` has `2 * n`,
+        // `nt_dst` and `l1_dst` have `n`, and `n` is even.
+        unsafe {
+            let mut t = 0usize;
+            while t + 4 <= n {
+                let s = 2 * t;
+                let v0 = f128x2_loadu(src.add(s));
+                let v1 = f128x2_loadu(src.add(s + 2));
+                let v2 = f128x2_loadu(src.add(s + 4));
+                let v3 = f128x2_loadu(src.add(s + 6));
+                let even0 = _mm256_permute2x128_si256::<0x20>(v0, v1);
+                let odd0 = _mm256_permute2x128_si256::<0x31>(v0, v1);
+                let even1 = _mm256_permute2x128_si256::<0x20>(v2, v3);
+                let odd1 = _mm256_permute2x128_si256::<0x31>(v2, v3);
+                let res0 = _mm256_xor_si256(
+                    even0,
+                    ghash_mul_const_x2(_mm256_xor_si256(even0, odd0), r_bcast, r_xor, poly),
+                );
+                let res1 = _mm256_xor_si256(
+                    even1,
+                    ghash_mul_const_x2(_mm256_xor_si256(even1, odd1), r_bcast, r_xor, poly),
+                );
+                _mm256_stream_si256(nt_dst.add(t) as *mut __m256i, res0);
+                _mm256_stream_si256(nt_dst.add(t + 2) as *mut __m256i, res1);
+                f128x2_storeu(l1_dst.add(t), res0);
+                f128x2_storeu(l1_dst.add(t + 2), res1);
+                t += 4;
+            }
+            if t + 2 <= n {
+                let s = 2 * t;
+                let v0 = f128x2_loadu(src.add(s));
+                let v1 = f128x2_loadu(src.add(s + 2));
+                let even0 = _mm256_permute2x128_si256::<0x20>(v0, v1);
+                let odd0 = _mm256_permute2x128_si256::<0x31>(v0, v1);
+                let res0 = _mm256_xor_si256(
+                    even0,
+                    ghash_mul_const_x2(_mm256_xor_si256(even0, odd0), r_bcast, r_xor, poly),
+                );
+                _mm256_stream_si256(nt_dst.add(t) as *mut __m256i, res0);
+                f128x2_storeu(l1_dst.add(t), res0);
+            }
+        }
+    }
+
+    /// Accumulate sumcheck round message over `n` elements (`n` even) directly
+    /// into persistent `WideGhashX2` accumulators (no per-tile horizontal fold).
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[inline]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn msg_acc_tile_x2(
+        ap: *const F128,
+        bp: *const F128,
+        n: usize,
+        acc1: &mut WideGhashX2,
+        acci: &mut WideGhashX2,
+        tail1: &mut F256Unreduced,
+        taili: &mut F256Unreduced,
+    ) {
+        // SAFETY: caller guarantees `ap` and `bp` have `n` readable elements (`n` even).
+        unsafe {
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let a01 = f128x2_loadu(ap.add(i));
+                let a23 = f128x2_loadu(ap.add(i + 2));
+                let b01 = f128x2_loadu(bp.add(i));
+                let b23 = f128x2_loadu(bp.add(i + 2));
+                let ae = _mm256_permute2x128_si256::<0x20>(a01, a23);
+                let ao = _mm256_permute2x128_si256::<0x31>(a01, a23);
+                let be = _mm256_permute2x128_si256::<0x20>(b01, b23);
+                let bo = _mm256_permute2x128_si256::<0x31>(b01, b23);
+                acc1.mul_acc(ao, bo);
+                acci.mul_acc(_mm256_xor_si256(ae, ao), _mm256_xor_si256(be, bo));
+                i += 4;
+            }
+            if i + 2 <= n {
+                let a0 = *ap.add(i);
+                let a1 = *ap.add(i + 1);
+                let b0 = *bp.add(i);
+                let b1 = *bp.add(i + 1);
+                *tail1 ^= a1.mul_unreduced(b1);
+                *taili ^= (a0 + a1).mul_unreduced(b0 + b1);
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn fold_and_round_chunk_x2(
+        a: &[F128],
+        b: &[F128],
+        r: F128,
+        ao: &mut [F128],
+        bo: &mut [F128],
+        use_nt: bool,
+    ) -> (F256Unreduced, F256Unreduced) {
+        const TILE: usize = 64;
+        // SAFETY: lengths checked by caller; avx2+vpclmulqdq enabled.
+        unsafe {
+            let n_out = ao.len();
+            let ap = a.as_ptr();
+            let bp = b.as_ptr();
+            let aop = ao.as_mut_ptr();
+            let bop = bo.as_mut_ptr();
+            let r_bcast = f128x2_broadcast(r);
+            let r_xor = _mm256_xor_si256(r_bcast, _mm256_bsrli_epi128::<8>(r_bcast));
+            let poly = _mm256_set_epi64x(0, 0x87, 0, 0x87);
+            let mut acc1 = WideGhashX2::zero();
+            let mut acci = WideGhashX2::zero();
+            let mut tail1 = F256Unreduced::ZERO;
+            let mut taili = F256Unreduced::ZERO;
+
+            let stream =
+                use_nt && ((aop as usize) & 31) == 0 && ((bop as usize) & 31) == 0;
+            if stream {
+                let mut a_buf = [F128::ZERO; TILE];
+                let mut b_buf = [F128::ZERO; TILE];
+                let mut off = 0usize;
+                while off < n_out {
+                    let tlen = TILE.min(n_out - off);
+                    fold_tile_nt_x2(
+                        ap.add(2 * off),
+                        aop.add(off),
+                        a_buf.as_mut_ptr(),
+                        tlen,
+                        r_bcast,
+                        r_xor,
+                        poly,
+                    );
+                    fold_tile_nt_x2(
+                        bp.add(2 * off),
+                        bop.add(off),
+                        b_buf.as_mut_ptr(),
+                        tlen,
+                        r_bcast,
+                        r_xor,
+                        poly,
+                    );
+                    msg_acc_tile_x2(
+                        a_buf.as_ptr(),
+                        b_buf.as_ptr(),
+                        tlen,
+                        &mut acc1,
+                        &mut acci,
+                        &mut tail1,
+                        &mut taili,
+                    );
+                    off += tlen;
+                }
+                _mm_sfence();
+            } else {
+                let mut off = 0usize;
+                while off < n_out {
+                    let tlen = TILE.min(n_out - off);
+                    fold_tile_x2(ap.add(2 * off), aop.add(off), tlen, r_bcast, r_xor, poly);
+                    fold_tile_x2(bp.add(2 * off), bop.add(off), tlen, r_bcast, r_xor, poly);
+                    msg_acc_tile_x2(
+                        aop.add(off),
+                        bop.add(off),
+                        tlen,
+                        &mut acc1,
+                        &mut acci,
+                        &mut tail1,
+                        &mut taili,
+                    );
+                    off += tlen;
+                }
+            }
+            (acc1.fold() ^ tail1, acci.fold() ^ taili)
+        }
+    }
+
     /// Tiled fused fold `(a, b) -> (ao, bo)` at `r` plus unreduced next-round
-    /// message `(g1, gi)`. Tiling at 128 outputs (4 KiB) keeps freshly folded
-    /// outputs L1-resident for the message pass while letting `fold_pairs` and
-    /// `round_msg_pairs_chunk` each use the full YMM register file with zero
-    /// register spills.
+    /// message `(g1, gi)`, with optional non-temporal streaming stores.
+    #[inline(never)]
+    pub(super) fn fold_and_round_chunk_nt(
+        a: &[F128],
+        b: &[F128],
+        r: F128,
+        ao: &mut [F128],
+        bo: &mut [F128],
+        use_nt: bool,
+    ) -> (F256Unreduced, F256Unreduced) {
+        assert_eq!(a.len(), 2 * ao.len());
+        assert_eq!(b.len(), 2 * bo.len());
+        assert!(ao.len().is_multiple_of(2));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        ))]
+        // SAFETY: cfg gate guarantees avx2+vpclmulqdq; slice lengths asserted above.
+        unsafe {
+            fold_and_round_chunk_x2(a, b, r, ao, bo, use_nt)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        )))]
+        {
+            let _ = use_nt;
+            const TILE: usize = 128;
+            let n_out = ao.len();
+            let mut g1 = F256Unreduced::ZERO;
+            let mut gi = F256Unreduced::ZERO;
+            let mut off = 0usize;
+            while off < n_out {
+                let tlen = TILE.min(n_out - off);
+                f128_slice::fold_pairs(
+                    &a[2 * off..2 * (off + tlen)],
+                    0,
+                    &mut ao[off..off + tlen],
+                    r,
+                );
+                f128_slice::fold_pairs(
+                    &b[2 * off..2 * (off + tlen)],
+                    0,
+                    &mut bo[off..off + tlen],
+                    r,
+                );
+                let (d1, di) = round_msg_pairs_chunk(&ao[off..off + tlen], &bo[off..off + tlen]);
+                g1 ^= d1;
+                gi ^= di;
+                off += tlen;
+            }
+            (g1, gi)
+        }
+    }
+
+    /// Stream-copy `n` contiguous `F128` elements (`n` even) from `src` to
+    /// 32-byte-aligned `dst` using non-temporal `_mm256_stream_si256`.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn stream_copy_x2(dst: *mut F128, src: *const F128, n: usize) {
+        // SAFETY: caller guarantees `dst` is 32-byte aligned, `n` is even,
+        // and both `dst` and `src` cover `n` elements.
+        unsafe {
+            let mut t = 0usize;
+            while t + 4 <= n {
+                let v0 = _mm256_loadu_si256(src.add(t) as *const __m256i);
+                let v1 = _mm256_loadu_si256(src.add(t + 2) as *const __m256i);
+                _mm256_stream_si256(dst.add(t) as *mut __m256i, v0);
+                _mm256_stream_si256(dst.add(t + 2) as *mut __m256i, v1);
+                t += 4;
+            }
+            if t + 2 <= n {
+                let v0 = _mm256_loadu_si256(src.add(t) as *const __m256i);
+                _mm256_stream_si256(dst.add(t) as *mut __m256i, v0);
+            }
+        }
+    }
+
+    /// Fused round-0 chunk for 2-round virtual `W`: folds ONLY `q_in -> oa` at `r0`
+    /// (never writing `W_1` to DRAM!), streams `W_1` into a 2 KiB L1 stack tile via
+    /// `fill_b(off, b_tile)`, and accumulates the round-1 sumcheck message `(g1, gi)`
+    /// in chunk-wide `WideGhashX2` accumulators.
+    #[inline(never)]
+    pub(super) fn fold0_q_virtual_chunk(
+        q_in: &[F128],
+        r0: F128,
+        oa: &mut [F128],
+        use_nt: bool,
+        fill_b: impl FnMut(usize, &mut [F128]),
+    ) -> (F256Unreduced, F256Unreduced) {
+        assert_eq!(q_in.len(), 2 * oa.len());
+        assert!(oa.len().is_multiple_of(2));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        ))]
+        // SAFETY: cfg gate guarantees avx2+vpclmulqdq; lengths asserted above.
+        unsafe {
+            fold0_q_virtual_chunk_x2(q_in, r0, oa, use_nt, fill_b)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        )))]
+        {
+            let _ = use_nt;
+            let mut fill_b = fill_b;
+            const TILE: usize = 128;
+            let mut b_buf = [F128::ZERO; TILE];
+            let n_out = oa.len();
+            let mut g1 = F256Unreduced::ZERO;
+            let mut gi = F256Unreduced::ZERO;
+            let mut off = 0usize;
+            while off < n_out {
+                let tlen = TILE.min(n_out - off);
+                f128_slice::fold_pairs(
+                    &q_in[2 * off..2 * (off + tlen)],
+                    0,
+                    &mut oa[off..off + tlen],
+                    r0,
+                );
+                fill_b(off, &mut b_buf[..tlen]);
+                let (d1, di) = round_msg_pairs_chunk(&oa[off..off + tlen], &b_buf[..tlen]);
+                g1 ^= d1;
+                gi ^= di;
+                off += tlen;
+            }
+            (g1, gi)
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn fold0_q_virtual_chunk_x2(
+        q_in: &[F128],
+        r0: F128,
+        oa: &mut [F128],
+        use_nt: bool,
+        mut fill_b: impl FnMut(usize, &mut [F128]),
+    ) -> (F256Unreduced, F256Unreduced) {
+        const TILE: usize = 128;
+        // SAFETY: caller checked lengths and cfg gate ensures avx2+vpclmulqdq.
+        unsafe {
+            let n_out = oa.len();
+            let qp = q_in.as_ptr();
+            let aop = oa.as_mut_ptr();
+            let r_bcast = f128x2_broadcast(r0);
+            let r_xor = _mm256_xor_si256(r_bcast, _mm256_bsrli_epi128::<8>(r_bcast));
+            let poly = _mm256_set_epi64x(0, 0x87, 0, 0x87);
+            let mut acc1 = WideGhashX2::zero();
+            let mut acci = WideGhashX2::zero();
+            let mut tail1 = F256Unreduced::ZERO;
+            let mut taili = F256Unreduced::ZERO;
+            let mut b_buf = [F128::ZERO; TILE];
+
+            let stream = use_nt && ((aop as usize) & 31) == 0;
+            if stream {
+                let mut a_buf = [F128::ZERO; TILE];
+                let mut off = 0usize;
+                while off < n_out {
+                    let tlen = TILE.min(n_out - off);
+                    fold_tile_nt_x2(
+                        qp.add(2 * off),
+                        aop.add(off),
+                        a_buf.as_mut_ptr(),
+                        tlen,
+                        r_bcast,
+                        r_xor,
+                        poly,
+                    );
+                    fill_b(off, &mut b_buf[..tlen]);
+                    msg_acc_tile_x2(
+                        a_buf.as_ptr(),
+                        b_buf.as_ptr(),
+                        tlen,
+                        &mut acc1,
+                        &mut acci,
+                        &mut tail1,
+                        &mut taili,
+                    );
+                    off += tlen;
+                }
+                _mm_sfence();
+            } else {
+                let mut off = 0usize;
+                while off < n_out {
+                    let tlen = TILE.min(n_out - off);
+                    fold_tile_x2(qp.add(2 * off), aop.add(off), tlen, r_bcast, r_xor, poly);
+                    fill_b(off, &mut b_buf[..tlen]);
+                    msg_acc_tile_x2(
+                        aop.add(off),
+                        b_buf.as_ptr(),
+                        tlen,
+                        &mut acc1,
+                        &mut acci,
+                        &mut tail1,
+                        &mut taili,
+                    );
+                    off += tlen;
+                }
+            }
+            (acc1.fold() ^ tail1, acci.fold() ^ taili)
+        }
+    }
+
+    /// Fused round-0 chunk for [`super::MergedWeightStream::fold0_and_round1`]:
+    /// folds `q_in[2*off..2*(off+tlen)]` at `r0` into `oa`, populates `ob` via
+    /// `fill_b(off, dst)` (algebraically folded `W_1`), and accumulates the
+    /// round-1 sumcheck message in chunk-wide `WideGhashX2` accumulators — using
+    /// non-temporal streaming stores to both `oa` and `ob` when `use_nt` is true
+    /// and both pointers are 32-byte aligned.
+    #[inline(never)]
+    pub(super) fn fold0_virtual_chunk(
+        q_in: &[F128],
+        r0: F128,
+        oa: &mut [F128],
+        ob: &mut [F128],
+        use_nt: bool,
+        fill_b: impl FnMut(usize, &mut [F128]),
+    ) -> (F256Unreduced, F256Unreduced) {
+        assert_eq!(q_in.len(), 2 * oa.len());
+        assert_eq!(oa.len(), ob.len());
+        assert!(oa.len().is_multiple_of(2));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        ))]
+        // SAFETY: cfg gate guarantees avx2+vpclmulqdq; lengths asserted above.
+        unsafe {
+            fold0_virtual_chunk_x2(q_in, r0, oa, ob, use_nt, fill_b)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        )))]
+        {
+            let _ = use_nt;
+            let mut fill_b = fill_b;
+            const TILE: usize = 128;
+            let n_out = oa.len();
+            let mut g1 = F256Unreduced::ZERO;
+            let mut gi = F256Unreduced::ZERO;
+            let mut off = 0usize;
+            while off < n_out {
+                let tlen = TILE.min(n_out - off);
+                f128_slice::fold_pairs(
+                    &q_in[2 * off..2 * (off + tlen)],
+                    0,
+                    &mut oa[off..off + tlen],
+                    r0,
+                );
+                fill_b(off, &mut ob[off..off + tlen]);
+                let (d1, di) = round_msg_pairs_chunk(&oa[off..off + tlen], &ob[off..off + tlen]);
+                g1 ^= d1;
+                gi ^= di;
+                off += tlen;
+            }
+            (g1, gi)
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn fold0_virtual_chunk_x2(
+        q_in: &[F128],
+        r0: F128,
+        oa: &mut [F128],
+        ob: &mut [F128],
+        use_nt: bool,
+        mut fill_b: impl FnMut(usize, &mut [F128]),
+    ) -> (F256Unreduced, F256Unreduced) {
+        const TILE: usize = 128;
+        // SAFETY: caller checked lengths and cfg gate ensures avx2+vpclmulqdq.
+        unsafe {
+            let n_out = oa.len();
+            let qp = q_in.as_ptr();
+            let aop = oa.as_mut_ptr();
+            let bop = ob.as_mut_ptr();
+            let r_bcast = f128x2_broadcast(r0);
+            let r_xor = _mm256_xor_si256(r_bcast, _mm256_bsrli_epi128::<8>(r_bcast));
+            let poly = _mm256_set_epi64x(0, 0x87, 0, 0x87);
+            let mut acc1 = WideGhashX2::zero();
+            let mut acci = WideGhashX2::zero();
+            let mut tail1 = F256Unreduced::ZERO;
+            let mut taili = F256Unreduced::ZERO;
+
+            let stream =
+                use_nt && ((aop as usize) & 31) == 0 && ((bop as usize) & 31) == 0;
+            if stream {
+                let mut a_buf = [F128::ZERO; TILE];
+                let mut b_buf = [F128::ZERO; TILE];
+                let mut off = 0usize;
+                while off < n_out {
+                    let tlen = TILE.min(n_out - off);
+                    fold_tile_nt_x2(
+                        qp.add(2 * off),
+                        aop.add(off),
+                        a_buf.as_mut_ptr(),
+                        tlen,
+                        r_bcast,
+                        r_xor,
+                        poly,
+                    );
+                    fill_b(off, &mut b_buf[..tlen]);
+                    stream_copy_x2(bop.add(off), b_buf.as_ptr(), tlen);
+                    msg_acc_tile_x2(
+                        a_buf.as_ptr(),
+                        b_buf.as_ptr(),
+                        tlen,
+                        &mut acc1,
+                        &mut acci,
+                        &mut tail1,
+                        &mut taili,
+                    );
+                    off += tlen;
+                }
+                _mm_sfence();
+            } else {
+                let mut off = 0usize;
+                while off < n_out {
+                    let tlen = TILE.min(n_out - off);
+                    fold_tile_x2(qp.add(2 * off), aop.add(off), tlen, r_bcast, r_xor, poly);
+                    fill_b(off, &mut ob[off..off + tlen]);
+                    msg_acc_tile_x2(
+                        aop.add(off),
+                        bop.add(off),
+                        tlen,
+                        &mut acc1,
+                        &mut acci,
+                        &mut tail1,
+                        &mut taili,
+                    );
+                    off += tlen;
+                }
+            }
+            (acc1.fold() ^ tail1, acci.fold() ^ taili)
+        }
+    }
+
+    #[cfg(test)]
     #[inline(never)]
     pub(super) fn fold_and_round_chunk(
         a: &[F128],
@@ -5728,29 +7840,12 @@ mod simd {
         ao: &mut [F128],
         bo: &mut [F128],
     ) -> (F256Unreduced, F256Unreduced) {
-        assert_eq!(a.len(), 2 * ao.len());
-        assert_eq!(b.len(), 2 * bo.len());
-        assert!(ao.len().is_multiple_of(2));
-        const TILE: usize = 128;
-        let n_out = ao.len();
-        let mut g1 = F256Unreduced::ZERO;
-        let mut gi = F256Unreduced::ZERO;
-        let mut off = 0usize;
-        while off < n_out {
-            let tlen = TILE.min(n_out - off);
-            f128_slice::fold_pairs(&a[2 * off..2 * (off + tlen)], 0, &mut ao[off..off + tlen], r);
-            f128_slice::fold_pairs(&b[2 * off..2 * (off + tlen)], 0, &mut bo[off..off + tlen], r);
-            let (d1, di) = round_msg_pairs_chunk(&ao[off..off + tlen], &bo[off..off + tlen]);
-            g1 ^= d1;
-            gi ^= di;
-            off += tlen;
-        }
-        (g1, gi)
+        fold_and_round_chunk_nt(a, b, r, ao, bo, false)
     }
 
     /// Evaluate `partner.at(eq, u0 + i)` for `i in 0..out.len()` in batch using
-    /// vectorized `SplitEq` scaling and (for `Twisted`) the 32-wide AVX2
-    /// `vpshufb` linear-map evaluator (or byte-table fallback).
+    /// vectorized `SplitEq` scaling and (for `Twisted`) the 64 KiB byte-LUT
+    /// linear-map evaluator.
     #[inline]
     pub(super) fn eval_partner_batch(
         partner: &Partner,
@@ -5798,9 +7893,11 @@ mod simd {
             }
             #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
             Partner::Twisted { tables, .. } => {
-                for slot in out.iter_mut() {
-                    *slot = crate::pcs::jagged::apply_linear_tables(tables, *slot);
-                }
+                // SAFETY: `tables` has 16 × 256 contiguous `F128`s.
+                let flat = unsafe {
+                    core::slice::from_raw_parts(tables.as_ptr().cast::<F128>(), LINEAR_BYTE_WORDS)
+                };
+                apply_linear_byte_slice_in_place(flat, out);
             }
             Partner::Scaled { .. } => {}
         }
@@ -5832,34 +7929,138 @@ mod simd {
     }
 
     /// Tiled fold `a -> ao` at `r` fused with next-round message against virtual
-    /// `partner` at post-fold positions `u0..`.
+    /// `partner` at post-fold positions `u0..`, with optional non-temporal stores.
     #[inline(never)]
-    pub(super) fn fold_and_round_virtual_chunk(
+    pub(super) fn fold_and_round_virtual_chunk_nt(
         a: &[F128],
         r: F128,
         ao: &mut [F128],
         u0: usize,
         partner: &Partner,
         eq: &SplitEq,
+        use_nt: bool,
     ) -> (F256Unreduced, F256Unreduced) {
         assert_eq!(a.len(), 2 * ao.len());
         assert!(ao.len().is_multiple_of(2));
-        const TILE: usize = 128;
-        let mut p_buf = [F128::ZERO; TILE];
-        let n_out = ao.len();
-        let mut u1 = F256Unreduced::ZERO;
-        let mut ui = F256Unreduced::ZERO;
-        let mut off = 0usize;
-        while off < n_out {
-            let tlen = TILE.min(n_out - off);
-            f128_slice::fold_pairs(&a[2 * off..2 * (off + tlen)], 0, &mut ao[off..off + tlen], r);
-            eval_partner_batch(partner, eq, u0 + off, &mut p_buf[..tlen]);
-            let (d1, di) = round_msg_pairs_chunk(&ao[off..off + tlen], &p_buf[..tlen]);
-            u1 ^= d1;
-            ui ^= di;
-            off += tlen;
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        ))]
+        // SAFETY: cfg gate guarantees avx2+vpclmulqdq; slice lengths checked above.
+        unsafe {
+            fold_and_round_virtual_chunk_x2(a, r, ao, u0, partner, eq, use_nt)
         }
-        (u1, ui)
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        )))]
+        {
+            let _ = use_nt;
+            const TILE: usize = 128;
+            let mut p_buf = [F128::ZERO; TILE];
+            let n_out = ao.len();
+            let mut u1 = F256Unreduced::ZERO;
+            let mut ui = F256Unreduced::ZERO;
+            let mut off = 0usize;
+            while off < n_out {
+                let tlen = TILE.min(n_out - off);
+                f128_slice::fold_pairs(
+                    &a[2 * off..2 * (off + tlen)],
+                    0,
+                    &mut ao[off..off + tlen],
+                    r,
+                );
+                eval_partner_batch(partner, eq, u0 + off, &mut p_buf[..tlen]);
+                let (d1, di) = round_msg_pairs_chunk(&ao[off..off + tlen], &p_buf[..tlen]);
+                u1 ^= d1;
+                ui ^= di;
+                off += tlen;
+            }
+            (u1, ui)
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[inline(never)]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn fold_and_round_virtual_chunk_x2(
+        a: &[F128],
+        r: F128,
+        ao: &mut [F128],
+        u0: usize,
+        partner: &Partner,
+        eq: &SplitEq,
+        use_nt: bool,
+    ) -> (F256Unreduced, F256Unreduced) {
+        const TILE: usize = 64;
+        // SAFETY: lengths checked by caller; avx2+vpclmulqdq enabled.
+        unsafe {
+            let n_out = ao.len();
+            let ap = a.as_ptr();
+            let aop = ao.as_mut_ptr();
+            let r_bcast = f128x2_broadcast(r);
+            let r_xor = _mm256_xor_si256(r_bcast, _mm256_bsrli_epi128::<8>(r_bcast));
+            let poly = _mm256_set_epi64x(0, 0x87, 0, 0x87);
+            let mut acc1 = WideGhashX2::zero();
+            let mut acci = WideGhashX2::zero();
+            let mut tail1 = F256Unreduced::ZERO;
+            let mut taili = F256Unreduced::ZERO;
+            let mut p_buf = [F128::ZERO; TILE];
+
+            let stream = use_nt && ((aop as usize) & 31) == 0;
+            if stream {
+                let mut a_buf = [F128::ZERO; TILE];
+                let mut off = 0usize;
+                while off < n_out {
+                    let tlen = TILE.min(n_out - off);
+                    fold_tile_nt_x2(
+                        ap.add(2 * off),
+                        aop.add(off),
+                        a_buf.as_mut_ptr(),
+                        tlen,
+                        r_bcast,
+                        r_xor,
+                        poly,
+                    );
+                    eval_partner_batch(partner, eq, u0 + off, &mut p_buf[..tlen]);
+                    msg_acc_tile_x2(
+                        a_buf.as_ptr(),
+                        p_buf.as_ptr(),
+                        tlen,
+                        &mut acc1,
+                        &mut acci,
+                        &mut tail1,
+                        &mut taili,
+                    );
+                    off += tlen;
+                }
+                _mm_sfence();
+            } else {
+                let mut off = 0usize;
+                while off < n_out {
+                    let tlen = TILE.min(n_out - off);
+                    fold_tile_x2(ap.add(2 * off), aop.add(off), tlen, r_bcast, r_xor, poly);
+                    eval_partner_batch(partner, eq, u0 + off, &mut p_buf[..tlen]);
+                    msg_acc_tile_x2(
+                        aop.add(off),
+                        p_buf.as_ptr(),
+                        tlen,
+                        &mut acc1,
+                        &mut acci,
+                        &mut tail1,
+                        &mut taili,
+                    );
+                    off += tlen;
+                }
+            }
+            (acc1.fold() ^ tail1, acci.fold() ^ taili)
+        }
     }
 }
 
@@ -7683,6 +9884,20 @@ mod tests {
                 let mut in_place = src.clone();
                 simd::apply_linear_slice_in_place(&simd_tab, &mut in_place);
                 assert_eq!(in_place, expected_lin, "apply_linear_slice_in_place len={len}");
+
+                let mut btab = vec![F128::ZERO; simd::LINEAR_BYTE_WORDS];
+                simd::build_linear_byte_table_flat(&images, &mut btab);
+                let mut bdst = vec![F128::ONE; len];
+                simd::apply_linear_byte_slice(&btab, &src, &mut bdst, false);
+                assert_eq!(bdst, expected_lin, "apply_linear_byte_slice overwrite len={len}");
+
+                let mut bdst_add = base.clone();
+                simd::apply_linear_byte_slice(&btab, &src, &mut bdst_add, true);
+                assert_eq!(bdst_add, expected_add, "apply_linear_byte_slice add len={len}");
+
+                let mut bip = src.clone();
+                simd::apply_linear_byte_slice_in_place(&btab, &mut bip);
+                assert_eq!(bip, expected_lin, "apply_linear_byte_slice_in_place len={len}");
             }
 
             // scale_slice: zero, non-zero, overwrite & add.
@@ -7738,6 +9953,185 @@ mod tests {
                 (exp_fg1, exp_fgi),
                 "fold msg n_out={n_out}"
             );
+
+            // Non-temporal path must match bit-identically as well.
+            let mut ao_nt = vec![F128::ZERO; n_out];
+            let mut bo_nt = vec![F128::ZERO; n_out];
+            let (nt1, nti) = simd::fold_and_round_chunk_nt(&a, &b, r, &mut ao_nt, &mut bo_nt, true);
+            assert_eq!(ao_nt, exp_ao, "fold_nt ao n_out={n_out}");
+            assert_eq!(bo_nt, exp_bo, "fold_nt bo n_out={n_out}");
+            assert_eq!(
+                (nt1.reduce(), nti.reduce()),
+                (exp_fg1, exp_fgi),
+                "fold_nt msg n_out={n_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_weight_stream_matches_materialized_oracle() {
+        use crate::pcs::jagged::{
+            MergedWeightClaim, MergedWeightStream, build_merged_weight_and_prime,
+        };
+        use crate::scratch::give_f128;
+
+        let mut rng = Rng::new(0xF05E_D001);
+        let shapes: &[(&str, usize, usize, Vec<u64>)] = &[
+            // All-even heights, partial area (exercises in-place tab0->tab1 reuse).
+            ("all-even-partial", 6, 10, vec![64, 64, 32, 0, 48, 16, 0, 64, 24, 0, 0, 0, 0, 0, 0, 0]),
+            // Mixed odd/even heights and odd area (exercises odd-start + straddling pairs).
+            ("mixed-odd-even", 6, 10, vec![64, 17, 33, 0, 1, 63, 19, 2, 0, 5, 0, 11, 0, 0, 0, 0]),
+            // All odd heights of length 1 and 3.
+            ("tiny-odd", 4, 6, vec![1, 3, 1, 5, 0, 7, 1, 0]),
+            // Zero area.
+            ("zero-area", 4, 6, vec![0, 0, 0, 0]),
+            // Tiny m = 2.
+            ("m2-odd", 1, 2, vec![1, 2]),
+            // Tiny m = 1.
+            ("m1", 1, 1, vec![1, 0]),
+            // Tiny m = 0.
+            ("m0", 0, 0, vec![1]),
+        ];
+
+        for (label, n, m, heights) in shapes {
+            let params = JaggedParams::from_heights(heights, *n, *m);
+            let k = params.k;
+            let len = 1usize << m;
+            let q: Vec<F128> = (0..len).map(|_| rng.f128()).collect();
+            let z_row0: Vec<F128> = (0..*n).map(|_| rng.f128()).collect();
+            let z_col0: Vec<F128> = (0..k).map(|_| rng.f128()).collect();
+            let z_row1: Vec<F128> = (0..*n).map(|_| rng.f128()).collect();
+            let z_col1: Vec<F128> = (0..k).map(|_| rng.f128()).collect();
+            let z_row_g: Vec<F128> = (0..*n).map(|_| rng.f128()).collect();
+            let g_cols: Vec<F128> = (0..1usize << k).map(|_| rng.f128()).collect();
+            let eq_dp0: Vec<F128> = (0..128).map(|_| rng.f128()).collect();
+            let eq_dp1: Vec<F128> = (0..128).map(|_| rng.f128()).collect();
+            let tab0 = build_fold_byte_table(&eq_dp0);
+            let tab1 = build_fold_byte_table(&eq_dp1);
+
+            for empty_claims in [false, true] {
+                let claims: Vec<MergedWeightClaim<'_>> = if empty_claims {
+                    Vec::new()
+                } else {
+                    vec![
+                        MergedWeightClaim::Folded {
+                            z_row: &z_row0,
+                            z_col: &z_col0,
+                            table: &tab0,
+                        },
+                        MergedWeightClaim::Folded {
+                            z_row: &z_row1,
+                            z_col: &z_col1,
+                            table: &tab1,
+                        },
+                        MergedWeightClaim::Scalar {
+                            z_row: &z_row_g,
+                            cols: &g_cols,
+                        },
+                    ]
+                };
+
+                let (mut w_ref, prime_ref) = build_merged_weight_and_prime(&params, &claims, &q);
+                let stream = MergedWeightStream::new(&params, &claims);
+
+                if *m == 0 {
+                    assert_eq!(stream.eval_single(0), w_ref[0], "{label} m=0 eval_single");
+                    give_f128(w_ref);
+                    continue;
+                }
+
+                let prime_virt = stream.round0_prime(&q);
+                assert_eq!(
+                    prime_virt, prime_ref,
+                    "{label} (empty={empty_claims}) round0_prime mismatch"
+                );
+
+                if *m == 1 {
+                    assert_eq!(stream.eval_single(0), w_ref[0], "{label} m=1 w0");
+                    assert_eq!(stream.eval_single(1), w_ref[1], "{label} m=1 w1");
+                    give_f128(w_ref);
+                    continue;
+                }
+
+                let area = (params.area() as usize).min(len);
+                let live = area.next_multiple_of(4).clamp(4, len);
+                for slot in &mut w_ref[area..live] {
+                    *slot = F128::ZERO;
+                }
+                let lhalf = live / 2;
+                let r0 = rng.f128();
+
+                let mut da_ref = vec![F128::ZERO; lhalf];
+                let mut db_ref = vec![F128::ZERO; lhalf];
+                let msg1_ref = fold_and_round_oop_par(
+                    &q[..live],
+                    &w_ref[..live],
+                    r0,
+                    &mut da_ref,
+                    &mut db_ref,
+                );
+
+                let mut da_virt = vec![F128::ZERO; lhalf];
+                let mut db_virt = vec![F128::ZERO; lhalf];
+                let msg1_virt = stream.fold0_and_round1(&q, r0, &mut da_virt, &mut db_virt);
+
+                assert_eq!(da_virt, da_ref, "{label} (empty={empty_claims}) da mismatch");
+                assert_eq!(db_virt, db_ref, "{label} (empty={empty_claims}) db mismatch");
+                assert_eq!(
+                    msg1_virt, msg1_ref,
+                    "{label} (empty={empty_claims}) round1 msg mismatch"
+                );
+
+                // Also verify 2-round virtual-W path (`fold0_q_and_round1_virtual` +
+                // `fold1_and_round2`) for all shapes with `m >= 3`.
+                if *m >= 3 {
+                    let live8 = area.next_multiple_of(8).clamp(8, len);
+                    for slot in &mut w_ref[area..live8] {
+                        *slot = F128::ZERO;
+                    }
+                    let lhalf8 = live8 / 2;
+                    let lq8 = live8 / 4;
+                    let r1 = rng.f128();
+                    let mut da1_ref = vec![F128::ZERO; lhalf8];
+                    let mut db1_ref = vec![F128::ZERO; lhalf8];
+                    let msg1_ref8 = fold_and_round_oop_par(
+                        &q[..live8],
+                        &w_ref[..live8],
+                        r0,
+                        &mut da1_ref,
+                        &mut db1_ref,
+                    );
+                    let mut da2_ref = vec![F128::ZERO; lq8];
+                    let mut db2_ref = vec![F128::ZERO; lq8];
+                    let msg2_ref = fold_and_round_oop_par(
+                        &da1_ref,
+                        &db1_ref,
+                        r1,
+                        &mut da2_ref,
+                        &mut db2_ref,
+                    );
+
+                    let stream2 = MergedWeightStream::new(&params, &claims);
+                    let mut da1_v2 = vec![F128::ZERO; lhalf8];
+                    let (r1_st, msg1_v2) =
+                        stream2.fold0_q_and_round1_virtual(&q, r0, &mut da1_v2);
+                    assert_eq!(da1_v2, da1_ref, "{label} (empty={empty_claims}) v2 da1 mismatch");
+                    assert_eq!(
+                        msg1_v2, msg1_ref8,
+                        "{label} (empty={empty_claims}) v2 msg1 mismatch"
+                    );
+                    let mut da2_v2 = vec![F128::ZERO; lq8];
+                    let mut db2_v2 = vec![F128::ZERO; lq8];
+                    let msg2_v2 = r1_st.fold1_and_round2(&da1_v2, r1, &mut da2_v2, &mut db2_v2);
+                    assert_eq!(da2_v2, da2_ref, "{label} (empty={empty_claims}) v2 da2 mismatch");
+                    assert_eq!(db2_v2, db2_ref, "{label} (empty={empty_claims}) v2 db2 mismatch");
+                    assert_eq!(
+                        msg2_v2, msg2_ref,
+                        "{label} (empty={empty_claims}) v2 msg2 mismatch"
+                    );
+                }
+                give_f128(w_ref);
+            }
         }
     }
 
@@ -7875,7 +10269,7 @@ mod tests {
         give_f128(seed1);
         give_f128(seed2);
 
-        let run_once = |dense_group: bool| -> (f64, f64, f64, F128, u64, i64) {
+        let run_once = |dense_group: bool| -> (f64, f64, f64, f64, f64, F128, [u64; 3], i64) {
             let (rss0, flt0) = proc_rss_kib_and_minflt();
 
             // 1. W build + round-0 prime.
@@ -7949,6 +10343,104 @@ mod tests {
             give_f128(s);
             give_f128(w);
             let t_sc = t1.elapsed().as_secs_f64() * 1e3;
+            let (_, flt_after_mat) = proc_rss_kib_and_minflt();
+
+            // 2b. 2-round Virtual-W path (MergedWeightStream + two l/2 buffers) A/B in-process.
+            let t_v0 = Instant::now();
+            let stream = crate::pcs::jagged::MergedWeightStream::new(&params, &weight_claims);
+            let (vu0, vu2) = stream.round0_prime(&q);
+            let t_vw = t_v0.elapsed().as_secs_f64() * 1e3;
+            assert_eq!((vu0, vu2), (u0, u2));
+
+            let t_v1 = Instant::now();
+            let mut ch_v = FsChallenger::new(b"open-simd-bench-sc");
+            ch_v.observe_f128(vu0);
+            ch_v.observe_f128(vu2);
+            let r0_v = ch_v.sample_f128();
+            let lhalf0 = live0 / 2;
+            let mut a1_buf = take_f128(mid);
+            let (r1_state, (vg1_1, vgi_1)) =
+                stream.fold0_q_and_round1_virtual(&q, r0_v, &mut a1_buf[..lhalf0]);
+            let live1 = lhalf0.next_multiple_of(4).min(mid).max(lhalf0);
+            a1_buf[lhalf0..live1].fill(F128::ZERO);
+            let lq0 = live1 / 2;
+            ch_v.observe_f128(vg1_1);
+            ch_v.observe_f128(vgi_1);
+            let r1_v = ch_v.sample_f128();
+            let mid2 = mid / 2;
+            let mut sv2 = take_f128(mid);
+            let (mut vg1, mut vgi) = {
+                let (da2, db2) = sv2.split_at_mut(mid2);
+                let msg = r1_state.fold1_and_round2(
+                    &a1_buf[..live1],
+                    r1_v,
+                    &mut da2[..lq0],
+                    &mut db2[..lq0],
+                );
+                let next = lq0.next_multiple_of(4).min(mid2).max(lq0);
+                da2[lq0..next].fill(F128::ZERO);
+                db2[lq0..next].fill(F128::ZERO);
+                msg
+            };
+            let mut vlive = lq0.next_multiple_of(4).min(mid2).max(lq0);
+            let mut vcur = mid2;
+            for round in 2..m {
+                let half = vcur / 2;
+                ch_v.observe_f128(vg1);
+                ch_v.observe_f128(vgi);
+                let r = ch_v.sample_f128();
+                let step = |a_src: &[F128],
+                            b_src: &[F128],
+                            da: &mut [F128],
+                            db: &mut [F128],
+                            live: &mut usize,
+                            g1: &mut F128,
+                            gi: &mut F128| {
+                    if vcur > 2 {
+                        let lv = (*live).min(vcur);
+                        let lhalf = lv / 2;
+                        (*g1, *gi) = fold_and_round_oop_par(
+                            &a_src[..lv],
+                            &b_src[..lv],
+                            r,
+                            &mut da[..lhalf],
+                            &mut db[..lhalf],
+                        );
+                        let next = lhalf.next_multiple_of(4).min(half).max(lhalf);
+                        da[lhalf..next].fill(F128::ZERO);
+                        db[lhalf..next].fill(F128::ZERO);
+                        *live = next;
+                    } else {
+                        fold_oop_par(
+                            &a_src[..vcur],
+                            &b_src[..vcur],
+                            r,
+                            &mut da[..half],
+                            &mut db[..half],
+                        );
+                    }
+                };
+                if round % 2 == 0 {
+                    let (sa, sb) = (&sv2[..vcur], &sv2[mid2..mid2 + vcur]);
+                    let (da, db) = a1_buf.split_at_mut(mid2);
+                    step(sa, sb, da, db, &mut vlive, &mut vg1, &mut vgi);
+                } else {
+                    let (ba, bb) = (&a1_buf[..vcur], &a1_buf[mid2..mid2 + vcur]);
+                    let (da, db) = sv2.split_at_mut(mid2);
+                    step(ba, bb, da, db, &mut vlive, &mut vg1, &mut vgi);
+                }
+                vcur = half;
+            }
+            let vsc_out = if m % 2 == 0 {
+                sv2[0] + sv2[mid2]
+            } else {
+                a1_buf[0] + a1_buf[mid2]
+            };
+            assert_eq!(vsc_out, sc_out, "2-round virtual-W sumcheck must be bit-identical");
+            give_f128(sv2);
+            give_f128(a1_buf);
+            let t_vsc = t_v1.elapsed().as_secs_f64() * 1e3;
+            let (_, flt_after_virt) = proc_rss_kib_and_minflt();
 
             // 3. Multipoint twisted sumcheck.
             let t2 = Instant::now();
@@ -7969,16 +10461,22 @@ mod tests {
             (
                 t_w,
                 t_sc,
+                t_vw,
+                t_vsc,
                 t_mp,
                 digest,
-                flt1.saturating_sub(flt0),
+                [
+                    flt_after_mat.saturating_sub(flt0),
+                    flt_after_virt.saturating_sub(flt_after_mat),
+                    flt1.saturating_sub(flt_after_virt),
+                ],
                 rss1 as i64 - rss0 as i64,
             )
         };
 
         // Warm-up both modes.
-        let (_, _, _, d_sp_0, _, _) = run_once(false);
-        let (_, _, _, d_dn_0, _, _) = run_once(true);
+        let (_, _, _, _, _, d_sp_0, _, _) = run_once(false);
+        let (_, _, _, _, _, d_dn_0, _, _) = run_once(true);
 
         eprintln!(
             "\n[open_simd_microbench] m={m} (512 MiB), area={} ({:.1}%), threads={}",
@@ -7989,26 +10487,215 @@ mod tests {
         for (label, dense) in [("sparse-group", false), ("dense-group", true)] {
             let mut best_w = f64::MAX;
             let mut best_sc = f64::MAX;
+            let mut best_vw = f64::MAX;
+            let mut best_vsc = f64::MAX;
             let mut best_mp = f64::MAX;
-            let mut last_flt = 0u64;
+            let mut min_flt = [u64::MAX; 3];
             let mut last_rss_d = 0i64;
             let mut d = F128::ZERO;
             for _ in 0..3 {
-                let (tw, tsc, tmp, dig, flt, rssd) = run_once(dense);
+                let (tw, tsc, tvw, tvsc, tmp, dig, flt, rssd) = run_once(dense);
                 best_w = best_w.min(tw);
                 best_sc = best_sc.min(tsc);
+                best_vw = best_vw.min(tvw);
+                best_vsc = best_vsc.min(tvsc);
                 best_mp = best_mp.min(tmp);
-                last_flt = flt;
+                for i in 0..3 {
+                    min_flt[i] = min_flt[i].min(flt[i]);
+                }
                 last_rss_d = rssd;
                 d = dig;
             }
             assert_eq!(d, if dense { d_dn_0 } else { d_sp_0 });
             eprintln!(
-                "  [{label:12}] W_build={best_w:6.2} ms | sumcheck={best_sc:6.2} ms | multipoint={best_mp:6.2} ms | sum={:6.2} ms | warm_minflt={last_flt} | rss_delta={:+.1} MiB | digest={:016x}_{:016x}",
-                best_w + best_sc + best_mp,
+                "  [{label:12}] MAT front={:6.2} ms (W={best_w:5.2} + sc={best_sc:5.2}) | VIRT front={:6.2} ms (prime={best_vw:5.2} + sc={best_vsc:5.2}) | mp={best_mp:6.2} ms | warm_minflt={:?} | rss_delta={:+.1} MiB | digest={:016x}_{:016x}",
+                best_w + best_sc,
+                best_vw + best_vsc,
+                min_flt,
                 last_rss_d as f64 / 1024.0,
                 d.hi,
                 d.lo
+            );
+        }
+
+        // Even-aligned jagged heights (64-aligned, representative of SnarkPack N=4096).
+        {
+            let mut e_heights = vec![0u64; cols];
+            let mut e_area = 0u64;
+            for c in 0..cols {
+                let h = if c < 180 {
+                    full
+                } else if c < 340 {
+                    (full * 3 / 4) & !63
+                } else if c < 440 {
+                    (full / 3) & !63
+                } else {
+                    0
+                };
+                if e_area + h <= (1u64 << m) {
+                    e_heights[c] = h;
+                    e_area += h;
+                }
+            }
+            let e_params = JaggedParams::from_heights(&e_heights, n, m);
+            let live0 = (e_params.area() as usize).next_multiple_of(4).clamp(4, len);
+            let mid = len / 2;
+            let mid2 = mid / 2;
+            let mut best_mat = f64::MAX;
+            let mut best_virt = f64::MAX;
+            let mut b_tw = 0.0;
+            let mut b_tsc = 0.0;
+            let mut b_tvw = 0.0;
+            let mut b_tvsc = 0.0;
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                let (mut w, (u0, u2)) = build_merged_weight_and_prime(&e_params, &weight_claims, &q);
+                let tw = t0.elapsed().as_secs_f64() * 1e3;
+                let t1 = Instant::now();
+                for slot in &mut w[e_params.area() as usize..live0] {
+                    *slot = F128::ZERO;
+                }
+                let mut ch = FsChallenger::new(b"open-simd-bench-even");
+                let mut s = take_f128(len);
+                let mut cur = len;
+                let mut live = live0;
+                let (mut g1, mut gi) = (u0, u2);
+                for round in 0..m {
+                    let half = cur / 2;
+                    ch.observe_f128(g1);
+                    ch.observe_f128(gi);
+                    let r = ch.sample_f128();
+                    let lv = live.min(cur);
+                    let lhalf = lv / 2;
+                    if round == 0 {
+                        let (da, db) = s.split_at_mut(mid);
+                        (g1, gi) = fold_and_round_oop_par(&q[..lv], &w[..lv], r, &mut da[..lhalf], &mut db[..lhalf]);
+                        let next = lhalf.next_multiple_of(4).min(half).max(lhalf);
+                        da[lhalf..next].fill(F128::ZERO);
+                        db[lhalf..next].fill(F128::ZERO);
+                        live = next;
+                    } else if round % 2 == 1 {
+                        let (sa, sb) = (&s[..cur], &s[mid..mid + cur]);
+                        let (da, db) = w.split_at_mut(mid);
+                        if cur > 2 {
+                            (g1, gi) = fold_and_round_oop_par(&sa[..lv], &sb[..lv], r, &mut da[..lhalf], &mut db[..lhalf]);
+                            let next = lhalf.next_multiple_of(4).min(half).max(lhalf);
+                            da[lhalf..next].fill(F128::ZERO);
+                            db[lhalf..next].fill(F128::ZERO);
+                            live = next;
+                        } else {
+                            fold_oop_par(&sa[..cur], &sb[..cur], r, &mut da[..half], &mut db[..half]);
+                        }
+                    } else {
+                        let (ba, bb) = (&w[..cur], &w[mid..mid + cur]);
+                        let (da, db) = s.split_at_mut(mid);
+                        if cur > 2 {
+                            (g1, gi) = fold_and_round_oop_par(&ba[..lv], &bb[..lv], r, &mut da[..lhalf], &mut db[..lhalf]);
+                            let next = lhalf.next_multiple_of(4).min(half).max(lhalf);
+                            da[lhalf..next].fill(F128::ZERO);
+                            db[lhalf..next].fill(F128::ZERO);
+                            live = next;
+                        } else {
+                            fold_oop_par(&ba[..cur], &bb[..cur], r, &mut da[..half], &mut db[..half]);
+                        }
+                    }
+                    cur = half;
+                }
+                let mat_out = if m % 2 == 1 { s[0] + s[mid] } else { w[0] + w[mid] };
+                give_f128(s);
+                give_f128(w);
+                let tsc = t1.elapsed().as_secs_f64() * 1e3;
+
+                let tv0 = Instant::now();
+                let stream = crate::pcs::jagged::MergedWeightStream::new(&e_params, &weight_claims);
+                let (vu0, vu2) = stream.round0_prime(&q);
+                let tvw = tv0.elapsed().as_secs_f64() * 1e3;
+                assert_eq!((vu0, vu2), (u0, u2));
+                let tv1 = Instant::now();
+                let mut ch_v = FsChallenger::new(b"open-simd-bench-even");
+                ch_v.observe_f128(vu0);
+                ch_v.observe_f128(vu2);
+                let r0_v = ch_v.sample_f128();
+                let lhalf0 = live0 / 2;
+                let mut a1_buf = take_f128(mid);
+                let (r1_state, (vg1_1, vgi_1)) =
+                    stream.fold0_q_and_round1_virtual(&q, r0_v, &mut a1_buf[..lhalf0]);
+                let live1 = lhalf0.next_multiple_of(4).min(mid).max(lhalf0);
+                a1_buf[lhalf0..live1].fill(F128::ZERO);
+                let lq0 = live1 / 2;
+                ch_v.observe_f128(vg1_1);
+                ch_v.observe_f128(vgi_1);
+                let r1_v = ch_v.sample_f128();
+                let mut sv2 = take_f128(mid);
+                let (mut vg1, mut vgi) = {
+                    let (da2, db2) = sv2.split_at_mut(mid2);
+                    let msg = r1_state.fold1_and_round2(
+                        &a1_buf[..live1],
+                        r1_v,
+                        &mut da2[..lq0],
+                        &mut db2[..lq0],
+                    );
+                    let next = lq0.next_multiple_of(4).min(mid2).max(lq0);
+                    da2[lq0..next].fill(F128::ZERO);
+                    db2[lq0..next].fill(F128::ZERO);
+                    msg
+                };
+                let mut vlive = lq0.next_multiple_of(4).min(mid2).max(lq0);
+                let mut vcur = mid2;
+                for round in 2..m {
+                    let half = vcur / 2;
+                    ch_v.observe_f128(vg1);
+                    ch_v.observe_f128(vgi);
+                    let r = ch_v.sample_f128();
+                    let lv = vlive.min(vcur);
+                    let lhalf = lv / 2;
+                    if round % 2 == 0 {
+                        let (sa, sb) = (&sv2[..vcur], &sv2[mid2..mid2 + vcur]);
+                        let (da, db) = a1_buf.split_at_mut(mid2);
+                        if vcur > 2 {
+                            (vg1, vgi) = fold_and_round_oop_par(&sa[..lv], &sb[..lv], r, &mut da[..lhalf], &mut db[..lhalf]);
+                            let next = lhalf.next_multiple_of(4).min(half).max(lhalf);
+                            da[lhalf..next].fill(F128::ZERO);
+                            db[lhalf..next].fill(F128::ZERO);
+                            vlive = next;
+                        } else {
+                            fold_oop_par(&sa[..vcur], &sb[..vcur], r, &mut da[..half], &mut db[..half]);
+                        }
+                    } else {
+                        let (ba, bb) = (&a1_buf[..vcur], &a1_buf[mid2..mid2 + vcur]);
+                        let (da, db) = sv2.split_at_mut(mid2);
+                        if vcur > 2 {
+                            (vg1, vgi) = fold_and_round_oop_par(&ba[..lv], &bb[..lv], r, &mut da[..lhalf], &mut db[..lhalf]);
+                            let next = lhalf.next_multiple_of(4).min(half).max(lhalf);
+                            da[lhalf..next].fill(F128::ZERO);
+                            db[lhalf..next].fill(F128::ZERO);
+                            vlive = next;
+                        } else {
+                            fold_oop_par(&ba[..vcur], &bb[..vcur], r, &mut da[..half], &mut db[..half]);
+                        }
+                    }
+                    vcur = half;
+                }
+                let virt_out = if m % 2 == 0 { sv2[0] + sv2[mid2] } else { a1_buf[0] + a1_buf[mid2] };
+                assert_eq!(virt_out, mat_out);
+                give_f128(sv2);
+                give_f128(a1_buf);
+                let tvsc = tv1.elapsed().as_secs_f64() * 1e3;
+
+                if tw + tsc < best_mat {
+                    best_mat = tw + tsc;
+                    b_tw = tw;
+                    b_tsc = tsc;
+                }
+                if tvw + tvsc < best_virt {
+                    best_virt = tvw + tvsc;
+                    b_tvw = tvw;
+                    b_tvsc = tvsc;
+                }
+            }
+            eprintln!(
+                "  [even-aligned] MAT front={best_mat:6.2} ms (W={b_tw:5.2} + sc={b_tsc:5.2}) | VIRT front={best_virt:6.2} ms (prime={b_tvw:5.2} + sc={b_tvsc:5.2}) | speedup={:.2}x",
+                best_mat / best_virt
             );
         }
 
@@ -8035,6 +10722,7 @@ mod tests {
             let mut stab = vec![F128::ZERO; simd::LINEAR_SIMD_WORDS];
             simd::build_linear_simd_table(&images, &mut stab);
             let mut out = take_f128(inp.len());
+            out.fill(F128::ZERO); // warm pages so linear_avx2 isn't penalized by cold faults
             let t_av = Instant::now();
             simd::apply_linear_slice(&stab, inp, &mut out, false);
             let av_ms = t_av.elapsed().as_secs_f64() * 1e3;
@@ -8043,13 +10731,13 @@ mod tests {
                 acc_av += y;
             }
             assert_eq!(acc_av, acc);
-            give_f128(out);
             eprintln!(
                 "  [linear_avx2 ] 4M AVX2 8KiB vpshufb slice:     {av_ms:6.2} ms ({:.2} ns/elem) | acc={:016x}_{:016x}",
                 av_ms * 1e6 / inp.len() as f64,
                 acc_av.hi,
                 acc_av.lo
             );
+            give_f128(out);
         }
 
         give_f128(q);
