@@ -3002,14 +3002,14 @@ fn transpose_forward_ntt(ntt: &AdditiveNttF128, data: &mut [F128], log_d: usize)
 /// `Fᵀ`-based fast path for [`induce_sumcheck_poly`]: scatter per-query weights
 /// into the codeword domain, apply `Fᵀ`, keep the low `2^log_msg_cols` outputs.
 /// Byte-identical output to [`induce_sumcheck_poly`].
-pub fn induce_sumcheck_poly_via_ntt(
+fn induce_sumcheck_poly_via_ntt_untruncated(
     log_msg_cols: usize,
     log_inv_rate: usize,
     opened_rows: &[Vec<F128>],
     v_challenges: &[F128],
     queries: &[usize],
     alpha: &[F128],
-) -> (Vec<F128>, F128) {
+) -> (Vec<F128>, usize, F128) {
     let n = 1usize << log_msg_cols;
     let log_block = log_msg_cols + log_inv_rate;
     let block_len = 1usize << log_block;
@@ -3035,7 +3035,7 @@ pub fn induce_sumcheck_poly_via_ntt(
         enforced_sum += dot * alpha_pows[i];
     }
 
-    let mut coeffs = if log_block == 0 {
+    let coeffs = if log_block == 0 {
         let mut c = vec![F128::ZERO; block_len];
         for i in 0..n_queries {
             c[queries[i]] += alpha_pows[i];
@@ -3045,8 +3045,68 @@ pub fn induce_sumcheck_poly_via_ntt(
         let ntt = AdditiveNttF128::standard(log_block);
         transpose_forward_ntt_sparse(&ntt, queries, &alpha_pows, log_block)
     };
+    (coeffs, n, enforced_sum)
+}
+
+pub fn induce_sumcheck_poly_via_ntt(
+    log_msg_cols: usize,
+    log_inv_rate: usize,
+    opened_rows: &[Vec<F128>],
+    v_challenges: &[F128],
+    queries: &[usize],
+    alpha: &[F128],
+) -> (Vec<F128>, F128) {
+    let (mut coeffs, n, enforced_sum) = induce_sumcheck_poly_via_ntt_untruncated(
+        log_msg_cols,
+        log_inv_rate,
+        opened_rows,
+        v_challenges,
+        queries,
+        alpha,
+    );
     coeffs.truncate(n);
     (coeffs, enforced_sum)
+}
+
+/// Like [`induce_sumcheck_poly_auto`], but when the NTT path runs it returns
+/// the full `2^(log_msg_cols + log_inv_rate)` scratch buffer without calling
+/// `truncate(1 << log_msg_cols)`. The valid basis lives in `buf[..len]`, and
+/// returning `buf` to [`crate::scratch::give_f128`] keeps its full `init_len`
+/// intact so subsequent `take_f128(1 << log_block)` calls do not re-zero the
+/// truncated tail.
+pub(crate) fn induce_sumcheck_poly_auto_untruncated(
+    log_msg_cols: usize,
+    log_inv_rate: usize,
+    sks_vks: &[F128],
+    opened_rows: &[Vec<F128>],
+    v_challenges: &[F128],
+    queries: &[usize],
+    alpha: &[F128],
+) -> (Vec<F128>, usize, F128) {
+    let log_block = log_msg_cols + log_inv_rate;
+    let use_ntt =
+        log_msg_cols >= 12 && queries.len() << log_msg_cols > (log_block - 8) << (log_block - 1);
+    if use_ntt {
+        induce_sumcheck_poly_via_ntt_untruncated(
+            log_msg_cols,
+            log_inv_rate,
+            opened_rows,
+            v_challenges,
+            queries,
+            alpha,
+        )
+    } else {
+        let (buf, sum) = induce_sumcheck_poly(
+            log_msg_cols,
+            sks_vks,
+            opened_rows,
+            v_challenges,
+            queries,
+            alpha,
+        );
+        let len = buf.len();
+        (buf, len, sum)
+    }
 }
 
 /// Cost-based dispatch between the dense [`induce_sumcheck_poly`] and the
@@ -3159,8 +3219,16 @@ fn transpose_forward_ntt_sparse(
         .collect();
 
     // Densify (active windows only; the rest stay zero, which is the correct
-    // post-step-(k-1) state for an all-zero window).
-    let mut data = vec![F128::ZERO; n];
+    // post-step-(k-1) state for an all-zero window). Pull from the global
+    // scratch pool so large L0/L1 induce buffers (128–512 MiB) avoid fresh
+    // page faults and munmap on warm proves.
+    let mut data = crate::scratch::take_f128(n);
+    if n >= (1 << 14) {
+        data.par_chunks_mut(1 << 14)
+            .for_each(|c| c.fill(F128::ZERO));
+    } else {
+        data.fill(F128::ZERO);
+    }
     for (w, buf) in processed {
         data[(w << k)..((w + 1) << k)].copy_from_slice(&buf);
     }

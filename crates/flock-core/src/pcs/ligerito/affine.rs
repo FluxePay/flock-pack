@@ -44,8 +44,8 @@ use crate::{
         ligerito::{
             AdditiveNttF128, Challenger, F128, Hash, LigeritoProfile, LigeroWitness, ProverConfig,
             RecursiveProof, VerifierConfig, build_eq_table, ceil_log2, eval_sk_at_vks,
-            grind_and_sample_queries, induce_sumcheck_poly_auto, ligero_commit, merkle_paths_for,
-            next_s, verify_and_sample_queries, verify_level_opens,
+            grind_and_sample_queries, induce_sumcheck_poly_auto_untruncated, ligero_commit,
+            merkle_paths_for, next_s, verify_and_sample_queries, verify_level_opens,
         },
         ring_switch::{build_eq_scaled_parallel, build_eq_split},
     },
@@ -914,6 +914,17 @@ struct Level {
     claim: F128,
 }
 
+impl Drop for Level {
+    fn drop(&mut self) {
+        if self.f.capacity() > 0 {
+            crate::scratch::give_f128(std::mem::take(&mut self.f));
+        }
+        if self.w.capacity() > 0 {
+            crate::scratch::give_f128(std::mem::take(&mut self.w));
+        }
+    }
+}
+
 impl Level {
     fn new(f: Vec<F128>, w: Vec<F128>, log_rows: usize, claim: F128) -> Self {
         let rows = 1usize << log_rows;
@@ -1047,15 +1058,20 @@ impl Level {
     fn shifted_odd_rows(&self, p: &[F128]) -> Vec<F128> {
         let half = self.rows / 2;
         let width = self.width;
+        let total = half * (width + 1);
         let f = &self.f;
-        (0..half * (width + 1))
-            .into_par_iter()
-            .with_min_len(PAR_MIN)
-            .map(|q| {
-                let (m, col) = (q % half, q / half);
-                t_at(|j| f[2 * (m + half * j) + 1], width, col, p)
-            })
-            .collect()
+        let mut out = crate::scratch::take_f128(total);
+        out.par_chunks_mut(PAR_MIN)
+            .enumerate()
+            .for_each(|(ci, chunk)| {
+                let base = ci * PAR_MIN;
+                for (i, slot) in chunk.iter_mut().enumerate() {
+                    let q = base + i;
+                    let (m, col) = (q % half, q / half);
+                    *slot = t_at(|j| f[2 * (m + half * j) + 1], width, col, p);
+                }
+            });
+        out
     }
 
     /// The 2x3 grid `[G00, G01, G10, G11, G20, G21]` against `X f_1`.
@@ -1126,14 +1142,23 @@ impl Level {
                 *t = base + beta * *t;
             });
         let w = &self.w;
-        let next_w: Vec<F128> = (0..w.len() / 2)
-            .into_par_iter()
-            .with_min_len(PAR_MIN)
-            .map(|q| w[2 * q] + r * (w[2 * q] + w[2 * q + 1]))
-            .collect();
+        let half_w = w.len() / 2;
+        let mut next_w = crate::scratch::take_f128(half_w);
+        next_w
+            .par_chunks_mut(PAR_MIN)
+            .enumerate()
+            .for_each(|(ci, chunk)| {
+                let base = ci * PAR_MIN;
+                for (i, slot) in chunk.iter_mut().enumerate() {
+                    let q = base + i;
+                    *slot = w[2 * q] + r * (w[2 * q] + w[2 * q + 1]);
+                }
+            });
         self.claim = fold_claim(grid, alpha, beta, r);
-        self.f = xf1;
-        self.w = next_w;
+        let old_f = std::mem::replace(&mut self.f, xf1);
+        let old_w = std::mem::replace(&mut self.w, next_w);
+        crate::scratch::give_f128(old_f);
+        crate::scratch::give_f128(old_w);
         self.rows = half;
         self.width += 1;
     }
@@ -1347,7 +1372,10 @@ pub fn prove_affine_l0<Ch: Challenger>(
         }
     };
 
-    let mut committed: Vec<LigeroWitness> = Vec::with_capacity(r);
+    // Hold only the immediately preceding level's commitment (used once for
+    // query opening), dropping earlier levels immediately so their codeword
+    // buffers return to `crate::scratch` without stacking up across the ladder.
+    let mut prev_committed: Option<LigeroWitness> = None;
     for li in 0..=r {
         let (k, c) = shapes[li];
         let t = Instant::now();
@@ -1379,11 +1407,11 @@ pub fn prove_affine_l0<Ch: Challenger>(
                 lanes: lanes_0,
             }
         } else {
-            view(&committed[li - 1])
+            view(prev_committed.as_ref().expect("previous level committed"))
         };
 
         if li == r {
-            proof.yr = std::mem::take(&mut level.f);
+            proof.yr = level.f.to_vec();
             challenger.observe_f128_slice(&proof.yr);
             let t = Instant::now();
             let (nonce, queries) = grind_and_sample_queries(
@@ -1453,12 +1481,15 @@ pub fn prove_affine_l0<Ch: Challenger>(
             opened_rows,
         });
         t_opens += t.elapsed();
+        // `prev` is no longer borrowed; release the prior level's witness
+        // (returning its codeword matrix to the scratch pool) before `induce`.
+        prev_committed = Some(next);
         let t = Instant::now();
         let rows = &proof.openings.last().expect("just pushed").opened_rows;
         let ti = Instant::now();
         let enforced = batched_consistency(rows, &queries, &gammas, &overflow, c, &alpha);
         let t_enf = ti.elapsed();
-        let basis = induce_sumcheck_poly_auto(
+        let (basis, basis_len, _) = induce_sumcheck_poly_auto_untruncated(
             c,
             config.log_inv_rates[li],
             &eval_sk_at_vks(c),
@@ -1466,12 +1497,16 @@ pub fn prove_affine_l0<Ch: Challenger>(
             &[],
             &queries,
             &alpha,
-        )
-        .0;
-        debug_assert_eq!(level.dot(&basis), enforced, "consistency claim must hold");
+        );
+        debug_assert_eq!(
+            level.dot(&basis[..basis_len]),
+            enforced,
+            "consistency claim must hold"
+        );
         let (nonce, beta) = challenger.grind_pow_and_sample_f128(claim_bits(li + 1));
         proof.claim_batch_grinding_nonces.push(nonce);
-        level.add_weight(&basis, beta, enforced);
+        level.add_weight(&basis[..basis_len], beta, enforced);
+        crate::scratch::give_f128(basis);
         if trace {
             eprintln!(
                 "  induce L{li}: enforced {:.2} ms, basis+glue {:.2} ms",
@@ -1481,7 +1516,6 @@ pub fn prove_affine_l0<Ch: Challenger>(
         }
         t_induce += t.elapsed();
         proof.overflows.push(overflow);
-        committed.push(next);
     }
 
     if trace {
@@ -1685,8 +1719,10 @@ pub fn materialize_lanes<const COLS: usize>(
 
     // Pass 2: every chunk through all rounds, edges from the tails.
     // Reuse per-worker scratch buffers so chunks stay in L2 with zero per-chunk malloc.
-    let mut f = vec![F128::ZERO; d];
-    f.par_chunks_mut(cols).enumerate().for_each_init(
+    // Allocate `d + rounds` from the global scratch pool so appending the `rounds`
+    // overflow coefficients below never reallocates.
+    let mut f = crate::scratch::take_f128(d + rounds);
+    f[..d].par_chunks_mut(cols).enumerate().for_each_init(
         || {
             (
                 vec![F128::ZERO; half * cols],
@@ -1750,7 +1786,9 @@ pub fn materialize_lanes<const COLS: usize>(
             })
             .collect();
     }
-    f.extend_from_slice(&ov[0]);
+    let ov_len = ov[0].len();
+    f[d..d + ov_len].copy_from_slice(&ov[0]);
+    f.truncate(d + ov_len);
     f
 }
 
@@ -1892,10 +1930,11 @@ fn lane_rounds<Ch: Challenger>(
             (lo, hi)
         })
         .collect();
-    let mut w = vec![F128::ZERO; d];
+    let mut w = crate::scratch::take_f128(d);
     w.par_chunks_mut(1 << lo_bits)
         .enumerate()
         .for_each(|(h, block)| {
+            block.fill(F128::ZERO);
             for (lo, hi) in &factors {
                 let hv = hi[h];
                 #[cfg(all(
