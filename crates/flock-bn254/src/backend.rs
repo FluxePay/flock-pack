@@ -72,19 +72,43 @@ const LANES: usize = 4;
 /// Rows evaluated per gate-program pass.
 const ROWS: usize = 64 * LANES;
 /// One column's bits for `ROWS` rows; lane `t` holds rows `64t..64t + 64`.
-type Plane = [u64; LANES];
+/// 32-byte aligned so every `Plane` maps directly to AVX2 YMM registers with zero cache-line splits.
+#[repr(C, align(32))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Plane([u64; LANES]);
 
+impl Plane {
+    const ZERO: Self = Self([0u64; LANES]);
+}
+
+impl std::ops::Index<usize> for Plane {
+    type Output = u64;
+    #[inline(always)]
+    fn index(&self, idx: usize) -> &u64 {
+        &self.0[idx]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Plane {
+    #[inline(always)]
+    fn index_mut(&mut self, idx: usize) -> &mut u64 {
+        &mut self.0[idx]
+    }
+}
+
+#[inline(always)]
 fn xor(x: Plane, y: Plane) -> Plane {
-    std::array::from_fn(|t| x[t] ^ y[t])
+    Plane(std::array::from_fn(|t| x.0[t] ^ y.0[t]))
 }
 
+#[inline(always)]
 fn and(x: Plane, y: Plane) -> Plane {
-    std::array::from_fn(|t| x[t] & y[t])
+    Plane(std::array::from_fn(|t| x.0[t] & y.0[t]))
 }
 
-/// Exchange the bit and row axes of `LANES` 64 by 64 Boolean tiles at once:
+/// Scalar reference: exchange the bit and row axes of `LANES` 64 by 64 Boolean tiles at once:
 /// lane `t` of `tiles[i]` is word `i` of tile `t`.
-fn transpose(tiles: &mut [Plane; 64]) {
+fn transpose_scalar(tiles: &mut [Plane; 64]) {
     for (shift, mask) in [
         (1, 0x5555_5555_5555_5555),
         (2, 0x3333_3333_3333_3333),
@@ -97,37 +121,322 @@ fn transpose(tiles: &mut [Plane; 64]) {
             let (low, high) = block.split_at_mut(shift);
             for (x, y) in low.iter_mut().zip(high) {
                 for t in 0..LANES {
-                    let d = ((x[t] >> shift) ^ y[t]) & mask;
-                    x[t] ^= d << shift;
-                    y[t] ^= d;
+                    let d = ((x.0[t] >> shift) ^ y.0[t]) & mask;
+                    x.0[t] ^= d << shift;
+                    y.0[t] ^= d;
                 }
             }
         }
     }
 }
 
-/// Exchange the byte and word axes of `LANES` 8 by 8 byte tiles at once:
+/// Scalar reference: exchange the byte and word axes of `LANES` 8 by 8 byte tiles at once:
 /// lane `t` of `tiles[j]` is word `j` of tile `t`.
-fn transpose_bytes(tiles: &mut [Plane; 8]) {
+fn transpose_bytes_scalar(tiles: &mut [Plane; 8]) {
     for (shift, mask) in [(8, 0x00ff_00ff_00ff_00ff), (16, 0x0000_ffff_0000_ffff), (32, 0x0000_0000_ffff_ffff)] {
         let distance = shift / 8;
         for block in tiles.chunks_exact_mut(2 * distance) {
             let (low, high) = block.split_at_mut(distance);
             for (x, y) in low.iter_mut().zip(high) {
                 for t in 0..LANES {
-                    let d = ((x[t] >> shift) ^ y[t]) & mask;
-                    x[t] ^= d << shift;
-                    y[t] ^= d;
+                    let d = ((x.0[t] >> shift) ^ y.0[t]) & mask;
+                    x.0[t] ^= d << shift;
+                    y.0[t] ^= d;
                 }
             }
         }
     }
 }
 
-/// Ring of recent expression values kept after the bit planes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_avx2(tiles: &mut [Plane; 64]) {
+    use std::arch::x86_64::*;
+
+    const VEC_CHUNKS: usize = LANES / 4;
+    debug_assert_eq!(LANES % 4, 0);
+
+    let m1 = _mm256_set1_epi64x(0x5555_5555_5555_5555u64 as i64);
+    let m2 = _mm256_set1_epi64x(0x3333_3333_3333_3333u64 as i64);
+    let m4 = _mm256_set1_epi64x(0x0f0f_0f0f_0f0f_0f0fu64 as i64);
+    let m8 = _mm256_set1_epi64x(0x00ff_00ff_00ff_00ffu64 as i64);
+
+    macro_rules! swap_bits {
+        ($x:ident, $y:ident, $shift:literal, $mask:ident) => {
+            let d = _mm256_and_si256(_mm256_xor_si256(_mm256_srli_epi64($x, $shift), $y), $mask);
+            $x = _mm256_xor_si256($x, _mm256_slli_epi64(d, $shift));
+            $y = _mm256_xor_si256($y, d);
+        };
+    }
+    macro_rules! swap_16 {
+        ($x:ident, $y:ident) => {
+            let nx = _mm256_blend_epi16::<0b1010_1010>($x, _mm256_slli_epi32($y, 16));
+            let ny = _mm256_blend_epi16::<0b0101_0101>($y, _mm256_srli_epi32($x, 16));
+            $x = nx;
+            $y = ny;
+        };
+    }
+    macro_rules! swap_32 {
+        ($x:ident, $y:ident) => {
+            let nx = _mm256_blend_epi32::<0b1010_1010>($x, _mm256_slli_epi64($y, 32));
+            let ny = _mm256_blend_epi32::<0b0101_0101>($y, _mm256_srli_epi64($x, 32));
+            $x = nx;
+            $y = ny;
+        };
+    }
+
+    let base = tiles.as_mut_ptr() as *mut __m256i;
+    // SAFETY: `tiles` has 64 32-byte-aligned `Plane`s = `64 * VEC_CHUNKS` `__m256i`s.
+    unsafe {
+        for chunk in 0..VEC_CHUNKS {
+            // Pass 1: in-register 8x8 bit transpose (shifts 1, 2, 4) across 8 blocks of 8 rows.
+            for b in 0..8 {
+                let off = b * 8 * VEC_CHUNKS + chunk;
+                let mut r0 = _mm256_load_si256(base.add(off));
+                let mut r1 = _mm256_load_si256(base.add(off + VEC_CHUNKS));
+                let mut r2 = _mm256_load_si256(base.add(off + 2 * VEC_CHUNKS));
+                let mut r3 = _mm256_load_si256(base.add(off + 3 * VEC_CHUNKS));
+                let mut r4 = _mm256_load_si256(base.add(off + 4 * VEC_CHUNKS));
+                let mut r5 = _mm256_load_si256(base.add(off + 5 * VEC_CHUNKS));
+                let mut r6 = _mm256_load_si256(base.add(off + 6 * VEC_CHUNKS));
+                let mut r7 = _mm256_load_si256(base.add(off + 7 * VEC_CHUNKS));
+
+                swap_bits!(r0, r1, 1, m1);
+                swap_bits!(r2, r3, 1, m1);
+                swap_bits!(r4, r5, 1, m1);
+                swap_bits!(r6, r7, 1, m1);
+
+                swap_bits!(r0, r2, 2, m2);
+                swap_bits!(r1, r3, 2, m2);
+                swap_bits!(r4, r6, 2, m2);
+                swap_bits!(r5, r7, 2, m2);
+
+                swap_bits!(r0, r4, 4, m4);
+                swap_bits!(r1, r5, 4, m4);
+                swap_bits!(r2, r6, 4, m4);
+                swap_bits!(r3, r7, 4, m4);
+
+                _mm256_store_si256(base.add(off), r0);
+                _mm256_store_si256(base.add(off + VEC_CHUNKS), r1);
+                _mm256_store_si256(base.add(off + 2 * VEC_CHUNKS), r2);
+                _mm256_store_si256(base.add(off + 3 * VEC_CHUNKS), r3);
+                _mm256_store_si256(base.add(off + 4 * VEC_CHUNKS), r4);
+                _mm256_store_si256(base.add(off + 5 * VEC_CHUNKS), r5);
+                _mm256_store_si256(base.add(off + 6 * VEC_CHUNKS), r6);
+                _mm256_store_si256(base.add(off + 7 * VEC_CHUNKS), r7);
+            }
+
+            // Pass 2: in-register 8x8 byte transpose (shifts 8, 16, 32) across 8 stride-8 slices.
+            for k in 0..8 {
+                let off = k * VEC_CHUNKS + chunk;
+                let stride = 8 * VEC_CHUNKS;
+                let mut r0 = _mm256_load_si256(base.add(off));
+                let mut r1 = _mm256_load_si256(base.add(off + stride));
+                let mut r2 = _mm256_load_si256(base.add(off + 2 * stride));
+                let mut r3 = _mm256_load_si256(base.add(off + 3 * stride));
+                let mut r4 = _mm256_load_si256(base.add(off + 4 * stride));
+                let mut r5 = _mm256_load_si256(base.add(off + 5 * stride));
+                let mut r6 = _mm256_load_si256(base.add(off + 6 * stride));
+                let mut r7 = _mm256_load_si256(base.add(off + 7 * stride));
+
+                swap_bits!(r0, r1, 8, m8);
+                swap_bits!(r2, r3, 8, m8);
+                swap_bits!(r4, r5, 8, m8);
+                swap_bits!(r6, r7, 8, m8);
+
+                swap_16!(r0, r2);
+                swap_16!(r1, r3);
+                swap_16!(r4, r6);
+                swap_16!(r5, r7);
+
+                swap_32!(r0, r4);
+                swap_32!(r1, r5);
+                swap_32!(r2, r6);
+                swap_32!(r3, r7);
+
+                _mm256_store_si256(base.add(off), r0);
+                _mm256_store_si256(base.add(off + stride), r1);
+                _mm256_store_si256(base.add(off + 2 * stride), r2);
+                _mm256_store_si256(base.add(off + 3 * stride), r3);
+                _mm256_store_si256(base.add(off + 4 * stride), r4);
+                _mm256_store_si256(base.add(off + 5 * stride), r5);
+                _mm256_store_si256(base.add(off + 6 * stride), r6);
+                _mm256_store_si256(base.add(off + 7 * stride), r7);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_bytes_avx2(tiles: &mut [Plane; 8]) {
+    use std::arch::x86_64::*;
+
+    const VEC_CHUNKS: usize = LANES / 4;
+    let m8 = _mm256_set1_epi64x(0x00ff_00ff_00ff_00ffu64 as i64);
+
+    macro_rules! swap_8 {
+        ($x:ident, $y:ident) => {
+            let d = _mm256_and_si256(_mm256_xor_si256(_mm256_srli_epi64($x, 8), $y), m8);
+            $x = _mm256_xor_si256($x, _mm256_slli_epi64(d, 8));
+            $y = _mm256_xor_si256($y, d);
+        };
+    }
+    macro_rules! swap_16 {
+        ($x:ident, $y:ident) => {
+            let nx = _mm256_blend_epi16::<0b1010_1010>($x, _mm256_slli_epi32($y, 16));
+            let ny = _mm256_blend_epi16::<0b0101_0101>($y, _mm256_srli_epi32($x, 16));
+            $x = nx;
+            $y = ny;
+        };
+    }
+    macro_rules! swap_32 {
+        ($x:ident, $y:ident) => {
+            let nx = _mm256_blend_epi32::<0b1010_1010>($x, _mm256_slli_epi64($y, 32));
+            let ny = _mm256_blend_epi32::<0b0101_0101>($y, _mm256_srli_epi64($x, 32));
+            $x = nx;
+            $y = ny;
+        };
+    }
+
+    let base = tiles.as_mut_ptr() as *mut __m256i;
+    // SAFETY: `tiles` has 8 32-byte-aligned `Plane`s = `8 * VEC_CHUNKS` `__m256i`s.
+    unsafe {
+        for chunk in 0..VEC_CHUNKS {
+            let mut r0 = _mm256_load_si256(base.add(chunk));
+            let mut r1 = _mm256_load_si256(base.add(VEC_CHUNKS + chunk));
+            let mut r2 = _mm256_load_si256(base.add(2 * VEC_CHUNKS + chunk));
+            let mut r3 = _mm256_load_si256(base.add(3 * VEC_CHUNKS + chunk));
+            let mut r4 = _mm256_load_si256(base.add(4 * VEC_CHUNKS + chunk));
+            let mut r5 = _mm256_load_si256(base.add(5 * VEC_CHUNKS + chunk));
+            let mut r6 = _mm256_load_si256(base.add(6 * VEC_CHUNKS + chunk));
+            let mut r7 = _mm256_load_si256(base.add(7 * VEC_CHUNKS + chunk));
+
+            swap_8!(r0, r1);
+            swap_8!(r2, r3);
+            swap_8!(r4, r5);
+            swap_8!(r6, r7);
+
+            swap_16!(r0, r2);
+            swap_16!(r1, r3);
+            swap_16!(r4, r6);
+            swap_16!(r5, r7);
+
+            swap_32!(r0, r4);
+            swap_32!(r1, r5);
+            swap_32!(r2, r6);
+            swap_32!(r3, r7);
+
+            _mm256_store_si256(base.add(chunk), r0);
+            _mm256_store_si256(base.add(VEC_CHUNKS + chunk), r1);
+            _mm256_store_si256(base.add(2 * VEC_CHUNKS + chunk), r2);
+            _mm256_store_si256(base.add(3 * VEC_CHUNKS + chunk), r3);
+            _mm256_store_si256(base.add(4 * VEC_CHUNKS + chunk), r4);
+            _mm256_store_si256(base.add(5 * VEC_CHUNKS + chunk), r5);
+            _mm256_store_si256(base.add(6 * VEC_CHUNKS + chunk), r6);
+            _mm256_store_si256(base.add(7 * VEC_CHUNKS + chunk), r7);
+        }
+    }
+}
+
+/// Exchange the bit and row axes of `LANES` 64 by 64 Boolean tiles at once:
+/// lane `t` of `tiles[i]` is word `i` of tile `t`.
+#[inline]
+fn transpose(tiles: &mut [Plane; 64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above and `Plane` is 32-byte aligned.
+            unsafe { transpose_avx2(tiles) };
+            return;
+        }
+    }
+    transpose_scalar(tiles);
+}
+
+/// Exchange the byte and word axes of `LANES` 8 by 8 byte tiles at once:
+/// lane `t` of `tiles[j]` is word `j` of tile `t`.
+#[inline]
+fn transpose_bytes(tiles: &mut [Plane; 8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above and `Plane` is 32-byte aligned.
+            unsafe { transpose_bytes_avx2(tiles) };
+            return;
+        }
+    }
+    transpose_bytes_scalar(tiles);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn store_f128_full_avx2<const STREAM: bool>(
+    low: &[Plane; 64],
+    high: &[Plane; 64],
+    dst: &mut [F128],
+) {
+    use std::arch::x86_64::*;
+
+    debug_assert_eq!(dst.len(), ROWS);
+    // SAFETY: `low` and `high` are 64 aligned `Plane`s; `dst` has `ROWS` 16-byte-aligned `F128`s.
+    unsafe {
+        if STREAM {
+            // Write one contiguous 1 KiB lane (16 consecutive 64B cache lines) at a time so
+            // Zen 3 uses a single write-combining stream with zero partial-line evictions,
+            // regardless of 16B vs 32B `dst` alignment.
+            let out128 = dst.as_mut_ptr() as *mut __m128i;
+            for t in 0..LANES {
+                let lane_dst = out128.add(t * 64);
+                for r in 0..64 {
+                    let lo = *low.get_unchecked(r).0.get_unchecked(t) as i64;
+                    let hi = *high.get_unchecked(r).0.get_unchecked(t) as i64;
+                    _mm_stream_si128(lane_dst.add(r), _mm_set_epi64x(hi, lo));
+                }
+            }
+        } else {
+            const VEC_CHUNKS: usize = LANES / 4;
+            let lo_ptr = low.as_ptr() as *const __m256i;
+            let hi_ptr = high.as_ptr() as *const __m256i;
+            let out_ptr = dst.as_mut_ptr() as *mut __m256i;
+            for chunk in 0..VEC_CHUNKS {
+                let base_row = chunk * 256;
+                for r in (0..64).step_by(2) {
+                    let l0 = _mm256_load_si256(lo_ptr.add(r * VEC_CHUNKS + chunk));
+                    let h0 = _mm256_load_si256(hi_ptr.add(r * VEC_CHUNKS + chunk));
+                    let l1 = _mm256_load_si256(lo_ptr.add((r + 1) * VEC_CHUNKS + chunk));
+                    let h1 = _mm256_load_si256(hi_ptr.add((r + 1) * VEC_CHUNKS + chunk));
+
+                    let u00 = _mm256_unpacklo_epi64(l0, h0);
+                    let u01 = _mm256_unpackhi_epi64(l0, h0);
+                    let u10 = _mm256_unpacklo_epi64(l1, h1);
+                    let u11 = _mm256_unpackhi_epi64(l1, h1);
+
+                    let p0 = _mm256_permute2x128_si256::<0x20>(u00, u10);
+                    let p1 = _mm256_permute2x128_si256::<0x20>(u01, u11);
+                    let p2 = _mm256_permute2x128_si256::<0x31>(u00, u10);
+                    let p3 = _mm256_permute2x128_si256::<0x31>(u01, u11);
+
+                    _mm256_storeu_si256(out_ptr.add((base_row + r) / 2), p0);
+                    _mm256_storeu_si256(out_ptr.add((base_row + 64 + r) / 2), p1);
+                    _mm256_storeu_si256(out_ptr.add((base_row + 128 + r) / 2), p2);
+                    _mm256_storeu_si256(out_ptr.add((base_row + 192 + r) / 2), p3);
+                }
+            }
+        }
+    }
+}
+
+/// Ring of recent expression values considered when choosing a symmetric-difference base.
 const RING: usize = 1024;
 /// Recent expressions remembered per term when choosing a base.
 const RECENT: usize = 4;
+
+const TAG_INPUT: u32 = 0;
+const TAG_LINEAR: u32 = 1;
+const TAG_PRODUCT: u32 = 2;
+const TAG_ZERO: u32 = 3;
+const NO_REG_WIDE: u32 = 0x3fff_ffff;
 
 #[derive(Clone, Copy)]
 enum Step {
@@ -137,61 +446,465 @@ enum Step {
     Zero,
 }
 
-/// `Gate` evaluation flattened into one source list per operand expression,
-/// in gate order. A source is a bit plane (below `planes`) or ring slot
-/// `planes + e % RING`, which holds expression `e` once evaluated. An
-/// expression starts from the recent expression with the smallest symmetric
-/// difference and XORs that difference, which equals XORing its own terms.
+/// Compact 10-byte gate instruction used when `num_regs < 65535 && max_expr_len <= 255`.
+/// Supports up to 65,534 live registers (covers Fp2Mul, BaseMul, ScalarMul, etc.) with `u16` sources.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CompactGate {
+    /// Register index for gate output (or input_reg for Input; `u16::MAX` = none).
+    gate_dst: u16,
+    /// Register index to cache expr 0 (`u16::MAX` if never reused).
+    expr0_dst: u16,
+    /// Register index to cache expr 1 (`u16::MAX` if never reused).
+    expr1_dst: u16,
+    tag: u8,
+    len0: u8,
+    len1: u8,
+    _pad: u8,
+}
+
+/// Wide 16-byte fallback gate instruction for arbitrarily large register files or expressions.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WideGate {
+    /// Top 2 bits: tag (0..3); low 30 bits: gate_dst (or input_reg for Input; `0x3fff_ffff` = none).
+    tag_and_dst: u32,
+    /// Register index to cache expr 0 (`NO_REG_WIDE` if never reused).
+    expr0_dst: u32,
+    /// Register index to cache expr 1 (`NO_REG_WIDE` if never reused).
+    expr1_dst: u32,
+    len0: u16,
+    len1: u16,
+}
+
+enum ProgramTape {
+    Compact {
+        gates: Vec<CompactGate>,
+        sources: Vec<u16>,
+    },
+    Wide {
+        gates: Vec<WideGate>,
+        sources: Vec<u32>,
+    },
+}
+
+/// `Gate` evaluation compiled via symmetric-difference deduplication and liveness
+/// register allocation into a compact straight-line register program.
+///
+/// Only live gate outputs and actually-reused intermediate expressions occupy slots in
+/// the register file `regs[0..num_regs]`, keeping hot working sets inside per-core L2 cache.
 struct GateProgram {
-    steps: Vec<Step>,
-    ends: Vec<u32>,
-    sources: Vec<u32>,
-    planes: usize,
+    tape: ProgramTape,
+    /// Maps gate index `i` -> initial register slot (for `Gate::Input` gates; `NO_REG_WIDE` otherwise).
+    input_regs: Vec<u32>,
+    /// Number of `Gate::Input` gates, occupying `regs[0..num_input_regs]` at block start.
+    num_input_regs: usize,
+    /// Total peak live register slots required.
+    num_regs: usize,
+    /// Total operand reads across all expressions (for test assertions).
+    #[cfg(test)]
+    total_reads: usize,
 }
 
 impl GateProgram {
     fn new(gates: &[Gate], planes: usize) -> Self {
-        let mut program = Self {
-            steps: Vec::with_capacity(gates.len()),
-            ends: vec![0],
-            sources: Vec::new(),
-            planes,
-        };
+        let num_gates = gates.len();
+        if num_gates == 0 {
+            return Self {
+                tape: ProgramTape::Compact {
+                    gates: Vec::new(),
+                    sources: Vec::new(),
+                },
+                input_regs: Vec::new(),
+                num_input_regs: 0,
+                num_regs: 0,
+                #[cfg(test)]
+                total_reads: 0,
+            };
+        }
+
+        // Phase 1: symmetric-difference expression deduplication.
+        // Raw SSA IDs: `0..num_gates` = gate output; `num_gates + e` = expression `e`.
+        let mut steps = Vec::with_capacity(num_gates);
+        let mut expr_ends = vec![0u32];
+        let mut raw_sources: Vec<u32> = Vec::new();
         let mut window = vec![Vec::new(); RING];
         let mut recent = vec![[u32::MAX; RECENT]; planes];
         let mut terms = Vec::new();
+
         for (i, gate) in gates.iter().enumerate() {
-            let mut compile = |x: &[usize]| program.push(x, i, &mut window, &mut recent, &mut terms);
             let step = match gate {
                 Gate::Input => Step::Input,
                 Gate::Linear(x) => {
-                    compile(&x[..]);
+                    Self::push_raw(
+                        x,
+                        i,
+                        num_gates,
+                        &mut expr_ends,
+                        &mut raw_sources,
+                        &mut window,
+                        &mut recent,
+                        &mut terms,
+                    );
                     Step::Linear
                 }
                 Gate::Product(x, y) => {
-                    compile(&x[..]);
-                    compile(&y[..]);
+                    Self::push_raw(
+                        x,
+                        i,
+                        num_gates,
+                        &mut expr_ends,
+                        &mut raw_sources,
+                        &mut window,
+                        &mut recent,
+                        &mut terms,
+                    );
+                    Self::push_raw(
+                        y,
+                        i,
+                        num_gates,
+                        &mut expr_ends,
+                        &mut raw_sources,
+                        &mut window,
+                        &mut recent,
+                        &mut terms,
+                    );
                     Step::Product
                 }
                 Gate::Zero(x) => {
-                    compile(&x[..]);
+                    Self::push_raw(
+                        x,
+                        i,
+                        num_gates,
+                        &mut expr_ends,
+                        &mut raw_sources,
+                        &mut window,
+                        &mut recent,
+                        &mut terms,
+                    );
                     Step::Zero
                 }
             };
-            program.steps.push(step);
+            steps.push(step);
         }
-        program
+
+        let num_exprs = expr_ends.len() - 1;
+        let total_ssa = num_gates + num_exprs;
+
+        // Phase 2: exact liveness analysis over straight-line execution timestamps.
+        let mut last_use = vec![0u32; total_ssa];
+        let mut t = 0u32;
+        let mut e = 0usize;
+        for (i, &step) in steps.iter().enumerate() {
+            match step {
+                Step::Input => {
+                    t += 1;
+                    last_use[i] = last_use[i].max(t);
+                }
+                Step::Linear => {
+                    t += 1;
+                    let start = expr_ends[e] as usize;
+                    let end = expr_ends[e + 1] as usize;
+                    for &s in &raw_sources[start..end] {
+                        last_use[s as usize] = last_use[s as usize].max(t);
+                    }
+                    e += 1;
+                    t += 1;
+                }
+                Step::Product => {
+                    for _ in 0..2 {
+                        t += 1;
+                        let start = expr_ends[e] as usize;
+                        let end = expr_ends[e + 1] as usize;
+                        for &s in &raw_sources[start..end] {
+                            last_use[s as usize] = last_use[s as usize].max(t);
+                        }
+                        e += 1;
+                    }
+                    t += 1;
+                }
+                Step::Zero => {
+                    t += 1;
+                    let start = expr_ends[e] as usize;
+                    let end = expr_ends[e + 1] as usize;
+                    for &s in &raw_sources[start..end] {
+                        last_use[s as usize] = last_use[s as usize].max(t);
+                    }
+                    e += 1;
+                }
+            }
+        }
+        debug_assert_eq!(e, num_exprs);
+
+        // Phase 3: min-index register allocation.
+        // Assign `0..num_input_regs` to all `Step::Input` gates in ascending gate order so
+        // every 64-bit input word occupies 64 consecutive register slots for in-place transpose.
+        let mut ssa_reg = vec![NO_REG_WIDE; total_ssa];
+        let mut input_regs = vec![NO_REG_WIDE; num_gates];
+        let mut next_reg = 0u32;
+        for (i, &step) in steps.iter().enumerate() {
+            if matches!(step, Step::Input) {
+                ssa_reg[i] = next_reg;
+                input_regs[i] = next_reg;
+                next_reg += 1;
+            }
+        }
+        let num_input_regs = next_reg as usize;
+
+        // LIFO free-list: immediately reuses the most recently freed register, which is still hot in L1D.
+        let mut free_regs: Vec<u32> = Vec::new();
+        let alloc_reg = |free: &mut Vec<u32>, next: &mut u32| -> u32 {
+            if let Some(r) = free.pop() {
+                r
+            } else {
+                let r = *next;
+                *next += 1;
+                r
+            }
+        };
+
+        let mut wide_gates = Vec::with_capacity(num_gates);
+        let mut reg_sources: Vec<u32> = Vec::with_capacity(raw_sources.len());
+        let mut max_expr_len = 0usize;
+
+        let mut t = 0u32;
+        let mut e = 0usize;
+        for (i, &step) in steps.iter().enumerate() {
+            match step {
+                Step::Input => {
+                    t += 1;
+                    let r = ssa_reg[i];
+                    debug_assert!(r != NO_REG_WIDE);
+                    if last_use[i] == t {
+                        ssa_reg[i] = NO_REG_WIDE;
+                        free_regs.push(r);
+                    }
+                    wide_gates.push(WideGate {
+                        tag_and_dst: (TAG_INPUT << 30) | r,
+                        expr0_dst: NO_REG_WIDE,
+                        expr1_dst: NO_REG_WIDE,
+                        len0: 0,
+                        len1: 0,
+                    });
+                }
+                Step::Linear => {
+                    t += 1;
+                    let start = expr_ends[e] as usize;
+                    let end = expr_ends[e + 1] as usize;
+                    let len0 = end - start;
+                    max_expr_len = max_expr_len.max(len0);
+                    for &s in &raw_sources[start..end] {
+                        let r = ssa_reg[s as usize];
+                        debug_assert!(r != NO_REG_WIDE);
+                        reg_sources.push(r);
+                        if last_use[s as usize] == t {
+                            ssa_reg[s as usize] = NO_REG_WIDE;
+                            free_regs.push(r);
+                        }
+                    }
+                    let expr0_dst = if last_use[num_gates + e] > t {
+                        let r = alloc_reg(&mut free_regs, &mut next_reg);
+                        ssa_reg[num_gates + e] = r;
+                        r
+                    } else {
+                        NO_REG_WIDE
+                    };
+                    e += 1;
+
+                    t += 1;
+                    let gate_dst = if last_use[i] > t {
+                        let r = alloc_reg(&mut free_regs, &mut next_reg);
+                        ssa_reg[i] = r;
+                        r
+                    } else {
+                        NO_REG_WIDE
+                    };
+                    wide_gates.push(WideGate {
+                        tag_and_dst: (TAG_LINEAR << 30) | gate_dst,
+                        expr0_dst,
+                        expr1_dst: NO_REG_WIDE,
+                        len0: u16::try_from(len0).expect("expr len fits in u16"),
+                        len1: 0,
+                    });
+                }
+                Step::Product => {
+                    t += 1;
+                    let start0 = expr_ends[e] as usize;
+                    let end0 = expr_ends[e + 1] as usize;
+                    let len0 = end0 - start0;
+                    max_expr_len = max_expr_len.max(len0);
+                    for &s in &raw_sources[start0..end0] {
+                        let r = ssa_reg[s as usize];
+                        debug_assert!(r != NO_REG_WIDE);
+                        reg_sources.push(r);
+                        if last_use[s as usize] == t {
+                            ssa_reg[s as usize] = NO_REG_WIDE;
+                            free_regs.push(r);
+                        }
+                    }
+                    let expr0_dst = if last_use[num_gates + e] > t {
+                        let r = alloc_reg(&mut free_regs, &mut next_reg);
+                        ssa_reg[num_gates + e] = r;
+                        r
+                    } else {
+                        NO_REG_WIDE
+                    };
+                    e += 1;
+
+                    t += 1;
+                    let start1 = expr_ends[e] as usize;
+                    let end1 = expr_ends[e + 1] as usize;
+                    let len1 = end1 - start1;
+                    max_expr_len = max_expr_len.max(len1);
+                    for &s in &raw_sources[start1..end1] {
+                        let r = ssa_reg[s as usize];
+                        debug_assert!(r != NO_REG_WIDE);
+                        reg_sources.push(r);
+                        if last_use[s as usize] == t {
+                            ssa_reg[s as usize] = NO_REG_WIDE;
+                            free_regs.push(r);
+                        }
+                    }
+                    let expr1_dst = if last_use[num_gates + e] > t {
+                        let r = alloc_reg(&mut free_regs, &mut next_reg);
+                        ssa_reg[num_gates + e] = r;
+                        r
+                    } else {
+                        NO_REG_WIDE
+                    };
+                    e += 1;
+
+                    t += 1;
+                    let gate_dst = if last_use[i] > t {
+                        let r = alloc_reg(&mut free_regs, &mut next_reg);
+                        ssa_reg[i] = r;
+                        r
+                    } else {
+                        NO_REG_WIDE
+                    };
+                    wide_gates.push(WideGate {
+                        tag_and_dst: (TAG_PRODUCT << 30) | gate_dst,
+                        expr0_dst,
+                        expr1_dst,
+                        len0: u16::try_from(len0).expect("expr len fits in u16"),
+                        len1: u16::try_from(len1).expect("expr len fits in u16"),
+                    });
+                }
+                Step::Zero => {
+                    t += 1;
+                    let start = expr_ends[e] as usize;
+                    let end = expr_ends[e + 1] as usize;
+                    let len0 = end - start;
+                    max_expr_len = max_expr_len.max(len0);
+                    for &s in &raw_sources[start..end] {
+                        let r = ssa_reg[s as usize];
+                        debug_assert!(r != NO_REG_WIDE);
+                        reg_sources.push(r);
+                        if last_use[s as usize] == t {
+                            ssa_reg[s as usize] = NO_REG_WIDE;
+                            free_regs.push(r);
+                        }
+                    }
+                    let expr0_dst = if last_use[num_gates + e] > t {
+                        let r = alloc_reg(&mut free_regs, &mut next_reg);
+                        ssa_reg[num_gates + e] = r;
+                        r
+                    } else {
+                        NO_REG_WIDE
+                    };
+                    e += 1;
+                    wide_gates.push(WideGate {
+                        tag_and_dst: (TAG_ZERO << 30) | NO_REG_WIDE,
+                        expr0_dst,
+                        expr1_dst: NO_REG_WIDE,
+                        len0: u16::try_from(len0).expect("expr len fits in u16"),
+                        len1: 0,
+                    });
+                }
+            }
+        }
+        debug_assert_eq!(e, num_exprs);
+        // Reserve one extra L1D-hot sink register at `sink_reg = next_reg` so unused gate/expr
+        // outputs can store unconditionally with zero unpredictable branches.
+        let sink_reg = next_reg;
+        let num_regs = (next_reg + 1) as usize;
+        #[cfg(test)]
+        let total_reads = reg_sources.len();
+
+        // Replace `NO_REG_WIDE` destinations with `sink_reg` and validate every index once.
+        let mut total_src_len = 0usize;
+        for g in &mut wide_gates {
+            let tag = g.tag_and_dst >> 30;
+            let dst = g.tag_and_dst & NO_REG_WIDE;
+            let resolved_dst = if dst == NO_REG_WIDE { sink_reg } else { dst };
+            assert!((resolved_dst as usize) < num_regs);
+            g.tag_and_dst = (tag << 30) | resolved_dst;
+            if g.expr0_dst == NO_REG_WIDE {
+                g.expr0_dst = sink_reg;
+            }
+            if g.expr1_dst == NO_REG_WIDE {
+                g.expr1_dst = sink_reg;
+            }
+            assert!((g.expr0_dst as usize) < num_regs);
+            assert!((g.expr1_dst as usize) < num_regs);
+            total_src_len += g.len0 as usize + g.len1 as usize;
+        }
+        assert_eq!(total_src_len, reg_sources.len());
+        for &s in &reg_sources {
+            assert!((s as usize) < (sink_reg as usize));
+        }
+
+        let tape = if num_regs <= (u16::MAX as usize) && max_expr_len <= (u8::MAX as usize) {
+            let compact_gates = wide_gates
+                .into_iter()
+                .map(|g| {
+                    let tag = (g.tag_and_dst >> 30) as u8;
+                    let dst = (g.tag_and_dst & NO_REG_WIDE) as u16;
+                    CompactGate {
+                        gate_dst: dst,
+                        expr0_dst: g.expr0_dst as u16,
+                        expr1_dst: g.expr1_dst as u16,
+                        tag,
+                        len0: g.len0 as u8,
+                        len1: g.len1 as u8,
+                        _pad: 0,
+                    }
+                })
+                .collect();
+            let compact_sources = reg_sources.into_iter().map(|s| s as u16).collect();
+            ProgramTape::Compact {
+                gates: compact_gates,
+                sources: compact_sources,
+            }
+        } else {
+            ProgramTape::Wide {
+                gates: wide_gates,
+                sources: reg_sources,
+            }
+        };
+
+        Self {
+            tape,
+            input_regs,
+            num_input_regs,
+            num_regs,
+            #[cfg(test)]
+            total_reads,
+        }
     }
 
-    fn push(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn push_raw(
         expr: &[usize],
         gate: usize,
+        num_gates: usize,
+        expr_ends: &mut Vec<u32>,
+        raw_sources: &mut Vec<u32>,
         window: &mut [Vec<u32>],
         recent: &mut [[u32; RECENT]],
         terms: &mut Vec<u32>,
     ) {
-        let e = self.ends.len() - 1;
+        let e = expr_ends.len() - 1;
         // Equal terms cancel under XOR.
         terms.clear();
         terms.extend(expr.iter().map(|&t| {
@@ -226,12 +939,12 @@ impl GateProgram {
         }
         match base {
             Some(c) => {
-                self.sources.push((self.planes + c % RING) as u32);
-                push_difference(terms, &window[c % RING], &mut self.sources);
+                raw_sources.push((num_gates + c) as u32);
+                push_difference(terms, &window[c % RING], raw_sources);
             }
-            None => self.sources.extend_from_slice(terms),
+            None => raw_sources.extend_from_slice(terms),
         }
-        self.ends.push(self.sources.len() as u32);
+        expr_ends.push(raw_sources.len() as u32);
         for &t in terms.iter() {
             let r = &mut recent[t as usize];
             r.rotate_right(1);
@@ -242,55 +955,424 @@ impl GateProgram {
         slot.extend_from_slice(terms);
     }
 
-    /// Evaluates `gates` over `ROWS`-row bit planes, writing their A/B
-    /// planes from `a[0]`, `b[0]`; `next` is the first expression of
-    /// `gates.start`. `v` holds the planes, then the ring.
+    #[inline(always)]
+    fn input_reg(&self, gate: usize) -> usize {
+        let r = self.input_regs[gate];
+        debug_assert_ne!(r, NO_REG_WIDE, "gate {gate} must be an Input gate");
+        r as usize
+    }
+
+    #[inline(always)]
+    fn input_word_reg(&self, gate: usize) -> usize {
+        let r = self.input_regs[gate];
+        debug_assert_ne!(r, NO_REG_WIDE, "gate {gate} must be an Input gate");
+        debug_assert_eq!(
+            self.input_regs[gate + 63],
+            r + 63,
+            "64-bit input word at gate {gate} must map to 64 consecutive input registers"
+        );
+        r as usize
+    }
+
+    /// Evaluates `gates` over `ROWS`-row bit planes using the register file `regs`,
+    /// writing Z/A/B planes for this word into `z_word[0..len]`, `a[0..len]`, `b[0..len]`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         gates: std::ops::Range<usize>,
-        next: &mut usize,
+        src_cursor: &mut usize,
         mask: Plane,
-        v: &mut [Plane],
+        full_mask: bool,
+        regs: &mut [Plane],
+        z_word: &mut [Plane],
+        a: &mut [Plane],
+        b: &mut [Plane],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified above; `run_avx2` asserts all outer slice lengths and
+            // `GateProgram::new` validated every compiled register and source index.
+            unsafe {
+                if full_mask {
+                    self.run_avx2::<true>(gates, src_cursor, mask, regs, z_word, a, b);
+                } else {
+                    self.run_avx2::<false>(gates, src_cursor, mask, regs, z_word, a, b);
+                }
+            }
+            return;
+        }
+        self.run_scalar(gates, src_cursor, mask, regs, z_word, a, b);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_scalar(
+        &self,
+        gates: std::ops::Range<usize>,
+        src_cursor: &mut usize,
+        mask: Plane,
+        regs: &mut [Plane],
+        z_word: &mut [Plane],
         a: &mut [Plane],
         b: &mut [Plane],
     ) {
         let first = gates.start;
-        for i in gates {
-            let j = i - first;
-            match self.steps[i] {
-                Step::Input => {
-                    a[j] = v[i];
-                    b[j] = v[i];
+        match &self.tape {
+            ProgramTape::Compact {
+                gates: prog,
+                sources,
+            } => {
+                let mut cur = *src_cursor;
+                for i in gates {
+                    let j = i - first;
+                    let g = prog[i];
+                    let tag = g.tag as u32;
+                    let dst = g.gate_dst;
+                    match tag {
+                        TAG_INPUT => {
+                            let v = regs[dst as usize];
+                            z_word[j] = v;
+                            a[j] = v;
+                            b[j] = v;
+                        }
+                        TAG_LINEAR => {
+                            let len0 = g.len0 as usize;
+                            let x = sources[cur..cur + len0]
+                                .iter()
+                                .fold(Plane::ZERO, |acc, &s| xor(acc, regs[s as usize]));
+                            cur += len0;
+                            regs[g.expr0_dst as usize] = x;
+                            let val = and(x, mask);
+                            a[j] = x;
+                            b[j] = mask;
+                            z_word[j] = val;
+                            regs[dst as usize] = val;
+                        }
+                        TAG_PRODUCT => {
+                            let len0 = g.len0 as usize;
+                            let x = sources[cur..cur + len0]
+                                .iter()
+                                .fold(Plane::ZERO, |acc, &s| xor(acc, regs[s as usize]));
+                            cur += len0;
+                            regs[g.expr0_dst as usize] = x;
+                            let len1 = g.len1 as usize;
+                            let y = sources[cur..cur + len1]
+                                .iter()
+                                .fold(Plane::ZERO, |acc, &s| xor(acc, regs[s as usize]));
+                            cur += len1;
+                            regs[g.expr1_dst as usize] = y;
+                            let val = and(x, y);
+                            a[j] = x;
+                            b[j] = y;
+                            z_word[j] = val;
+                            regs[dst as usize] = val;
+                        }
+                        _ => {
+                            let len0 = g.len0 as usize;
+                            let x = sources[cur..cur + len0]
+                                .iter()
+                                .fold(Plane::ZERO, |acc, &s| xor(acc, regs[s as usize]));
+                            cur += len0;
+                            regs[g.expr0_dst as usize] = x;
+                            a[j] = mask;
+                            b[j] = x;
+                            z_word[j] = Plane::ZERO;
+                        }
+                    }
                 }
-                Step::Linear => {
-                    let x = self.eval(next, v);
-                    a[j] = x;
-                    b[j] = mask;
-                    v[i] = and(x, mask);
+                *src_cursor = cur;
+            }
+            ProgramTape::Wide {
+                gates: prog,
+                sources,
+            } => {
+                let mut cur = *src_cursor;
+                for i in gates {
+                    let j = i - first;
+                    let g = prog[i];
+                    let tag = g.tag_and_dst >> 30;
+                    let dst = g.tag_and_dst & NO_REG_WIDE;
+                    match tag {
+                        TAG_INPUT => {
+                            let v = regs[dst as usize];
+                            z_word[j] = v;
+                            a[j] = v;
+                            b[j] = v;
+                        }
+                        TAG_LINEAR => {
+                            let len0 = g.len0 as usize;
+                            let x = sources[cur..cur + len0]
+                                .iter()
+                                .fold(Plane::ZERO, |acc, &s| xor(acc, regs[s as usize]));
+                            cur += len0;
+                            regs[g.expr0_dst as usize] = x;
+                            let val = and(x, mask);
+                            a[j] = x;
+                            b[j] = mask;
+                            z_word[j] = val;
+                            regs[dst as usize] = val;
+                        }
+                        TAG_PRODUCT => {
+                            let len0 = g.len0 as usize;
+                            let x = sources[cur..cur + len0]
+                                .iter()
+                                .fold(Plane::ZERO, |acc, &s| xor(acc, regs[s as usize]));
+                            cur += len0;
+                            regs[g.expr0_dst as usize] = x;
+                            let len1 = g.len1 as usize;
+                            let y = sources[cur..cur + len1]
+                                .iter()
+                                .fold(Plane::ZERO, |acc, &s| xor(acc, regs[s as usize]));
+                            cur += len1;
+                            regs[g.expr1_dst as usize] = y;
+                            let val = and(x, y);
+                            a[j] = x;
+                            b[j] = y;
+                            z_word[j] = val;
+                            regs[dst as usize] = val;
+                        }
+                        _ => {
+                            let len0 = g.len0 as usize;
+                            let x = sources[cur..cur + len0]
+                                .iter()
+                                .fold(Plane::ZERO, |acc, &s| xor(acc, regs[s as usize]));
+                            cur += len0;
+                            regs[g.expr0_dst as usize] = x;
+                            a[j] = mask;
+                            b[j] = x;
+                            z_word[j] = Plane::ZERO;
+                        }
+                    }
                 }
-                Step::Product => {
-                    let x = self.eval(next, v);
-                    let y = self.eval(next, v);
-                    a[j] = x;
-                    b[j] = y;
-                    v[i] = and(x, y);
-                }
-                Step::Zero => {
-                    let x = self.eval(next, v);
-                    a[j] = mask;
-                    b[j] = x;
-                }
+                *src_cursor = cur;
             }
         }
     }
 
-    fn eval(&self, next: &mut usize, v: &mut [Plane]) -> Plane {
-        let e = *next;
-        *next += 1;
-        let sources = &self.sources[self.ends[e] as usize..self.ends[e + 1] as usize];
-        let x = sources.iter().fold([0; LANES], |x, &s| xor(x, v[s as usize]));
-        v[self.planes + e % RING] = x;
-        x
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_avx2<const FULL_MASK: bool>(
+        &self,
+        gates: std::ops::Range<usize>,
+        src_cursor: &mut usize,
+        mask: Plane,
+        regs: &mut [Plane],
+        z_word: &mut [Plane],
+        a: &mut [Plane],
+        b: &mut [Plane],
+    ) {
+        use std::arch::x86_64::*;
+
+        const VEC_CHUNKS: usize = LANES / 4;
+        assert!(regs.len() >= self.num_regs);
+        let count = gates.len();
+        assert!(z_word.len() >= count && a.len() >= count && b.len() >= count);
+
+        #[inline(always)]
+        unsafe fn load_p(ptr: *const __m256i, idx: usize) -> [__m256i; VEC_CHUNKS] {
+            unsafe {
+                std::array::from_fn(|c| _mm256_load_si256(ptr.add(idx * VEC_CHUNKS + c)))
+            }
+        }
+        #[inline(always)]
+        unsafe fn store_p(ptr: *mut __m256i, idx: usize, v: [__m256i; VEC_CHUNKS]) {
+            unsafe {
+                for c in 0..VEC_CHUNKS {
+                    _mm256_store_si256(ptr.add(idx * VEC_CHUNKS + c), v[c]);
+                }
+            }
+        }
+        #[inline(always)]
+        unsafe fn xor_p(x: [__m256i; VEC_CHUNKS], y: [__m256i; VEC_CHUNKS]) -> [__m256i; VEC_CHUNKS] {
+            unsafe { std::array::from_fn(|c| _mm256_xor_si256(x[c], y[c])) }
+        }
+        #[inline(always)]
+        unsafe fn and_p(x: [__m256i; VEC_CHUNKS], y: [__m256i; VEC_CHUNKS]) -> [__m256i; VEC_CHUNKS] {
+            unsafe { std::array::from_fn(|c| _mm256_and_si256(x[c], y[c])) }
+        }
+        #[inline(always)]
+        unsafe fn zero_p() -> [__m256i; VEC_CHUNKS] {
+            unsafe { std::array::from_fn(|_| _mm256_setzero_si256()) }
+        }
+
+        macro_rules! eval_expr_avx2 {
+            ($regs_ptr:expr, $src_ptr:expr, $len:expr) => {{
+                let len = $len;
+                let src = $src_ptr;
+                match len {
+                    0 => zero_p(),
+                    1 => load_p($regs_ptr, *src as usize),
+                    2 => xor_p(
+                        load_p($regs_ptr, *src as usize),
+                        load_p($regs_ptr, *src.add(1) as usize),
+                    ),
+                    3 => xor_p(
+                        xor_p(
+                            load_p($regs_ptr, *src as usize),
+                            load_p($regs_ptr, *src.add(1) as usize),
+                        ),
+                        load_p($regs_ptr, *src.add(2) as usize),
+                    ),
+                    4 => xor_p(
+                        xor_p(
+                            load_p($regs_ptr, *src as usize),
+                            load_p($regs_ptr, *src.add(1) as usize),
+                        ),
+                        xor_p(
+                            load_p($regs_ptr, *src.add(2) as usize),
+                            load_p($regs_ptr, *src.add(3) as usize),
+                        ),
+                    ),
+                    _ => {
+                        let mut acc0 = load_p($regs_ptr, *src as usize);
+                        let mut acc1 = load_p($regs_ptr, *src.add(1) as usize);
+                        let mut k = 2usize;
+                        while k + 1 < len {
+                            acc0 = xor_p(acc0, load_p($regs_ptr, *src.add(k) as usize));
+                            acc1 = xor_p(acc1, load_p($regs_ptr, *src.add(k + 1) as usize));
+                            k += 2;
+                        }
+                        if k < len {
+                            acc0 = xor_p(acc0, load_p($regs_ptr, *src.add(k) as usize));
+                        }
+                        xor_p(acc0, acc1)
+                    }
+                }
+            }};
+        }
+
+        let regs_ptr = regs.as_mut_ptr() as *mut __m256i;
+        let z_ptr = z_word.as_mut_ptr() as *mut __m256i;
+        let a_ptr = a.as_mut_ptr() as *mut __m256i;
+        let b_ptr = b.as_mut_ptr() as *mut __m256i;
+
+        // SAFETY: slice lengths asserted above and every gate/source index validated in `new`.
+        unsafe {
+            let mask_v: [__m256i; VEC_CHUNKS] = if FULL_MASK {
+                std::array::from_fn(|_| _mm256_set1_epi64x(-1))
+            } else {
+                load_p((&mask as *const Plane) as *const __m256i, 0)
+            };
+            let zero_v = zero_p();
+
+            match &self.tape {
+                ProgramTape::Compact {
+                    gates: prog,
+                    sources,
+                } => {
+                    assert!(gates.end <= prog.len());
+                    let g_slice = &prog[gates.clone()];
+                    let src_base = sources.as_ptr();
+                    let mut cur = *src_cursor;
+                    for (j, &g) in g_slice.iter().enumerate() {
+                        let tag = g.tag as u32;
+                        let dst = g.gate_dst;
+                        match tag {
+                            TAG_INPUT => {
+                                let v = load_p(regs_ptr, dst as usize);
+                                store_p(z_ptr, j, v);
+                                store_p(a_ptr, j, v);
+                                store_p(b_ptr, j, v);
+                            }
+                            TAG_LINEAR => {
+                                let len0 = g.len0 as usize;
+                                let x = eval_expr_avx2!(regs_ptr, src_base.add(cur), len0);
+                                cur += len0;
+                                store_p(regs_ptr, g.expr0_dst as usize, x);
+                                store_p(a_ptr, j, x);
+                                store_p(b_ptr, j, mask_v);
+                                let val = if FULL_MASK { x } else { and_p(x, mask_v) };
+                                store_p(z_ptr, j, val);
+                                store_p(regs_ptr, dst as usize, val);
+                            }
+                            TAG_PRODUCT => {
+                                let len0 = g.len0 as usize;
+                                let x = eval_expr_avx2!(regs_ptr, src_base.add(cur), len0);
+                                cur += len0;
+                                store_p(regs_ptr, g.expr0_dst as usize, x);
+                                let len1 = g.len1 as usize;
+                                let y = eval_expr_avx2!(regs_ptr, src_base.add(cur), len1);
+                                cur += len1;
+                                store_p(regs_ptr, g.expr1_dst as usize, y);
+                                store_p(a_ptr, j, x);
+                                store_p(b_ptr, j, y);
+                                let val = and_p(x, y);
+                                store_p(z_ptr, j, val);
+                                store_p(regs_ptr, dst as usize, val);
+                            }
+                            _ => {
+                                let len0 = g.len0 as usize;
+                                let x = eval_expr_avx2!(regs_ptr, src_base.add(cur), len0);
+                                cur += len0;
+                                store_p(regs_ptr, g.expr0_dst as usize, x);
+                                store_p(a_ptr, j, mask_v);
+                                store_p(b_ptr, j, x);
+                                store_p(z_ptr, j, zero_v);
+                            }
+                        }
+                    }
+                    *src_cursor = cur;
+                }
+                ProgramTape::Wide {
+                    gates: prog,
+                    sources,
+                } => {
+                    assert!(gates.end <= prog.len());
+                    let g_slice = &prog[gates.clone()];
+                    let src_base = sources.as_ptr();
+                    let mut cur = *src_cursor;
+                    for (j, &g) in g_slice.iter().enumerate() {
+                        let tag = g.tag_and_dst >> 30;
+                        let dst = g.tag_and_dst & NO_REG_WIDE;
+                        match tag {
+                            TAG_INPUT => {
+                                let v = load_p(regs_ptr, dst as usize);
+                                store_p(z_ptr, j, v);
+                                store_p(a_ptr, j, v);
+                                store_p(b_ptr, j, v);
+                            }
+                            TAG_LINEAR => {
+                                let len0 = g.len0 as usize;
+                                let x = eval_expr_avx2!(regs_ptr, src_base.add(cur), len0);
+                                cur += len0;
+                                store_p(regs_ptr, g.expr0_dst as usize, x);
+                                store_p(a_ptr, j, x);
+                                store_p(b_ptr, j, mask_v);
+                                let val = if FULL_MASK { x } else { and_p(x, mask_v) };
+                                store_p(z_ptr, j, val);
+                                store_p(regs_ptr, dst as usize, val);
+                            }
+                            TAG_PRODUCT => {
+                                let len0 = g.len0 as usize;
+                                let x = eval_expr_avx2!(regs_ptr, src_base.add(cur), len0);
+                                cur += len0;
+                                store_p(regs_ptr, g.expr0_dst as usize, x);
+                                let len1 = g.len1 as usize;
+                                let y = eval_expr_avx2!(regs_ptr, src_base.add(cur), len1);
+                                cur += len1;
+                                store_p(regs_ptr, g.expr1_dst as usize, y);
+                                store_p(a_ptr, j, x);
+                                store_p(b_ptr, j, y);
+                                let val = and_p(x, y);
+                                store_p(z_ptr, j, val);
+                                store_p(regs_ptr, dst as usize, val);
+                            }
+                            _ => {
+                                let len0 = g.len0 as usize;
+                                let x = eval_expr_avx2!(regs_ptr, src_base.add(cur), len0);
+                                cur += len0;
+                                store_p(regs_ptr, g.expr0_dst as usize, x);
+                                store_p(a_ptr, j, mask_v);
+                                store_p(b_ptr, j, x);
+                                store_p(z_ptr, j, zero_v);
+                            }
+                        }
+                    }
+                    *src_cursor = cur;
+                }
+            }
+        }
     }
 }
 
@@ -338,14 +1420,19 @@ fn push_difference(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
     out.extend_from_slice(&b[j..]);
 }
 
-fn insert_word(planes: &mut [Plane], offset: usize, row: usize, word: u64) {
-    for bit in 0..64 {
-        planes[offset + bit][row / 64] |= ((word >> bit) & 1) << (row % 64);
-    }
+#[inline(always)]
+fn stage_word(planes: &mut [Plane], offset: usize, row: usize, word: u64) {
+    planes[offset + (row & 63)].0[row >> 6] = word;
+}
+
+#[inline]
+fn transpose_word(planes: &mut [Plane], offset: usize) {
+    let tile: &mut [Plane; 64] = (&mut planes[offset..offset + 64]).try_into().unwrap();
+    transpose(tile);
 }
 
 fn eval_planes(expr: &[usize], z: &[Plane]) -> Plane {
-    expr.iter().fold([0; LANES], |v, &i| xor(v, z[i]))
+    expr.iter().fold(Plane::ZERO, |v, &i| xor(v, z[i]))
 }
 
 fn partition_columns_ranges<'a>(
@@ -748,7 +1835,6 @@ impl Template {
         } else {
             stripe_slices.resize_with(ranges.len(), || &mut []);
         }
-        let output_bits = self.output_bits();
         let zero_stripe_dead =
             emit_stripe && (!elide || !dst.dead_padding_unread) && real_used_words < k / 128;
         partition_columns_ranges(dst.z, rows, real_used_words, &ranges)
@@ -758,13 +1844,8 @@ impl Template {
             .zip(stripe_slices.into_par_iter())
             .zip(ranges.into_par_iter())
             .for_each_init(
-                || {
-                    (
-                        vec![[0u64; LANES]; k + RING],
-                        vec![[0u64; LANES]; output_bits * self.pack],
-                    )
-                },
-                |(z_buf, out_buf), ((((z, a), b), stripe), (first, task_live, end))| {
+                || vec![Plane::ZERO; self.program.num_regs],
+                |regs, ((((z, a), b), stripe), (first, task_live, end))| {
                     self.fill_rows(
                         trace,
                         w,
@@ -775,14 +1856,14 @@ impl Template {
                         zero_stripe_dead,
                         [z, a, b],
                         stripe,
-                        z_buf,
-                        out_buf,
+                        regs,
                     );
                 },
             );
         stripe
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn fill_rows(
         &self,
@@ -795,8 +1876,7 @@ impl Template {
         zero_stripe_dead: bool,
         mut columns: [Vec<&mut [F128]>; 3],
         stripe: &mut [u8],
-        mut z: &mut [Plane],
-        mut outputs: &mut [Plane],
+        regs: &mut [Plane],
     ) {
         let k = self.table.r1cs.k();
         #[cfg(test)]
@@ -817,17 +1897,18 @@ impl Template {
         if count == 0 {
             return;
         }
-        let output_bits = self.output_bits();
         let clear_planes = used_words * 128;
+        let one_reg = self.program.input_reg(self.table.one);
         for start in (0..count).step_by(ROWS) {
-            z[..clear_planes].fill([0; LANES]);
-            outputs.fill([0; LANES]);
+            regs[..self.program.num_input_regs].fill(Plane::ZERO);
             let live = (count - start).min(ROWS);
-            let mask: Plane = std::array::from_fn(|t| match live.saturating_sub(64 * t).min(64) {
+            let full_mask = live == ROWS;
+            let mask = Plane(std::array::from_fn(|t| match live.saturating_sub(64 * t).min(64) {
                 0 => 0,
                 rows => u64::MAX >> (64 - rows),
-            });
-            z[self.table.one] = mask;
+            }));
+            regs[one_reg] = mask;
+            let mut changed = false;
             for row in 0..live {
                 for lane in 0..self.pack {
                     let offset = lane * self.base_k;
@@ -839,18 +1920,24 @@ impl Template {
                         Source::Fp2Mul(_) => {
                             let (inputs, out): ([u64; 16], [u64; 8]) = if let Some(op) = op {
                                 assert_eq!((op.inputs.len(), op.outputs.len()), (16, 8));
-                                (std::array::from_fn(|j| w[op.inputs[j]]),
-                                 std::array::from_fn(|j| w[op.outputs[j]]))
-                            } else { ([0; 16], [0; 8]) };
-                            let (q,r) = Fp2MulTable::advice(&inputs);
-                            for (j,&word) in inputs.iter().chain(&r).enumerate() {
-                                insert_word(&mut z,offset+j*128,row,word);
+                                (
+                                    std::array::from_fn(|j| w[op.inputs[j]]),
+                                    std::array::from_fn(|j| w[op.outputs[j]]),
+                                )
+                            } else {
+                                ([0; 16], [0; 8])
+                            };
+                            let (q, r) = Fp2MulTable::advice(&inputs);
+                            changed |= out != r;
+                            for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                                let reg = self.program.input_word_reg(offset + j * 128);
+                                stage_word(regs, reg, row, word);
                             }
-                            for (j,&word) in q.iter().enumerate() {
-                                insert_word(&mut z,offset+Fp2MulTable::QUOTIENT_BIT+j*64,row,word);
-                            }
-                            for (limb,&word) in out.iter().enumerate() {
-                                insert_word(&mut outputs,lane*output_bits+limb*64,row,word);
+                            for (j, &word) in q.iter().enumerate() {
+                                let reg = self
+                                    .program
+                                    .input_word_reg(offset + Fp2MulTable::QUOTIENT_BIT + j * 64);
+                                stage_word(regs, reg, row, word);
                             }
                         }
                         Source::Fp2Nonresidue(_) => {
@@ -864,17 +1951,18 @@ impl Template {
                                 ([0; 8], [0; 8])
                             };
                             let (q, r) = Fp2NonresidueTable::advice(&inputs);
+                            changed |= out != r;
                             for (j, &word) in inputs.iter().chain(&r).enumerate() {
-                                insert_word(&mut z, offset + j * 128, row, word);
+                                let reg = self.program.input_word_reg(offset + j * 128);
+                                stage_word(regs, reg, row, word);
                             }
                             for (j, &value) in q.iter().enumerate() {
                                 for bit in 0..4 {
-                                    z[offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit][row / 64] |=
-                                        ((value >> bit) & 1) << (row % 64);
+                                    let reg = self.program.input_reg(
+                                        offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit,
+                                    );
+                                    regs[reg][row / 64] |= ((value >> bit) & 1) << (row % 64);
                                 }
-                            }
-                            for (limb, &word) in out.iter().enumerate() {
-                                insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
                             }
                         }
                         Source::Linear(table) => {
@@ -899,24 +1987,25 @@ impl Template {
                                 &mut q[..table.outputs.len()],
                                 &mut r[..n_out],
                             );
+                            changed |= out[..n_out] != r[..n_out];
                             for (j, &word) in inputs[..n_in].iter().chain(&r[..n_out]).enumerate() {
-                                insert_word(&mut z, offset + j * 128, row, word);
+                                let reg = self.program.input_word_reg(offset + j * 128);
+                                stage_word(regs, reg, row, word);
                             }
                             let mut at = offset + table.quotient_bit();
                             for (combination, &value) in table.outputs.iter().zip(&q) {
                                 for bit in 0..combination.quotient_bits() {
-                                    z[at + bit][row / 64] |= ((value >> bit) & 1) << (row % 64);
+                                    let reg = self.program.input_reg(at + bit);
+                                    regs[reg][row / 64] |= ((value >> bit) & 1) << (row % 64);
                                 }
                                 at += combination.quotient_bits();
-                            }
-                            for (limb, &word) in out[..n_out].iter().enumerate() {
-                                insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
                             }
                         }
                         Source::Select16(_) => {
                             if let Some(op) = op {
                                 for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
-                                    insert_word(&mut z, offset + j * 128, row, w[wire]);
+                                    let reg = self.program.input_word_reg(offset + j * 128);
+                                    stage_word(regs, reg, row, w[wire]);
                                 }
                             }
                         }
@@ -937,17 +2026,17 @@ impl Template {
                             q.resize(4, 0);
                             let mut r = r.to_u64_digits();
                             r.resize(4, 0);
+                            changed |= out != r;
                             for (j, &word) in inputs.iter().chain(&q).chain(&r).enumerate() {
-                                insert_word(&mut z, offset + j * 128, row, word);
-                            }
-                            for (limb, &word) in out.iter().enumerate() {
-                                insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
+                                let reg = self.program.input_word_reg(offset + j * 128);
+                                stage_word(regs, reg, row, word);
                             }
                         }
                         Source::Bridge => {
                             if let Some(op) = op {
                                 for (j, &wire) in op.inputs.iter().enumerate() {
-                                    insert_word(&mut z, offset + j * 128, row, w[wire]);
+                                    let reg = self.program.input_word_reg(offset + j * 128);
+                                    stage_word(regs, reg, row, w[wire]);
                                 }
                             }
                         }
@@ -970,82 +2059,202 @@ impl Template {
                                 ([0; 4], [0; 4], [0; 4])
                             };
                             let (q, r) = table.advice_limbs(left, right);
+                            changed |= result != r;
                             for (j, value) in [left, right, q, r].iter().enumerate() {
                                 for (limb, &word) in value.iter().enumerate() {
-                                    insert_word(&mut z, offset + (j * 4 + limb) * 128, row, word);
+                                    let reg = self
+                                        .program
+                                        .input_word_reg(offset + (j * 4 + limb) * 128);
+                                    stage_word(regs, reg, row, word);
                                 }
-                            }
-                            for (limb, &word) in result.iter().enumerate() {
-                                insert_word(&mut outputs, lane * output_bits + limb * 64, row, word);
                             }
                         }
                         Source::Word(table) => {
                             if let Some(op) = op {
                                 for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
-                                    insert_word(&mut z, offset + j * 128, row, w[wire]);
+                                    let reg = self.program.input_word_reg(offset + j * 128);
+                                    stage_word(regs, reg, row, w[wire]);
                                 }
                             } else if matches!(
                                 self.kind,
                                 OpKind::Word(WordKind::Not | WordKind::Eq)
                             ) {
-                                insert_word(&mut z, offset + table.inputs * 128, row, u64::MAX);
+                                let reg = self.program.input_word_reg(offset + table.inputs * 128);
+                                stage_word(regs, reg, row, u64::MAX);
                             }
                         }
                     }
                 }
             }
-            // Auxiliary bits follow the computed remainder; IO follows the
-            // supplied trace. Supplied outputs sit on input gates, so they can
-            // be compared before the gates are evaluated.
-            let changed = self.restores_outputs()
-                && (0..self.pack).any(|lane| {
-                    (0..output_bits).any(|bit| {
-                        z[self.output_index(lane, bit)] != outputs[lane * output_bits + bit]
-                    })
-                });
-            let gates = self.table.gates.len();
-            let mut next = 0;
-            let mut a = [[0u64; LANES]; 128];
-            let mut b = [[0u64; LANES]; 128];
-            for word in 0..used_words {
-                let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
-                if range.len() < 128 {
-                    a.fill([0; LANES]);
-                    b.fill([0; LANES]);
-                }
-                self.program.run(range, &mut next, mask, &mut z, &mut a, &mut b);
-                // Gates only read earlier gates: this word is final.
-                if !changed {
-                    let z = &z[word * 128..(word + 1) * 128];
-                    self.store_word(word, start, live, [z, &a, &b], &mut columns, stripe);
-                }
-            }
-            if changed {
-                // Invalid IO must still receive its exact A/B.
-                for lane in 0..self.pack {
-                    for bit in 0..output_bits {
-                        z[self.output_index(lane, bit)] = outputs[lane * output_bits + bit];
+            // Transpose staged 64-bit input words into bit planes in place inside `regs`.
+            for lane in 0..self.pack {
+                let offset = lane * self.base_k;
+                match &self.source {
+                    Source::Fp2Mul(_) => {
+                        for j in 0..24 {
+                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                        }
+                        for j in 0..8 {
+                            transpose_word(
+                                regs,
+                                self.program
+                                    .input_word_reg(offset + Fp2MulTable::QUOTIENT_BIT + j * 64),
+                            );
+                        }
+                    }
+                    Source::Fp2Nonresidue(_) => {
+                        for j in 0..16 {
+                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                        }
+                    }
+                    Source::Linear(table) => {
+                        let total = 4 * (table.inputs + table.outputs.len());
+                        for j in 0..total {
+                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                        }
+                    }
+                    Source::Select16(_) => {
+                        for j in 0..Select16Table::PORTS {
+                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                        }
+                    }
+                    Source::Hash => unreachable!(),
+                    Source::Scalar(_) => {
+                        for j in 0..20 {
+                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                        }
+                    }
+                    Source::Bridge => {
+                        for j in 0..2 {
+                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                        }
+                    }
+                    Source::Arithmetic(_) => {
+                        for j in 0..16 {
+                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                        }
+                    }
+                    Source::Word(table) => {
+                        for j in 0..table.inputs + table.outputs {
+                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                        }
                     }
                 }
-                let mut a = vec![[0u64; LANES]; clear_planes];
-                let mut b = vec![[0u64; LANES]; clear_planes];
+            }
+            let gates = self.table.gates.len();
+            let use_stream = used_words * count >= 65_536;
+            let mut src_cursor = 0usize;
+            let mut z_word = [Plane::ZERO; 128];
+            let mut a = [Plane::ZERO; 128];
+            let mut b = [Plane::ZERO; 128];
+            if !changed {
+                for word in 0..used_words {
+                    let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
+                    if range.len() < 128 {
+                        z_word.fill(Plane::ZERO);
+                        a.fill(Plane::ZERO);
+                        b.fill(Plane::ZERO);
+                    }
+                    self.program.run(
+                        range,
+                        &mut src_cursor,
+                        mask,
+                        full_mask,
+                        regs,
+                        &mut z_word,
+                        &mut a,
+                        &mut b,
+                    );
+                    // Gates only read earlier gates: this word is final.
+                    self.store_word_in_place(
+                        word,
+                        start,
+                        live,
+                        use_stream,
+                        [&mut z_word, &mut a, &mut b],
+                        &mut columns,
+                        stripe,
+                    );
+                }
+            } else {
+                // Cold path for forged/invalid witness outputs: materialize full Z,
+                // restore supplied outputs, and recompute exact A/B from R1CS rows.
+                let mut full_z = vec![Plane::ZERO; clear_planes];
+                for word in 0..used_words {
+                    let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
+                    if range.len() < 128 {
+                        z_word.fill(Plane::ZERO);
+                        a.fill(Plane::ZERO);
+                        b.fill(Plane::ZERO);
+                    }
+                    self.program.run(
+                        range,
+                        &mut src_cursor,
+                        mask,
+                        full_mask,
+                        regs,
+                        &mut z_word,
+                        &mut a,
+                        &mut b,
+                    );
+                    full_z[word * 128..(word + 1) * 128].copy_from_slice(&z_word);
+                }
+                let out_words = self.output_bits() / 64;
+                for lane in 0..self.pack {
+                    for limb in 0..out_words {
+                        let base_idx = self.output_index(lane, limb * 64);
+                        full_z[base_idx..base_idx + 64].fill(Plane::ZERO);
+                    }
+                }
+                for row in 0..live {
+                    for lane in 0..self.pack {
+                        let op = self
+                            .operations
+                            .get((first + start + row) * self.pack + lane)
+                            .map(|&i| &trace.ops[i]);
+                        for limb in 0..out_words {
+                            let val = if let Some(op) = op {
+                                if op.kind == OpKind::InverseFq {
+                                    if limb == 0 { 1 } else { 0 }
+                                } else {
+                                    w[op.outputs[limb]]
+                                }
+                            } else {
+                                0
+                            };
+                            stage_word(&mut full_z, self.output_index(lane, limb * 64), row, val);
+                        }
+                    }
+                }
+                for lane in 0..self.pack {
+                    for limb in 0..out_words {
+                        transpose_word(&mut full_z, self.output_index(lane, limb * 64));
+                    }
+                }
+                let mut full_a = vec![Plane::ZERO; clear_planes];
+                let mut full_b = vec![Plane::ZERO; clear_planes];
                 for i in 0..gates {
-                    a[i] = eval_planes(&self.table.r1cs.a_0.rows[i], &z);
-                    b[i] = eval_planes(&self.table.r1cs.b_0.rows[i], &z);
+                    full_a[i] = eval_planes(&self.table.r1cs.a_0.rows[i], &full_z);
+                    full_b[i] = eval_planes(&self.table.r1cs.b_0.rows[i], &full_z);
                 }
                 for word in 0..used_words {
                     let words = word * 128..(word + 1) * 128;
-                    let planes = [&z[words.clone()], &a[words.clone()], &b[words]];
-                    self.store_word(word, start, live, planes, &mut columns, stripe);
+                    let planes = [&full_z[words.clone()], &full_a[words.clone()], &full_b[words]];
+                    self.store_word(word, start, live, false, planes, &mut columns, stripe);
                 }
             }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if used_words * count >= 65_536 && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: Ensure non-temporal streaming stores are globally visible before returning.
+            unsafe { std::arch::x86_64::_mm_sfence() };
         }
     }
 
     /// Plane words XORed per 64-row block to evaluate the gate operands.
     #[cfg(test)]
     fn plane_reads(&self) -> usize {
-        self.program.sources.len()
+        self.program.total_reads
     }
 
     fn restores_outputs(&self) -> bool {
@@ -1083,12 +2292,61 @@ impl Template {
     }
 
     /// Writes 128-bit word `word` of the Z/A/B rows and of the lincheck
+    /// stripe for the block at `start`, transposing `planes` in place when `stripe` is empty.
+    #[allow(clippy::too_many_arguments)]
+    fn store_word_in_place(
+        &self,
+        word: usize,
+        start: usize,
+        live: usize,
+        use_stream: bool,
+        planes: [&mut [Plane; 128]; 3],
+        columns: &mut [Vec<&mut [F128]>; 3],
+        stripe: &mut [u8],
+    ) {
+        if !stripe.is_empty() {
+            let [z, a, b] = planes;
+            self.store_word(word, start, live, use_stream, [z, a, b], columns, stripe);
+            return;
+        }
+        for (planes, dest) in planes.into_iter().zip(columns.iter_mut()) {
+            let (low_s, high_s) = planes.split_at_mut(64);
+            let low: &mut [Plane; 64] = low_s.try_into().unwrap();
+            let high: &mut [Plane; 64] = high_s.try_into().unwrap();
+            transpose(low);
+            transpose(high);
+            #[cfg(test)]
+            self.stored_words
+                .fetch_add(live, std::sync::atomic::Ordering::Relaxed);
+            let dst = &mut dest[word][start..start + live];
+            #[cfg(target_arch = "x86_64")]
+            if live == ROWS && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 verified, `dst.len() == ROWS`, `Plane` is 32-byte aligned,
+                // and `F128` is `#[repr(C, align(16))]` with `(lo, hi)`.
+                unsafe {
+                    if use_stream {
+                        store_f128_full_avx2::<true>(low, high, dst);
+                    } else {
+                        store_f128_full_avx2::<false>(low, high, dst);
+                    }
+                }
+                continue;
+            }
+            for (row, value) in dst.iter_mut().enumerate() {
+                *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
+            }
+        }
+    }
+
+    /// Writes 128-bit word `word` of the Z/A/B rows and of the lincheck
     /// stripe for the block at `start`, from the word's 128 planes each.
+    #[allow(clippy::too_many_arguments)]
     fn store_word(
         &self,
         word: usize,
         start: usize,
         live: usize,
+        use_stream: bool,
         planes: [&[Plane]; 3],
         columns: &mut [Vec<&mut [F128]>; 3],
         stripe: &mut [u8],
@@ -1102,7 +2360,21 @@ impl Template {
             #[cfg(test)]
             self.stored_words
                 .fetch_add(live, std::sync::atomic::Ordering::Relaxed);
-            for (row, value) in dest[word][start..start + live].iter_mut().enumerate() {
+            let dst = &mut dest[word][start..start + live];
+            #[cfg(target_arch = "x86_64")]
+            if live == ROWS && std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 verified, `dst.len() == ROWS`, `Plane` is 32-byte aligned,
+                // and `F128` is `#[repr(C, align(16))]` with `(lo, hi)`.
+                unsafe {
+                    if use_stream {
+                        store_f128_full_avx2::<true>(&low, &high, dst);
+                    } else {
+                        store_f128_full_avx2::<false>(&low, &high, dst);
+                    }
+                }
+                continue;
+            }
+            for (row, value) in dst.iter_mut().enumerate() {
                 *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
             }
         }
@@ -3357,19 +4629,102 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let mut bits = [[0u64; LANES]; 64];
-        bits.iter_mut().flatten().for_each(|v| *v = next());
+        let mut bits = [Plane::ZERO; 64];
+        bits.iter_mut().for_each(|p| p.0.iter_mut().for_each(|v| *v = next()));
         let original = bits;
         transpose(&mut bits);
         for (i, j, t) in (0..64).flat_map(|i| (0..64).flat_map(move |j| (0..LANES).map(move |t| (i, j, t)))) {
             assert_eq!((bits[i][t] >> j) & 1, (original[j][t] >> i) & 1, "bit tile {t} ({i},{j})");
         }
-        let mut bytes = [[0u64; LANES]; 8];
-        bytes.iter_mut().flatten().for_each(|v| *v = next());
+        let mut scalar_bits = original;
+        transpose_scalar(&mut scalar_bits);
+        assert_eq!(bits, scalar_bits, "AVX2 transpose must match scalar bit-for-bit");
+
+        let mut bytes = [Plane::ZERO; 8];
+        bytes.iter_mut().for_each(|p| p.0.iter_mut().for_each(|v| *v = next()));
         let original = bytes;
         transpose_bytes(&mut bytes);
         for (i, j, t) in (0..8).flat_map(|i| (0..8).flat_map(move |j| (0..LANES).map(move |t| (i, j, t)))) {
             assert_eq!((bytes[i][t] >> (8 * j)) & 0xff, (original[j][t] >> (8 * i)) & 0xff, "byte tile {t} ({i},{j})");
+        }
+        let mut scalar_bytes = original;
+        transpose_bytes_scalar(&mut scalar_bytes);
+        assert_eq!(bytes, scalar_bytes, "AVX2 transpose_bytes must match scalar bit-for-bit");
+    }
+
+    #[test]
+    fn avx2_gate_program_matches_scalar_bit_exact() {
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for kind in [
+            OpKind::Fp2Mul,
+            OpKind::Fp2Nonresidue,
+            OpKind::Field(FieldModulus::Base, Kind::Mul),
+            OpKind::Select16,
+        ] {
+            let t = Template::new(kind, vec![0], 16);
+            let gates = t.table.gates.len();
+            let used_words = t.table.r1cs.useful_bits.div_ceil(128);
+            for full_mask in [true, false] {
+                let mask = if full_mask {
+                    Plane([u64::MAX; LANES])
+                } else {
+                    Plane(std::array::from_fn(|i| if i == 0 { (1u64 << 37) - 1 } else { 0 }))
+                };
+                let mut regs_avx = vec![Plane::ZERO; t.program.num_regs];
+                for r in 0..t.program.num_input_regs {
+                    regs_avx[r] = Plane(std::array::from_fn(|_| next()));
+                }
+                regs_avx[t.program.input_reg(t.table.one)] = mask;
+                let mut regs_scalar = regs_avx.clone();
+                let mut cur_avx = 0usize;
+                let mut cur_scalar = 0usize;
+                let mut z_avx = [Plane::ZERO; 128];
+                let mut a_avx = [Plane::ZERO; 128];
+                let mut b_avx = [Plane::ZERO; 128];
+                let mut z_sc = [Plane::ZERO; 128];
+                let mut a_sc = [Plane::ZERO; 128];
+                let mut b_sc = [Plane::ZERO; 128];
+                for word in 0..used_words {
+                    let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
+                    if range.len() < 128 {
+                        z_avx.fill(Plane::ZERO);
+                        a_avx.fill(Plane::ZERO);
+                        b_avx.fill(Plane::ZERO);
+                        z_sc.fill(Plane::ZERO);
+                        a_sc.fill(Plane::ZERO);
+                        b_sc.fill(Plane::ZERO);
+                    }
+                    t.program.run(
+                        range.clone(),
+                        &mut cur_avx,
+                        mask,
+                        full_mask,
+                        &mut regs_avx,
+                        &mut z_avx,
+                        &mut a_avx,
+                        &mut b_avx,
+                    );
+                    t.program.run_scalar(
+                        range,
+                        &mut cur_scalar,
+                        mask,
+                        &mut regs_scalar,
+                        &mut z_sc,
+                        &mut a_sc,
+                        &mut b_sc,
+                    );
+                    assert_eq!(z_avx, z_sc, "{kind:?} full_mask={full_mask} word={word} Z mismatch");
+                    assert_eq!(a_avx, a_sc, "{kind:?} full_mask={full_mask} word={word} A mismatch");
+                    assert_eq!(b_avx, b_sc, "{kind:?} full_mask={full_mask} word={word} B mismatch");
+                }
+                assert_eq!(cur_avx, cur_scalar);
+            }
         }
     }
 
@@ -4699,6 +6054,301 @@ mod tests {
             samples.sort_by(|x, y| x.total_cmp(y));
             println!("BENCH_POPULATE ops={} median_ms={:.2} samples={samples:.2?} digest={last_hash}",
                 trace.ops.len(), samples[samples.len() / 2]);
+        }
+    }
+
+    #[test]
+    #[ignore = "dev-host AVX2 witness microbenchmark (Fp2Mul, Select16, BaseMul, transpose, populate)"]
+    fn witgen_avx2_dev_bench() {
+        use crate::extension::{Context, Element, Fp2, Fp6};
+        use crate::SCALAR_MODULUS;
+        use ark_bn254::{Fq, Fq2, Fq6, Fr};
+        use ark_ff::PrimeField as _;
+        use std::hint::black_box;
+
+        let hash_zab = |z: &[F128], a: &[F128], b: &[F128], rows: usize, live: usize, used_words: usize| -> String {
+            let mut h = blake3::Hasher::new();
+            for buf in [z, a, b] {
+                for w in 0..used_words {
+                    for &v in &buf[w * rows..w * rows + live] {
+                        h.update(&v.lo.to_le_bytes());
+                        h.update(&v.hi.to_le_bytes());
+                    }
+                }
+            }
+            h.finalize().to_hex().to_string()
+        };
+
+        // 1. Fp2Mul (16,384 live rows in nu=14): #1 witness packing bottleneck (~75% of all bits).
+        {
+            let (count, nu) = (16_384usize, 14usize);
+            let b = CircuitBuilder::new();
+            let ctx = Context::new(&b);
+            let mut pairs = Vec::with_capacity(count);
+            for _ in 0..count {
+                let x = Fp2::input(&ctx);
+                let y = Fp2::input(&ctx);
+                let _ = x.mul(&ctx, &y);
+                pairs.push((x, y));
+            }
+            let trace = b.build();
+            let mut w = trace.new_witness_filler();
+            for (i, (x, y)) in pairs.iter().enumerate() {
+                let k = i as u64 + 1;
+                x.populate(&mut w, Fq2::new(Fq::from(k * 17 + 3), Fq::from(k * 31 + 7)));
+                y.populate(&mut w, Fq2::new(Fq::from(k * 53 + 11), Fq::from(k * 97 + 13)));
+            }
+            trace.populate_wire_witness(&mut w);
+            let ids: Vec<usize> = trace
+                .ops
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| (o.kind == OpKind::Fp2Mul).then_some(i))
+                .collect();
+            let t = Template::new(OpKind::Fp2Mul, ids, 1 << nu);
+            let k = t.table.r1cs.k();
+            let used_words = t.table.r1cs.useful_bits.div_ceil(128);
+            let mut z = vec![F128::ZERO; (k / 128) << nu];
+            let mut a = vec![F128::ZERO; (k / 128) << nu];
+            let mut b_buf = vec![F128::ZERO; (k / 128) << nu];
+            let mut samples = Vec::new();
+            for _ in 0..6 {
+                let start = Instant::now();
+                t.fill_without_stripe(&trace, &w, nu, SlotWitnessDest {
+                    z: &mut z, a: &mut a, b: &mut b_buf,
+                    elide_padding_writes: true, dead_padding_unread: true,
+                });
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            samples.remove(0);
+            samples.sort_by(|x, y| x.total_cmp(y));
+            let dig = hash_zab(&z, &a, &b_buf, 1 << nu, count, used_words);
+            println!(
+                "AVX2_BENCH_FP2MUL rows={count} threads={} num_regs={} input_regs={} reads={} compact={} no_stripe_ms={:.2} samples={samples:.2?} digest={dig}",
+                rayon::current_num_threads(),
+                t.program.num_regs,
+                t.program.num_input_regs,
+                t.program.total_reads,
+                matches!(t.program.tape, ProgramTape::Compact { .. }),
+                samples[samples.len() / 2]
+            );
+        }
+
+        // 2. Field(Base, Mul) (16,384 live rows in nu=14).
+        {
+            let (count, nu) = (16_384usize, 14usize);
+            let b = CircuitBuilder::new();
+            let f = PrimeField::new(&b, BASE_MODULUS);
+            let mut pairs = Vec::with_capacity(count);
+            for _ in 0..count {
+                let x = BigUint::new_witness(&b, 4);
+                let y = BigUint::new_witness(&b, 4);
+                f.mul(&b, &x, &y);
+                pairs.push((x, y));
+            }
+            let trace = b.build();
+            let mut w = trace.new_witness_filler();
+            for (i, (x, y)) in pairs.iter().enumerate() {
+                let k = i as u64 + 1;
+                x.populate_limbs(&mut w, &Fq::from(k * 17 + 3).into_bigint().0);
+                y.populate_limbs(&mut w, &Fq::from(k * 53 + 11).into_bigint().0);
+            }
+            trace.populate_wire_witness(&mut w);
+            let t = Template::new(OpKind::Field(FieldModulus::Base, Kind::Mul), (0..count).collect(), 1 << nu);
+            let k = t.table.r1cs.k();
+            let used_words = t.table.r1cs.useful_bits.div_ceil(128);
+            let mut z = vec![F128::ZERO; (k / 128) << nu];
+            let mut a = vec![F128::ZERO; (k / 128) << nu];
+            let mut b_buf = vec![F128::ZERO; (k / 128) << nu];
+            let mut samples = Vec::new();
+            for _ in 0..6 {
+                let start = Instant::now();
+                t.fill_without_stripe(&trace, &w, nu, SlotWitnessDest {
+                    z: &mut z, a: &mut a, b: &mut b_buf,
+                    elide_padding_writes: true, dead_padding_unread: true,
+                });
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            samples.remove(0);
+            samples.sort_by(|x, y| x.total_cmp(y));
+            let dig = hash_zab(&z, &a, &b_buf, 1 << nu, count, used_words);
+            println!(
+                "AVX2_BENCH_BASEMUL rows={count} threads={} num_regs={} input_regs={} compact={} no_stripe_ms={:.2} samples={samples:.2?} digest={dig}",
+                rayon::current_num_threads(),
+                t.program.num_regs,
+                t.program.num_input_regs,
+                matches!(t.program.tape, ProgramTape::Compact { .. }),
+                samples[samples.len() / 2]
+            );
+        }
+
+        // 3. Select16 (32,768 live rows in nu=15): input-packing heavy!
+        {
+            let (count, nu) = (32_768usize, 15usize);
+            let b = CircuitBuilder::new();
+            let mut sels = Vec::with_capacity(count);
+            let mut tables = Vec::with_capacity(count);
+            for _ in 0..count {
+                let s = BigUint::new_witness(&b, 4);
+                let entries: [BigUint; 16] = std::array::from_fn(|_| BigUint::new_witness(&b, 4));
+                let refs: [&BigUint; 16] = std::array::from_fn(|i| &entries[i]);
+                b.select16(s.limbs.clone().try_into().unwrap(), &refs);
+                sels.push(s);
+                tables.push(entries);
+            }
+            let trace = b.build();
+            let mut w = trace.new_witness_filler();
+            for i in 0..count {
+                let idx = i % 16;
+                let sv: [u64; 4] = std::array::from_fn(|k| (((idx as u64 >> k) & 1) << 63) | (i as u64));
+                sels[i].populate_limbs(&mut w, &sv);
+                for (m, e) in tables[i].iter().enumerate() {
+                    let v = (i as u64).wrapping_mul(31).wrapping_add(m as u64 + 1);
+                    e.populate_limbs(&mut w, &[v, v ^ 0x5555, v.wrapping_mul(3), v.wrapping_mul(7)]);
+                }
+            }
+            trace.populate_wire_witness(&mut w);
+            let ids: Vec<usize> = trace
+                .ops
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| (o.kind == OpKind::Select16).then_some(i))
+                .collect();
+            let t = Template::new(OpKind::Select16, ids, 1 << nu);
+            let k = t.table.r1cs.k();
+            let used_words = t.table.r1cs.useful_bits.div_ceil(128);
+            let mut z = vec![F128::ZERO; (k / 128) << nu];
+            let mut a = vec![F128::ZERO; (k / 128) << nu];
+            let mut b_buf = vec![F128::ZERO; (k / 128) << nu];
+            let mut samples = Vec::new();
+            for _ in 0..6 {
+                let start = Instant::now();
+                t.fill_without_stripe(&trace, &w, nu, SlotWitnessDest {
+                    z: &mut z, a: &mut a, b: &mut b_buf,
+                    elide_padding_writes: true, dead_padding_unread: true,
+                });
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            samples.remove(0);
+            samples.sort_by(|x, y| x.total_cmp(y));
+            let dig = hash_zab(&z, &a, &b_buf, 1 << nu, count, used_words);
+            println!(
+                "AVX2_BENCH_SELECT16 rows={count} threads={} num_regs={} input_regs={} compact={} no_stripe_ms={:.2} samples={samples:.2?} digest={dig}",
+                rayon::current_num_threads(),
+                t.program.num_regs,
+                t.program.num_input_regs,
+                matches!(t.program.tape, ProgramTape::Compact { .. }),
+                samples[samples.len() / 2]
+            );
+        }
+
+        // 4. transpose microbenchmark (single-thread ns/call).
+        {
+            let mut tiles = [Plane::ZERO; 64];
+            let mut seed = 0x1234_5678_9abc_def0u64;
+            for p in &mut tiles {
+                for lane in p.0.iter_mut() {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    *lane = seed;
+                }
+            }
+            let iters = 200_000usize;
+            let start = Instant::now();
+            for _ in 0..iters {
+                transpose(black_box(&mut tiles));
+            }
+            let ns = start.elapsed().as_secs_f64() * 1e9 / iters as f64;
+            println!("AVX2_BENCH_TRANSPOSE lanes={LANES} ns_per_call={ns:.1} checksum={:016x}", tiles[0][0]);
+        }
+
+        // 5. Realistic mixed populate_wire_witness (mirrors N=65536 op distribution at ~1/10 scale).
+        {
+            let b = CircuitBuilder::new();
+            let ctx = Context::new(&b);
+            let fq_field = PrimeField::new(&b, BASE_MODULUS);
+            let fr_field = PrimeField::new(&b, SCALAR_MODULUS);
+            let mut cur_w = b.add_constant_64(0x1234_5678_9abc_def0);
+            let sel_cond = BigUint::new_witness(&b, 1).limbs[0];
+            let sel_alt = BigUint::new_witness(&b, 1).limbs[0];
+            for _ in 0..80_000 {
+                cur_w = b.select(sel_cond, cur_w, sel_alt);
+            }
+            for _ in 0..30_000 {
+                cur_w = b.bxor(cur_w, sel_alt);
+            }
+            let a_fq_init = BigUint::new_witness(&b, 4);
+            let mut a_fq = a_fq_init.clone();
+            let b_fq = BigUint::new_witness(&b, 4);
+            for _ in 0..10_000 {
+                a_fq = fq_field.mul(&b, &a_fq, &b_fq);
+            }
+            for _ in 0..35_000 {
+                a_fq = fq_field.add(&b, &a_fq, &b_fq);
+                a_fq = fq_field.sub(&b, &a_fq, &b_fq);
+            }
+            let a_fr_init = BigUint::new_witness(&b, 4);
+            let mut a_fr = a_fr_init.clone();
+            let b_fr = BigUint::new_witness(&b, 4);
+            for _ in 0..6_500 {
+                a_fr = fr_field.mul(&b, &a_fr, &b_fr);
+            }
+            let fp2_a_init = Fp2::input(&ctx);
+            let mut fp2_a = fp2_a_init.clone();
+            let fp2_b = Fp2::input(&ctx);
+            for _ in 0..40_000 {
+                fp2_a = fp2_a.mul(&ctx, &fp2_b);
+            }
+            for _ in 0..2_000 {
+                fp2_a = fp2_a.nonresidue(&ctx);
+            }
+            let fp6_a_init = Fp6::input(&ctx);
+            let mut fp6_a = fp6_a_init.clone();
+            let fp6_b = Fp6::input(&ctx);
+            for _ in 0..6_000 {
+                fp6_a = fp6_a.mul(&ctx, &fp6_b);
+            }
+            let trace = b.build();
+            let mut init = trace.new_witness_filler();
+            init[sel_cond] = 1u64 << 63;
+            init[sel_alt] = 0xdead_beef_cafe_babe;
+            a_fq_init.populate_limbs(&mut init, &Fq::from(7u64).into_bigint().0);
+            b_fq.populate_limbs(&mut init, &Fq::from(13u64).into_bigint().0);
+            a_fr_init.populate_limbs(&mut init, &Fr::from(11u64).into_bigint().0);
+            b_fr.populate_limbs(&mut init, &Fr::from(17u64).into_bigint().0);
+            fp2_a_init.populate(&mut init, Fq2::new(Fq::from(3u64), Fq::from(5u64)));
+            fp2_b.populate(&mut init, Fq2::new(Fq::from(19u64), Fq::from(23u64)));
+            fp6_a_init.populate(&mut init, Fq6::new(
+                Fq2::new(Fq::from(2u64), Fq::from(3u64)),
+                Fq2::new(Fq::from(5u64), Fq::from(7u64)),
+                Fq2::new(Fq::from(11u64), Fq::from(13u64)),
+            ));
+            fp6_b.populate(&mut init, Fq6::new(
+                Fq2::new(Fq::from(17u64), Fq::from(19u64)),
+                Fq2::new(Fq::from(23u64), Fq::from(29u64)),
+                Fq2::new(Fq::from(31u64), Fq::from(37u64)),
+            ));
+            let mut samples = Vec::new();
+            let mut last_hash = String::new();
+            for _ in 0..6 {
+                let mut w = init.clone();
+                let start = Instant::now();
+                trace.populate_wire_witness(&mut w);
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+                let mut h = blake3::Hasher::new();
+                for word in &w {
+                    h.update(&word.to_le_bytes());
+                }
+                last_hash = h.finalize().to_hex().to_string();
+            }
+            samples.remove(0);
+            samples.sort_by(|x, y| x.total_cmp(y));
+            println!(
+                "AVX2_BENCH_POPULATE ops={} median_ms={:.2} samples={samples:.2?} digest={last_hash}",
+                trace.ops.len(),
+                samples[samples.len() / 2]
+            );
         }
     }
 
