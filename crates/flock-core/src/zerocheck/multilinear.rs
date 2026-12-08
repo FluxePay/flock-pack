@@ -58,8 +58,8 @@ use {
     target_feature = "vpclmulqdq"
 ))]
 use crate::zerocheck::multilinear::kernels::x86_64_avx2::{
-    fold_and_message_contig_avx2, fold2_packed_all_live_1tab_avx2, round23_msgs_all_live_avx2,
-    round23_msgs_chunk_avx2,
+    fold_and_message_contig_avx2, fold2_and_round23_contig_avx2, fold2_packed_all_live_1tab_avx2,
+    fold2_packed_all_live_round45_1tab_avx2, round23_msgs_all_live_avx2, round23_msgs_chunk_avx2,
 };
 #[cfg(all(
     target_arch = "x86_64",
@@ -1429,6 +1429,16 @@ impl LiveLayout {
         let live_out = shrink_intervals(&self.intervals);
         let pair_cover = shrink_intervals(&live_out);
         pair_cover.iter().map(|&(s, e)| 2 * (e - s)).sum()
+    }
+
+    /// Exact compacted output length of one 4->1 sparse lookahead round from
+    /// `self` (four slots per quad in the quad-aligned cover of two halvings).
+    pub fn folded2_quad_cover_len(&self) -> usize {
+        let live_half = shrink_intervals(&self.intervals);
+        let live_quarter = shrink_intervals(&live_half);
+        let pair_cover = shrink_intervals(&live_quarter);
+        let quad_cover = shrink_intervals(&pair_cover);
+        quad_cover.iter().map(|&(s, e)| 4 * (e - s)).sum()
     }
 }
 
@@ -4250,6 +4260,688 @@ pub fn fold2_packed_round4_sparse(
     (a_out, b_out, r_next[0] * sum1, sum_inf, store_out)
 }
 
+#[inline(always)]
+fn accum_quad_scalar(a: [F128; 4], b: [F128; 4], wt: F128, acc: &mut [F256Unreduced; 8]) {
+    let (a0w, a1w, a2w, a3w) = (wt * a[0], wt * a[1], wt * a[2], wt * a[3]);
+    acc[0] ^= a1w.mul_unreduced(b[1]);
+    acc[1] ^= (a0w + a1w).mul_unreduced(b[0] + b[1]);
+    acc[2] ^= a3w.mul_unreduced(b[3]);
+    acc[3] ^= (a2w + a3w).mul_unreduced(b[2] + b[3]);
+    acc[4] ^= a2w.mul_unreduced(b[2]);
+    let (e_aw, e_b) = (a0w + a2w, b[0] + b[2]);
+    let (o_aw, o_b) = (a1w + a3w, b[1] + b[3]);
+    acc[5] ^= e_aw.mul_unreduced(e_b);
+    acc[6] ^= o_aw.mul_unreduced(o_b);
+    acc[7] ^= (e_aw + o_aw).mul_unreduced(e_b + o_b);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fold2_packed_round45_task(
+    task_pieces: &[(usize, usize)],
+    a_task: &mut [F128],
+    b_task: &mut [F128],
+    pairs: &[(usize, usize)],
+    a_packed: &[u8],
+    b_packed: &[u8],
+    table_ptr: *const F128,
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    scaled_ptrs: [*const F128; 4],
+    lambdas: [F128; 4],
+    eq: &SplitEqGhash,
+    kappa: F128,
+) -> (F128, F128, [F128; 6]) {
+    let [lambda0, lambda1, lambda2, lambda3] = lambdas;
+    let a_pkt = a_packed.as_ptr();
+    let b_pkt = b_packed.as_ptr();
+    let lo_mask = (1usize << eq.n_lo) - 1;
+
+    let mut p_cur = pairs.partition_point(|&(_, e)| e <= 8 * task_pieces[0].0);
+    let pair_live = |cur: &mut usize, p: usize| -> bool {
+        while *cur < pairs.len() && pairs[*cur].1 <= p {
+            *cur += 1;
+        }
+        pairs.get(*cur).is_some_and(|&(s, _)| s <= p)
+    };
+
+    let (mut s1, mut s_inf, mut wa) = (F128::ZERO, F128::ZERO, [F128::ZERO; 6]);
+    let mut local = 0usize;
+    for &(piece_s, piece_e) in task_pieces {
+        let mut q = piece_s;
+        while q < piece_e {
+            let run_end = ((((2 * q) >> eq.n_lo) + 1) << eq.n_lo)
+                .div_ceil(2)
+                .min(piece_e);
+            let mut out_run = [F128::ZERO; 8];
+            let mut acc_scalar = [F256Unreduced::ZERO; 8];
+            let mut qq = q;
+            while qq < run_end {
+                let p0 = 8 * qq;
+                while p_cur < pairs.len() && pairs[p_cur].1 <= p0 {
+                    p_cur += 1;
+                }
+                if let Some(&(s, e)) = pairs.get(p_cur)
+                    && s <= p0
+                    && p0 + 8 <= e
+                {
+                    let bulk_end = run_end.min(e / 8);
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx2",
+                        target_feature = "vpclmulqdq"
+                    ))]
+                    {
+                        let run_len = bulk_end - qq;
+                        let o0 = local + 4 * (qq - piece_s);
+                        let eq_off = (2 * qq) & lo_mask;
+                        // SAFETY: `bulk_end <= domain / 4` so bytes `[128*qq, 128*bulk_end)`
+                        // sit inside `a_packed`/`b_packed`; `table_ptr` has `8 * 256` entries;
+                        // `bulk_end <= run_end` stays inside one `eq.n_lo` block.
+                        let o = unsafe {
+                            fold2_packed_all_live_round45_1tab_avx2(
+                                table_ptr,
+                                lambda1,
+                                lambda2,
+                                lambda3,
+                                a_pkt,
+                                b_pkt,
+                                qq,
+                                bulk_end,
+                                &mut a_task[o0..o0 + 4 * run_len],
+                                &mut b_task[o0..o0 + 4 * run_len],
+                                &eq.lo[eq_off..eq_off + 2 * run_len],
+                            )
+                        };
+                        for k in 0..8 {
+                            out_run[k] += o[k];
+                        }
+                    }
+                    #[cfg(not(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx2",
+                        target_feature = "vpclmulqdq"
+                    )))]
+                    {
+                        let [t0, t1, t2, t3] = scaled_ptrs;
+                        let _ = (table_ptr, lambda0, lambda1, lambda2, lambda3);
+                        for k in qq..bulk_end {
+                            let base_bytes = k * 128;
+                            let mut aq = [F128::ZERO; 4];
+                            let mut bq = [F128::ZERO; 4];
+                            for j in 0..4usize {
+                                // SAFETY: `k < domain / 4` so `base_bytes + 128 <= a_packed.len()`.
+                                let (aj, bj) = unsafe {
+                                    fold_group4_luts(
+                                        t0,
+                                        t1,
+                                        t2,
+                                        t3,
+                                        a_pkt.add(base_bytes + j * 32),
+                                        b_pkt.add(base_bytes + j * 32),
+                                    )
+                                };
+                                aq[j] = aj;
+                                bq[j] = bj;
+                            }
+                            let o = local + 4 * (k - piece_s);
+                            a_task[o..o + 4].copy_from_slice(&aq);
+                            b_task[o..o + 4].copy_from_slice(&bq);
+                            let wt = eq.lo[(2 * k + 1) & lo_mask];
+                            accum_quad_scalar(aq, bq, wt, &mut acc_scalar);
+                        }
+                    }
+                    qq = bulk_end;
+                } else {
+                    let mut fold_one = |g: usize| -> (F128, F128) {
+                        let p_e = 2 * g;
+                        let p_o = p_e + 1;
+                        let e_ok = pair_live(&mut p_cur, p_e);
+                        let o_ok = pair_live(&mut p_cur, p_o);
+                        if !e_ok && !o_ok {
+                            return (F128::ZERO, F128::ZERO);
+                        }
+                        let base = g * 32;
+                        #[cfg(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        ))]
+                        {
+                            let mut ag = F128::ZERO;
+                            let mut bg = F128::ZERO;
+                            // SAFETY: `g < domain` so `base + 32 <= a_packed.len()`.
+                            if e_ok {
+                                unsafe {
+                                    ag += lambda0 * fold_row_lut8(table_ptr, a_pkt.add(base));
+                                    bg += lambda0 * fold_row_lut8(table_ptr, b_pkt.add(base));
+                                    ag += lambda1 * fold_row_lut8(table_ptr, a_pkt.add(base + 8));
+                                    bg += lambda1 * fold_row_lut8(table_ptr, b_pkt.add(base + 8));
+                                }
+                            }
+                            if o_ok {
+                                unsafe {
+                                    ag += lambda2 * fold_row_lut8(table_ptr, a_pkt.add(base + 16));
+                                    bg += lambda2 * fold_row_lut8(table_ptr, b_pkt.add(base + 16));
+                                    ag += lambda3 * fold_row_lut8(table_ptr, a_pkt.add(base + 24));
+                                    bg += lambda3 * fold_row_lut8(table_ptr, b_pkt.add(base + 24));
+                                }
+                            }
+                            (ag, bg)
+                        }
+                        #[cfg(not(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx2",
+                            target_feature = "vpclmulqdq"
+                        )))]
+                        {
+                            let [t0, t1, t2, t3] = scaled_ptrs;
+                            let _ = (table_ptr, lambda0, lambda1, lambda2, lambda3);
+                            // SAFETY: `g < domain` so `base + 32 <= a_packed.len()`.
+                            if e_ok && o_ok {
+                                return unsafe {
+                                    fold_group4_luts(t0, t1, t2, t3, a_pkt.add(base), b_pkt.add(base))
+                                };
+                            }
+                            let mut ag = F128::ZERO;
+                            let mut bg = F128::ZERO;
+                            if e_ok {
+                                unsafe {
+                                    fold_pair_luts_accum(
+                                        t0,
+                                        t1,
+                                        a_pkt.add(base),
+                                        b_pkt.add(base),
+                                        &mut ag,
+                                        &mut bg,
+                                    );
+                                }
+                            }
+                            if o_ok {
+                                unsafe {
+                                    fold_pair_luts_accum(
+                                        t2,
+                                        t3,
+                                        a_pkt.add(base + 16),
+                                        b_pkt.add(base + 16),
+                                        &mut ag,
+                                        &mut bg,
+                                    );
+                                }
+                            }
+                            (ag, bg)
+                        }
+                    };
+                    let mut aq = [F128::ZERO; 4];
+                    let mut bq = [F128::ZERO; 4];
+                    for j in 0..4usize {
+                        let (aj, bj) = fold_one(4 * qq + j);
+                        aq[j] = aj;
+                        bq[j] = bj;
+                    }
+                    let o = local + 4 * (qq - piece_s);
+                    a_task[o..o + 4].copy_from_slice(&aq);
+                    b_task[o..o + 4].copy_from_slice(&bq);
+                    let wt = eq.lo[(2 * qq + 1) & lo_mask];
+                    accum_quad_scalar(aq, bq, wt, &mut acc_scalar);
+                    qq += 1;
+                }
+            }
+            for k in 0..8 {
+                out_run[k] += acc_scalar[k].reduce();
+            }
+            let eq_h = eq.hi[(2 * q) >> eq.n_lo];
+            s1 += eq_h * (kappa * out_run[0] + out_run[2]);
+            s_inf += eq_h * (kappa * out_run[1] + out_run[3]);
+            for (w, &v) in wa.iter_mut().zip(&out_run[2..]) {
+                *w += eq_h * v;
+            }
+            q = run_end;
+        }
+        local += 4 * (piece_e - piece_s);
+    }
+    (s1, s_inf, wa)
+}
+
+/// Pass 2 (lookahead) of the streaming sparse R2->5 pipeline: binds `rho1` and
+/// `rho2` directly from `(a_packed, b_packed)` into quad-aligned quarter-level
+/// `(a_out, b_out)` and emits BOTH round 4's wire message `(m4_1, m4_inf)` and
+/// round 5's deferred quadratic `la5` in a single L1-tiled pass.
+///
+/// Requires `domain >= 8` (power of 2) and `r_next[1] != F128::ZERO`.
+/// Transcript-identical to [`fold2_packed_round4_sparse`] followed by a round-5
+/// pass, while eliminating the `N/8` intermediate buffer and DRAM round trip.
+#[allow(clippy::too_many_arguments)]
+pub fn fold2_packed_round45_sparse(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    pairs: &[(usize, usize)],
+    groups: &LiveLayout,
+    table: &UniSkipFoldTable,
+    rho1: F128,
+    rho2: F128,
+    r_next: &[F128],
+    domain: usize,
+) -> (Vec<F128>, Vec<F128>, F128, F128, DeferredRoundMsg, LiveLayout) {
+    let nc = table.n_chunks;
+    assert_eq!(nc, 8);
+    assert!(domain.is_power_of_two() && domain >= 8);
+    assert_eq!(r_next.len(), domain.trailing_zeros() as usize);
+    assert_eq!(a_packed.len(), domain * 4 * nc);
+    assert_eq!(b_packed.len(), domain * 4 * nc);
+    debug_assert!(groups.intervals().last().is_none_or(|&(_, e)| e <= domain));
+    let r1 = r_next[1];
+    assert_ne!(
+        r1,
+        F128::ZERO,
+        "fold2_packed_round45_sparse requires nonzero r_next[1]"
+    );
+
+    let one_plus_r1 = F128::ONE + rho1;
+    let one_plus_r2 = F128::ONE + rho2;
+    let lambdas = [
+        one_plus_r1 * one_plus_r2,
+        rho1 * one_plus_r2,
+        one_plus_r1 * rho2,
+        rho1 * rho2,
+    ];
+
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    let (table_l0, table_l1, table_l2, table_l3) = (
+        table.scaled_linear(lambdas[0]),
+        table.scaled_linear(lambdas[1]),
+        table.scaled_linear(lambdas[2]),
+        table.scaled_linear(lambdas[3]),
+    );
+
+    let n_vars = r_next.len() - 1;
+    let eq = SplitEqGhash::with_n_hi(
+        &r_next[1..],
+        SplitEqGhash::MAX_N_HI.min(n_vars.saturating_sub(1)),
+    );
+    assert!(
+        eq.n_lo >= 1,
+        "fold2_packed_round45_sparse needs lo_size >= 2"
+    );
+    let kappa = (F128::ONE + r1) * r1.inv();
+
+    let pair_cover = shrink_intervals(groups.intervals());
+    let quad_cover = shrink_intervals(&pair_cover);
+    let store_out = LiveLayout::new(quad_cover.iter().map(|&(s, e)| (4 * s, 4 * e)).collect());
+    let mut a_out = take_f128(store_out.len());
+    let mut b_out = take_f128(store_out.len());
+
+    const CHUNK_QUADS: usize = 1 << 11;
+    let live_quads: usize = quad_cover.iter().map(|&(s, e)| e - s).sum();
+    let threads = current_num_threads().max(1);
+    let target = (live_quads / (4 * threads)).clamp(1 << 7, CHUNK_QUADS);
+    let (pieces, tasks) = balanced_interval_tasks(&quad_cover, target);
+    let mut work: Vec<(&[(usize, usize)], &mut [F128], &mut [F128])> =
+        Vec::with_capacity(tasks.len());
+    {
+        let mut a_rem: &mut [F128] = &mut a_out[..];
+        let mut b_rem: &mut [F128] = &mut b_out[..];
+        for t in &tasks {
+            let span: usize = pieces[t.clone()].iter().map(|&(s, e)| 4 * (e - s)).sum();
+            let (a_task, rest) = take(&mut a_rem).split_at_mut(span);
+            a_rem = rest;
+            let (b_task, rest) = take(&mut b_rem).split_at_mut(span);
+            b_rem = rest;
+            work.push((&pieces[t.clone()], a_task, b_task));
+        }
+    }
+
+    let base_table_addr = table.data.as_ptr() as usize;
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    let scaled_addrs = [
+        table_l0.as_ptr() as usize,
+        table_l1.as_ptr() as usize,
+        table_l2.as_ptr() as usize,
+        table_l3.as_ptr() as usize,
+    ];
+
+    let (sum1, sum_inf, agg) = work
+        .into_par_iter()
+        .map(|(task_pieces, a_task, b_task)| {
+            fold2_packed_round45_task(
+                task_pieces,
+                a_task,
+                b_task,
+                pairs,
+                a_packed,
+                b_packed,
+                base_table_addr as *const F128,
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                )))]
+                [
+                    scaled_addrs[0] as *const F128,
+                    scaled_addrs[1] as *const F128,
+                    scaled_addrs[2] as *const F128,
+                    scaled_addrs[3] as *const F128,
+                ],
+                lambdas,
+                &eq,
+                kappa,
+            )
+        })
+        .reduce(
+            || (F128::ZERO, F128::ZERO, [F128::ZERO; 6]),
+            |(s1, si, mut wa), (c1, ci, wb)| {
+                for (a, v) in wa.iter_mut().zip(wb.iter()) {
+                    *a += *v;
+                }
+                (s1 + c1, si + ci, wa)
+            },
+        );
+
+    let r1_inv = r1.inv();
+    let la5 = deferred_msg_from_w([
+        r1_inv * agg[2],
+        r1_inv * agg[0],
+        r1_inv * agg[1],
+        r1_inv * agg[3],
+        r1_inv * agg[4],
+        r1_inv * agg[5],
+    ]);
+    (a_out, b_out, r_next[0] * sum1, sum_inf, la5, store_out)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fold2_lookahead_sparse_task(
+    task_pieces: &[(usize, usize)],
+    a_task: &mut [F128],
+    b_task: &mut [F128],
+    a: &[F128],
+    b: &[F128],
+    store_in: &LiveLayout,
+    lambdas: [F128; 3],
+    eq: &SplitEqGhash,
+    kappa: F128,
+) -> (F128, F128, [F128; 6]) {
+    let [lambda1, lambda2, lambda3] = lambdas;
+    let intervals = store_in.intervals();
+    let lo_mask = (1usize << eq.n_lo) - 1;
+    let mut cur = store_in.seek(16 * task_pieces[0].0);
+    let read2 = |cur: &mut usize, y: usize| -> (F128, F128) {
+        match store_in.rank(cur, y) {
+            Some(i) => (a[i], b[i]),
+            None => (F128::ZERO, F128::ZERO),
+        }
+    };
+
+    let (mut s1, mut s_inf, mut wa) = (F128::ZERO, F128::ZERO, [F128::ZERO; 6]);
+    let mut local = 0usize;
+    for &(piece_s, piece_e) in task_pieces {
+        let mut q = piece_s;
+        while q < piece_e {
+            let run_end = ((((2 * q) >> eq.n_lo) + 1) << eq.n_lo)
+                .div_ceil(2)
+                .min(piece_e);
+            let mut out_run = [F128::ZERO; 8];
+            let mut acc_scalar = [F256Unreduced::ZERO; 8];
+            let mut qq = q;
+            while qq < run_end {
+                let y0 = 16 * qq;
+                while cur < intervals.len() && intervals[cur].1 <= y0 {
+                    cur += 1;
+                }
+                if let Some(&(s, e)) = intervals.get(cur)
+                    && s <= y0
+                    && y0 + 16 <= e
+                {
+                    let bulk_end = run_end.min(e / 16);
+                    let base = store_in.offset_of(cur) + (y0 - s);
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx2",
+                        target_feature = "vpclmulqdq"
+                    ))]
+                    {
+                        let run_len = bulk_end - qq;
+                        let o0 = local + 4 * (qq - piece_s);
+                        let eq_off = (2 * qq) & lo_mask;
+                        // SAFETY: `s <= 16*qq` and `16*bulk_end <= e` guarantee
+                        // `a[base..base+16*run_len]` and `b[base..base+16*run_len]`
+                        // are in bounds; `bulk_end <= run_end` stays inside one
+                        // `eq.n_lo` block; `o0..o0+4*run_len` sits inside `a_task`/`b_task`.
+                        let o = unsafe {
+                            fold2_and_round23_contig_avx2(
+                                &a[base..base + 16 * run_len],
+                                &b[base..base + 16 * run_len],
+                                &mut a_task[o0..o0 + 4 * run_len],
+                                &mut b_task[o0..o0 + 4 * run_len],
+                                lambda1,
+                                lambda2,
+                                lambda3,
+                                &eq.lo[eq_off..eq_off + 2 * run_len],
+                            )
+                        };
+                        for k in 0..8 {
+                            out_run[k] += o[k];
+                        }
+                    }
+                    #[cfg(not(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx2",
+                        target_feature = "vpclmulqdq"
+                    )))]
+                    for k in qq..bulk_end {
+                        let i = base + 16 * (k - qq);
+                        let mut aq = [F128::ZERO; 4];
+                        let mut bq = [F128::ZERO; 4];
+                        for j in 0..4usize {
+                            let b4 = i + 4 * j;
+                            let a0 = a[b4];
+                            let b0 = b[b4];
+                            aq[j] = a0
+                                + lambda1 * (a[b4 + 1] + a0)
+                                + lambda2 * (a[b4 + 2] + a0)
+                                + lambda3 * (a[b4 + 3] + a0);
+                            bq[j] = b0
+                                + lambda1 * (b[b4 + 1] + b0)
+                                + lambda2 * (b[b4 + 2] + b0)
+                                + lambda3 * (b[b4 + 3] + b0);
+                        }
+                        let o = local + 4 * (k - piece_s);
+                        a_task[o..o + 4].copy_from_slice(&aq);
+                        b_task[o..o + 4].copy_from_slice(&bq);
+                        let wt = eq.lo[(2 * k + 1) & lo_mask];
+                        accum_quad_scalar(aq, bq, wt, &mut acc_scalar);
+                    }
+                    qq = bulk_end;
+                } else {
+                    let mut aq = [F128::ZERO; 4];
+                    let mut bq = [F128::ZERO; 4];
+                    for j in 0..4usize {
+                        let y4 = y0 + 4 * j;
+                        let (a0, b0) = read2(&mut cur, y4);
+                        let (a1, b1) = read2(&mut cur, y4 + 1);
+                        let (a2, b2) = read2(&mut cur, y4 + 2);
+                        let (a3, b3) = read2(&mut cur, y4 + 3);
+                        aq[j] = a0
+                            + lambda1 * (a1 + a0)
+                            + lambda2 * (a2 + a0)
+                            + lambda3 * (a3 + a0);
+                        bq[j] = b0
+                            + lambda1 * (b1 + b0)
+                            + lambda2 * (b2 + b0)
+                            + lambda3 * (b3 + b0);
+                    }
+                    let o = local + 4 * (qq - piece_s);
+                    a_task[o..o + 4].copy_from_slice(&aq);
+                    b_task[o..o + 4].copy_from_slice(&bq);
+                    let wt = eq.lo[(2 * qq + 1) & lo_mask];
+                    accum_quad_scalar(aq, bq, wt, &mut acc_scalar);
+                    qq += 1;
+                }
+            }
+            for k in 0..8 {
+                out_run[k] += acc_scalar[k].reduce();
+            }
+            let eq_h = eq.hi[(2 * q) >> eq.n_lo];
+            s1 += eq_h * (kappa * out_run[0] + out_run[2]);
+            s_inf += eq_h * (kappa * out_run[1] + out_run[3]);
+            for (w, &v) in wa.iter_mut().zip(&out_run[2..]) {
+                *w += eq_h * v;
+            }
+            q = run_end;
+        }
+        local += 4 * (piece_e - piece_s);
+    }
+    (s1, s_inf, wa)
+}
+
+/// 4->1 sparse lookahead tail pass: folds two deferred challenges `(rho_a, rho_b)`
+/// at once from `domain` into quad-aligned `domain / 4`, while emitting BOTH
+/// the current round's wire message `(m1, m_inf)` and the next round's deferred
+/// quadratic `DeferredRoundMsg` in a single L1-tiled pass.
+///
+/// Requires `domain >= 32` (power of 2, so `domain_out = domain / 4 >= 8`),
+/// `r_next.len() == log2(domain / 4)`, and `r_next[1] != F128::ZERO`.
+#[allow(clippy::too_many_arguments)]
+pub fn fold2_lookahead_sparse_into(
+    a: &[F128],
+    b: &[F128],
+    a_out: &mut [F128],
+    b_out: &mut [F128],
+    rho_a: F128,
+    rho_b: F128,
+    r_next: &[F128],
+    store_in: &LiveLayout,
+    domain: usize,
+) -> (F128, F128, DeferredRoundMsg, LiveLayout) {
+    assert!(domain.is_power_of_two() && domain >= 32);
+    assert_eq!(a.len(), store_in.len());
+    assert_eq!(b.len(), store_in.len());
+    let domain_out = domain / 4;
+    let log_out = domain_out.trailing_zeros() as usize;
+    assert_eq!(r_next.len(), log_out);
+    let r1 = r_next[1];
+    assert_ne!(
+        r1,
+        F128::ZERO,
+        "fold2_lookahead_sparse_into requires nonzero r_next[1]"
+    );
+    debug_assert!(store_in.intervals().last().is_none_or(|&(_, e)| e <= domain));
+
+    let lambdas = [
+        rho_a * (F128::ONE + rho_b),
+        (F128::ONE + rho_a) * rho_b,
+        rho_a * rho_b,
+    ];
+
+    let n_vars = r_next.len() - 1;
+    let eq = SplitEqGhash::with_n_hi(
+        &r_next[1..],
+        SplitEqGhash::MAX_N_HI.min(n_vars.saturating_sub(1)),
+    );
+    assert!(
+        eq.n_lo >= 1,
+        "fold2_lookahead_sparse_into needs lo_size >= 2"
+    );
+    let kappa = (F128::ONE + r1) * r1.inv();
+
+    let live_half = shrink_intervals(store_in.intervals());
+    let live_quarter = shrink_intervals(&live_half);
+    let pair_cover = shrink_intervals(&live_quarter);
+    let quad_cover = shrink_intervals(&pair_cover);
+    let store_out = LiveLayout::new(quad_cover.iter().map(|&(s, e)| (4 * s, 4 * e)).collect());
+    assert!(a_out.len() >= store_out.len() && b_out.len() >= store_out.len());
+
+    const CHUNK_QUADS: usize = 1 << 11;
+    let live_quads: usize = quad_cover.iter().map(|&(s, e)| e - s).sum();
+    let threads = current_num_threads().max(1);
+    let target = (live_quads / (4 * threads)).clamp(1 << 7, CHUNK_QUADS);
+    let (pieces, tasks) = balanced_interval_tasks(&quad_cover, target);
+    let mut work: Vec<(&[(usize, usize)], &mut [F128], &mut [F128])> =
+        Vec::with_capacity(tasks.len());
+    {
+        let mut a_rem: &mut [F128] = &mut a_out[..store_out.len()];
+        let mut b_rem: &mut [F128] = &mut b_out[..store_out.len()];
+        for t in &tasks {
+            let span: usize = pieces[t.clone()].iter().map(|&(s, e)| 4 * (e - s)).sum();
+            let (a_task, rest) = take(&mut a_rem).split_at_mut(span);
+            a_rem = rest;
+            let (b_task, rest) = take(&mut b_rem).split_at_mut(span);
+            b_rem = rest;
+            work.push((&pieces[t.clone()], a_task, b_task));
+        }
+    }
+
+    let (sum1, sum_inf, agg) = if work.len() <= 1 {
+        work.into_iter().fold(
+            (F128::ZERO, F128::ZERO, [F128::ZERO; 6]),
+            |(s1, si, mut wa), (task_pieces, a_task, b_task)| {
+                let (c1, ci, wb) = fold2_lookahead_sparse_task(
+                    task_pieces,
+                    a_task,
+                    b_task,
+                    a,
+                    b,
+                    store_in,
+                    lambdas,
+                    &eq,
+                    kappa,
+                );
+                for (x, v) in wa.iter_mut().zip(wb.iter()) {
+                    *x += *v;
+                }
+                (s1 + c1, si + ci, wa)
+            },
+        )
+    } else {
+        work.into_par_iter()
+            .map(|(task_pieces, a_task, b_task)| {
+                fold2_lookahead_sparse_task(
+                    task_pieces,
+                    a_task,
+                    b_task,
+                    a,
+                    b,
+                    store_in,
+                    lambdas,
+                    &eq,
+                    kappa,
+                )
+            })
+            .reduce(
+                || (F128::ZERO, F128::ZERO, [F128::ZERO; 6]),
+                |(s1, si, mut wa), (c1, ci, wb)| {
+                    for (x, v) in wa.iter_mut().zip(wb.iter()) {
+                        *x += *v;
+                    }
+                    (s1 + c1, si + ci, wa)
+                },
+            )
+    };
+
+    let r1_inv = r1.inv();
+    let la_next = deferred_msg_from_w([
+        r1_inv * agg[2],
+        r1_inv * agg[0],
+        r1_inv * agg[1],
+        r1_inv * agg[3],
+        r1_inv * agg[4],
+        r1_inv * agg[5],
+    ]);
+    (r_next[0] * sum1, sum_inf, la_next, store_out)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_arch = "aarch64")]
@@ -5597,6 +6289,146 @@ mod tests {
                 c1.lo ^ c1.hi,
                 c2.lo ^ c2.hi,
                 c3.lo ^ c3.hi,
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_round45_and_fold2_lookahead_matches_classic_bit_identical() {
+        use super::{
+            PaddingRun, PaddingSpec, UniSkipFoldTable, eval_deferred_round_msg, expand_to_dense,
+            fold_and_round_pair_sparse_into, fold2_lookahead_sparse_into,
+            fold2_packed_round4_sparse, fold2_packed_round45_sparse, uni_skip_round23_msgs_sparse,
+        };
+        use crate::test_rng::Rng;
+
+        let mut rng = Rng::new(0x45_100A_E4D1);
+        let k_skip = 6usize;
+        // Multi-run irregular padding with odd boundaries, sparse gaps, and interior all-live runs.
+        for (m, runs) in [
+            (
+                14usize,
+                vec![
+                    PaddingRun { k_log: 10, useful_bits_per_block: 600, n_blocks: 3 },
+                    PaddingRun { k_log: 10, useful_bits_per_block: 0, n_blocks: 1 },
+                    PaddingRun { k_log: 10, useful_bits_per_block: 1024, n_blocks: 2 },
+                    PaddingRun { k_log: 10, useful_bits_per_block: 333, n_blocks: 5 },
+                    PaddingRun { k_log: 10, useful_bits_per_block: 0, n_blocks: 5 },
+                ],
+            ),
+            (
+                16usize,
+                vec![
+                    PaddingRun { k_log: 11, useful_bits_per_block: 1700, n_blocks: 7 },
+                    PaddingRun { k_log: 11, useful_bits_per_block: 0, n_blocks: 5 },
+                    PaddingRun { k_log: 11, useful_bits_per_block: 2048, n_blocks: 6 },
+                    PaddingRun { k_log: 11, useful_bits_per_block: 137, n_blocks: 9 },
+                    PaddingRun { k_log: 11, useful_bits_per_block: 0, n_blocks: 5 },
+                ],
+            ),
+        ] {
+            let padding = PaddingSpec::from_runs(runs);
+            let n_bytes = (1usize << m) / 8;
+            let mut a_packed = vec![0u8; n_bytes];
+            let mut b_packed = vec![0u8; n_bytes];
+            for (s, e) in padding.useful_intervals() {
+                for bit in s..e {
+                    if rng.next_u64() & 1 == 1 {
+                        a_packed[bit / 8] |= 1u8 << (bit % 8);
+                    }
+                    // Mix all-ones, constant-mask, all-zero, and random b regions.
+                    let blk = (bit / 512) % 5;
+                    let b_bit = match blk {
+                        0 => true,                         // all-ones b
+                        1 => false,                        // all-zero b
+                        2 => ((bit % 64) & 3) == 1,        // constant non-ones b mask
+                        _ => (rng.next_u64() & 1) == 1,    // random b
+                    };
+                    if b_bit {
+                        b_packed[bit / 8] |= 1u8 << (bit % 8);
+                    }
+                }
+            }
+            let n_mlv = m - k_skip;
+            let z = rng.f128();
+            let table = UniSkipFoldTable::new(k_skip, z);
+            let r: Vec<F128> = (0..m).map(|_| rng.f128()).collect();
+            let mut mlv_arg = vec![F128::ONE; n_mlv];
+            mlv_arg[1..].copy_from_slice(&r[k_skip + 1..]);
+            let (pairs, groups, _, _, _) = uni_skip_round23_msgs_sparse(
+                &a_packed, &b_packed, m, k_skip, &table, &mlv_arg, &padding,
+            );
+            let rho1 = rng.f128();
+            let rho2 = rng.f128();
+            let rho3 = rng.f128();
+            let rho4 = rng.f128();
+            let rho5 = rng.f128();
+            let quarter = 1usize << (n_mlv - 2);
+            let mut r_next4 = vec![F128::ONE; n_mlv - 2];
+            r_next4[1..].copy_from_slice(&r[k_skip + 3..]);
+
+            // Reference: fold2_packed_round4_sparse + two 1-round fold_and_round_pair_sparse_into passes.
+            let (a4_ref, b4_ref, m4_1_ref, m4_inf_ref, st4_ref) = fold2_packed_round4_sparse(
+                &a_packed, &b_packed, &pairs, &groups, &table, rho1, rho2, &r_next4, quarter,
+            );
+            let mut r_next5 = vec![F128::ONE; n_mlv - 3];
+            r_next5[1..].copy_from_slice(&r[k_skip + 4..]);
+            let cap5 = st4_ref.folded_pair_cover_len();
+            let (mut a5_ref, mut b5_ref) = (vec![F128::ZERO; cap5], vec![F128::ZERO; cap5]);
+            let (m5_1_ref, m5_inf_ref, st5_ref) = fold_and_round_pair_sparse_into(
+                &a4_ref, &b4_ref, &mut a5_ref, &mut b5_ref, rho3, &r_next5, &st4_ref, quarter,
+            );
+            let mut r_next6 = vec![F128::ONE; n_mlv - 4];
+            r_next6[1..].copy_from_slice(&r[k_skip + 5..]);
+            let cap6 = st5_ref.folded_pair_cover_len();
+            let (mut a6_ref, mut b6_ref) = (vec![F128::ZERO; cap6], vec![F128::ZERO; cap6]);
+            let (m6_1_ref, m6_inf_ref, st6_ref) = fold_and_round_pair_sparse_into(
+                &a5_ref, &b5_ref, &mut a6_ref, &mut b6_ref, rho4, &r_next6, &st5_ref, quarter / 2,
+            );
+            let mut r_next7 = vec![F128::ONE; n_mlv - 5];
+            r_next7[1..].copy_from_slice(&r[k_skip + 6..]);
+            let cap7 = st6_ref.folded_pair_cover_len();
+            let (mut a7_ref, mut b7_ref) = (vec![F128::ZERO; cap7], vec![F128::ZERO; cap7]);
+            let (m7_1_ref, m7_inf_ref, _st7_ref) = fold_and_round_pair_sparse_into(
+                &a6_ref, &b6_ref, &mut a7_ref, &mut b7_ref, rho5, &r_next7, &st6_ref, quarter / 4,
+            );
+
+            // Candidate: fold2_packed_round45_sparse + fold2_lookahead_sparse_into.
+            let (a4_new, b4_new, m4_1_new, m4_inf_new, la5, st4_new) = fold2_packed_round45_sparse(
+                &a_packed, &b_packed, &pairs, &groups, &table, rho1, rho2, &r_next4, quarter,
+            );
+            let (m5_1_new, m5_inf_new) = eval_deferred_round_msg(&la5, rho3);
+            assert_eq!((m4_1_new, m4_inf_new), (m4_1_ref, m4_inf_ref), "m4 mismatch at m={m}");
+            assert_eq!((m5_1_new, m5_inf_new), (m5_1_ref, m5_inf_ref), "m5 mismatch at m={m}");
+            assert_eq!(
+                expand_to_dense(&a4_new, &st4_new, quarter),
+                expand_to_dense(&a4_ref, &st4_ref, quarter),
+                "a4 dense mismatch at m={m}"
+            );
+            assert_eq!(
+                expand_to_dense(&b4_new, &st4_new, quarter),
+                expand_to_dense(&b4_ref, &st4_ref, quarter),
+                "b4 dense mismatch at m={m}"
+            );
+
+            let cap6_new = st4_new.folded2_quad_cover_len();
+            let (mut a6_new, mut b6_new) = (vec![F128::ZERO; cap6_new], vec![F128::ZERO; cap6_new]);
+            let (m6_1_new, m6_inf_new, la7, st6_new) = fold2_lookahead_sparse_into(
+                &a4_new, &b4_new, &mut a6_new, &mut b6_new, rho3, rho4, &r_next6, &st4_new,
+                quarter,
+            );
+            let (m7_1_new, m7_inf_new) = eval_deferred_round_msg(&la7, rho5);
+            assert_eq!((m6_1_new, m6_inf_new), (m6_1_ref, m6_inf_ref), "m6 mismatch at m={m}");
+            assert_eq!((m7_1_new, m7_inf_new), (m7_1_ref, m7_inf_ref), "m7 mismatch at m={m}");
+            assert_eq!(
+                expand_to_dense(&a6_new, &st6_new, quarter / 4),
+                expand_to_dense(&a6_ref, &st6_ref, quarter / 4),
+                "a6 dense mismatch at m={m}"
+            );
+            assert_eq!(
+                expand_to_dense(&b6_new, &st6_new, quarter / 4),
+                expand_to_dense(&b6_ref, &st6_ref, quarter / 4),
+                "b6 dense mismatch at m={m}"
             );
         }
     }

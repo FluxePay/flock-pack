@@ -477,9 +477,58 @@ pub(super) mod x86_64_avx2 {
         }
     }
 
+    /// Accumulate a small L1-hot tile of `(a_buf, b_buf)` (`4 * n_quads` elements
+    /// each) weighted by `eq_lo[2*u + 1]` into the four `WideGhashX2`
+    /// accumulators. Kept out-of-line so the message loop gets all 16 YMM
+    /// registers without colliding with the LUT-fold or 4->1-fold loop's state.
+    #[inline(never)]
+    unsafe fn accum_round23_f128_tile_avx2(
+        a_ptr: *const F128,
+        b_ptr: *const F128,
+        eq_lo_ptr: *const F128,
+        n_quads: usize,
+        accs: &mut [WideGhashX2; 4],
+    ) {
+        // SAFETY: caller guarantees `4 * n_quads` elements at `a_ptr`/`b_ptr`
+        // and `2 * n_quads` elements at `eq_lo_ptr`; cfg guarantees AVX2+VPCLMULQDQ.
+        unsafe {
+            let poly = ghash_poly_x2();
+            let mut acc_p1 = accs[0];
+            let mut acc_pinf = accs[1];
+            let mut acc_w12 = accs[2];
+            let mut acc_w03 = accs[3];
+
+            for u in 0..n_quads {
+                let off = 4 * u;
+                let a01 = _mm256_loadu_si256(a_ptr.add(off).cast::<__m256i>());
+                let a23 = _mm256_loadu_si256(a_ptr.add(off + 2).cast::<__m256i>());
+                let b01 = _mm256_loadu_si256(b_ptr.add(off).cast::<__m256i>());
+                let b23 = _mm256_loadu_si256(b_ptr.add(off + 2).cast::<__m256i>());
+                let wt = _mm_loadu_si128(eq_lo_ptr.add(2 * u + 1).cast::<__m128i>());
+                round23_accum_group(
+                    a01,
+                    b01,
+                    a23,
+                    b23,
+                    wt,
+                    poly,
+                    &mut acc_p1,
+                    &mut acc_pinf,
+                    &mut acc_w12,
+                    &mut acc_w03,
+                );
+            }
+
+            accs[0] = acc_p1;
+            accs[1] = acc_pinf;
+            accs[2] = acc_w12;
+            accs[3] = acc_w03;
+        }
+    }
+
     /// Branchless interior Pass-1 chunk for streaming sparse R2->4 when every
     /// group in `[pair_idx_base, pair_idx_base + 2*n_groups)` is live.
-    /// Includes exact all-zero and all-ones `b` group shortcuts.
+    /// Includes exact all-zero, all-ones, and constant-`b` group shortcuts.
     ///
     /// # Safety
     /// `table_ptr` must point to `8 * 256` `F128` entries; `a_packed`/`b_packed`
@@ -532,16 +581,28 @@ pub(super) mod x86_64_avx2 {
                 }
 
                 let wt = _mm_loadu_si128(eq_lo.as_ptr().add(2 * u + 1).cast::<__m128i>());
-                if (b0w & b1w & b2w & b3w) == u64::MAX && ones_is_one {
-                    // b == 1 across all 4 rows: pinf_even, pinf_odd, W_e, W_o, W_eo are
-                    // identically zero; only (a1, a3)*wt and (a2, 0)*wt survive.
+                if ((b0w ^ b1w) | (b2w ^ b3w) | (b0w ^ b2w)) == 0 {
+                    // Constant b across all 4 rows: pinf_even, pinf_odd, W_e, W_o, W_eo are
+                    // identically zero; only (a1, a3)*(b*wt) and (a2, 0)*(b*wt) survive.
                     let a1 = fold_row_word_m128(table_ptr, a1w);
                     let a2 = fold_row_word_m128(table_ptr, a2w);
                     let a3 = fold_row_word_m128(table_ptr, a3w);
                     let wt2 = _mm256_broadcastsi128_si256(wt);
-                    let wt2_xor = _mm256_xor_si256(wt2, _mm256_bsrli_epi128::<8>(wt2));
-                    acc_p1.mul_acc_prexor(pack_m128x2(a1, a3), wt2, wt2_xor);
-                    acc_w03.mul_acc_prexor(pack_m128x2(a2, zero_x), wt2, wt2_xor);
+                    let bwt2 = if b0w == u64::MAX && ones_is_one {
+                        wt2
+                    } else {
+                        let bc = if b0w == u64::MAX {
+                            b_ones
+                        } else {
+                            fold_row_word_m128(table_ptr, b0w)
+                        };
+                        let bc2 = _mm256_broadcastsi128_si256(bc);
+                        let wt2_xor = _mm256_xor_si256(wt2, _mm256_bsrli_epi128::<8>(wt2));
+                        ghash_mul_x2_prexor(bc2, wt2, wt2_xor, poly)
+                    };
+                    let bwt2_xor = _mm256_xor_si256(bwt2, _mm256_bsrli_epi128::<8>(bwt2));
+                    acc_p1.mul_acc_prexor(pack_m128x2(a1, a3), bwt2, bwt2_xor);
+                    acc_w03.mul_acc_prexor(pack_m128x2(a2, zero_x), bwt2, bwt2_xor);
                     continue;
                 }
 
@@ -654,9 +715,9 @@ pub(super) mod x86_64_avx2 {
     }
 
     /// Fold one 4-row group (32 bytes of `a`, 32 bytes of `b`) using ONLY the
-    /// single 32 KiB base `UniSkipFoldTable` and combining the 4 rows via
-    /// `f0 + λ1*(f1+f0) + λ2*(f2+f0) + λ3*(f3+f0)` in 11 VPCLMULQDQ (3×3
-    /// Karatsuba unreduced + 1×2 reduction).
+    /// single 32 KiB base `UniSkipFoldTable` and F2-linear row deltas
+    /// `f0 + λ1·fold(w1⊕w0) + λ2·fold(w2⊕w0) + λ3·fold(w3⊕w0)` in 11 VPCLMULQDQ
+    /// (keeping only `f0` and `acc` live — 14 YMM total, zero spills).
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn fold_group4_1tab_m256(
@@ -679,50 +740,418 @@ pub(super) mod x86_64_avx2 {
             let a1w = u64::from_le((a_grp.add(8) as *const u64).read_unaligned());
             let a2w = u64::from_le((a_grp.add(16) as *const u64).read_unaligned());
             let a3w = u64::from_le((a_grp.add(24) as *const u64).read_unaligned());
-
-            let (a0, a1, a2, a3) = if (a0w | a1w | a2w | a3w) == 0 {
-                (zero_x, zero_x, zero_x, zero_x)
-            } else {
-                (
-                    fold_row_word_m128(table_ptr, a0w),
-                    fold_row_word_m128(table_ptr, a1w),
-                    fold_row_word_m128(table_ptr, a2w),
-                    fold_row_word_m128(table_ptr, a3w),
-                )
-            };
+            let ad1 = a1w ^ a0w;
+            let ad2 = a2w ^ a0w;
+            let ad3 = a3w ^ a0w;
 
             let b0w = u64::from_le((b_grp as *const u64).read_unaligned());
             let b1w = u64::from_le((b_grp.add(8) as *const u64).read_unaligned());
             let b2w = u64::from_le((b_grp.add(16) as *const u64).read_unaligned());
             let b3w = u64::from_le((b_grp.add(24) as *const u64).read_unaligned());
+            let bd1 = b1w ^ b0w;
+            let bd2 = b2w ^ b0w;
+            let bd3 = b3w ^ b0w;
 
-            let (b0, b1, b2, b3) = if (b0w & b1w & b2w & b3w) == u64::MAX {
-                (b_ones, b_ones, b_ones, b_ones)
-            } else if (b0w | b1w | b2w | b3w) == 0 {
-                (zero_x, zero_x, zero_x, zero_x)
+            let a_const = (ad1 | ad2 | ad3) == 0;
+            let b_const = (bd1 | bd2 | bd3) == 0;
+            if a_const && b_const {
+                let a0 = if a0w == 0 {
+                    zero_x
+                } else {
+                    fold_row_word_m128(table_ptr, a0w)
+                };
+                let b0 = if b0w == 0 {
+                    zero_x
+                } else if b0w == u64::MAX {
+                    b_ones
+                } else {
+                    fold_row_word_m128(table_ptr, b0w)
+                };
+                return (a0, b0);
+            }
+
+            let a0 = fold_row_word_m128(table_ptr, a0w);
+            let b0 = if b0w == u64::MAX {
+                b_ones
             } else {
-                (
-                    fold_row_word_m128(table_ptr, b0w),
-                    fold_row_word_m128(table_ptr, b1w),
-                    fold_row_word_m128(table_ptr, b2w),
-                    fold_row_word_m128(table_ptr, b3w),
-                )
+                fold_row_word_m128(table_ptr, b0w)
             };
-
             let f0 = pack_m128x2(a0, b0);
-            let f1 = pack_m128x2(a1, b1);
-            let f2 = pack_m128x2(a2, b2);
-            let f3 = pack_m128x2(a3, b3);
 
             let mut acc = WideGhashX2::zero();
-            acc.mul_acc_prexor(_mm256_xor_si256(f1, f0), l1, l1_xor);
-            acc.mul_acc_prexor(_mm256_xor_si256(f2, f0), l2, l2_xor);
-            acc.mul_acc_prexor(_mm256_xor_si256(f3, f0), l3, l3_xor);
+            if b_const {
+                acc.mul_acc_prexor(pack_m128x2(fold_row_word_m128(table_ptr, ad1), zero_x), l1, l1_xor);
+                acc.mul_acc_prexor(pack_m128x2(fold_row_word_m128(table_ptr, ad2), zero_x), l2, l2_xor);
+                acc.mul_acc_prexor(pack_m128x2(fold_row_word_m128(table_ptr, ad3), zero_x), l3, l3_xor);
+            } else if a_const {
+                acc.mul_acc_prexor(pack_m128x2(zero_x, fold_row_word_m128(table_ptr, bd1)), l1, l1_xor);
+                acc.mul_acc_prexor(pack_m128x2(zero_x, fold_row_word_m128(table_ptr, bd2)), l2, l2_xor);
+                acc.mul_acc_prexor(pack_m128x2(zero_x, fold_row_word_m128(table_ptr, bd3)), l3, l3_xor);
+            } else {
+                acc.mul_acc_prexor(
+                    pack_m128x2(
+                        fold_row_word_m128(table_ptr, ad1),
+                        fold_row_word_m128(table_ptr, bd1),
+                    ),
+                    l1,
+                    l1_xor,
+                );
+                acc.mul_acc_prexor(
+                    pack_m128x2(
+                        fold_row_word_m128(table_ptr, ad2),
+                        fold_row_word_m128(table_ptr, bd2),
+                    ),
+                    l2,
+                    l2_xor,
+                );
+                acc.mul_acc_prexor(
+                    pack_m128x2(
+                        fold_row_word_m128(table_ptr, ad3),
+                        fold_row_word_m128(table_ptr, bd3),
+                    ),
+                    l3,
+                    l3_xor,
+                );
+            }
             let combined = _mm256_xor_si256(f0, reduce_256_to_128_x2(acc.lo, acc.hi, poly));
             (
                 _mm256_castsi256_si128(combined),
                 _mm256_extracti128_si256::<1>(combined),
             )
+        }
+    }
+
+    /// Out-of-line Pass-2 fold sweep for a small L1-hot tile of `n_pairs`
+    /// quarter-element pairs (`2 * n_pairs` outputs written to `a_out`/`b_out`).
+    /// Separated from message accumulation so all 16 YMM registers stay
+    /// available (no spilling), and pairs two constant-`b` groups into one
+    /// 2-wide `WideGhashX2` fold (11 CLMULs for two groups instead of 22).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fold_packed_pairs_1tab_tile_avx2(
+        table_ptr: *const F128,
+        lambda1: F128,
+        lambda2: F128,
+        lambda3: F128,
+        a_pkt: *const u8,
+        b_pkt: *const u8,
+        n_pairs: usize,
+        a_out: *mut F128,
+        b_out: *mut F128,
+    ) {
+        // SAFETY: caller guarantees `64 * n_pairs` readable bytes at `a_pkt`/`b_pkt`
+        // and `2 * n_pairs` writable `F128`s at `a_out`/`b_out`.
+        unsafe {
+            let poly = ghash_poly_x2();
+            let zero_x = _mm_setzero_si128();
+            let b_ones = fold_row_word_m128(table_ptr, u64::MAX);
+            let l1 = _mm256_broadcastsi128_si256(f128_to_m128(lambda1));
+            let l2 = _mm256_broadcastsi128_si256(f128_to_m128(lambda2));
+            let l3 = _mm256_broadcastsi128_si256(f128_to_m128(lambda3));
+            let l1_xor = _mm256_xor_si256(l1, _mm256_bsrli_epi128::<8>(l1));
+            let l2_xor = _mm256_xor_si256(l2, _mm256_bsrli_epi128::<8>(l2));
+            let l3_xor = _mm256_xor_si256(l3, _mm256_bsrli_epi128::<8>(l3));
+
+            for p in 0..n_pairs {
+                let bp = b_pkt.add(p * 64);
+                let ap = a_pkt.add(p * 64);
+                let b00 = u64::from_le((bp as *const u64).read_unaligned());
+                let b01 = u64::from_le((bp.add(8) as *const u64).read_unaligned());
+                let b02 = u64::from_le((bp.add(16) as *const u64).read_unaligned());
+                let b03 = u64::from_le((bp.add(24) as *const u64).read_unaligned());
+                let b10 = u64::from_le((bp.add(32) as *const u64).read_unaligned());
+                let b11 = u64::from_le((bp.add(40) as *const u64).read_unaligned());
+                let b12 = u64::from_le((bp.add(48) as *const u64).read_unaligned());
+                let b13 = u64::from_le((bp.add(56) as *const u64).read_unaligned());
+
+                let b_both_const = (((b01 ^ b00) | (b02 ^ b00) | (b03 ^ b00))
+                    | ((b11 ^ b10) | (b12 ^ b10) | (b13 ^ b10)))
+                    == 0;
+                if b_both_const {
+                    let b_lo = if b00 == 0 {
+                        zero_x
+                    } else if b00 == u64::MAX {
+                        b_ones
+                    } else {
+                        fold_row_word_m128(table_ptr, b00)
+                    };
+                    let b_hi = if b10 == b00 {
+                        b_lo
+                    } else if b10 == 0 {
+                        zero_x
+                    } else if b10 == u64::MAX {
+                        b_ones
+                    } else {
+                        fold_row_word_m128(table_ptr, b10)
+                    };
+                    _mm256_storeu_si256(
+                        b_out.add(2 * p).cast::<__m256i>(),
+                        pack_m128x2(b_lo, b_hi),
+                    );
+
+                    let a00 = u64::from_le((ap as *const u64).read_unaligned());
+                    let a01 = u64::from_le((ap.add(8) as *const u64).read_unaligned());
+                    let a02 = u64::from_le((ap.add(16) as *const u64).read_unaligned());
+                    let a03 = u64::from_le((ap.add(24) as *const u64).read_unaligned());
+                    let a10 = u64::from_le((ap.add(32) as *const u64).read_unaligned());
+                    let a11 = u64::from_le((ap.add(40) as *const u64).read_unaligned());
+                    let a12 = u64::from_le((ap.add(48) as *const u64).read_unaligned());
+                    let a13 = u64::from_le((ap.add(56) as *const u64).read_unaligned());
+                    let a0_f0 = if a00 == 0 {
+                        zero_x
+                    } else {
+                        fold_row_word_m128(table_ptr, a00)
+                    };
+                    let a1_f0 = if a10 == 0 {
+                        zero_x
+                    } else {
+                        fold_row_word_m128(table_ptr, a10)
+                    };
+                    let f0 = pack_m128x2(a0_f0, a1_f0);
+                    let ad01 = a01 ^ a00;
+                    let ad02 = a02 ^ a00;
+                    let ad03 = a03 ^ a00;
+                    let ad11 = a11 ^ a10;
+                    let ad12 = a12 ^ a10;
+                    let ad13 = a13 ^ a10;
+                    let out_a = if (ad01 | ad02 | ad03 | ad11 | ad12 | ad13) == 0 {
+                        f0
+                    } else {
+                        let mut acc = WideGhashX2::zero();
+                        acc.mul_acc_prexor(
+                            pack_m128x2(
+                                fold_row_word_m128(table_ptr, ad01),
+                                fold_row_word_m128(table_ptr, ad11),
+                            ),
+                            l1,
+                            l1_xor,
+                        );
+                        acc.mul_acc_prexor(
+                            pack_m128x2(
+                                fold_row_word_m128(table_ptr, ad02),
+                                fold_row_word_m128(table_ptr, ad12),
+                            ),
+                            l2,
+                            l2_xor,
+                        );
+                        acc.mul_acc_prexor(
+                            pack_m128x2(
+                                fold_row_word_m128(table_ptr, ad03),
+                                fold_row_word_m128(table_ptr, ad13),
+                            ),
+                            l3,
+                            l3_xor,
+                        );
+                        _mm256_xor_si256(f0, reduce_256_to_128_x2(acc.lo, acc.hi, poly))
+                    };
+                    _mm256_storeu_si256(a_out.add(2 * p).cast::<__m256i>(), out_a);
+                    continue;
+                }
+
+                let (a0, b0) = fold_group4_1tab_m256(
+                    table_ptr, ap, bp, b_ones, l1, l1_xor, l2, l2_xor, l3, l3_xor, poly,
+                );
+                let (a1, b1) = fold_group4_1tab_m256(
+                    table_ptr,
+                    ap.add(32),
+                    bp.add(32),
+                    b_ones,
+                    l1,
+                    l1_xor,
+                    l2,
+                    l2_xor,
+                    l3,
+                    l3_xor,
+                    poly,
+                );
+                _mm256_storeu_si256(a_out.add(2 * p).cast::<__m256i>(), pack_m128x2(a0, a1));
+                _mm256_storeu_si256(b_out.add(2 * p).cast::<__m256i>(), pack_m128x2(b0, b1));
+            }
+        }
+    }
+
+    /// 2-wide L1-tiled AVX2+VPCLMULQDQ Pass-2 contiguous `all_live` run emitting
+    /// both Round 4's message and Round 5's deferred quadratic (`[F128; 8]`
+    /// parity aggregates) while folding 16 packed rows per quad into 4 quarter-
+    /// level `(a_out, b_out)` elements using only the 32 KiB base table.
+    ///
+    /// # Safety
+    /// `table_ptr` points to `8 * 256` `F128` entries; `a_pkt`/`b_pkt` cover
+    /// bytes `[128 * q_start, 128 * q_end)`; `a_out`/`b_out` have length
+    /// `4 * (q_end - q_start)`; `eq_lo` has length `>= 2 * (q_end - q_start)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fold2_packed_all_live_round45_1tab_avx2(
+        table_ptr: *const F128,
+        lambda1: F128,
+        lambda2: F128,
+        lambda3: F128,
+        a_pkt: *const u8,
+        b_pkt: *const u8,
+        q_start: usize,
+        q_end: usize,
+        a_out: &mut [F128],
+        b_out: &mut [F128],
+        eq_lo: &[F128],
+    ) -> [F128; 8] {
+        let n_quads = q_end - q_start;
+        debug_assert_eq!(a_out.len(), 4 * n_quads);
+        debug_assert_eq!(b_out.len(), 4 * n_quads);
+        debug_assert!(eq_lo.len() >= 2 * n_quads);
+
+        // 8 quads = 32 F128 outputs = 512 B per array (1 KiB total, L1D-hot
+        // without evicting the 32 KiB fold LUT).
+        const TILE_QUADS: usize = 8;
+        // SAFETY: caller guarantees LUT, packed, output, and eq_lo bounds.
+        unsafe {
+            let mut accs = [WideGhashX2::zero(); 4];
+            let mut q = 0usize;
+            while q < n_quads {
+                let take = (n_quads - q).min(TILE_QUADS);
+                let byte_off = (q_start + q) * 128;
+                let out_off = 4 * q;
+                fold_packed_pairs_1tab_tile_avx2(
+                    table_ptr,
+                    lambda1,
+                    lambda2,
+                    lambda3,
+                    a_pkt.add(byte_off),
+                    b_pkt.add(byte_off),
+                    2 * take,
+                    a_out.as_mut_ptr().add(out_off),
+                    b_out.as_mut_ptr().add(out_off),
+                );
+                accum_round23_f128_tile_avx2(
+                    a_out.as_ptr().add(out_off),
+                    b_out.as_ptr().add(out_off),
+                    eq_lo.as_ptr().add(2 * q),
+                    take,
+                    &mut accs,
+                );
+                q += take;
+            }
+            finish_round23_accs(accs[0], accs[1], accs[2], accs[3])
+        }
+    }
+
+    /// Out-of-line 4->1 `F128` fold over `n_out_pairs` output pairs (`2 * n_out_pairs`
+    /// outputs from `8 * n_out_pairs` inputs) using 11 VPCLMULQDQ per 2 outputs
+    /// (`f0 + λ1·(f1+f0) + λ2·(f2+f0) + λ3·(f3+f0)`), zero YMM spills.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fold4_f128_slice_avx2(
+        src: *const F128,
+        dst: *mut F128,
+        n_out_pairs: usize,
+        l1: __m256i,
+        l1_xor: __m256i,
+        l2: __m256i,
+        l2_xor: __m256i,
+        l3: __m256i,
+        l3_xor: __m256i,
+        poly: __m256i,
+    ) {
+        // SAFETY: caller guarantees `8 * n_out_pairs` readable inputs at `src`
+        // and `2 * n_out_pairs` writable outputs at `dst`.
+        unsafe {
+            for k in 0..n_out_pairs {
+                let ip = src.add(8 * k);
+                let v0 = _mm256_loadu_si256(ip.cast::<__m256i>());
+                let v1 = _mm256_loadu_si256(ip.add(2).cast::<__m256i>());
+                let v2 = _mm256_loadu_si256(ip.add(4).cast::<__m256i>());
+                let v3 = _mm256_loadu_si256(ip.add(6).cast::<__m256i>());
+
+                let f0 = _mm256_permute2x128_si256::<0x20>(v0, v2);
+                let f1 = _mm256_permute2x128_si256::<0x31>(v0, v2);
+                let f2 = _mm256_permute2x128_si256::<0x20>(v1, v3);
+                let f3 = _mm256_permute2x128_si256::<0x31>(v1, v3);
+
+                let mut acc = WideGhashX2::zero();
+                acc.mul_acc_prexor(_mm256_xor_si256(f1, f0), l1, l1_xor);
+                acc.mul_acc_prexor(_mm256_xor_si256(f2, f0), l2, l2_xor);
+                acc.mul_acc_prexor(_mm256_xor_si256(f3, f0), l3, l3_xor);
+                let out = _mm256_xor_si256(f0, reduce_256_to_128_x2(acc.lo, acc.hi, poly));
+                _mm256_storeu_si256(dst.add(2 * k).cast::<__m256i>(), out);
+            }
+        }
+    }
+
+    /// 2-wide L1-tiled AVX2+VPCLMULQDQ 4->1 `F128` fold plus two-round deferred
+    /// message accumulation over a contiguous run of `n_quads = a_out.len() / 4`
+    /// output quads (`16 * n_quads` inputs -> `4 * n_quads` outputs).
+    ///
+    /// # Safety
+    /// `a_out.len() == b_out.len() == 4 * n_quads`,
+    /// `a_in.len() == b_in.len() == 16 * n_quads`,
+    /// `eq_lo.len() >= 2 * n_quads`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fold2_and_round23_contig_avx2(
+        a_in: &[F128],
+        b_in: &[F128],
+        a_out: &mut [F128],
+        b_out: &mut [F128],
+        lambda1: F128,
+        lambda2: F128,
+        lambda3: F128,
+        eq_lo: &[F128],
+    ) -> [F128; 8] {
+        debug_assert_eq!(a_out.len() % 4, 0);
+        let n_quads = a_out.len() / 4;
+        debug_assert_eq!(b_out.len(), 4 * n_quads);
+        debug_assert_eq!(a_in.len(), 16 * n_quads);
+        debug_assert_eq!(b_in.len(), 16 * n_quads);
+        debug_assert!(eq_lo.len() >= 2 * n_quads);
+
+        const TILE_QUADS: usize = 32;
+        // SAFETY: length invariants bound every load/store; cfg guarantees AVX2+VPCLMULQDQ.
+        unsafe {
+            let poly = ghash_poly_x2();
+            let l1 = _mm256_broadcastsi128_si256(f128_to_m128(lambda1));
+            let l2 = _mm256_broadcastsi128_si256(f128_to_m128(lambda2));
+            let l3 = _mm256_broadcastsi128_si256(f128_to_m128(lambda3));
+            let l1_xor = _mm256_xor_si256(l1, _mm256_bsrli_epi128::<8>(l1));
+            let l2_xor = _mm256_xor_si256(l2, _mm256_bsrli_epi128::<8>(l2));
+            let l3_xor = _mm256_xor_si256(l3, _mm256_bsrli_epi128::<8>(l3));
+
+            let mut accs = [WideGhashX2::zero(); 4];
+            let mut q = 0usize;
+            while q < n_quads {
+                let take = (n_quads - q).min(TILE_QUADS);
+                let in_off = 16 * q;
+                let out_off = 4 * q;
+                fold4_f128_slice_avx2(
+                    a_in.as_ptr().add(in_off),
+                    a_out.as_mut_ptr().add(out_off),
+                    2 * take,
+                    l1,
+                    l1_xor,
+                    l2,
+                    l2_xor,
+                    l3,
+                    l3_xor,
+                    poly,
+                );
+                fold4_f128_slice_avx2(
+                    b_in.as_ptr().add(in_off),
+                    b_out.as_mut_ptr().add(out_off),
+                    2 * take,
+                    l1,
+                    l1_xor,
+                    l2,
+                    l2_xor,
+                    l3,
+                    l3_xor,
+                    poly,
+                );
+                accum_round23_f128_tile_avx2(
+                    a_out.as_ptr().add(out_off),
+                    b_out.as_ptr().add(out_off),
+                    eq_lo.as_ptr().add(2 * q),
+                    take,
+                    &mut accs,
+                );
+                q += take;
+            }
+            finish_round23_accs(accs[0], accs[1], accs[2], accs[3])
         }
     }
 
