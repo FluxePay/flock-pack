@@ -154,13 +154,19 @@ const fn tower_fwd_byte(x: u8) -> u8 {
     FWD_LO_16[(x & 0x0f) as usize] ^ FWD_HI_16[(x >> 4) as usize]
 }
 
+/// 64-byte cache-line-aligned backing array for the 16 KiB `k_skip = 6`
+/// tower-basis inverse-NTT table so every 64-byte row fits on one L1D line.
+#[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
+#[repr(C, align(64))]
+pub(crate) struct AlignedTowerTable([u8; 256 * 64]);
+
 /// Tower-basis transformed copy of a 16 KiB `k_skip = 6` inverse-NTT table.
 /// Because the AES-to-tower isomorphism is F2-linear, pre-transforming the
 /// table eliminates both forward-isomorphism steps per K-row multiply.
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
 pub(crate) enum TowerInvTable {
     Static(&'static [u8; 256 * 64]),
-    Owned(Box<[u8; 256 * 64]>),
+    Owned(Box<AlignedTowerTable>),
 }
 
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
@@ -169,20 +175,20 @@ impl TowerInvTable {
     pub(crate) fn as_ptr(&self) -> *const u8 {
         match self {
             Self::Static(t) => t.as_ptr(),
-            Self::Owned(t) => t.as_ptr(),
+            Self::Owned(t) => t.0.as_ptr(),
         }
     }
 }
 
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
-fn build_tower_table_from_ptr(src: *const u8) -> Box<[u8; 256 * 64]> {
-    let mut out = vec![0u8; 256 * 64].into_boxed_slice();
+fn build_tower_table_from_ptr(src: *const u8) -> Box<AlignedTowerTable> {
+    let mut out = Box::new(AlignedTowerTable([0u8; 256 * 64]));
     // SAFETY: `src` points to `256 * 64` bytes from a validated `k_skip=6` table.
     let raw = unsafe { core::slice::from_raw_parts(src, 256 * 64) };
-    for (dst, &b) in out.iter_mut().zip(raw.iter()) {
+    for (dst, &b) in out.0.iter_mut().zip(raw.iter()) {
         *dst = tower_fwd_byte(b);
     }
-    out.try_into().expect("256 * 64 bytes")
+    out
 }
 
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
@@ -200,9 +206,9 @@ pub(crate) fn tower_inv_table_for(inv_table: &InvNttTableByteSingleGf8) -> Tower
                 == core::slice::from_raw_parts(cached_ptr, 256 * 64)
         };
     if matches_cached {
-        static CACHED_TOWER_K6: OnceLock<Box<[u8; 256 * 64]>> = OnceLock::new();
+        static CACHED_TOWER_K6: OnceLock<Box<AlignedTowerTable>> = OnceLock::new();
         let t = CACHED_TOWER_K6.get_or_init(|| build_tower_table_from_ptr(cached_ptr));
-        TowerInvTable::Static(t.as_ref())
+        TowerInvTable::Static(&t.0)
     } else {
         TowerInvTable::Owned(build_tower_table_from_ptr(ptr))
     }
@@ -276,56 +282,76 @@ unsafe fn apply_word_avx2(base: *const u8, word: u64) -> (__m256i, __m256i) {
 /// Tower-field `GF(2^8) ≅ GF((2^4)^2)` `vpshufb` lookup tables for AES-basis
 /// `GF(2^8)` (`x^8 + x^4 + x^3 + x + 1`). Subfield `GF(2^4) = F_2[t]/(t^4+t+1)`
 /// embedded via `w = 0x5c`, quadratic extension `Y^2 + Y + ν = 0` with `ν = 8`,
-/// `Y = 0xa2`. Every 16-byte table is duplicated across both 128-bit lanes.
+/// `Y = 0xa2`. By F2-linearity of the inverse tower isomorphism
+/// `inv(p0 + p1_nu, pm + p0) = (inv_lo[p0] ^ inv_hi[p0]) ^ inv_lo[p1_nu] ^ inv_hi[pm]`,
+/// the `exp` and `inv` shuffles are fused into three tables, saving 2 `vpshufb`,
+/// 1 `vpxor`, and 1 YMM constant register per 32-byte product.
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
 pub(crate) struct Gf8TowerTablesAvx2 {
-    inv_lo: __m256i,
-    inv_hi: __m256i,
     log: __m256i,
-    exp: __m256i,
-    exp_nu: __m256i,
+    exp_inv_01: __m256i,
+    exp_nu_inv_lo: __m256i,
+    exp_inv_hi: __m256i,
     mask_0f: __m256i,
     c14: __m256i,
 }
 
 #[cfg(all(target_feature = "avx2", not(target_feature = "gfni")))]
 impl Gf8TowerTablesAvx2 {
+    const fn fused_exp_inv_tables() -> ([u8; 32], [u8; 32], [u8; 32]) {
+        const INV_LO: [u8; 16] = [
+            0x00, 0x01, 0x5c, 0x5d, 0xe0, 0xe1, 0xbc, 0xbd, 0x50, 0x51, 0x0c, 0x0d, 0xb0, 0xb1,
+            0xec, 0xed,
+        ];
+        const INV_HI: [u8; 16] = [
+            0x00, 0xa2, 0x02, 0xa0, 0xb8, 0x1a, 0xba, 0x18, 0xdb, 0x79, 0xd9, 0x7b, 0x63, 0xc1,
+            0x61, 0xc3,
+        ];
+        const EXP: [u8; 16] = [
+            0x01, 0x02, 0x04, 0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d,
+            0x09, 0x00,
+        ];
+        const EXP_NU: [u8; 16] = [
+            0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d, 0x09, 0x01, 0x02,
+            0x04, 0x00,
+        ];
+        let mut e01 = [0u8; 32];
+        let mut enu_lo = [0u8; 32];
+        let mut e_hi = [0u8; 32];
+        let mut i = 0;
+        while i < 16 {
+            let p = EXP[i] as usize;
+            let pnu = EXP_NU[i] as usize;
+            let v01 = INV_LO[p] ^ INV_HI[p];
+            let vnu = INV_LO[pnu];
+            let vhi = INV_HI[p];
+            e01[i] = v01;
+            e01[i + 16] = v01;
+            enu_lo[i] = vnu;
+            enu_lo[i + 16] = vnu;
+            e_hi[i] = vhi;
+            e_hi[i + 16] = vhi;
+            i += 1;
+        }
+        (e01, enu_lo, e_hi)
+    }
+
     #[inline]
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn load() -> Self {
-        #[rustfmt::skip]
-        const INV_LO: [u8; 32] = [
-            0x00, 0x01, 0x5c, 0x5d, 0xe0, 0xe1, 0xbc, 0xbd, 0x50, 0x51, 0x0c, 0x0d, 0xb0, 0xb1, 0xec, 0xed,
-            0x00, 0x01, 0x5c, 0x5d, 0xe0, 0xe1, 0xbc, 0xbd, 0x50, 0x51, 0x0c, 0x0d, 0xb0, 0xb1, 0xec, 0xed,
-        ];
-        #[rustfmt::skip]
-        const INV_HI: [u8; 32] = [
-            0x00, 0xa2, 0x02, 0xa0, 0xb8, 0x1a, 0xba, 0x18, 0xdb, 0x79, 0xd9, 0x7b, 0x63, 0xc1, 0x61, 0xc3,
-            0x00, 0xa2, 0x02, 0xa0, 0xb8, 0x1a, 0xba, 0x18, 0xdb, 0x79, 0xd9, 0x7b, 0x63, 0xc1, 0x61, 0xc3,
-        ];
         #[rustfmt::skip]
         const LOG: [u8; 32] = [
             0x80, 0x00, 0x01, 0x04, 0x02, 0x08, 0x05, 0x0a, 0x03, 0x0e, 0x09, 0x07, 0x06, 0x0d, 0x0b, 0x0c,
             0x80, 0x00, 0x01, 0x04, 0x02, 0x08, 0x05, 0x0a, 0x03, 0x0e, 0x09, 0x07, 0x06, 0x0d, 0x0b, 0x0c,
         ];
-        #[rustfmt::skip]
-        const EXP: [u8; 32] = [
-            0x01, 0x02, 0x04, 0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d, 0x09, 0x00,
-            0x01, 0x02, 0x04, 0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d, 0x09, 0x00,
-        ];
-        #[rustfmt::skip]
-        const EXP_NU: [u8; 32] = [
-            0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d, 0x09, 0x01, 0x02, 0x04, 0x00,
-            0x08, 0x03, 0x06, 0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e, 0x0f, 0x0d, 0x09, 0x01, 0x02, 0x04, 0x00,
-        ];
+        const FUSED: ([u8; 32], [u8; 32], [u8; 32]) = Gf8TowerTablesAvx2::fused_exp_inv_tables();
         // SAFETY: constant 32-byte arrays; AVX2 enabled by target_feature.
         unsafe {
             Self {
-                inv_lo: _mm256_loadu_si256(INV_LO.as_ptr().cast()),
-                inv_hi: _mm256_loadu_si256(INV_HI.as_ptr().cast()),
                 log: _mm256_loadu_si256(LOG.as_ptr().cast()),
-                exp: _mm256_loadu_si256(EXP.as_ptr().cast()),
-                exp_nu: _mm256_loadu_si256(EXP_NU.as_ptr().cast()),
+                exp_inv_01: _mm256_loadu_si256(FUSED.0.as_ptr().cast()),
+                exp_nu_inv_lo: _mm256_loadu_si256(FUSED.1.as_ptr().cast()),
+                exp_inv_hi: _mm256_loadu_si256(FUSED.2.as_ptr().cast()),
                 mask_0f: _mm256_set1_epi8(0x0f),
                 c14: _mm256_set1_epi8(14),
             }
@@ -367,17 +393,11 @@ impl Gf8TowerTablesAvx2 {
             let i1 = _mm256_sub_epi8(s1, _mm256_cmpgt_epi8(s1, self.c14));
             let im = _mm256_sub_epi8(sm, _mm256_cmpgt_epi8(sm, self.c14));
 
-            let p0 = _mm256_shuffle_epi8(self.exp, i0);
-            let p1_nu = _mm256_shuffle_epi8(self.exp_nu, i1);
-            let pm = _mm256_shuffle_epi8(self.exp, im);
+            let t0 = _mm256_shuffle_epi8(self.exp_inv_01, i0);
+            let t1 = _mm256_shuffle_epi8(self.exp_nu_inv_lo, i1);
+            let tm = _mm256_shuffle_epi8(self.exp_inv_hi, im);
 
-            let r0 = _mm256_xor_si256(p0, p1_nu);
-            let r1 = _mm256_xor_si256(pm, p0);
-
-            _mm256_xor_si256(
-                _mm256_shuffle_epi8(self.inv_lo, r0),
-                _mm256_shuffle_epi8(self.inv_hi, r1),
-            )
+            _mm256_xor_si256(_mm256_xor_si256(t0, t1), tm)
         }
     }
 
@@ -1291,8 +1311,9 @@ unsafe fn transpose_16x16_pairs(
     }
 }
 
-/// Expand a 32-bit `vpmovmskb` mask `[hi16 | lo16]` into `[0, hi16, 0, lo16]`
-/// (two 128-bit lanes whose low 64-bit halves hold the 16-bit bit-planes).
+/// Expand a 32-bit `vpmovmskb` mask `[hi16 | lo16]` into `[lo16, 0, hi16, 0]`
+/// (two 128-bit lanes whose low 64-bit halves hold the 16-bit bit-planes) using
+/// a single `vpmovzxwq` with zero cross-lane `vpermq`.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx2",
@@ -1301,10 +1322,11 @@ unsafe fn transpose_16x16_pairs(
 ))]
 #[inline(always)]
 unsafe fn expand_u16_pair(m: u32) -> core::arch::x86_64::__m256i {
-    use core::arch::x86_64::{_mm_cvtsi32_si128, _mm256_cvtepu16_epi64, _mm256_permute4x64_epi64};
+    use core::arch::x86_64::{_mm_cvtsi64_si128, _mm256_cvtepu16_epi64};
     // SAFETY: avx2 enabled by cfg.
     unsafe {
-        _mm256_permute4x64_epi64::<0xDC>(_mm256_cvtepu16_epi64(_mm_cvtsi32_si128(m as i32)))
+        let x = ((m & 0xFFFF) as u64) | (((m >> 16) as u64) << 32);
+        _mm256_cvtepu16_epi64(_mm_cvtsi64_si128(x as i64))
     }
 }
 
@@ -1395,6 +1417,9 @@ unsafe fn accumulate_ab_with_psi_wide_avx2(
             let ab_pairs = transpose_16x16_pairs(chunk_ab_bytes, blk * 16);
             for j in 0..8usize {
                 let mut v = ab_pairs[j];
+                if core::arch::x86_64::_mm256_testz_si256(v, v) != 0 {
+                    continue;
+                }
                 let mut sum_lo = _mm256_setzero_si256();
                 let mut sum_hi = _mm256_setzero_si256();
                 for k in (0..8usize).rev() {
@@ -1464,38 +1489,44 @@ unsafe fn accumulate_c_packed_with_psi_wide_avx2(
             let mut e1 = c_t[1][p];
             let mut e2 = c_t[2][p];
             let mut e3 = c_t[3][p];
-            for t in (0..8usize).rev() {
-                let q0 = expand_u16_pair(_mm256_movemask_epi8(e0) as u32);
-                let q1 = expand_u16_pair(_mm256_movemask_epi8(e1) as u32);
-                let q2 = expand_u16_pair(_mm256_movemask_epi8(e2) as u32);
-                let q3 = expand_u16_pair(_mm256_movemask_epi8(e3) as u32);
-                if t > 0 {
-                    e0 = _mm256_add_epi8(e0, e0);
-                    e1 = _mm256_add_epi8(e1, e1);
-                    e2 = _mm256_add_epi8(e2, e2);
-                    e3 = _mm256_add_epi8(e3, e3);
+            let e_or = core::arch::x86_64::_mm256_or_si256(
+                core::arch::x86_64::_mm256_or_si256(e0, e1),
+                core::arch::x86_64::_mm256_or_si256(e2, e3),
+            );
+            if core::arch::x86_64::_mm256_testz_si256(e_or, e_or) == 0 {
+                for t in (0..8usize).rev() {
+                    let q0 = expand_u16_pair(_mm256_movemask_epi8(e0) as u32);
+                    let q1 = expand_u16_pair(_mm256_movemask_epi8(e1) as u32);
+                    let q2 = expand_u16_pair(_mm256_movemask_epi8(e2) as u32);
+                    let q3 = expand_u16_pair(_mm256_movemask_epi8(e3) as u32);
+                    if t > 0 {
+                        e0 = _mm256_add_epi8(e0, e0);
+                        e1 = _mm256_add_epi8(e1, e1);
+                        e2 = _mm256_add_epi8(e2, e2);
+                        e3 = _mm256_add_epi8(e3, e3);
+                    }
+                    let lo01 = _mm256_xor_si256(
+                        _mm256_clmulepi64_epi128::<0x00>(q0, p0),
+                        _mm256_clmulepi64_epi128::<0x00>(q1, p2),
+                    );
+                    let hi01 = _mm256_xor_si256(
+                        _mm256_clmulepi64_epi128::<0x10>(q0, p0),
+                        _mm256_clmulepi64_epi128::<0x10>(q1, p2),
+                    );
+                    let lo23 = _mm256_xor_si256(
+                        _mm256_clmulepi64_epi128::<0x00>(q2, p4),
+                        _mm256_clmulepi64_epi128::<0x00>(q3, p6),
+                    );
+                    let hi23 = _mm256_xor_si256(
+                        _mm256_clmulepi64_epi128::<0x10>(q2, p4),
+                        _mm256_clmulepi64_epi128::<0x10>(q3, p6),
+                    );
+                    wide_add_16x128(
+                        partial_c_0.get_unchecked_mut(p * 8 + t),
+                        _mm256_xor_si256(lo01, lo23),
+                        _mm256_xor_si256(hi01, hi23),
+                    );
                 }
-                let lo01 = _mm256_xor_si256(
-                    _mm256_clmulepi64_epi128::<0x00>(q0, p0),
-                    _mm256_clmulepi64_epi128::<0x00>(q1, p2),
-                );
-                let hi01 = _mm256_xor_si256(
-                    _mm256_clmulepi64_epi128::<0x10>(q0, p0),
-                    _mm256_clmulepi64_epi128::<0x10>(q1, p2),
-                );
-                let lo23 = _mm256_xor_si256(
-                    _mm256_clmulepi64_epi128::<0x00>(q2, p4),
-                    _mm256_clmulepi64_epi128::<0x00>(q3, p6),
-                );
-                let hi23 = _mm256_xor_si256(
-                    _mm256_clmulepi64_epi128::<0x10>(q2, p4),
-                    _mm256_clmulepi64_epi128::<0x10>(q3, p6),
-                );
-                wide_add_16x128(
-                    partial_c_0.get_unchecked_mut(p * 8 + t),
-                    _mm256_xor_si256(lo01, lo23),
-                    _mm256_xor_si256(hi01, hi23),
-                );
             }
 
             // Bank 1: odd K in {1, 3, 5, 7}.
@@ -1503,38 +1534,44 @@ unsafe fn accumulate_c_packed_with_psi_wide_avx2(
             let mut o1 = c_t[1][4 + p];
             let mut o2 = c_t[2][4 + p];
             let mut o3 = c_t[3][4 + p];
-            for t in (0..8usize).rev() {
-                let q0 = expand_u16_pair(_mm256_movemask_epi8(o0) as u32);
-                let q1 = expand_u16_pair(_mm256_movemask_epi8(o1) as u32);
-                let q2 = expand_u16_pair(_mm256_movemask_epi8(o2) as u32);
-                let q3 = expand_u16_pair(_mm256_movemask_epi8(o3) as u32);
-                if t > 0 {
-                    o0 = _mm256_add_epi8(o0, o0);
-                    o1 = _mm256_add_epi8(o1, o1);
-                    o2 = _mm256_add_epi8(o2, o2);
-                    o3 = _mm256_add_epi8(o3, o3);
+            let o_or = core::arch::x86_64::_mm256_or_si256(
+                core::arch::x86_64::_mm256_or_si256(o0, o1),
+                core::arch::x86_64::_mm256_or_si256(o2, o3),
+            );
+            if core::arch::x86_64::_mm256_testz_si256(o_or, o_or) == 0 {
+                for t in (0..8usize).rev() {
+                    let q0 = expand_u16_pair(_mm256_movemask_epi8(o0) as u32);
+                    let q1 = expand_u16_pair(_mm256_movemask_epi8(o1) as u32);
+                    let q2 = expand_u16_pair(_mm256_movemask_epi8(o2) as u32);
+                    let q3 = expand_u16_pair(_mm256_movemask_epi8(o3) as u32);
+                    if t > 0 {
+                        o0 = _mm256_add_epi8(o0, o0);
+                        o1 = _mm256_add_epi8(o1, o1);
+                        o2 = _mm256_add_epi8(o2, o2);
+                        o3 = _mm256_add_epi8(o3, o3);
+                    }
+                    let lo01 = _mm256_xor_si256(
+                        _mm256_clmulepi64_epi128::<0x00>(q0, p1),
+                        _mm256_clmulepi64_epi128::<0x00>(q1, p3),
+                    );
+                    let hi01 = _mm256_xor_si256(
+                        _mm256_clmulepi64_epi128::<0x10>(q0, p1),
+                        _mm256_clmulepi64_epi128::<0x10>(q1, p3),
+                    );
+                    let lo23 = _mm256_xor_si256(
+                        _mm256_clmulepi64_epi128::<0x00>(q2, p5),
+                        _mm256_clmulepi64_epi128::<0x00>(q3, p7),
+                    );
+                    let hi23 = _mm256_xor_si256(
+                        _mm256_clmulepi64_epi128::<0x10>(q2, p5),
+                        _mm256_clmulepi64_epi128::<0x10>(q3, p7),
+                    );
+                    wide_add_16x128(
+                        partial_c_1.get_unchecked_mut(p * 8 + t),
+                        _mm256_xor_si256(lo01, lo23),
+                        _mm256_xor_si256(hi01, hi23),
+                    );
                 }
-                let lo01 = _mm256_xor_si256(
-                    _mm256_clmulepi64_epi128::<0x00>(q0, p1),
-                    _mm256_clmulepi64_epi128::<0x00>(q1, p3),
-                );
-                let hi01 = _mm256_xor_si256(
-                    _mm256_clmulepi64_epi128::<0x10>(q0, p1),
-                    _mm256_clmulepi64_epi128::<0x10>(q1, p3),
-                );
-                let lo23 = _mm256_xor_si256(
-                    _mm256_clmulepi64_epi128::<0x00>(q2, p5),
-                    _mm256_clmulepi64_epi128::<0x00>(q3, p7),
-                );
-                let hi23 = _mm256_xor_si256(
-                    _mm256_clmulepi64_epi128::<0x10>(q2, p5),
-                    _mm256_clmulepi64_epi128::<0x10>(q3, p7),
-                );
-                wide_add_16x128(
-                    partial_c_1.get_unchecked_mut(p * 8 + t),
-                    _mm256_xor_si256(lo01, lo23),
-                    _mm256_xor_si256(hi01, hi23),
-                );
             }
         }
     }
