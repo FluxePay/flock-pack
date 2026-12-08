@@ -98,6 +98,17 @@ impl AdvicePlan {
         w: &mut WitnessFiller,
     ) -> wire::Result<()> {
         self.validate(trust, publics, p)?;
+        self.populate_validated(trust, publics, p, w)
+    }
+
+    /// Populate free wires when `(trust, publics, p)` has already passed `self.validate`.
+    pub(crate) fn populate_validated(
+        &self,
+        trust: &TrustedBundle,
+        publics: &[u64],
+        p: &Aggregate,
+        w: &mut WitnessFiller,
+    ) -> wire::Result<()> {
         let transcript = replay(trust, publics, p)?;
         self.publics.populate_limbs(w, publics);
         let out = &self.aggregate;

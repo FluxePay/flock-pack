@@ -3,7 +3,7 @@ use crate::{
     BASE_MODULUS, SCALAR_MODULUS,
     tables::{
         ArithmeticTable, BooleanBuilder, BooleanTable, Combination, Expr, Gate, Kind, LinearTable,
-        reduce_limbs,
+        fq_mul_std, fr_mul_std, reduce_limbs,
     },
 };
 use ark_bn254::{Fq, Fr};
@@ -661,14 +661,16 @@ fn field_eval_limbs(k: OpKind, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
             if borrow { add_limbs(&difference, &p) } else { difference }
         }
         OpKind::Field(FieldModulus::Base, Kind::Mul) => {
-            let fa = Fq::from_bigint(BigInt::new(reduce_limbs(a, BASE_MODULUS))).expect("reduced");
-            let fb = Fq::from_bigint(BigInt::new(reduce_limbs(b, BASE_MODULUS))).expect("reduced");
-            (fa * fb).into_bigint().0
+            fq_mul_std(
+                reduce_limbs(a, BASE_MODULUS),
+                reduce_limbs(b, BASE_MODULUS),
+            )
         }
         OpKind::Field(FieldModulus::Scalar, Kind::Mul) => {
-            let fa = Fr::from_bigint(BigInt::new(reduce_limbs(a, SCALAR_MODULUS))).expect("reduced");
-            let fb = Fr::from_bigint(BigInt::new(reduce_limbs(b, SCALAR_MODULUS))).expect("reduced");
-            (fa * fb).into_bigint().0
+            fr_mul_std(
+                reduce_limbs(a, SCALAR_MODULUS),
+                reduce_limbs(b, SCALAR_MODULUS),
+            )
         }
         OpKind::InverseFq => {
             let fa = Fq::from_bigint(BigInt::new(reduce_limbs(a, BASE_MODULUS))).expect("reduced");
@@ -824,10 +826,11 @@ impl Trace {
                     let rho = reduce_limbs(std::array::from_fn(|j| w[ins[j]]), SCALAR_MODULUS);
                     let x = reduce_limbs(std::array::from_fn(|j| w[ins[4 + j]]), SCALAR_MODULUS);
                     let t = reduce_limbs(std::array::from_fn(|j| w[ins[8 + j]]), SCALAR_MODULUS);
-                    let fr_rho = Fr::from_bigint(BigInt::new(rho)).expect("reduced");
-                    let fr_x = Fr::from_bigint(BigInt::new(x)).expect("reduced");
-                    let fr_t = Fr::from_bigint(BigInt::new(t)).expect("reduced");
-                    let out = (fr_rho * fr_x + fr_t).into_bigint().0;
+                    let prod = fr_mul_std(rho, x);
+                    let out = (Fr::new_unchecked(BigInt::new(prod))
+                        + Fr::new_unchecked(BigInt::new(t)))
+                    .0
+                    .0;
                     for j in 0..4 {
                         w[outs[j]] = out[j];
                     }
@@ -978,6 +981,392 @@ impl Trace {
             }
         }
         true
+    }
+}
+
+/// Compact, contiguous wire-population program built once per `CompiledTrace`.
+/// Eliminates per-op `Vec<Wire>` heap pointer chases, skips no-op constraint ops,
+/// and validates every wire index at compile time so population runs with zero bounds checks.
+pub(crate) struct FlatPopulate {
+    num_wires: usize,
+    nonzero_constants: Vec<(u32, u64)>,
+    tags: Vec<u8>,
+    wires: Vec<u32>,
+}
+
+const POP_SELECT: u8 = 0;
+const POP_XOR: u8 = 1;
+const POP_AND: u8 = 2;
+const POP_OR: u8 = 3;
+const POP_NOT: u8 = 4;
+const POP_EQ: u8 = 5;
+const POP_SHL: u8 = 6;
+const POP_SCALAR_SPLIT: u8 = 7;
+const POP_BASE_ADD: u8 = 8;
+const POP_BASE_SUB: u8 = 9;
+const POP_BASE_MUL: u8 = 10;
+const POP_SCALAR_ADD: u8 = 11;
+const POP_SCALAR_SUB: u8 = 12;
+const POP_SCALAR_MUL: u8 = 13;
+const POP_INVERSE_FQ: u8 = 14;
+const POP_FP2_MUL: u8 = 15;
+const POP_FP2_NONRESIDUE: u8 = 16;
+const POP_WEIGHTED_MAC: u8 = 17;
+const POP_BLAKE3: u8 = 18;
+const POP_SELECT16: u8 = 19;
+const POP_FP6_EVAL: u8 = 20;
+const POP_FP6_INTERP: u8 = 21;
+const POP_CYC_SUMS: u8 = 22;
+const POP_CYC_OUT: u8 = 23;
+const POP_CYC_OUT_XI: u8 = 24;
+
+impl FlatPopulate {
+    pub(crate) fn new(trace: &Trace) -> Self {
+        let num_wires = trace.values.len();
+        assert!(num_wires <= u32::MAX as usize, "trace wire count exceeds u32");
+        let mut nonzero_constants = Vec::new();
+        for (i, &v) in trace.values.iter().enumerate() {
+            if let Some(val) = v {
+                if val != 0 {
+                    nonzero_constants.push((i as u32, val));
+                }
+            }
+        }
+        let mut tags = Vec::with_capacity(trace.ops.len());
+        let mut wires = Vec::new();
+        for op in &trace.ops {
+            let (tag, exp_in, exp_out) = match op.kind {
+                OpKind::Word(
+                    WordKind::AssertEq
+                    | WordKind::AssertEqCond
+                    | WordKind::RangeQ
+                    | WordKind::RangeR,
+                )
+                | OpKind::Bridge => continue,
+                OpKind::Word(WordKind::Select) => (POP_SELECT, 3, 1),
+                OpKind::Word(WordKind::Xor) => (POP_XOR, 2, 1),
+                OpKind::Word(WordKind::And) => (POP_AND, 2, 1),
+                OpKind::Word(WordKind::Or) => (POP_OR, 2, 1),
+                OpKind::Word(WordKind::Not) => (POP_NOT, 1, 1),
+                OpKind::Word(WordKind::Eq) => (POP_EQ, 2, 1),
+                OpKind::Word(WordKind::Shl) => (POP_SHL, 2, 1),
+                OpKind::Word(WordKind::ScalarSplit) => (POP_SCALAR_SPLIT, 4, 8),
+                OpKind::Field(FieldModulus::Base, Kind::Add) => (POP_BASE_ADD, 8, 4),
+                OpKind::Field(FieldModulus::Base, Kind::Sub) => (POP_BASE_SUB, 8, 4),
+                OpKind::Field(FieldModulus::Base, Kind::Mul) => (POP_BASE_MUL, 8, 4),
+                OpKind::Field(FieldModulus::Scalar, Kind::Add) => (POP_SCALAR_ADD, 8, 4),
+                OpKind::Field(FieldModulus::Scalar, Kind::Sub) => (POP_SCALAR_SUB, 8, 4),
+                OpKind::Field(FieldModulus::Scalar, Kind::Mul) => (POP_SCALAR_MUL, 8, 4),
+                OpKind::InverseFq => (POP_INVERSE_FQ, 4, 4),
+                OpKind::Fp2Mul => (POP_FP2_MUL, 16, 8),
+                OpKind::Fp2Nonresidue => (POP_FP2_NONRESIDUE, 8, 8),
+                OpKind::WeightedMac => (POP_WEIGHTED_MAC, 12, 4),
+                OpKind::Blake3 => (POP_BLAKE3, 14, 8),
+                OpKind::Select16 => (POP_SELECT16, 68, 4),
+                OpKind::Fp6Evaluate => (POP_FP6_EVAL, 24, 24),
+                OpKind::Fp6Interpolate => (POP_FP6_INTERP, 40, 24),
+                OpKind::CyclotomicSums => (POP_CYC_SUMS, 16, 16),
+                OpKind::CyclotomicOutputs => (POP_CYC_OUT, 32, 16),
+                OpKind::CyclotomicOutputsXi => (POP_CYC_OUT_XI, 32, 16),
+            };
+            assert_eq!(op.inputs.len(), exp_in);
+            assert_eq!(op.outputs.len(), exp_out);
+            tags.push(tag);
+            for &idx in op.inputs.iter().chain(&op.outputs) {
+                assert!(idx < num_wires);
+                wires.push(idx as u32);
+            }
+        }
+        Self {
+            num_wires,
+            nonzero_constants,
+            tags,
+            wires,
+        }
+    }
+
+    pub(crate) fn new_witness_filler(&self) -> WitnessFiller {
+        use rayon::prelude::*;
+        let mut w = vec![0u64; self.num_wires];
+        if self.num_wires >= 65_536 {
+            w.par_chunks_mut(1 << 16).for_each(|chunk| chunk.fill(0));
+        }
+        for &(idx, val) in &self.nonzero_constants {
+            w[idx as usize] = val;
+        }
+        w
+    }
+
+    pub(crate) fn populate_wire_witness(&self, w: &mut WitnessFiller) {
+        assert!(w.len() >= self.num_wires);
+        let wp = w.as_mut_ptr();
+        let mut cur = self.wires.as_ptr();
+        // SAFETY: Every wire index in `self.wires` was verified `< self.num_wires <= w.len()`,
+        // and the exact number of input + output wires was pushed for every tag in `self.tags`.
+        unsafe {
+            for &tag in &self.tags {
+                match tag {
+                    POP_SELECT => {
+                        let cond = *wp.add(*cur as usize);
+                        let a = *wp.add(*cur.add(1) as usize);
+                        let b = *wp.add(*cur.add(2) as usize);
+                        *wp.add(*cur.add(3) as usize) = if cond >> 63 == 1 { a } else { b };
+                        cur = cur.add(4);
+                    }
+                    POP_XOR => {
+                        let a = *wp.add(*cur as usize);
+                        let b = *wp.add(*cur.add(1) as usize);
+                        *wp.add(*cur.add(2) as usize) = a ^ b;
+                        cur = cur.add(3);
+                    }
+                    POP_AND => {
+                        let a = *wp.add(*cur as usize);
+                        let b = *wp.add(*cur.add(1) as usize);
+                        *wp.add(*cur.add(2) as usize) = a & b;
+                        cur = cur.add(3);
+                    }
+                    POP_OR => {
+                        let a = *wp.add(*cur as usize);
+                        let b = *wp.add(*cur.add(1) as usize);
+                        *wp.add(*cur.add(2) as usize) = a | b;
+                        cur = cur.add(3);
+                    }
+                    POP_NOT => {
+                        let a = *wp.add(*cur as usize);
+                        *wp.add(*cur.add(1) as usize) = !a;
+                        cur = cur.add(2);
+                    }
+                    POP_EQ => {
+                        let a = *wp.add(*cur as usize);
+                        let b = *wp.add(*cur.add(1) as usize);
+                        *wp.add(*cur.add(2) as usize) = if a == b { u64::MAX } else { 0 };
+                        cur = cur.add(3);
+                    }
+                    POP_SHL => {
+                        let a = *wp.add(*cur as usize);
+                        let b = *wp.add(*cur.add(1) as usize);
+                        *wp.add(*cur.add(2) as usize) = a.wrapping_shl(b as u32);
+                        cur = cur.add(3);
+                    }
+                    POP_BASE_ADD => {
+                        let a: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let b: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(4 + j) as usize));
+                        let out = field_eval_limbs(OpKind::Field(FieldModulus::Base, Kind::Add), a, b);
+                        for j in 0..4 {
+                            *wp.add(*cur.add(8 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(12);
+                    }
+                    POP_BASE_SUB => {
+                        let a: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let b: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(4 + j) as usize));
+                        let out = field_eval_limbs(OpKind::Field(FieldModulus::Base, Kind::Sub), a, b);
+                        for j in 0..4 {
+                            *wp.add(*cur.add(8 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(12);
+                    }
+                    POP_BASE_MUL => {
+                        let a: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let b: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(4 + j) as usize));
+                        let out = fq_mul_std(
+                            reduce_limbs(a, BASE_MODULUS),
+                            reduce_limbs(b, BASE_MODULUS),
+                        );
+                        for j in 0..4 {
+                            *wp.add(*cur.add(8 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(12);
+                    }
+                    POP_SCALAR_ADD => {
+                        let a: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let b: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(4 + j) as usize));
+                        let out =
+                            field_eval_limbs(OpKind::Field(FieldModulus::Scalar, Kind::Add), a, b);
+                        for j in 0..4 {
+                            *wp.add(*cur.add(8 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(12);
+                    }
+                    POP_SCALAR_SUB => {
+                        let a: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let b: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(4 + j) as usize));
+                        let out =
+                            field_eval_limbs(OpKind::Field(FieldModulus::Scalar, Kind::Sub), a, b);
+                        for j in 0..4 {
+                            *wp.add(*cur.add(8 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(12);
+                    }
+                    POP_SCALAR_MUL => {
+                        let a: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let b: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(4 + j) as usize));
+                        let out = fr_mul_std(
+                            reduce_limbs(a, SCALAR_MODULUS),
+                            reduce_limbs(b, SCALAR_MODULUS),
+                        );
+                        for j in 0..4 {
+                            *wp.add(*cur.add(8 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(12);
+                    }
+                    POP_INVERSE_FQ => {
+                        let a: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let out = field_eval_limbs(OpKind::InverseFq, a, [0; 4]);
+                        for j in 0..4 {
+                            *wp.add(*cur.add(4 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(8);
+                    }
+                    POP_FP2_MUL => {
+                        let v: [u64; 16] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let out = crate::tables::Fp2MulTable::evaluate_fixed(&v);
+                        for j in 0..8 {
+                            *wp.add(*cur.add(16 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(24);
+                    }
+                    POP_FP2_NONRESIDUE => {
+                        let v: [u64; 8] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let out = crate::tables::Fp2NonresidueTable::evaluate_fixed(&v);
+                        for j in 0..8 {
+                            *wp.add(*cur.add(8 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(16);
+                    }
+                    POP_WEIGHTED_MAC => {
+                        let rho = reduce_limbs(
+                            std::array::from_fn(|j| *wp.add(*cur.add(j) as usize)),
+                            SCALAR_MODULUS,
+                        );
+                        let x = reduce_limbs(
+                            std::array::from_fn(|j| *wp.add(*cur.add(4 + j) as usize)),
+                            SCALAR_MODULUS,
+                        );
+                        let t = reduce_limbs(
+                            std::array::from_fn(|j| *wp.add(*cur.add(8 + j) as usize)),
+                            SCALAR_MODULUS,
+                        );
+                        let prod = fr_mul_std(rho, x);
+                        let out = (Fr::new_unchecked(BigInt::new(prod))
+                            + Fr::new_unchecked(BigInt::new(t)))
+                        .0
+                        .0;
+                        for j in 0..4 {
+                            *wp.add(*cur.add(12 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(16);
+                    }
+                    POP_BLAKE3 => {
+                        let v: [u64; 14] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let out = crate::transcript::evaluate(&v);
+                        for j in 0..8 {
+                            *wp.add(*cur.add(14 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(22);
+                    }
+                    POP_SELECT16 => {
+                        let index = ((*wp.add(*cur as usize) >> 63) as usize)
+                            | (((*wp.add(*cur.add(1) as usize) >> 63) as usize) << 1)
+                            | (((*wp.add(*cur.add(2) as usize) >> 63) as usize) << 2)
+                            | (((*wp.add(*cur.add(3) as usize) >> 63) as usize) << 3);
+                        let base = 4 + 4 * index;
+                        for j in 0..4 {
+                            *wp.add(*cur.add(68 + j) as usize) = *wp.add(*cur.add(base + j) as usize);
+                        }
+                        cur = cur.add(72);
+                    }
+                    POP_FP6_EVAL => {
+                        let in_buf: [u64; 24] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let mut out_buf = [0u64; 24];
+                        LinearTable::evaluate_into(
+                            6,
+                            &crate::tables::FP6_EVALUATION,
+                            &in_buf,
+                            &mut out_buf,
+                        );
+                        for j in 0..24 {
+                            *wp.add(*cur.add(24 + j) as usize) = out_buf[j];
+                        }
+                        cur = cur.add(48);
+                    }
+                    POP_FP6_INTERP => {
+                        let in_buf: [u64; 40] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let mut out_buf = [0u64; 24];
+                        LinearTable::evaluate_into(
+                            10,
+                            &crate::tables::FP6_INTERPOLATION,
+                            &in_buf,
+                            &mut out_buf,
+                        );
+                        for j in 0..24 {
+                            *wp.add(*cur.add(40 + j) as usize) = out_buf[j];
+                        }
+                        cur = cur.add(64);
+                    }
+                    POP_CYC_SUMS => {
+                        let in_buf: [u64; 16] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let mut out_buf = [0u64; 16];
+                        LinearTable::evaluate_into(
+                            4,
+                            &crate::tables::CYCLOTOMIC_SUMS,
+                            &in_buf,
+                            &mut out_buf,
+                        );
+                        for j in 0..16 {
+                            *wp.add(*cur.add(16 + j) as usize) = out_buf[j];
+                        }
+                        cur = cur.add(32);
+                    }
+                    POP_CYC_OUT => {
+                        let in_buf: [u64; 32] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let mut out_buf = [0u64; 16];
+                        LinearTable::evaluate_into(
+                            8,
+                            &crate::tables::CYCLOTOMIC_OUTPUTS,
+                            &in_buf,
+                            &mut out_buf,
+                        );
+                        for j in 0..16 {
+                            *wp.add(*cur.add(32 + j) as usize) = out_buf[j];
+                        }
+                        cur = cur.add(48);
+                    }
+                    POP_CYC_OUT_XI => {
+                        let in_buf: [u64; 32] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let mut out_buf = [0u64; 16];
+                        LinearTable::evaluate_into(
+                            8,
+                            &crate::tables::CYCLOTOMIC_OUTPUTS_XI,
+                            &in_buf,
+                            &mut out_buf,
+                        );
+                        for j in 0..16 {
+                            *wp.add(*cur.add(32 + j) as usize) = out_buf[j];
+                        }
+                        cur = cur.add(48);
+                    }
+                    POP_SCALAR_SPLIT => {
+                        let v: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let a = integer(&v);
+                        let d = Integer::from(SCALAR_SPLIT_D);
+                        let q = &a / &d;
+                        let r = a - &q * &d;
+                        for j in 0..8 {
+                            *wp.add(*cur.add(4 + j) as usize) = 0;
+                        }
+                        for (j, word) in q.iter_u64_digits().take(4).enumerate() {
+                            *wp.add(*cur.add(4 + j) as usize) = word;
+                        }
+                        for (j, word) in r.iter_u64_digits().take(4).enumerate() {
+                            *wp.add(*cur.add(8 + j) as usize) = word;
+                        }
+                        cur = cur.add(12);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
     }
 }
 pub(crate) struct WordTable {
@@ -1231,12 +1620,21 @@ mod arithmetic_oracle_tests {
         let mac_out: Vec<u64> = mac.limbs.iter().map(|&i| warmup[i]).collect();
         assert_eq!(mac_out, limbs(crate::weighted_scalar::ScalarTable::advice(&mac_in).1));
 
-        let mut w = init;
+        let mut w = init.clone();
         Counters::default().begin();
         black_box(&trace).populate_wire_witness(black_box(&mut w));
         let counts = Counters::end();
         assert_eq!(counts.calls, 0, "hot populate_wire_witness ops must not allocate");
         assert_eq!(w, warmup);
+
+        // Verify FlatPopulate matches Trace::populate_wire_witness bit-for-bit with zero allocations.
+        let flat = FlatPopulate::new(&trace);
+        let mut w_flat = init;
+        Counters::default().begin();
+        black_box(&flat).populate_wire_witness(black_box(&mut w_flat));
+        let flat_counts = Counters::end();
+        assert_eq!(flat_counts.calls, 0, "FlatPopulate hot ops must not allocate");
+        assert_eq!(w_flat, warmup, "FlatPopulate must match Trace::populate_wire_witness bit-for-bit");
     }
 
     #[test]

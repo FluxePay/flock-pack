@@ -1,6 +1,8 @@
 //! Bounded integer arithmetic with linear expressions folded into sparse rows.
-use ark_bn254::{Fq, Fr};
-use ark_ff::{AdditiveGroup, BigInt, Field, PrimeField};
+use ark_bn254::{Fq, FqConfig, Fr, FrConfig};
+use ark_ff::{AdditiveGroup, BigInt, Field, MontConfig};
+#[cfg(test)]
+use ark_ff::PrimeField;
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
 use num_bigint::BigUint;
 use std::sync::OnceLock;
@@ -422,6 +424,40 @@ const P_INVERSE: [u64; 4] = inv_mod_2_256(crate::BASE_MODULUS);
 /// r^-1 modulo 2^256 for SCALAR_MODULUS.
 const R_INVERSE: [u64; 4] = inv_mod_2_256(crate::SCALAR_MODULUS);
 
+/// Standard-form `Fq` element from canonical `[u64; 4]` (< p) without Montgomery conversion.
+/// Additive ops (`+`, `-`, `double`) preserve standard form; multiplying two standard-form
+/// values yields `a*b*R^-1 mod p`, and multiplying by `FQ_R2` yields `a*b mod p` in standard form.
+const FQ_R2: Fq = Fq::new_unchecked(FqConfig::R2);
+const FR_R2: Fr = Fr::new_unchecked(FrConfig::R2);
+
+#[inline(always)]
+pub(crate) fn fq_mul_std(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let fa = Fq::new_unchecked(BigInt::new(a));
+    let fb = Fq::new_unchecked(BigInt::new(b));
+    ((fa * fb) * FQ_R2).0.0
+}
+
+#[inline(always)]
+pub(crate) fn fr_mul_std(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let fa = Fr::new_unchecked(BigInt::new(a));
+    let fb = Fr::new_unchecked(BigInt::new(b));
+    ((fa * fb) * FR_R2).0.0
+}
+
+#[inline(always)]
+fn div2_std_fq(x: Fq) -> Fq {
+    let mut limbs = x.0.0;
+    if limbs[0] & 1 == 1 {
+        // BASE_MODULUS is odd and < 2^254, so x + p is even and < 2^255 (no carry out).
+        limbs = wrapping_add(limbs, crate::BASE_MODULUS);
+    }
+    limbs[0] = (limbs[0] >> 1) | (limbs[1] << 63);
+    limbs[1] = (limbs[1] >> 1) | (limbs[2] << 63);
+    limbs[2] = (limbs[2] >> 1) | (limbs[3] << 63);
+    limbs[3] >>= 1;
+    Fq::new_unchecked(BigInt::new(limbs))
+}
+
 /// Fq-only exact joint reduction for (a+bu)(c+du), u²=-1.
 /// External 128-bit words: a,b,c,d in 0..16; r0,r1 in 16..24.
 /// Internal q0,q1 occupy raw Boolean bits 3072..3328 and 3328..3584.
@@ -488,12 +524,13 @@ impl Fp2MulTable {
     pub fn evaluate_fixed(inputs: &[u64; 16]) -> [u64; 8] {
         let f: [Fq; 4] = std::array::from_fn(|i| {
             let x = reduce_limbs(inputs[4 * i..4 * i + 4].try_into().unwrap(), crate::BASE_MODULUS);
-            Fq::from_bigint(BigInt::new(x)).expect("reduced below p")
+            Fq::new_unchecked(BigInt::new(x))
         });
+        // Direct standard-form Karatsuba: 5 Montgomery muls instead of 9 (4 from_bigint + 3 mul + 2 into_bigint).
         let ac = f[0] * f[2];
         let bd = f[1] * f[3];
-        let r0 = (ac - bd).into_bigint().0;
-        let r1 = ((f[0] + f[1]) * (f[2] + f[3]) - ac - bd).into_bigint().0;
+        let r0 = ((ac - bd) * FQ_R2).0.0;
+        let r1 = (((f[0] + f[1]) * (f[2] + f[3]) - ac - bd) * FQ_R2).0.0;
         std::array::from_fn(|i| if i < 4 { r0[i] } else { r1[i - 4] })
     }
     pub fn evaluate(inputs: &[u64]) -> Vec<u64> {
@@ -507,11 +544,11 @@ impl Fp2MulTable {
         let v: [[u64; 4]; 4] = std::array::from_fn(|i| {
             reduce_limbs(inputs[4 * i..4 * i + 4].try_into().unwrap(), crate::BASE_MODULUS)
         });
-        let f = v.map(|x| Fq::from_bigint(BigInt::new(x)).expect("reduced below p"));
+        let f = v.map(|x| Fq::new_unchecked(BigInt::new(x)));
         let ac = f[0] * f[2];
         let bd = f[1] * f[3];
-        let r0 = (ac - bd).into_bigint().0;
-        let r1 = ((f[0] + f[1]) * (f[2] + f[3]) - ac - bd).into_bigint().0;
+        let r0 = ((ac - bd) * FQ_R2).0.0;
+        let r1 = (((f[0] + f[1]) * (f[2] + f[3]) - ac - bd) * FQ_R2).0.0;
         // x - r0 and y - r1 are multiples of the odd p with quotients below
         // 2p < 2^256, so the low 256 bits and p^-1 mod 2^256 determine them.
         let x_ac = mul_low(v[0], v[2]);
@@ -605,12 +642,12 @@ impl Fp2NonresidueTable {
     pub fn evaluate_fixed(inputs: &[u64; 8]) -> [u64; 8] {
         let v0 = reduce_limbs(inputs[..4].try_into().unwrap(), crate::BASE_MODULUS);
         let v1 = reduce_limbs(inputs[4..8].try_into().unwrap(), crate::BASE_MODULUS);
-        let f0 = Fq::from_bigint(BigInt::new(v0)).expect("reduced below p");
-        let f1 = Fq::from_bigint(BigInt::new(v1)).expect("reduced below p");
+        let f0 = Fq::new_unchecked(BigInt::new(v0));
+        let f1 = Fq::new_unchecked(BigInt::new(v1));
         let nine_f0 = f0.double().double().double() + f0;
         let nine_f1 = f1.double().double().double() + f1;
-        let r0 = (nine_f0 - f1).into_bigint().0;
-        let r1 = (f0 + nine_f1).into_bigint().0;
+        let r0 = (nine_f0 - f1).0.0;
+        let r1 = (f0 + nine_f1).0.0;
         std::array::from_fn(|i| if i < 4 { r0[i] } else { r1[i - 4] })
     }
     pub fn evaluate(inputs: &[u64]) -> Vec<u64> {
@@ -622,12 +659,12 @@ impl Fp2NonresidueTable {
         assert_eq!(inputs.len(), 8);
         let v0 = reduce_limbs(inputs[..4].try_into().unwrap(), crate::BASE_MODULUS);
         let v1 = reduce_limbs(inputs[4..8].try_into().unwrap(), crate::BASE_MODULUS);
-        let f0 = Fq::from_bigint(BigInt::new(v0)).expect("reduced below p");
-        let f1 = Fq::from_bigint(BigInt::new(v1)).expect("reduced below p");
+        let f0 = Fq::new_unchecked(BigInt::new(v0));
+        let f1 = Fq::new_unchecked(BigInt::new(v1));
         let nine_f0 = f0.double().double().double() + f0;
         let nine_f1 = f1.double().double().double() + f1;
-        let r0 = (nine_f0 - f1).into_bigint().0;
-        let r1 = (f0 + nine_f1).into_bigint().0;
+        let r0 = (nine_f0 - f1).0.0;
+        let r1 = (f0 + nine_f1).0.0;
         // 9·v0 + p - v1 - r0 = q0·p and v0 + 9·v1 - r1 = q1·p with q0, q1 <= 9 < 2^64,
         // so the low 64 bits and p^-1 mod 2^64 determine both quotients exactly.
         let q0 = v0[0]
@@ -849,9 +886,56 @@ impl LinearTable {
             -3 => *acc -= x.double() + x,
             4 => *acc += x.double().double(),
             -4 => *acc -= x.double().double(),
+            5 => *acc += x.double().double() + x,
+            -5 => *acc -= x.double().double() + x,
+            6 => {
+                let t = x.double();
+                *acc += t.double() + t;
+            }
+            -6 => {
+                let t = x.double();
+                *acc -= t.double() + t;
+            }
+            8 => *acc += x.double().double().double(),
+            -8 => *acc -= x.double().double().double(),
             9 => *acc += x.double().double().double() + x,
             -9 => *acc -= x.double().double().double() + x,
+            18 => *acc += (x.double().double().double() + x).double(),
+            -18 => *acc -= (x.double().double().double() + x).double(),
+            30 => {
+                let t2 = x.double();
+                let t32 = t2.double().double().double().double();
+                *acc += t32 - t2;
+            }
+            -30 => {
+                let t2 = x.double();
+                let t32 = t2.double().double().double().double();
+                *acc -= t32 - t2;
+            }
+            36 => *acc += (x.double().double().double() + x).double().double(),
+            -36 => *acc -= (x.double().double().double() + x).double().double(),
+            54 => {
+                let t3 = x.double() + x;
+                let t27 = t3.double().double().double() + t3;
+                *acc += t27.double();
+            }
+            -54 => {
+                let t3 = x.double() + x;
+                let t27 = t3.double().double().double() + t3;
+                *acc -= t27.double();
+            }
+            // Note: `Fq::from(c)` is `c * R mod p`, so `x * Fq::from(c)` preserves standard form.
             _ => *acc += x * Fq::from(c),
+        }
+    }
+    #[inline]
+    fn divide_std(sum: Fq, divisor: u64, inverses: &[Fq; 16]) -> [u64; 4] {
+        match divisor {
+            1 => sum.0.0,
+            2 => div2_std_fq(sum).0.0,
+            4 => div2_std_fq(div2_std_fq(sum)).0.0,
+            // `inverses[d]` is `d^-1 * R mod p`, so `sum * inverses[d]` yields `sum / d` in standard form.
+            d => (sum * inverses[d as usize]).0.0,
         }
     }
     /// Writes quotients and canonical remainders into caller-provided slices
@@ -875,18 +959,14 @@ impl LinearTable {
         let mut x = [Fq::ZERO; 16];
         for (dst, w) in x[..inputs].iter_mut().zip(words.chunks_exact(4)) {
             let w = reduce_limbs(w.try_into().unwrap(), crate::BASE_MODULUS);
-            *dst = Fq::from_bigint(BigInt::new(w)).expect("reduced below p");
+            *dst = Fq::new_unchecked(BigInt::new(w));
         }
         for (j, out) in outputs.iter().enumerate() {
             let mut sum = Fq::ZERO;
             for &(i, c) in out.terms {
                 Self::add_scaled(&mut sum, x[i], c);
             }
-            let value = if out.divisor == 1 {
-                sum.into_bigint().0
-            } else {
-                (sum * inverses[out.divisor as usize]).into_bigint().0
-            };
+            let value = Self::divide_std(sum, out.divisor, inverses);
             // q·p = P + K·p - N - divisor·r exactly and q < 2^64, so the low
             // limbs and p^-1 mod 2^64 determine q.
             let mut low = out
@@ -919,18 +999,14 @@ impl LinearTable {
         let mut x = [Fq::ZERO; 16];
         for (dst, w) in x[..inputs].iter_mut().zip(words.chunks_exact(4)) {
             let w = reduce_limbs(w.try_into().unwrap(), crate::BASE_MODULUS);
-            *dst = Fq::from_bigint(BigInt::new(w)).expect("reduced below p");
+            *dst = Fq::new_unchecked(BigInt::new(w));
         }
         for (j, out) in outputs.iter().enumerate() {
             let mut sum = Fq::ZERO;
             for &(i, c) in out.terms {
                 Self::add_scaled(&mut sum, x[i], c);
             }
-            let value = if out.divisor == 1 {
-                sum.into_bigint().0
-            } else {
-                (sum * inverses[out.divisor as usize]).into_bigint().0
-            };
+            let value = Self::divide_std(sum, out.divisor, inverses);
             r_out[4 * j..4 * j + 4].copy_from_slice(&value);
         }
     }
@@ -1806,13 +1882,9 @@ impl ArithmeticTable {
                 let a_red = reduce_limbs(a, p);
                 let b_red = reduce_limbs(b, p);
                 let (r, p_inv) = if p == crate::BASE_MODULUS {
-                    let fa = Fq::from_bigint(BigInt::new(a_red)).expect("reduced below p");
-                    let fb = Fq::from_bigint(BigInt::new(b_red)).expect("reduced below p");
-                    ((fa * fb).into_bigint().0, P_INVERSE)
+                    (fq_mul_std(a_red, b_red), P_INVERSE)
                 } else {
-                    let fa = Fr::from_bigint(BigInt::new(a_red)).expect("reduced below r");
-                    let fb = Fr::from_bigint(BigInt::new(b_red)).expect("reduced below r");
-                    ((fa * fb).into_bigint().0, R_INVERSE)
+                    (fr_mul_std(a_red, b_red), R_INVERSE)
                 };
                 // a·b - r = q·p in Z with p odd, so the low 256 bits of q are
                 // determined by (a·b - r) * p^-1 mod 2^256 (exact for canonical

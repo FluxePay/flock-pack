@@ -6,7 +6,7 @@ use crate::{
         ArithmeticTable, BooleanBuilder, BooleanTable, Fp2MulTable, Fp2NonresidueTable, Gate, Kind,
         LinearTable, Select16Table,
     },
-    trace::{FieldModulus, OpKind, Trace, WitnessFiller, WordKind, WordTable, integer},
+    trace::{FieldModulus, FlatPopulate, OpKind, Trace, WitnessFiller, WordKind, WordTable, integer},
 };
 use flock_core::{
     circuit::{Cell, CellSpace, Circuit},
@@ -2547,6 +2547,7 @@ pub struct ProductionTiming {
 
 pub struct CompiledTrace {
     trace: Trace,
+    flat_pop: FlatPopulate,
     templates: Vec<Template>,
     pub registry: Registry,
     pub circuit: Circuit,
@@ -2785,8 +2786,10 @@ impl CompiledTrace {
                     .sum::<usize>()
             );
         }
+        let flat_pop = FlatPopulate::new(&trace);
         Self {
             trace,
+            flat_pop,
             templates,
             registry,
             circuit,
@@ -2801,9 +2804,9 @@ impl CompiledTrace {
         w
     }
     pub fn populate_witness(&self, populate: impl FnOnce(&mut WitnessFiller)) -> WitnessFiller {
-        let mut w = self.trace.new_witness_filler();
+        let mut w = self.flat_pop.new_witness_filler();
         populate(&mut w);
-        self.trace.populate_wire_witness(&mut w);
+        self.flat_pop.populate_wire_witness(&mut w);
         w.truncate(w.len() - 2);
         w
     }
@@ -6348,6 +6351,28 @@ mod tests {
                 "AVX2_BENCH_POPULATE ops={} median_ms={:.2} samples={samples:.2?} digest={last_hash}",
                 trace.ops.len(),
                 samples[samples.len() / 2]
+            );
+            let flat = FlatPopulate::new(&trace);
+            let mut flat_samples = Vec::new();
+            let mut flat_hash = String::new();
+            for _ in 0..6 {
+                let mut w = init.clone();
+                let start = Instant::now();
+                flat.populate_wire_witness(&mut w);
+                flat_samples.push(start.elapsed().as_secs_f64() * 1e3);
+                let mut h = blake3::Hasher::new();
+                for word in &w {
+                    h.update(&word.to_le_bytes());
+                }
+                flat_hash = h.finalize().to_hex().to_string();
+            }
+            flat_samples.remove(0);
+            flat_samples.sort_by(|x, y| x.total_cmp(y));
+            assert_eq!(flat_hash, last_hash, "FlatPopulate must match Trace::populate_wire_witness bit-for-bit");
+            println!(
+                "AVX2_BENCH_FLAT_POPULATE ops={} median_ms={:.2} samples={flat_samples:.2?} digest={flat_hash}",
+                trace.ops.len(),
+                flat_samples[flat_samples.len() / 2]
             );
         }
     }

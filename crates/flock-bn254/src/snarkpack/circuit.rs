@@ -474,7 +474,7 @@ impl CompiledCircuit {
         let start = std::time::Instant::now();
         let witness = self.backend.populate_witness(|w| {
             self.plan
-                .populate(trust, publics, aggregate, w)
+                .populate_validated(trust, publics, aggregate, w)
                 .expect("validated immutable input")
         });
         let population_ns = start.elapsed().as_nanos();
