@@ -468,7 +468,7 @@ impl Fp2MulTable {
     pub const OUTPUT_WORD: usize = 16;
     pub const QUOTIENT_BIT: usize = 3072;
     pub const INITIAL_BITS: usize = 3584;
-    fn builder() -> BooleanBuilder {
+    pub(crate) fn builder() -> BooleanBuilder {
         let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
         for word in 0..24 {
             for bit in 64..128 { b.gates[word * 128 + bit] = Gate::Linear(vec![]); }
@@ -596,7 +596,7 @@ impl Fp2NonresidueTable {
     pub const INITIAL_BITS: usize = 2056;
     // Canonical a,b,r and four-bit q keep both sides below 17p < 2^260.
     const WIDTH: usize = 260;
-    fn builder() -> BooleanBuilder {
+    pub(crate) fn builder() -> BooleanBuilder {
         let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
         for word in 0..16 {
             for bit in 64..128 { b.gates[word * 128 + bit] = Gate::Linear(vec![]); }
@@ -810,7 +810,7 @@ impl LinearTable {
     pub fn quotient_bit(&self) -> usize {
         512 * (self.inputs + self.outputs.len())
     }
-    fn builder(inputs: usize, outputs: &[Combination]) -> BooleanBuilder {
+    pub(crate) fn builder(inputs: usize, outputs: &[Combination]) -> BooleanBuilder {
         let elements = inputs + outputs.len();
         let quotient_bit = 512 * elements;
         let mut b = BooleanBuilder::new(
@@ -1726,7 +1726,7 @@ mod fused_tests {
     }
 }
 impl ArithmeticTable {
-    fn builder(kind: Kind, p: [u64; 4]) -> BooleanBuilder {
+    pub(crate) fn builder(kind: Kind, p: [u64; 4]) -> BooleanBuilder {
         assert!(p == crate::BASE_MODULUS || p == crate::SCALAR_MODULUS);
         let mut b = BooleanBuilder::new(1024);
         let value = |start| (start..start + 256).map(|i| vec![i]).collect::<Vec<_>>();
@@ -1793,9 +1793,17 @@ impl ArithmeticTable {
     }
     /// Fixed-width zero-allocation quotient (low 256 bits) and canonical
     /// remainder for registered 256-bit moduli (BASE_MODULUS, SCALAR_MODULUS).
+    #[cfg(test)]
     pub(crate) fn advice_limbs(&self, a: [u64; 4], b: [u64; 4]) -> ([u64; 4], [u64; 4]) {
-        let p = self.modulus_limbs;
-        match self.kind {
+        Self::advice_limbs_for(self.kind, self.modulus_limbs, a, b)
+    }
+    pub(crate) fn advice_limbs_for(
+        kind: Kind,
+        p: [u64; 4],
+        a: [u64; 4],
+        b: [u64; 4],
+    ) -> ([u64; 4], [u64; 4]) {
+        match kind {
             Kind::Mul => {
                 let a_red = reduce_limbs(a, p);
                 let b_red = reduce_limbs(b, p);

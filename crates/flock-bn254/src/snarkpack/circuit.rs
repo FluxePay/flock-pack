@@ -444,7 +444,7 @@ impl Circuit {
         self.attempt.recheck()?;
         let geometry = crate::backend::Geometry::for_trace(&self.trace);
         admission.recheck(&geometry)?;
-        let backend = crate::backend::CompiledTrace::new(self.trace);
+        let backend = crate::backend::CompiledTrace::new_with_geometry(self.trace, &geometry);
         admission.recheck(&geometry)?;
         Ok(CompiledCircuit {
             backend,

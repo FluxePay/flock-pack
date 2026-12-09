@@ -1298,7 +1298,7 @@ pub(crate) struct WordTable {
     pub outputs: usize,
 }
 impl WordTable {
-    pub fn new(k: WordKind) -> Self {
+    pub(crate) fn builder(k: WordKind) -> (BooleanBuilder, usize, usize) {
         let (n, o) = match k {
             WordKind::ScalarSplit => (4, 8),
             WordKind::Not => (1, 1),
@@ -1421,10 +1421,14 @@ impl WordTable {
                 b.zero(diff);
             }
         }
+        (b, n, o)
+    }
+    pub fn new(k: WordKind) -> Self {
+        let (b, inputs, outputs) = Self::builder(k);
         Self {
             table: b.finish(),
-            inputs: n,
-            outputs: o,
+            inputs,
+            outputs,
         }
     }
     pub fn witness(&self, inputs: &[u64], outputs: &[u64]) -> Vec<bool> {

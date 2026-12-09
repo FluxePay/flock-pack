@@ -3,10 +3,10 @@ use crate::transcript::{self, DOMAIN};
 use crate::weighted_scalar::ScalarTable;
 use crate::{
     tables::{
-        ArithmeticTable, BooleanBuilder, BooleanTable, Fp2MulTable, Fp2NonresidueTable, Gate, Kind,
-        LinearTable, Select16Table,
+        ArithmeticTable, BooleanBuilder, BooleanTable, Combination, Fp2MulTable,
+        Fp2NonresidueTable, Gate, Kind, LinearTable, Select16Table,
     },
-    trace::{FieldModulus, FlatPopulate, OpKind, Trace, WitnessFiller, WordKind, WordTable, integer},
+    trace::{FieldModulus, FlatPopulate, OpKind, Trace, WitnessFiller, WordKind, WordTable},
 };
 use flock_core::{
     circuit::{Cell, CellSpace, Circuit},
@@ -25,15 +25,24 @@ use flock_prover::{
 use rayon::prelude::*;
 use std::{collections::HashMap, sync::Mutex, time::Instant};
 enum Source {
-    Arithmetic(ArithmeticTable),
-    Word(WordTable),
+    Arithmetic {
+        kind: Kind,
+        modulus: [u64; 4],
+    },
+    Word {
+        inputs: usize,
+        outputs: usize,
+    },
     Hash,
     Bridge,
-    Scalar(ScalarTable),
-    Fp2Mul(Fp2MulTable),
-    Fp2Nonresidue(Fp2NonresidueTable),
-    Linear(LinearTable),
-    Select16(Select16Table),
+    Scalar,
+    Fp2Mul,
+    Fp2Nonresidue,
+    Linear {
+        inputs: usize,
+        outputs: &'static [Combination],
+    },
+    Select16,
 }
 struct Template {
     kind: OpKind,
@@ -1481,86 +1490,77 @@ impl Template {
         }
         let pack = operations.len().div_ceil(capacity).next_power_of_two();
         let (source, base, ports) = match kind {
-            OpKind::Fp2Mul => {
-                let source = Fp2MulTable::new();
-                let mut b = BooleanBuilder::new(source.table.one);
-                b.gates = source.table.gates.clone();
-                (Source::Fp2Mul(source), b.finish(), (0..24).collect())
-            }
-            OpKind::Fp2Nonresidue => {
-                let source = Fp2NonresidueTable::new();
-                let mut b = BooleanBuilder::new(source.table.one);
-                b.gates = source.table.gates.clone();
-                (Source::Fp2Nonresidue(source), b.finish(), (0..16).collect())
-            }
+            OpKind::Fp2Mul => (Source::Fp2Mul, Fp2MulTable::builder(), (0..24).collect()),
+            OpKind::Fp2Nonresidue => (
+                Source::Fp2Nonresidue,
+                Fp2NonresidueTable::builder(),
+                (0..16).collect(),
+            ),
             kind if kind.linear().is_some() => {
                 let (inputs, outputs) = kind.linear().unwrap();
-                let source = LinearTable::new(inputs, outputs);
-                let mut b = BooleanBuilder::new(source.table.one);
-                b.gates = source.table.gates.clone();
                 let ports = (0..4 * (inputs + outputs.len())).collect();
-                (Source::Linear(source), b.finish(), ports)
+                (
+                    Source::Linear { inputs, outputs },
+                    LinearTable::builder(inputs, outputs),
+                    ports,
+                )
             }
-            OpKind::Select16 => {
-                let source = Select16Table::new();
-                let mut b = BooleanBuilder::new(source.table.one);
-                b.gates = source.table.gates.clone();
-                (Source::Select16(source), b.finish(), (0..Select16Table::PORTS).collect())
-            }
+            OpKind::Select16 => (
+                Source::Select16,
+                Select16Table::builder(),
+                (0..Select16Table::PORTS).collect(),
+            ),
             OpKind::Field(modulus, k) => {
-                let source = ArithmeticTable::new(k, modulus.limbs());
-                let old = &source.table;
+                let old = ArithmeticTable::builder(k, modulus.limbs());
                 let mut b = BooleanBuilder::new(2048);
                 b.gates = vec![Gate::Linear(vec![]); old.gates.len() + 1024];
                 b.one = expanded(old.one);
                 for (i, g) in old.gates.iter().enumerate() {
                     b.gates[expanded(i)] = mapped(g, expanded);
                 }
-                let base = b.finish();
                 (
-                    Source::Arithmetic(source),
-                    base,
+                    Source::Arithmetic {
+                        kind: k,
+                        modulus: modulus.limbs(),
+                    },
+                    b,
                     (0..8).chain(12..16).collect::<Vec<_>>(),
                 )
             }
             OpKind::Word(k) => {
-                let source = WordTable::new(k);
-                let mut b = BooleanBuilder::new(source.table.one);
-                b.gates = source.table.gates.clone();
-                let base = b.finish();
-                let ports = (0..source.inputs + source.outputs).collect();
-                (Source::Word(source), base, ports)
+                let (b, inputs, outputs) = WordTable::builder(k);
+                let ports = (0..inputs + outputs).collect();
+                (Source::Word { inputs, outputs }, b, ports)
             }
-            OpKind::WeightedMac => {
-                let source = ScalarTable::new();
-                let mut b = BooleanBuilder::new(source.table.one);
-                b.gates = source.table.gates.clone();
-                (
-                    Source::Scalar(source),
-                    b.finish(),
-                    (0..12).chain(16..20).collect(),
-                )
-            }
-            OpKind::Bridge => (Source::Bridge, transcript::bridge_table(), vec![0, 1, 2]),
+            OpKind::WeightedMac => (
+                Source::Scalar,
+                ScalarTable::builder(),
+                (0..12).chain(16..20).collect(),
+            ),
+            OpKind::Bridge => (Source::Bridge, transcript::bridge_builder(), vec![0, 1, 2]),
             _ => unreachable!(),
         };
-        let base_k = base.r1cs.k();
-        let mut b = BooleanBuilder::new(base.one);
-        b.gates.clear();
-        for lane in 0..pack {
-            let offset = lane * base_k;
-            for (i, g) in base.gates.iter().enumerate() {
-                b.gates.push(if lane > 0 && i == base.one {
-                    Gate::Linear(vec![base.one])
-                } else {
-                    mapped(g, |i| i + offset)
-                });
+        let base_k = base.gates.len().next_power_of_two();
+        let table = if pack == 1 {
+            base.finish()
+        } else {
+            let mut b = BooleanBuilder::new(base.one);
+            b.gates.clear();
+            for lane in 0..pack {
+                let offset = lane * base_k;
+                for (i, g) in base.gates.iter().enumerate() {
+                    b.gates.push(if lane > 0 && i == base.one {
+                        Gate::Linear(vec![base.one])
+                    } else {
+                        mapped(g, |i| i + offset)
+                    });
+                }
+                if lane + 1 < pack {
+                    b.gates.resize((lane + 1) * base_k, Gate::Linear(vec![]));
+                }
             }
-            if lane + 1 < pack {
-                b.gates.resize((lane + 1) * base_k, Gate::Linear(vec![]));
-            }
-        }
-        let table = b.finish();
+            b.finish()
+        };
         let program = GateProgram::new(&table.gates, table.r1cs.k());
         let template = Self {
             kind,
@@ -1614,7 +1614,14 @@ impl Template {
             return transcript::compression_row(&inputs, Some(&outputs));
         }
         let mut z = vec![false; self.table.r1cs.k()];
+        let mut restore = Vec::new();
+        let write_word = |z: &mut [bool], base_bit: usize, word: u64| {
+            for bit in 0..64 {
+                z[base_bit + bit] = (word >> bit) & 1 != 0;
+            }
+        };
         for lane in 0..self.pack {
+            let offset = lane * self.base_k;
             let op = self
                 .operations
                 .get(row * self.pack + lane)
@@ -1625,83 +1632,160 @@ impl Template {
             let outputs = op
                 .map(|op| op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>())
                 .unwrap_or_default();
-            let base = match &self.source {
-                Source::Fp2Mul(table) => {
-                    if op.is_some() { table.witness(&inputs, &outputs) }
-                    else { table.witness(&[0;16], &[0;8]) }
+            match self.source {
+                Source::Fp2Mul => {
+                    let ins: [u64; 16] = if op.is_some() {
+                        inputs.as_slice().try_into().unwrap()
+                    } else {
+                        [0; 16]
+                    };
+                    let outs: [u64; 8] = if op.is_some() {
+                        outputs.as_slice().try_into().unwrap()
+                    } else {
+                        [0; 8]
+                    };
+                    let (q, r) = Fp2MulTable::advice(&ins);
+                    for (j, &word) in ins.iter().chain(&r).enumerate() {
+                        write_word(&mut z, offset + j * 128, word);
+                    }
+                    for (j, &word) in q.iter().enumerate() {
+                        write_word(&mut z, offset + Fp2MulTable::QUOTIENT_BIT + j * 64, word);
+                    }
+                    restore.push((offset + Fp2MulTable::OUTPUT_WORD * 128, outs.to_vec()));
                 }
-                Source::Fp2Nonresidue(table) => {
-                    if op.is_some() { table.witness(&inputs, &outputs) }
-                    else { table.witness(&[0; 8], &[0; 8]) }
+                Source::Fp2Nonresidue => {
+                    let ins: [u64; 8] = if op.is_some() {
+                        inputs.as_slice().try_into().unwrap()
+                    } else {
+                        [0; 8]
+                    };
+                    let outs: [u64; 8] = if op.is_some() {
+                        outputs.as_slice().try_into().unwrap()
+                    } else {
+                        [0; 8]
+                    };
+                    let (q, r) = Fp2NonresidueTable::advice(&ins);
+                    for (j, &word) in ins.iter().chain(&r).enumerate() {
+                        write_word(&mut z, offset + j * 128, word);
+                    }
+                    for (j, &value) in q.iter().enumerate() {
+                        for bit in 0..4 {
+                            z[offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit] =
+                                (value >> bit) & 1 != 0;
+                        }
+                    }
+                    restore.push((offset + Fp2NonresidueTable::OUTPUT_WORD * 128, outs.to_vec()));
                 }
-                Source::Linear(table) => {
-                    if op.is_some() { table.witness(&inputs, &outputs) }
-                    else { table.witness(&vec![0; 4 * table.inputs], &vec![0; 4 * table.outputs.len()]) }
+                Source::Linear {
+                    inputs: n_el,
+                    outputs: combs,
+                } => {
+                    let ins = if op.is_some() {
+                        inputs
+                    } else {
+                        vec![0; 4 * n_el]
+                    };
+                    let outs = if op.is_some() {
+                        outputs
+                    } else {
+                        vec![0; 4 * combs.len()]
+                    };
+                    let (q, r) = LinearTable::advice(n_el, combs, &ins);
+                    for (j, &word) in ins.iter().chain(&r).enumerate() {
+                        write_word(&mut z, offset + j * 128, word);
+                    }
+                    let mut at = offset + 512 * (n_el + combs.len());
+                    for (comb, &value) in combs.iter().zip(&q) {
+                        for bit in 0..comb.quotient_bits() {
+                            z[at + bit] = (value >> bit) & 1 != 0;
+                        }
+                        at += comb.quotient_bits();
+                    }
+                    restore.push((offset + 4 * n_el * 128, outs));
                 }
-                Source::Select16(table) => {
-                    if op.is_some() { table.witness(&inputs, &outputs) }
-                    else { table.witness(&[0; Select16Table::INPUT_WORDS], &[0; Select16Table::OUTPUT_WORDS]) }
+                Source::Select16 => {
+                    if op.is_some() {
+                        for (j, &word) in inputs.iter().chain(&outputs).enumerate() {
+                            write_word(&mut z, offset + j * 128, word);
+                        }
+                    }
                 }
                 Source::Hash => unreachable!(),
-                Source::Scalar(table) => {
-                    if op.is_some() {
-                        table.witness(&inputs, &outputs)
+                Source::Scalar => {
+                    let (ins, outs) = if op.is_some() {
+                        (inputs, outputs)
                     } else {
-                        let mut inputs = vec![0; 12];
-                        inputs[0] = 1;
-                        table.witness(&inputs, &[0; 4])
+                        let mut ins = vec![0; 12];
+                        ins[0] = 1;
+                        (ins, vec![0; 4])
+                    };
+                    let (q, r) = ScalarTable::advice(&ins);
+                    let mut q = q.to_u64_digits();
+                    q.resize(4, 0);
+                    let mut r = r.to_u64_digits();
+                    r.resize(4, 0);
+                    for (j, &word) in ins.iter().chain(&q).chain(&r).enumerate() {
+                        write_word(&mut z, offset + j * 128, word);
                     }
+                    restore.push((offset + 16 * 128, outs));
                 }
                 Source::Bridge => {
-                    let table = transcript::bridge_table();
-                    let mut z = vec![false; self.base_k];
-                    for (j, &v) in inputs.iter().enumerate() {
-                        for bit in 0..64 {
-                            z[j * 128 + bit] = (v >> bit) & 1 != 0;
-                        }
+                    for (j, &word) in inputs.iter().enumerate() {
+                        write_word(&mut z, offset + j * 128, word);
                     }
-                    table.fill(&mut z);
-                    z
                 }
-                Source::Arithmetic(table) => {
-                    let (a, b, r) = if let Some(op) = op {
-                        let a = integer(&inputs[..4]);
-                        if op.kind == OpKind::InverseFq {
-                            (a, integer(&outputs), 1u32.into())
+                Source::Arithmetic { kind, modulus } => {
+                    let (left, right, result): ([u64; 4], [u64; 4], [u64; 4]) =
+                        if let Some(op) = op {
+                            let a: [u64; 4] = inputs[..4].try_into().unwrap();
+                            if op.kind == OpKind::InverseFq {
+                                (a, outputs.as_slice().try_into().unwrap(), [1, 0, 0, 0])
+                            } else {
+                                (
+                                    a,
+                                    inputs[4..8].try_into().unwrap(),
+                                    outputs.as_slice().try_into().unwrap(),
+                                )
+                            }
                         } else {
-                            (a, integer(&inputs[4..]), integer(&outputs))
+                            ([0; 4], [0; 4], [0; 4])
+                        };
+                    let (q, r) = ArithmeticTable::advice_limbs_for(kind, modulus, left, right);
+                    for (j, value) in [left, right, q, r].iter().enumerate() {
+                        for (limb, &word) in value.iter().enumerate() {
+                            write_word(&mut z, offset + (j * 4 + limb) * 128, word);
                         }
-                    } else {
-                        (0u32.into(), 0u32.into(), 0u32.into())
-                    };
-                    let mut compact = table.witness(&a, &b);
-                    for i in 0..256 {
-                        compact[768 + i] = r.bit(i as u64);
                     }
-                    let mut out = vec![false; self.base_k];
-                    for (i, &v) in compact.iter().take(table.useful_bits()).enumerate() {
-                        out[expanded(i)] = v;
-                    }
-                    out
+                    restore.push((offset + 12 * 128, result.to_vec()));
                 }
-                Source::Word(table) => {
-                    if op.is_some() {
-                        table.witness(&inputs, &outputs)
+                Source::Word {
+                    inputs: n_in,
+                    outputs: n_out,
+                } => {
+                    let (ins, outs) = if op.is_some() {
+                        (inputs, outputs)
                     } else {
-                        let ins = vec![0; table.inputs];
                         let out = vec![
                             if matches!(self.kind, OpKind::Word(WordKind::Not | WordKind::Eq)) {
                                 u64::MAX
                             } else {
                                 0
                             };
-                            table.outputs
+                            n_out
                         ];
-                        table.witness(&ins, &out)
+                        (vec![0; n_in], out)
+                    };
+                    for (j, &word) in ins.iter().chain(&outs).enumerate() {
+                        write_word(&mut z, offset + j * 128, word);
                     }
                 }
-            };
-            z[lane * self.base_k..(lane + 1) * self.base_k].copy_from_slice(&base);
+            }
+        }
+        self.table.fill(&mut z);
+        for (base_bit, words) in restore {
+            for (j, &word) in words.iter().enumerate() {
+                write_word(&mut z, base_bit + j * 128, word);
+            }
         }
         z
     }
@@ -1916,8 +2000,8 @@ impl Template {
                         .operations
                         .get((first + start + row) * self.pack + lane)
                         .map(|&i| &trace.ops[i]);
-                    match &self.source {
-                        Source::Fp2Mul(_) => {
+                    match self.source {
+                        Source::Fp2Mul => {
                             let (inputs, out): ([u64; 16], [u64; 8]) = if let Some(op) = op {
                                 assert_eq!((op.inputs.len(), op.outputs.len()), (16, 8));
                                 (
@@ -1940,7 +2024,7 @@ impl Template {
                                 stage_word(regs, reg, row, word);
                             }
                         }
-                        Source::Fp2Nonresidue(_) => {
+                        Source::Fp2Nonresidue => {
                             let (inputs, out): ([u64; 8], [u64; 8]) = if let Some(op) = op {
                                 assert_eq!((op.inputs.len(), op.outputs.len()), (8, 8));
                                 (
@@ -1965,9 +2049,12 @@ impl Template {
                                 }
                             }
                         }
-                        Source::Linear(table) => {
-                            let n_in = 4 * table.inputs;
-                            let n_out = 4 * table.outputs.len();
+                        Source::Linear {
+                            inputs: n_el,
+                            outputs: combs,
+                        } => {
+                            let n_in = 4 * n_el;
+                            let n_out = 4 * combs.len();
                             let mut inputs = [0u64; 64];
                             let mut out = [0u64; 64];
                             if let Some(op) = op {
@@ -1981,10 +2068,10 @@ impl Template {
                             let mut q = [0u64; 16];
                             let mut r = [0u64; 64];
                             LinearTable::advice_into(
-                                table.inputs,
-                                table.outputs,
+                                n_el,
+                                combs,
                                 &inputs[..n_in],
-                                &mut q[..table.outputs.len()],
+                                &mut q[..combs.len()],
                                 &mut r[..n_out],
                             );
                             changed |= out[..n_out] != r[..n_out];
@@ -1992,8 +2079,8 @@ impl Template {
                                 let reg = self.program.input_word_reg(offset + j * 128);
                                 stage_word(regs, reg, row, word);
                             }
-                            let mut at = offset + table.quotient_bit();
-                            for (combination, &value) in table.outputs.iter().zip(&q) {
+                            let mut at = offset + 512 * (n_el + combs.len());
+                            for (combination, &value) in combs.iter().zip(&q) {
                                 for bit in 0..combination.quotient_bits() {
                                     let reg = self.program.input_reg(at + bit);
                                     regs[reg][row / 64] |= ((value >> bit) & 1) << (row % 64);
@@ -2001,7 +2088,7 @@ impl Template {
                                 at += combination.quotient_bits();
                             }
                         }
-                        Source::Select16(_) => {
+                        Source::Select16 => {
                             if let Some(op) = op {
                                 for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
                                     let reg = self.program.input_word_reg(offset + j * 128);
@@ -2010,7 +2097,7 @@ impl Template {
                             }
                         }
                         Source::Hash => unreachable!(),
-                        Source::Scalar(_) => {
+                        Source::Scalar => {
                             let (inputs, out) = if let Some(op) = op {
                                 (
                                     op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
@@ -2040,7 +2127,7 @@ impl Template {
                                 }
                             }
                         }
-                        Source::Arithmetic(table) => {
+                        Source::Arithmetic { kind, modulus } => {
                             let (left, right, result): ([u64; 4], [u64; 4], [u64; 4]) = if let Some(op) = op {
                                 if op.kind == OpKind::InverseFq {
                                     (
@@ -2058,7 +2145,7 @@ impl Template {
                             } else {
                                 ([0; 4], [0; 4], [0; 4])
                             };
-                            let (q, r) = table.advice_limbs(left, right);
+                            let (q, r) = ArithmeticTable::advice_limbs_for(kind, modulus, left, right);
                             changed |= result != r;
                             for (j, value) in [left, right, q, r].iter().enumerate() {
                                 for (limb, &word) in value.iter().enumerate() {
@@ -2069,7 +2156,7 @@ impl Template {
                                 }
                             }
                         }
-                        Source::Word(table) => {
+                        Source::Word { inputs: n_in, .. } => {
                             if let Some(op) = op {
                                 for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
                                     let reg = self.program.input_word_reg(offset + j * 128);
@@ -2079,7 +2166,7 @@ impl Template {
                                 self.kind,
                                 OpKind::Word(WordKind::Not | WordKind::Eq)
                             ) {
-                                let reg = self.program.input_word_reg(offset + table.inputs * 128);
+                                let reg = self.program.input_word_reg(offset + n_in * 128);
                                 stage_word(regs, reg, row, u64::MAX);
                             }
                         }
@@ -2089,8 +2176,8 @@ impl Template {
             // Transpose staged 64-bit input words into bit planes in place inside `regs`.
             for lane in 0..self.pack {
                 let offset = lane * self.base_k;
-                match &self.source {
-                    Source::Fp2Mul(_) => {
+                match self.source {
+                    Source::Fp2Mul => {
                         for j in 0..24 {
                             transpose_word(regs, self.program.input_word_reg(offset + j * 128));
                         }
@@ -2102,24 +2189,24 @@ impl Template {
                             );
                         }
                     }
-                    Source::Fp2Nonresidue(_) => {
+                    Source::Fp2Nonresidue => {
                         for j in 0..16 {
                             transpose_word(regs, self.program.input_word_reg(offset + j * 128));
                         }
                     }
-                    Source::Linear(table) => {
-                        let total = 4 * (table.inputs + table.outputs.len());
+                    Source::Linear { inputs, outputs } => {
+                        let total = 4 * (inputs + outputs.len());
                         for j in 0..total {
                             transpose_word(regs, self.program.input_word_reg(offset + j * 128));
                         }
                     }
-                    Source::Select16(_) => {
+                    Source::Select16 => {
                         for j in 0..Select16Table::PORTS {
                             transpose_word(regs, self.program.input_word_reg(offset + j * 128));
                         }
                     }
                     Source::Hash => unreachable!(),
-                    Source::Scalar(_) => {
+                    Source::Scalar => {
                         for j in 0..20 {
                             transpose_word(regs, self.program.input_word_reg(offset + j * 128));
                         }
@@ -2129,13 +2216,13 @@ impl Template {
                             transpose_word(regs, self.program.input_word_reg(offset + j * 128));
                         }
                     }
-                    Source::Arithmetic(_) => {
+                    Source::Arithmetic { .. } => {
                         for j in 0..16 {
                             transpose_word(regs, self.program.input_word_reg(offset + j * 128));
                         }
                     }
-                    Source::Word(table) => {
-                        for j in 0..table.inputs + table.outputs {
+                    Source::Word { inputs, outputs } => {
+                        for j in 0..inputs + outputs {
                             transpose_word(regs, self.program.input_word_reg(offset + j * 128));
                         }
                     }
@@ -2260,19 +2347,19 @@ impl Template {
     fn restores_outputs(&self) -> bool {
         matches!(
             self.source,
-            Source::Arithmetic(_)
-                | Source::Scalar(_)
-                | Source::Fp2Mul(_)
-                | Source::Fp2Nonresidue(_)
-                | Source::Linear(_)
+            Source::Arithmetic { .. }
+                | Source::Scalar
+                | Source::Fp2Mul
+                | Source::Fp2Nonresidue
+                | Source::Linear { .. }
         )
     }
 
     /// Supplied output bits per lane.
     fn output_bits(&self) -> usize {
-        match &self.source {
-            Source::Fp2Mul(_) | Source::Fp2Nonresidue(_) => 512,
-            Source::Linear(table) => 256 * table.outputs.len(),
+        match self.source {
+            Source::Fp2Mul | Source::Fp2Nonresidue => 512,
+            Source::Linear { outputs, .. } => 256 * outputs.len(),
             _ => 256,
         }
     }
@@ -2281,12 +2368,12 @@ impl Template {
     fn output_index(&self, lane: usize, bit: usize) -> usize {
         lane * self.base_k
             + match self.source {
-                Source::Fp2Mul(_) => Fp2MulTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64,
-                Source::Fp2Nonresidue(_) => {
+                Source::Fp2Mul => Fp2MulTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64,
+                Source::Fp2Nonresidue => {
                     Fp2NonresidueTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
                 }
-                Source::Linear(ref table) => table.output_word() * 128 + (bit / 64) * 128 + bit % 64,
-                Source::Scalar(_) => 2048 + (bit / 64) * 128 + bit % 64,
+                Source::Linear { inputs, .. } => 4 * inputs * 128 + (bit / 64) * 128 + bit % 64,
+                Source::Scalar => 2048 + (bit / 64) * 128 + bit % 64,
                 _ => expanded(768 + bit),
             }
     }
@@ -2462,8 +2549,8 @@ impl Geometry {
                     (ArithmeticTable::geometry(k, modulus.limbs()) + 1024, 12)
                 }
                 OpKind::Word(k) => {
-                    let t = WordTable::new(k);
-                    (t.table.r1cs.useful_bits, t.inputs + t.outputs)
+                    let (b, inputs, outputs) = WordTable::builder(k);
+                    (b.gates.len(), inputs + outputs)
                 }
                 OpKind::Blake3 => (hash::USEFUL_BITS, 11),
                 OpKind::Bridge => (385, 3),
@@ -2566,8 +2653,11 @@ pub struct CompiledTrace {
     fixed: Vec<u64>,
 }
 impl CompiledTrace {
-    pub fn new(mut trace: Trace) -> Self {
+    pub fn new(trace: Trace) -> Self {
         let geometry = Geometry::for_trace(&trace);
+        Self::new_with_geometry(trace, &geometry)
+    }
+    pub(crate) fn new_with_geometry(mut trace: Trace, geometry: &Geometry) -> Self {
         let mut bridges = HashMap::new();
         let original_ops = trace.ops.len();
         for i in 0..original_ops {
@@ -2625,7 +2715,7 @@ impl CompiledTrace {
             .map_or(0, |(_,v)| v.len().next_power_of_two()));
         let nu = capacity.ilog2() as usize;
         let mut templates = groups
-            .into_iter()
+            .into_par_iter()
             .map(|(k, v)| Template::new(k, v, capacity))
             .collect::<Vec<_>>();
         templates.sort_by_key(|t| std::cmp::Reverse(t.table.r1cs.k_log));
@@ -2901,7 +2991,7 @@ impl CompiledTrace {
 mod tests {
     use super::*;
     use crate::BASE_MODULUS;
-    use crate::trace::{BigUint, CircuitBuilder, PrimeField};
+    use crate::trace::{BigUint, CircuitBuilder, PrimeField, integer};
     // Read the original admission's premise RHS; never emit arithmetic to find it.
     fn gt_checked_frobenius2_wire(trace: &Trace, raw: &crate::extension::Fp12) -> usize {
         use crate::extension::Element;

@@ -41,7 +41,7 @@ fn bounded(b: &mut BooleanBuilder, a: &[Expr], nonzero: bool) {
     }
 }
 impl ScalarTable {
-    fn builder() -> BooleanBuilder {
+    pub(crate) fn builder() -> BooleanBuilder {
         let mut b = BooleanBuilder::new(2560);
         for word in 0..20 {
             for bit in 64..128 {

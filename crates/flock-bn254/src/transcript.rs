@@ -69,7 +69,7 @@ pub(crate) fn hash_table() -> BooleanTable {
     }
 }
 
-pub(crate) fn bridge_table() -> BooleanTable {
+pub(crate) fn bridge_builder() -> BooleanBuilder {
     let mut b = BooleanBuilder::new(384);
     for i in 64..128 {
         b.gates[i] = Gate::Linear(vec![]);
@@ -79,7 +79,12 @@ pub(crate) fn bridge_table() -> BooleanTable {
         b.gates[256 + i] = Gate::Linear(vec![i]);
         b.gates[320 + i] = Gate::Linear(vec![128 + i]);
     }
-    b.finish()
+    b
+}
+
+#[cfg(test)]
+fn bridge_table() -> BooleanTable {
+    bridge_builder().finish()
 }
 
 #[derive(Clone)]
