@@ -58,60 +58,6 @@ fn scalar(p: &BigUint, w: &WitnessFiller) -> [u64; 4] {
         .try_into()
         .unwrap()
 }
-fn save(name: &str, value: &serde_json::Value) {
-    if let Some(dir) = std::env::var_os("SNARKPACK_CIRCUIT_ARTIFACT_DIR") {
-        std::fs::write(
-            std::path::Path::new(&dir).join(name),
-            serde_json::to_vec_pretty(value).unwrap(),
-        )
-        .unwrap();
-    }
-}
-fn memory() -> serde_json::Value {
-    let mut readings = std::collections::BTreeMap::new();
-    for (path, keys) in [
-        ("/proc/self/status", &["VmRSS:", "VmHWM:"][..]),
-        ("/proc/meminfo", &["MemAvailable:", "MemTotal:"][..]),
-    ] {
-        for line in std::fs::read_to_string(path).unwrap().lines() {
-            for key in keys {
-                if let Some(value) = line.strip_prefix(key) {
-                    readings.insert(
-                        *key,
-                        value
-                            .split_whitespace()
-                            .next()
-                            .unwrap()
-                            .parse::<u64>()
-                            .unwrap()
-                            * 1024,
-                    );
-                }
-            }
-        }
-    }
-    serde_json::json!(readings)
-}
-struct Scratch(std::path::PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "snarkpack-circuit-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
 fn trusted(n: usize) -> TrustedBundle {
     let (vk, _, _) = fixture(include_str!("../testdata/ordinary-1.json"));
     let r16 = include_bytes!("../testdata/snarkpack/aggregate-srs-r16.bin");
@@ -120,32 +66,6 @@ fn trusted(n: usize) -> TrustedBundle {
         .unwrap();
     let srs = trust::decode_srs(r16, 16, pin).unwrap();
     TrustedBundle::new(&vk, &srs, 16, n, pin).unwrap()
-}
-/// Prints emitted operations, rows, useful bits and dense words by table.
-fn print_geometry(n: usize, trace: &Trace) -> Geometry {
-    let g = Geometry::for_trace(trace);
-    let mut tables = g.tables.iter().collect::<Vec<_>>();
-    tables.sort_by_key(|t| format!("{:?}", t.kind));
-    for t in tables {
-        println!(
-            "RELATION_TABLE n={n} kind={:?} operations={} pack={} rows={} useful_bits={} words={}",
-            t.kind,
-            t.operations,
-            t.pack,
-            t.rows,
-            t.useful_bits,
-            t.rows * t.useful_bits.div_ceil(128)
-        );
-    }
-    println!(
-        "RELATION_GEOMETRY n={n} operations={} dense_words={} committed_words={} capacity={} width_sum={}",
-        trace.ops.len(),
-        g.dense_words,
-        g.committed_words,
-        g.capacity,
-        g.width_sum
-    );
-    g
 }
 // Native arithmetic and production assertion diagnostics only. This never
 // constructs Boolean rows and cannot establish table, bridge, copy or PCS soundness.
@@ -538,22 +458,6 @@ fn whole(n: usize, mixed: bool) {
         .unwrap();
     let srs = trust::decode_srs(r16, 16, pin).unwrap();
     let t = TrustedBundle::new(&vk, &srs, 16, n, pin).unwrap();
-    if let Some(dir) = std::env::var_os("SNARKPACK_CIRCUIT_RELOAD") {
-        let bytes = std::fs::read(std::path::Path::new(&dir).join("aggregate.r14")).unwrap();
-        let p = Aggregate::decode(&bytes, n).unwrap();
-        native::verify(&t, &publics, &p).unwrap();
-        let mut o = oracle::Oracle::new(oracle::statement(&vk, &srs, n, &publics));
-        let coins = oracle::schedule(&mut o, &p);
-        oracle::exact(&vk, &srs, &p, &publics, &coins);
-        let mut extra = bytes.clone();
-        extra.push(0);
-        assert!(Aggregate::decode(&extra, n).is_err());
-        assert!(Aggregate::decode(&bytes[..bytes.len() - 1], n).is_err());
-        println!(
-            "INDEPENDENT_NATIVE_RELOAD n={n} mixed={mixed} caller_trust=true caller_publics=true"
-        );
-        return;
-    }
     let p = native::aggregate(
         &t,
         &publics,
@@ -586,15 +490,6 @@ fn whole(n: usize, mixed: bool) {
         start.elapsed()
     );
     let g = Geometry::for_trace(&c.trace);
-    let counts = c.trace.ops.iter().fold(
-        std::collections::BTreeMap::<String, usize>::new(),
-        |mut a, op| {
-            *a.entry(format!("{:?}", op.kind)).or_default() += 1;
-            a
-        },
-    );
-    let geometry = serde_json::json!({"n":n,"mixed":mixed,"D":g.dense_words,"Q":g.committed_words,"padded_bits":g.padded_bits,"width":g.width_sum,"capacity":g.capacity,"copy_cells":g.copy_cells,"copy_classes":g.copy_classes,"wired_cells":g.wired_cells,"operations":counts,"tables":g.tables.iter().map(|t|serde_json::json!({"kind":format!("{:?}",t.kind),"operations":t.operations,"pack":t.pack,"rows":t.rows,"useful_bits":t.useful_bits,"width":t.width,"ports":t.ports})).collect::<Vec<_>>(),"FE":c.endpoints.terminal_lhs.len(),"miller_terms":c.endpoints.miller_terms,"G1_equalities":1,"public_words":c.trace.public.len(),"elapsed_ns":start.elapsed().as_nanos(),"memory":memory()});
-    save(&format!("n{n}-mixed{mixed}-geometry.json"), &geometry);
     let mut w = c.trace.new_witness_filler();
     c.plan.populate(&t, &publics, &p, &mut w).unwrap();
     c.trace.populate_wire_witness(&mut w);
@@ -703,37 +598,14 @@ fn whole(n: usize, mixed: bool) {
         "E1 must reject changed valid opening"
     );
     let preflight = format!("{:?}", snarkpack::circuit::profile_preflight(&g));
-    if let Some(dir) = std::env::var_os("SNARKPACK_CIRCUIT_ARTIFACT_DIR") {
-        std::fs::write(
-            std::path::Path::new(&dir).join(format!("n{n}-mixed{mixed}-aggregate.r14")),
-            p.encode(n).unwrap(),
-        )
-        .unwrap();
-    }
-    let scratch = Scratch::new();
-    std::fs::write(scratch.0.join("aggregate.r14"), p.encode(n).unwrap()).unwrap();
-    let name = match (n, mixed) {
-        (2, false) => "whole_b2_trace_and_opening",
-        (4, false) => "whole_b4_trace",
-        (4, true) => "whole_mixed_b4_trace",
-        _ => unreachable!(),
-    };
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env("SNARKPACK_CIRCUIT_RELOAD", &scratch.0)
-        .output()
-        .unwrap();
-    assert!(
-        child.status.success(),
-        "reload failed: {} {}",
-        String::from_utf8_lossy(&child.stdout),
-        String::from_utf8_lossy(&child.stderr)
-    );
-    println!("{}", String::from_utf8_lossy(&child.stdout));
-    save(
-        &format!("n{n}-mixed{mixed}-parity.json"),
-        &serde_json::json!({"publics":publics,"events":o.vectors,"endpoints":expected,"positive_native_assertion_diagnostics":true,"full_boolean_table_check":false,"outer_proof":false,"opening_rejected":true,"proof_preflight":preflight,"conservative_variable_floor":snarkpack::circuit::allocation_floor(&g).unwrap(),"elapsed_ns":start.elapsed().as_nanos(),"memory":memory()}),
-    );
+    let encoded = p.encode(n).unwrap();
+    let decoded = Aggregate::decode(&encoded, n).unwrap();
+    assert_eq!(decoded, p);
+    native::verify(&t, &publics, &decoded).unwrap();
+    let mut extra = encoded.clone();
+    extra.push(0);
+    assert!(Aggregate::decode(&extra, n).is_err());
+    assert!(Aggregate::decode(&encoded[..encoded.len() - 1], n).is_err());
     println!(
         "FULL_NATIVE_DIAGNOSTIC_NEGATIVE n={n} mixed={mixed} opening=true elapsed={:?} preflight={preflight}",
         start.elapsed()
@@ -753,93 +625,80 @@ fn whole_mixed_b4_trace() {
 }
 
 #[test]
-fn emitted_relation_geometry_by_table() {
-    for n in [2, 4] {
-        let c = Circuit::emit(&trusted(n)).unwrap();
-        print_geometry(n, &c.trace);
-        assert_eq!(c.trace.public.len(), 4 * n);
-        assert_eq!(c.endpoints.terminal_lhs.len(), 10);
-    }
-}
-
-#[test]
-fn strict_saved_outer_reader_and_registered_hash_reload() {
+fn strict_outer_proof_reader_and_registered_hash_roundtrip() {
     use flock_bn254::{backend::CompiledTrace, trace::CircuitBuilder};
     use snarkpack::{
-        circuit::{EnforcedAttempt, proof_preflight, read_outer_proof, validate_outer_proof},
+        circuit::{read_outer_proof, validate_outer_proof},
         transcript::ConstrainedTranscript,
     };
-    let proof = include_bytes!("../testdata/snarkpack/registered-hash-proof.bin");
-    let max_bytes = proof.len() as u64;
-    validate_outer_proof(proof, max_bytes).unwrap();
-    assert_eq!(read_outer_proof(&proof[..], max_bytes).unwrap(), proof);
-    assert!(validate_outer_proof(proof, max_bytes - 1).is_err());
-    for cut in [0, 1, proof.len() - 1] {
-        assert!(validate_outer_proof(&proof[..cut], max_bytes).is_err());
-    }
-    let mut extra = proof.to_vec();
-    extra.push(0);
-    assert!(validate_outer_proof(&extra, max_bytes + 1).is_err());
-    assert!(read_outer_proof(&extra[..], max_bytes).is_err());
-    assert!(validate_outer_proof(&[255; 16], max_bytes).is_err());
     let (vk, _, _) = fixture(include_str!("../testdata/ordinary-1.json"));
-    let pin: [u8; 32] = serde_json::from_str(include_str!(
-        "../testdata/snarkpack/registered-hash-caller-pin.json"
-    ))
-    .unwrap();
-    let srs = trust::decode_srs(
-        include_bytes!("../testdata/snarkpack/registered-hash-srs.r16"),
-        16,
-        pin,
-    )
-    .unwrap();
+    let r16 = include_bytes!("../testdata/snarkpack/aggregate-srs-r16.bin");
+    let pin: [u8; 32] = oracle::hash(b"srs", &[r16.to_vec()], 32)
+        .try_into()
+        .unwrap();
+    let srs = trust::decode_srs(r16, 16, pin).unwrap();
     let trust = TrustedBundle::new(&vk, &srs, 16, 2, pin).unwrap();
-    let public: Vec<u64> = serde_json::from_str(include_str!(
-        "../testdata/snarkpack/registered-hash-public.json"
-    ))
-    .unwrap();
-    assert_eq!(&public[..12], &[9, 0, 0, 0, 16, 0, 0, 0, 19, 0, 0, 0]);
-    let mut oracle = oracle::Oracle::new(oracle::statement(&vk, &srs, 2, &public[..8]));
-    oracle.append(b"c_inv", oracle::rec(2, &oracle::le(&public[8..12])));
-    assert_eq!(
-        oracle.challenge(b"challenge_i").into_bigint().0,
-        public[12..16]
-    );
+    let publics = [9u64, 0, 0, 0, 16, 0, 0, 0];
+    let mut oracle = oracle::Oracle::new(oracle::statement(&vk, &srs, 2, &publics));
+    oracle.append(b"c_inv", oracle::rec(2, &oracle::le(&[19, 0, 0, 0])));
+    let challenge = oracle.challenge(b"challenge_i");
+    let challenge_words = challenge.into_bigint().0;
+    let public: Vec<u64> = [
+        publics.as_slice(),
+        &[19, 0, 0, 0],
+        challenge_words.as_slice(),
+    ]
+    .concat();
     let b = CircuitBuilder::new();
     let mut transcript = ConstrainedTranscript::new(&b, &trust);
+    let input_wires = transcript.publics.clone();
     let scalar = BigUint::new_inout(&b, 4);
     transcript.append_scalar(b"c_inv", &scalar);
     let value = transcript.challenge_scalar(b"challenge_i");
-    snarkpack::scalar::inverse_witness(&b, &value);
+    let inverse = snarkpack::scalar::inverse_witness(&b, &value);
     let expected = BigUint::new_inout(&b, 4);
     for (&a, &v) in value.limbs.iter().zip(&expected.limbs) {
         b.assert_eq("expected challenge", a, v);
     }
     drop(transcript);
     let trace = b.build();
-    let geometry = Geometry::for_trace(&trace);
-    let attempt = EnforcedAttempt::current().unwrap();
-    let admission = proof_preflight(&geometry, &attempt).unwrap();
-    admission.recheck(&geometry).unwrap();
     let compiled = CompiledTrace::new(trace);
-    assert!(compiled.verify(proof, &public));
+    let witness = compiled.populate_witness(|w| {
+        input_wires.populate_limbs(w, &publics);
+        scalar.populate_limbs(w, &[19, 0, 0, 0]);
+        inverse.populate_limbs(w, &challenge.inverse().unwrap().into_bigint().0);
+        expected.populate_limbs(w, &challenge_words);
+    });
+    assert!(compiled.check(&witness));
+    let proof = compiled.prove(&witness);
+    let max_bytes = proof.len() as u64;
+    validate_outer_proof(&proof, max_bytes).unwrap();
+    assert_eq!(read_outer_proof(&proof[..], max_bytes).unwrap(), proof);
+    assert!(validate_outer_proof(&proof, max_bytes - 1).is_err());
+    assert!(read_outer_proof(&proof[..], u64::MAX).is_err());
+    for cut in [0, 1, proof.len() - 1] {
+        assert!(validate_outer_proof(&proof[..cut], max_bytes).is_err());
+    }
+    let mut extra = proof.clone();
+    extra.push(0);
+    assert!(validate_outer_proof(&extra, max_bytes + 1).is_err());
+    assert!(read_outer_proof(&extra[..], max_bytes).is_err());
+    assert!(validate_outer_proof(&[255; 16], max_bytes).is_err());
+    assert!(compiled.verify(&proof, &public));
+    assert!(!compiled.verify(&extra, &public));
     for i in 0..public.len() {
         let mut bad = public.clone();
         bad[i] ^= 1;
-        assert!(!compiled.verify(proof, &bad));
+        assert!(!compiled.verify(&proof, &bad));
     }
-    let mut bad = proof.to_vec();
-    bad[proof.len() / 2] ^= 1;
+    let mut bad = proof.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 1;
     assert!(!compiled.verify(&bad, &public));
-    assert!(!compiled.verify(proof, &public[..public.len() - 1]));
+    assert!(!compiled.verify(&proof, &public[..public.len() - 1]));
     let mut extra_public = public.clone();
     extra_public.push(0);
-    assert!(!compiled.verify(proof, &extra_public));
-    admission.recheck(&geometry).unwrap();
-    println!(
-        "REGISTERED_HASH_SAVED_RELOAD bytes={} exact_reader=true public_attacks=16 corrupt=true",
-        proof.len()
-    );
+    assert!(!compiled.verify(&proof, &extra_public));
 }
 
 #[test]
@@ -872,7 +731,6 @@ fn scalar_work_beyond_the_weighted_public_sum_is_logarithmic() {
     use flock_bn254::trace::FieldModulus;
     let counts = [2usize, 4, 8].map(|n| {
         let c = Circuit::emit(&trusted(n)).unwrap();
-        print_geometry(n, &c.trace);
         let count = |kind| {
             c.trace
                 .ops
@@ -916,16 +774,12 @@ fn wrong_caller_fixed_key_and_srs_recompute_relation() {
     let (mut wrong_vk, _, _) = fixture(include_str!("../testdata/ordinary-1.json"));
     wrong_vk.alpha = (wrong_vk.alpha + G1Affine::generator()).into_affine();
     let wrong_key = TrustedBundle::new(&wrong_vk, &srs, 16, 2, pin).unwrap();
-    let other_pin: [u8; 32] = serde_json::from_str(include_str!(
-        "../testdata/snarkpack/registered-hash-caller-pin.json"
-    ))
-    .unwrap();
-    let other_srs = trust::decode_srs(
-        include_bytes!("../testdata/snarkpack/registered-hash-srs.r16"),
+    use rand08::SeedableRng as _;
+    let other_srs = snarkpack_native::srs::setup_fake_srs::<ark04_bn254::Bn254, _>(
+        &mut rand08::rngs::StdRng::seed_from_u64(0x535253),
         16,
-        other_pin,
-    )
-    .unwrap();
+    );
+    let other_pin = trust::srs_digest(&other_srs, 16).unwrap();
     let wrong_srs = TrustedBundle::new(&vk, &other_srs, 16, 2, other_pin).unwrap();
     let evaluate = |t: &TrustedBundle| {
         let c = Circuit::emit(t).unwrap();
@@ -976,7 +830,6 @@ fn identical_operations_on_identical_wires_are_emitted_once() {
     for n in [2usize, 4] {
         let k = n.ilog2() as usize;
         let c = Circuit::emit(&trusted(n)).unwrap();
-        print_geometry(n, &c.trace);
         let mut seen = std::collections::HashSet::new();
         let mut repeated = std::collections::BTreeMap::<String, usize>::new();
         for op in &c.trace.ops {

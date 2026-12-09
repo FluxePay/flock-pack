@@ -48,12 +48,6 @@ fn deterministic_r16_and_pin_across_pools() {
                 });
         }
         println!("SRS_R16 n={n} bytes={} pin={pin:02x?}", before.len());
-        if let Some(dir) = std::env::var_os("SRS_VALIDATION_EVIDENCE") {
-            let dir = std::path::PathBuf::from(dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("n{n}.r16")), &before).unwrap();
-            std::fs::write(dir.join(format!("n{n}.pin")), pin).unwrap();
-        }
     }
 }
 
@@ -114,51 +108,4 @@ fn prep_pin(record: &[u64]) -> [u8; 32] {
     let preimage = [prep_label(b"flock-bn254-snarkpack"), prep_label(b"srs"),
         prep_record_words(9, &sequence)].concat();
     *blake3::hash(&wire::bytes(&preimage)).as_bytes()
-}
-
-#[test]
-#[ignore = "setup-only retained 65536 SRS; controller lane release and explicit paths/hash required"]
-fn measure_retained_65536_decode_prep() {
-    use std::{hint::black_box, path::PathBuf, time::Instant};
-    const CAPACITY: usize = 65536;
-    let path = PathBuf::from(std::env::var_os("SRS_PREP_RETAINED_R16").expect("retained R16 path"));
-    let pin_path = PathBuf::from(std::env::var_os("SRS_PREP_RETAINED_PIN").expect("separate caller pin path"));
-    assert_ne!(std::fs::canonicalize(&path).unwrap(), std::fs::canonicalize(&pin_path).unwrap());
-    let expected_hash = std::env::var("SRS_PREP_EXPECTED_BLAKE3").expect("controller's frozen R16 BLAKE3 hex");
-    let bytes = std::fs::read(&path).unwrap();
-    let pin_bytes = std::fs::read(&pin_path).unwrap();
-    let pin: [u8; 32] = pin_bytes.as_slice().try_into().expect("caller pin exactly 32 raw bytes");
-    assert_eq!(bytes.len(), 264 + 960 * CAPACITY);
-    let hash = blake3::hash(&bytes).to_hex().to_string();
-    assert_eq!(hash, expected_hash, "must use same retained input before/after");
-    let words: Vec<u64> = bytes.chunks_exact(8)
-        .map(|w| u64::from_le_bytes(w.try_into().unwrap())).collect();
-    assert_eq!(prep_pin(&words), pin, "independent frozen transcript pin oracle");
-    drop(words);
-
-    let verify = |decoded: &snarkpack_native::srs::GenericSRS<Bn254>| {
-        assert_eq!([
-            decoded.g_alpha_powers.len(), decoded.h_alpha_powers.len(),
-            decoded.g_beta_powers.len(), decoded.h_beta_powers.len(),
-        ], [2 * CAPACITY; 4]);
-        let record = prep_record(decoded, CAPACITY);
-        let canonical = wire::bytes(&record);
-        assert_eq!(canonical, bytes);
-        assert_eq!(blake3::hash(&canonical).to_hex().to_string(), hash);
-        assert_eq!(prep_pin(&record), pin);
-    };
-    let warmup = trust::decode_srs(black_box(&bytes), CAPACITY, black_box(pin)).unwrap();
-    verify(&warmup);
-    drop(warmup);
-    for sample in 0..3 {
-        let start = Instant::now();
-        let decoded = trust::decode_srs(black_box(&bytes), CAPACITY, black_box(pin));
-        let decode_ns = start.elapsed().as_nanos();
-        let decoded = decoded.unwrap();
-        verify(&decoded);
-        println!("SRS_PREP_DECODE capacity={CAPACITY} sample={sample} decode_ns={decode_ns} bytes={} blake3={hash} pin={pin:02x?} workers={}",
-            bytes.len(), rayon::current_num_threads());
-    }
-    assert_eq!(std::fs::read(&path).unwrap(), bytes, "retained SRS unchanged");
-    assert_eq!(std::fs::read(&pin_path).unwrap(), pin_bytes, "caller pin unchanged");
 }

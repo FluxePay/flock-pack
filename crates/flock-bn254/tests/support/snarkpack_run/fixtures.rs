@@ -1,10 +1,7 @@
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G2Affine};
 use ark_ec::{CurveGroup, pairing::Pairing};
 use ark_ff::{Field, PrimeField};
-use flock_bn254::{
-    groth16,
-    snarkpack::{self, trust::TrustedBundle},
-};
+use flock_bn254::groth16;
 
 // Same coordinate conversion and distinct valid rescaling as snarkpack_circuit.
 // Inputs are compiled source fixtures, never an artifact's claimed context.
@@ -200,81 +197,4 @@ pub fn create_input_cache(path: &Path, pin_path: &Path, n: usize) -> wire::Resul
     file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|_| "input cache write")?;
     pin_file.write_all(&pin).and_then(|_| pin_file.sync_all()).map_err(|_| "input caller pin write")?;
     Ok(pin)
-}
-
-/// Small registered backend fixture: proves real constrained hash/copy/PCS.
-/// Only local driver checking; never reported as a full aggregate proof.
-pub fn small_backend() -> (
-    flock_bn254::backend::CompiledTrace,
-    Vec<u64>,
-    flock_bn254::trace::WitnessFiller,
-    flock_bn254::snarkpack::circuit::Admission,
-    flock_bn254::backend::Geometry,
-) {
-    let attempt = snarkpack::circuit::EnforcedAttempt::current().unwrap();
-    use ark04_ff::PrimeField as _;
-    use flock_bn254::{
-        backend::{CompiledTrace, Geometry},
-        snarkpack::transcript::{ConstrainedTranscript, NativeTranscript},
-        trace::{BigUint, CircuitBuilder},
-    };
-    use snarkpack_native::Transcript;
-    let (vk, _, _) = original(false);
-    let pin = serde_json::from_str(include_str!(
-        "../../../testdata/snarkpack/registered-hash-caller-pin.json"
-    ))
-    .unwrap();
-    let srs = snarkpack::trust::decode_srs(
-        include_bytes!("../../../testdata/snarkpack/registered-hash-srs.r16"),
-        16,
-        pin,
-    )
-    .unwrap();
-    let trust = TrustedBundle::new(&vk, &srs, 16, 2, pin).unwrap();
-    let mut public = vec![9, 0, 0, 0, 16, 0, 0, 0];
-    let mut native = NativeTranscript::new(&trust, &public).unwrap();
-    native.append_scalar(b"c_inv", &ark04_bn254::Fr::from(19u64));
-    let expected_words = native.challenge_scalar(b"challenge_i").into_bigint().0;
-    public.extend([19, 0, 0, 0]);
-    public.extend(expected_words);
-    let b = CircuitBuilder::new();
-    let mut t = ConstrainedTranscript::new(&b, &trust);
-    let input = t.publics.clone();
-    let scalar = BigUint::new_inout(&b, 4);
-    t.append_scalar(b"c_inv", &scalar);
-    let value = t.challenge_scalar(b"challenge_i");
-    let inverse = snarkpack::scalar::inverse_witness(&b, &value);
-    let expected = BigUint::new_inout(&b, 4);
-    for (&a, &v) in value.limbs.iter().zip(&expected.limbs) {
-        b.assert_eq("expected challenge", a, v);
-    }
-    drop(t);
-    let trace = b.build();
-    let g = Geometry::for_trace(&trace);
-    assert_eq!(
-        (
-            g.dense_words,
-            g.committed_words,
-            g.padded_bits,
-            g.copy_cells
-        ),
-        (11371, 32768, 16777216, 8192)
-    );
-    let admission = super::admit(&g, &attempt).unwrap();
-    admission.recheck(&g).unwrap();
-    let c = CompiledTrace::new(trace);
-    let inv = Fr::from_bigint(ark_ff::BigInt(expected_words))
-        .unwrap()
-        .inverse()
-        .unwrap()
-        .into_bigint()
-        .0;
-    let w = c.populate_witness(|w| {
-        input.populate_limbs(w, &public[..8]);
-        scalar.populate_limbs(w, &[19, 0, 0, 0]);
-        inverse.populate_limbs(w, &inv);
-        expected.populate_limbs(w, &expected_words);
-    });
-    admission.recheck(&g).unwrap();
-    (c, public, w, admission, g)
 }

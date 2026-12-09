@@ -86,15 +86,6 @@ fn sharing_registered_consumers_reject_disconnected_outputs() {
     let middle = corrupt.len() / 2;
     corrupt[middle] ^= 1;
     assert!(!compiled.verify(&corrupt, &public));
-    if let Some(dir) = std::env::var_os("SNARKPACK_PRIMITIVE_ARTIFACT_DIR") {
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::write(dir.join("shared-output-proof.bin"), &proof).unwrap();
-        std::fs::write(
-            dir.join("shared-output-public.json"),
-            serde_json::to_vec(&public).unwrap(),
-        )
-        .unwrap();
-    }
     println!(
         "SHARED_OUTPUT_PROOF bytes={} public_mutations=8",
         proof.len()

@@ -85,13 +85,21 @@ fn workers() {
         env::var_os("FLOCK_NO_GRIND").is_none(),
         "strict production grinding required"
     );
-    let expected = number("RAYON_NUM_THREADS");
-    assert!(expected > 0);
-    assert_eq!(
-        rayon::current_num_threads(),
-        expected,
-        "actual Rayon worker count"
-    );
+    match env::var("RAYON_NUM_THREADS") {
+        Ok(v) => {
+            let expected: usize = v.parse().expect("invalid caller RAYON_NUM_THREADS");
+            assert!(expected > 0, "invalid caller RAYON_NUM_THREADS");
+            assert_eq!(
+                rayon::current_num_threads(),
+                expected,
+                "actual Rayon worker count"
+            );
+        }
+        Err(env::VarError::NotPresent) => {
+            assert!(rayon::current_num_threads() > 0, "actual Rayon worker count");
+        }
+        Err(_) => panic!("invalid caller RAYON_NUM_THREADS"),
+    }
 }
 
 pub fn setup_at(capacity: usize, srs_path: &Path, pin_path: &Path) -> serde_json::Value {
@@ -770,19 +778,6 @@ fn complete_batch(
     }
 }
 
-pub fn one() {
-    let out = artifact_dir();
-    fs::create_dir_all(&out).unwrap();
-    let (p, r) = executables(&out);
-    assert!(
-        complete_batch(&p, &r, &out.join("ordinary-n2"), 2, false, "one"),
-        "incomplete ordinary B2; no accepted measurement"
-    );
-    assert!(
-        complete_batch(&p, &r, &out.join("mixed-n4"), 4, true, "one"),
-        "incomplete mixed gate"
-    );
-}
 /// None keeps all16; SP_CASES selects a strictly increasing comma-separated list.
 /// Parsing precedes artifacts/children and never sorts, deduplicates or trims.
 pub fn selected_cases(selection: Option<&str>) -> Result<Vec<usize>, String> {

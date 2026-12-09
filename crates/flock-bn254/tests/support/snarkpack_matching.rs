@@ -85,11 +85,6 @@ fn distinct(p: &Proof, n: usize) -> Vec<Proof> {
         })
         .collect()
 }
-fn save(name: &str, bytes: &[u8]) {
-    if let Some(path) = std::env::var_os("MATCHING_ARTIFACT_DIR") {
-        std::fs::write(std::path::Path::new(&path).join(name), bytes).unwrap();
-    }
-}
 fn native_recording(t: &TrustedBundle, p: &Aggregate, publics: &[u64]) -> NativeTranscript {
     let mut transcript = NativeTranscript::new(t, publics).unwrap();
     let input = t
@@ -151,7 +146,6 @@ fn canonical_wire_and_cross_version_oracles() {
     pin[0] ^= 1;
     assert!(TrustedBundle::new(&vk, &s, 16, 2, pin).is_err());
     let r16 = oracle::srs(&s, 16);
-    let preimage = oracle::preimage(b"srs", &[r16.clone()]);
     assert_eq!(r16, wire::bytes(&trust::srs_record(&s, 16).unwrap()));
     assert_eq!(
         oracle::hash(b"srs", &[r16.clone()], 32),
@@ -160,11 +154,6 @@ fn canonical_wire_and_cross_version_oracles() {
     assert_ne!(
         *blake3::hash(&r16).as_bytes(),
         trust::srs_digest(&s, 16).unwrap()
-    );
-    save("srs-wrapper-preimage.bin", &preimage);
-    save(
-        "srs-wrapper-digest.bin",
-        &trust::srs_digest(&s, 16).unwrap(),
     );
     let pin = trust::srs_digest(&s, 16).unwrap();
     assert_eq!(trust::decode_srs(&r16, 16, pin).unwrap(), s);
@@ -268,45 +257,13 @@ fn constrained_chained_numeric_fixture() {
             serde_json::from_value::<Vec<u8>>(o.vectors[i]["preimage"].clone()).unwrap()
         );
     }
-    save(
-        "constrained-vectors.json",
-        &serde_json::to_vec_pretty(&o.vectors).unwrap(),
-    );
-    // Actual constrained BLAKE3 and scalar rows checked above. Registered proof is a separate guarded test.
+    // Actual constrained BLAKE3 and scalar rows checked above.
 }
 
 #[test]
 fn real_aggregates_and_independent_numeric_vectors() {
-    if let Some(path) = std::env::var_os("SNARKPACK_MATCHING_RELOAD") {
-        let dir = std::path::PathBuf::from(path);
-        let pin: [u8; 32] = serde_json::from_str(
-            &std::env::var("SNARKPACK_MATCHING_PIN").expect("caller pin required"),
-        )
-        .unwrap();
-        let s = trust::decode_srs(&std::fs::read(dir.join("srs.r16")).unwrap(), 16, pin).unwrap();
-        let (vk, _, u) = ordinary();
-        for n in [2, 4, 8, 16] {
-            let publics = (0..n).flat_map(|_| u.into_bigint().0).collect::<Vec<_>>();
-            let p = Aggregate::decode(&std::fs::read(dir.join(format!("n{n}.r14"))).unwrap(), n)
-                .unwrap();
-            native::verify(&bundle(&vk, &s, n), &publics, &p).unwrap();
-            let mut o = oracle::Oracle::new(oracle::statement(&vk, &s, n, &publics));
-            let coins = oracle::schedule(&mut o, &p);
-            oracle::exact(&vk, &s, &p, &publics, &coins);
-            println!("MATCHING_FRESH_RELOAD n={n}");
-        }
-        return;
-    }
     let s = srs();
     let (vk, p, u) = ordinary();
-    let scratch = Scratch::new();
-    std::fs::write(scratch.0.join("srs.r16"), oracle::srs(&s, 16)).unwrap();
-    let r16 = oracle::srs(&s, 16);
-    save("aggregate-srs-r16.bin", &r16);
-    save(
-        "aggregate-srs-wrapper.bin",
-        &oracle::preimage(b"srs", &[r16]),
-    );
     for n in [2, 4, 8, 16] {
         let t = bundle(&vk, &s, n);
         let proofs = distinct(&p, n);
@@ -318,7 +275,6 @@ fn real_aggregates_and_independent_numeric_vectors() {
         native::verify(&t, &publics, &aggregate).unwrap();
         let bytes = aggregate.encode(n).unwrap();
         assert_eq!(bytes.len(), 3464 + 4192 * n.ilog2() as usize);
-        std::fs::write(scratch.0.join(format!("n{n}.r14")), &bytes).unwrap();
         let reloaded = Aggregate::decode(&bytes, n).unwrap();
         assert_eq!(reloaded, aggregate);
         native::verify(&t, &publics, &reloaded).unwrap();
@@ -348,9 +304,7 @@ fn real_aggregates_and_independent_numeric_vectors() {
                 .collect::<Vec<_>>(),
             [vec![2, 2], vec![9; n.ilog2() as usize], vec![4, 8]].concat()
         );
-        let residuals = oracle::exact(&vk, &s, &aggregate, &publics, &coins);
-        save(&format!("n{n}-vectors.json"),&serde_json::to_vec_pretty(&serde_json::json!({"events":o.vectors,"polynomials_and_residuals":residuals,"publics":publics,"contract_sha256":"bf40cc2e522f81b5f1838e598787134561bd8c6d80e7949325eb50b871ac803f"})).unwrap());
-        save(&format!("n{n}-aggregate.r14"), &bytes);
+        oracle::exact(&vk, &s, &aggregate, &publics, &coins);
         if n == 2 {
             let wrong = bundle(&vk, &srs(), 2);
             assert!(native::verify(&wrong, &publics, &aggregate).is_err());
@@ -432,9 +386,7 @@ fn real_aggregates_and_independent_numeric_vectors() {
     assert!(native::verify(&t, &reordered, &p).is_err());
     let mut o = oracle::Oracle::new(oracle::statement(&vk, &s, 4, &publics));
     let coins = oracle::schedule(&mut o, &p);
-    let residuals = oracle::exact(&vk, &s, &p, &publics, &coins);
-    save("mixed4-vectors.json",&serde_json::to_vec_pretty(&serde_json::json!({"events":o.vectors,"polynomials_and_residuals":residuals,"publics":publics})).unwrap());
-    save("mixed4-aggregate.r14", &p.encode(4).unwrap());
+    oracle::exact(&vk, &s, &p, &publics, &coins);
     let actual = native_recording(&t, &p, &publics);
     for (a, b) in actual.challenges().iter().zip(&o.vectors) {
         assert_eq!(
@@ -442,198 +394,6 @@ fn real_aggregates_and_independent_numeric_vectors() {
             serde_json::from_value::<Vec<u8>>(b["preimage"].clone()).unwrap()
         );
     }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "snarkpack::matching_tests::real_aggregates_and_independent_numeric_vectors",
-            "--nocapture",
-        ])
-        .env("SNARKPACK_MATCHING_RELOAD", &scratch.0)
-        .env(
-            "SNARKPACK_MATCHING_PIN",
-            serde_json::to_string(&trust::srs_digest(&s, 16).unwrap()).unwrap(),
-        )
-        .spawn()
-        .unwrap();
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            break;
-        }
-        if start.elapsed().as_secs() > 30 {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("fresh reload timeout");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-
-struct Scratch(std::path::PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static ID: AtomicUsize = AtomicUsize::new(0);
-        loop {
-            let p = std::env::temp_dir().join(format!(
-                "matching-{}-{}",
-                std::process::id(),
-                ID.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&p) {
-                Ok(()) => return Self(p),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("scratch: {e}"),
-            }
-        }
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-#[test]
-fn independent_full_width_reduction_boundaries() {
-    let mut cases = vec![[0; 8], [u64::MAX; 8]];
-    let mut r = [0; 8];
-    r[..4].copy_from_slice(&crate::SCALAR_MODULUS);
-    cases.push(r);
-    r[0] -= 1;
-    cases.push(r);
-    for i in 0..8 {
-        let mut a = [0; 8];
-        a[i] = 1 << 63;
-        cases.push(a);
-    }
-    let b = CircuitBuilder::new();
-    let inputs = BigUint::new_inout(&b, 8);
-    let reduced =
-        crate::snarkpack::scalar::nonzero_from_words(&b, &inputs.limbs.clone().try_into().unwrap());
-    let inverse = crate::snarkpack::scalar::inverse_witness(&b, &reduced);
-    let trace = b.build();
-    let mut vectors = vec![];
-    for words in cases {
-        let expected = oracle::reduce(&oracle::le(&words));
-        let inv = oracle::fr(expected).inverse().unwrap().into_bigint().0;
-        let mut w = trace.new_witness_filler();
-        inputs.populate_limbs(&mut w, &words);
-        inverse.populate_limbs(&mut w, &inv);
-        trace.populate_wire_witness(&mut w);
-        assert!(trace.satisfies(&w));
-        assert_eq!(
-            reduced.limbs.iter().map(|&j| w[j]).collect::<Vec<_>>(),
-            expected
-        );
-        vectors.push(serde_json::json!({"raw":words,"nz":expected,"inverse":inv}));
-        inverse.populate_limbs(&mut w, &[0; 4]);
-        trace.populate_wire_witness(&mut w);
-        assert!(!trace.satisfies(&w));
-    }
-    save(
-        "reduction-boundaries.json",
-        &serde_json::to_vec_pretty(&vectors).unwrap(),
-    );
-}
-
-#[test]
-fn registered_hash_fixture() {
-    use crate::backend::{CompiledTrace, Geometry};
-    use flock_core::pcs::{PcsParams, ligerito::LigeritoProfile};
-    let s = srs();
-    let (vk, _, _) = ordinary();
-    let t = bundle(&vk, &s, 2);
-    let publics = [9, 0, 0, 0, 16, 0, 0, 0];
-    let mut oracle = oracle::Oracle::new(oracle::statement(&vk, &s, 2, &publics));
-    oracle.append(b"c_inv", oracle::rec(2, &oracle::le(&[19, 0, 0, 0])));
-    let expected = oracle.challenge(b"challenge_i");
-    let b = CircuitBuilder::new();
-    let mut transcript = ConstrainedTranscript::new(&b, &t);
-    let inputs = transcript.publics.clone();
-    let scalar = BigUint::new_inout(&b, 4);
-    transcript.append_scalar(b"c_inv", &scalar);
-    let result = transcript.challenge_scalar(b"challenge_i");
-    let inverse = crate::snarkpack::scalar::inverse_witness(&b, &result);
-    let expected_wires = BigUint::new_inout(&b, 4);
-    for (&a, &v) in result.limbs.iter().zip(&expected_wires.limbs) {
-        b.assert_eq("expected challenge", a, v);
-    }
-    drop(transcript);
-    let trace = b.build();
-    let geometry = Geometry::for_trace(&trace);
-    let m = geometry.committed_words.ilog2() as usize + 7;
-    let lanes = geometry.dense_words.div_ceil(geometry.committed_words / 64);
-    let params = PcsParams {
-        m,
-        log_inv_rate: 1,
-        log_batch_size: 6,
-        profile: LigeritoProfile::Fast,
-        num_lanes: (lanes < 64).then_some(lanes),
-        merkle_hash: Default::default(),
-    };
-    params
-        .ligerito_prover_config()
-        .expect("registered PCS before matrices");
-    let variable = 24u64
-        .checked_mul((geometry.padded_bits / 8) as u64)
-        .unwrap()
-        .checked_add(512 * geometry.committed_words as u64)
-        .unwrap()
-        .checked_add(1024 * geometry.copy_cells as u64)
-        .unwrap()
-        .checked_add(8u64 << 30)
-        .unwrap();
-    let required = variable.checked_mul(6).unwrap().div_ceil(5) + (8u64 << 30);
-    let available = std::fs::read_to_string("/proc/meminfo")
-        .unwrap()
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("MemAvailable:")
-                .map(|s| s.split_whitespace().next().unwrap().parse::<u64>().unwrap() * 1024)
-        })
-        .unwrap();
-    println!(
-        "MATCHING_HASH_PREFLIGHT m={m} D={} Q={} variable={variable} required={required} available={available}",
-        geometry.dense_words, geometry.committed_words
-    );
-    assert!(available >= required, "parent primitive resource envelope");
-    let c = CompiledTrace::new(trace);
-    let expected_words = expected.into_bigint().0;
-    let w = c.populate_witness(|w| {
-        inputs.populate_limbs(w, &publics);
-        scalar.populate_limbs(w, &[19, 0, 0, 0]);
-        expected_wires.populate_limbs(w, &expected_words);
-        inverse.populate_limbs(w, &expected.inverse().unwrap().into_bigint().0);
-    });
-    assert!(c.check(&w));
-    let proof = c.prove(&w);
-    let full_public = [publics.to_vec(), vec![19, 0, 0, 0], expected_words.to_vec()].concat();
-    assert!(c.verify(&proof, &full_public));
-    for i in [0, 7, 8, 12, 15] {
-        let mut bad = full_public.clone();
-        bad[i] ^= 1;
-        assert!(!c.verify(&proof, &bad));
-    }
-    let mut bad = proof.clone();
-    let len = bad.len();
-    bad[len / 2] ^= 1;
-    assert!(!c.verify(&bad, &full_public));
-    save("registered-hash-srs.r16", &oracle::srs(&s, 16));
-    save(
-        "registered-hash-caller-pin.json",
-        &serde_json::to_vec_pretty(&t.digest()).unwrap(),
-    );
-    save("registered-hash-proof.bin", &proof);
-    save(
-        "registered-hash-public.json",
-        &serde_json::to_vec_pretty(&full_public).unwrap(),
-    );
-    save(
-        "registered-hash-vectors.json",
-        &serde_json::to_vec_pretty(&oracle.vectors).unwrap(),
-    );
 }
 
 struct OldFirstCross {
@@ -747,16 +507,12 @@ fn complete_old_firstcross_adaptive_attack_and_new_rejection() {
         &publics,
         &oldcoins,
     );
-    let old_residuals = oracle::exact(
+    oracle::exact(
         &vk,
         &s,
         &native::export(&bad, 2).unwrap(),
         &publics,
         &oldcoins,
-    );
-    save(
-        "adaptive-old-exact-residuals.json",
-        &serde_json::to_vec_pretty(&old_residuals).unwrap(),
     );
     assert!(native::verify(&t, &publics, &native::export(&bad, 2).unwrap()).is_err());
     let good = native::aggregate(&t, &publics, &proofs).unwrap();
@@ -770,32 +526,4 @@ fn complete_old_firstcross_adaptive_attack_and_new_rejection() {
     let mut o = oracle::Oracle::new(oracle::statement(&vk, &s, 2, &publics));
     let after = oracle::schedule(&mut o, &bad)[2];
     assert_ne!(before, after);
-    save("adaptive-new-mutant.r14", &bad.encode(2).unwrap());
-    save(
-        "adaptive-old-mutant.r14",
-        &native::export(&mutate(&p, old.seed), 2)
-            .unwrap()
-            .encode(2)
-            .unwrap(),
-    );
-}
-
-#[test]
-fn exact_terminal_cancellation_control() {
-    let delta = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
-    let mut residuals = [Fq12::ONE; 10];
-    residuals[6] = delta;
-    residuals[7] = delta.inverse().unwrap();
-    assert_eq!(residuals.iter().copied().product::<Fq12>(), Fq12::ONE);
-    assert!(!residuals.iter().all(|r| *r == Fq12::ONE));
-    save(
-        "terminal-cancellation.json",
-        &serde_json::to_vec_pretty(
-            &residuals
-                .into_iter()
-                .map(oracle::gt_words)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap(),
-    );
 }

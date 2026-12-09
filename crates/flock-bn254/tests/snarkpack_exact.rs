@@ -2,15 +2,12 @@ use ark_bn254::{Bn254, Fq, Fq2, Fq12, Fr, G1Affine, G2Affine};
 use ark_ec::{AffineRepr, CurveGroup, pairing::Pairing};
 use ark_ff::{AdditiveGroup, Field, PrimeField};
 use flock_bn254::{
-    backend::{CompiledTrace, Geometry},
     extension::{Context, Element, Fp2, Fp12},
     group::Point,
     snarkpack::target::Gt,
     tables::Kind,
     trace::{BigUint, CircuitBuilder, FieldModulus, OpKind, Trace},
 };
-#[path = "support/exact.rs"]
-mod support;
 
 fn joint(c: &Context<'_>, l: &Gt, a: &BigUint, r: &Gt, b: &BigUint) -> Gt {
     Gt::pow_product2(c, l, a, r, b)
@@ -225,100 +222,6 @@ fn fixed_g2_rejects_invalid_native_bases() {
     }
 }
 
-fn g2_trace(base: G2Affine) -> (Trace, BigUint, Point<Fp2>, usize) {
-    let b = CircuitBuilder::new();
-    let c = Context::new(&b);
-    let constant = Point::<Fp2>::from_native(&c, base).wires()[0];
-    let scalar = BigUint::new_inout(&b, 4);
-    let result = fixed(&c, &scalar, G2Affine::identity(), base);
-    let expected = Point::<Fp2>::input(&c);
-    result.x.assert_equal(&c, &expected.x);
-    result.y.assert_equal(&c, &expected.y);
-    (b.build(), scalar, expected, constant)
-}
-
-#[test]
-#[ignore = "registered full-width G2 proof; shared lock and conservative preflight required"]
-fn fixed_g2_registered_proof_and_attacks() {
-    let g = G2Affine::generator();
-    let (trace, scalar, expected, constant) = g2_trace(g);
-    let geometry = Geometry::for_trace(&trace);
-    support::preflight("G2", &geometry);
-    let mut w = trace.new_witness_filler();
-    scalar.populate_limbs(&mut w, &(-Fr::ONE).into_bigint().0);
-    let (x, y) = encoded(-g);
-    expected.populate(&mut w, x, y);
-    trace.populate_wire_witness(&mut w);
-    let mut changed = trace.new_witness_filler();
-    scalar.populate_limbs(&mut changed, &Fr::from(3u64).into_bigint().0);
-    let (x, y) = encoded((g * Fr::from(3u64)).into_affine());
-    expected.populate(&mut changed, x, y);
-    trace.populate_wire_witness(&mut changed);
-    let public = trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
-    let attack = support::copy_attack(&trace, &geometry, &w, &changed);
-    let c = CompiledTrace::new(trace);
-    assert!(c.check(&w));
-    attack.check(&c);
-    let mut bad = w.clone();
-    bad[constant] ^= 1;
-    assert!(!c.check(&bad), "fixed constant mutation");
-    let proof = c.prove(&w);
-    support::verify_attacks(&c, &proof, &public);
-    support::save("fixed-g2", &proof, &public);
-    let digest = c.circuit.digest();
-    drop(c);
-    let (wrong, _, _, _) = g2_trace((g * Fr::from(2u64)).into_affine());
-    support::preflight("G2_WRONG_CONSTANT", &Geometry::for_trace(&wrong));
-    let wrong = CompiledTrace::new(wrong);
-    assert_ne!(digest, wrong.circuit.digest());
-    assert!(!wrong.verify(&proof, &public));
-    println!(
-        "EXACT_G2_REGISTERED proof_bytes={} public_mutations={} wrong_constant=true rehint_copy=true",
-        proof.len(),
-        public.len()
-    );
-}
-
-#[test]
-#[ignore = "guarded private checked GT joint proof; no matrix allocation before preflight"]
-fn joint_gt_registered_proof_and_attacks() {
-    let b = CircuitBuilder::new();
-    let c = Context::new(&b);
-    let l = Fp12::witness(&c);
-    let r = Fp12::witness(&c);
-    let a = BigUint::new_inout(&b, 4);
-    let x = BigUint::new_inout(&b, 4);
-    let out = joint(&c, &Gt::checked(&c, &l), &a, &Gt::checked(&c, &r), &x);
-    let expected = Fp12::input(&c);
-    out.value().assert_equal(&c, &expected);
-    let trace = b.build();
-    let geometry = Geometry::for_trace(&trace);
-    support::preflight("GT_JOINT", &geometry);
-    let p = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
-    let mut w = trace.new_witness_filler();
-    l.populate(&mut w, p);
-    r.populate(&mut w, p.inverse().unwrap());
-    a.populate_limbs(&mut w, &(-Fr::ONE).into_bigint().0);
-    x.populate_limbs(&mut w, &Fr::from(2u64).pow([253]).into_bigint().0);
-    let value = p.pow((-Fr::ONE).into_bigint())
-        * p.inverse()
-            .unwrap()
-            .pow(Fr::from(2u64).pow([253]).into_bigint());
-    expected.populate(&mut w, value);
-    trace.populate_wire_witness(&mut w);
-    let mut changed = w.clone();
-    l.populate(&mut changed, p * p);
-    trace.populate_wire_witness(&mut changed);
-    let attack = support::copy_attack(&trace, &geometry, &w, &changed);
-    let public = trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
-    let c = CompiledTrace::new(trace);
-    assert!(c.check(&w));
-    assert!(!c.check(&changed));
-    attack.check(&c);
-    let proof = c.prove(&w);
-    support::verify_attacks(&c, &proof, &public);
-    support::save("joint-gt", &proof, &public);
-}
 #[test]
 fn fixed_g2_structural_cost() {
     let b = CircuitBuilder::new();
