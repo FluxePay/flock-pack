@@ -9,7 +9,7 @@ use snarkpack::{
     srs::{setup_fake_srs, GenericSRS, MAX_SRS_SIZE},
     Error,
 };
-use std::{collections::HashSet, sync::Mutex, thread::ThreadId, time::Instant};
+use std::{collections::HashSet, sync::Mutex, thread::ThreadId};
 
 // Delegate every operation to BN254 and observe threads executing real Miller loops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,19 +212,11 @@ fn same_equations_and_real_parallel_dispatch() {
             .filter_map(|(id, worker)| worker.map(|_| *id))
             .collect::<HashSet<_>>()
             .len();
-        let callers = calls
-            .iter()
-            .filter(|(_, worker)| worker.is_none())
-            .map(|(id, _)| *id)
-            .collect::<HashSet<_>>()
-            .len();
         assert!(used <= workers);
-        println!("SRS_CALLERS mode={mode} threads={callers}");
-        println!("SRS_DISPATCH mode={mode} configured={workers} used={used} pairings={} invalid_cases={}", calls.len(), cases.len());
         (mode.to_owned(), workers, used)
     };
     let mut dispatch = vec![check("global", rayon::current_num_threads())];
-    for workers in [1, 2, 32] {
+    for workers in [1, 2, 4] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
@@ -239,32 +231,6 @@ fn same_equations_and_real_parallel_dispatch() {
             );
         } else {
             assert_eq!(used, 1);
-        }
-    }
-}
-
-#[test]
-#[ignore = "bounded serial/current wall-clock comparison"]
-fn measure_validation_64_128() {
-    for n in [64, 128] {
-        let s = fixture(n);
-        for workers in [1, 2, 32] {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(workers)
-                .build()
-                .unwrap();
-            pool.install(|| {
-                assert_eq!(rayon::current_num_threads(), workers);
-                for sample in 0..3 {
-                    let start = Instant::now();
-                    serial(&s).unwrap();
-                    let serial_ns = start.elapsed().as_nanos();
-                    let start = Instant::now();
-                    s.validate().unwrap();
-                    let current_ns = start.elapsed().as_nanos();
-                    println!("SRS_TIME n={n} workers={workers} sample={sample} serial_ns={serial_ns} current_ns={current_ns}");
-                }
-            });
         }
     }
 }

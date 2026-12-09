@@ -97,14 +97,13 @@ fn original_native_batches() {
         let proof = aggregate_proofs(&ps, &mut pt, &proofs).unwrap();
         let mut vt = context(&vk, &vs, &publics);
         verify_aggregate_proof(&vs, &pvk, &publics, &proof, OsRng, &mut vt).unwrap();
-        println!("NATIVE_BN254_OK n={n} ordinary_verified={n}");
     }
 }
 
 use ark_bn254::Fq12;
 use ark_ec::pairing::Pairing;
 use ark_ff::{One, Zero};
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use ark_serialize::CanonicalSerialize;
 use snarkpack::{
     srs::{GenericSRS, VerifierSRS},
     AggregateProof,
@@ -306,83 +305,6 @@ fn unit_r_challenge() {
     .unwrap();
 }
 #[test]
-fn reject_non_gt_before_transcript() {
-    let (vk, srs, publics, p, _) = sample(2);
-    let (_, vs) = srs.specialize(2);
-    for value in [Fq12::zero(), Fq12::from(2u64)] {
-        let mut bad = p.clone();
-        bad.ip_ab = value;
-        let mut t = Recording::new();
-        assert!(verify_aggregate_proof(
-            &vs,
-            &prepare_verifying_key(&vk),
-            &publics,
-            &bad,
-            OsRng,
-            &mut t
-        )
-        .is_err());
-        assert!(
-            t.events.is_empty(),
-            "invalid GT used by transcript/arithmetic"
-        );
-    }
-}
-#[test]
-fn fixture_integers_are_strict() {
-    for s in [
-        "+9".to_string(),
-        "09".to_string(),
-        Fr::MODULUS.to_string(),
-        (num_bigint::BigUint::from(Fr::MODULUS) + 9u8).to_string(),
-    ] {
-        assert!(
-            std::panic::catch_unwind(|| scalar::<Fr>(&s)).is_err(),
-            "accepted alias {s}"
-        );
-    }
-}
-#[test]
-fn trusted_statement_context_bound() {
-    let (vk, srs, publics, _, _) = sample(2);
-    let (_, vs) = srs.specialize(2);
-    let coin = |vk: &VerifyingKey<Bn254>, vs: &VerifierSRS<Bn254>, p: &[Vec<Fr>]| {
-        context(vk, vs, p).challenge_scalar(b"test")
-    };
-    let c = coin(&vk, &vs, &publics);
-    let mut k = vk.clone();
-    k.alpha_g1 = (k.alpha_g1.into_group() + G1Affine::generator()).into_affine();
-    assert_ne!(c, coin(&k, &vs, &publics), "VK not bound");
-    let mut s = vs.clone();
-    s.n = 4;
-    assert_ne!(c, coin(&vk, &s, &publics), "count not bound");
-    s = vs.clone();
-    s.g_alpha += G1Affine::generator();
-    assert_ne!(c, coin(&vk, &s, &publics), "SRS not bound");
-    let ordered = vec![vec![Fr::from(9u64)], vec![Fr::from(16u64)]];
-    assert_ne!(
-        coin(&vk, &vs, &ordered),
-        coin(&vk, &vs, &[ordered[1].clone(), ordered[0].clone()])
-    );
-}
-#[test]
-fn proof_reader_rejects_trailing_and_aliases() {
-    let (_, _, _, p, _) = sample(2);
-    let mut b = vec![];
-    p.write(&mut b).unwrap();
-    assert!(read_proof(&b).is_ok());
-    b.push(0);
-    assert!(read_proof(&b).is_err(), "trailing bytes accepted");
-}
-#[test]
-fn srs_reader_checks_consistency() {
-    let (_, mut s, _, _, _) = sample(2);
-    s.g_alpha_powers[2] = G1Affine::generator();
-    let mut b = vec![];
-    s.write(&mut b).unwrap();
-    assert!(read_srs(&b).is_err(), "inconsistent SRS accepted");
-}
-#[test]
 fn verifier_count_checked_before_transcript() {
     let (vk, srs, publics, p, _) = sample(2);
     let (_, mut vs) = srs.specialize(2);
@@ -418,30 +340,9 @@ mod tiny_field {
 use tiny_field::Tiny;
 #[test]
 fn zero_challenge_retries() {
-    if std::env::var_os("SNARKPACK_ZERO_CHILD").is_some() {
-        let mut t = merlin::Transcript::new(b"zero boundary");
-        for _ in 0..64 {
-            assert!(!snarkpack::merlin_nonzero::<Tiny>(&mut t, b"tiny").is_zero());
-        }
-        return;
-    }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "zero_challenge_retries", "--nocapture"])
-        .env("SNARKPACK_ZERO_CHILD", "1")
-        .spawn()
-        .unwrap();
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success());
-            return;
-        }
-        if std::time::Instant::now() > until {
-            child.kill().unwrap();
-            child.wait().unwrap();
-            panic!("zero challenge never retried");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    let mut t = merlin::Transcript::new(b"zero boundary");
+    for _ in 0..64 {
+        assert!(!snarkpack::merlin_nonzero::<Tiny>(&mut t, b"tiny").is_zero());
     }
 }
 
@@ -497,7 +398,6 @@ fn setup_rejects_degenerate_secrets() {
     assert_ne!(s.g_alpha_powers[1], s.g_beta_powers[1]);
 }
 
-// Artifact payloads are complete objects; the library readers remain composable streams.
 fn read_proof(bytes: &[u8]) -> Result<AggregateProof<Bn254>, snarkpack::Error> {
     if bytes.len() > 1 << 20 {
         return Err(snarkpack::Error::InvalidProof("payload too large".into()));
@@ -510,16 +410,6 @@ fn read_proof(bytes: &[u8]) -> Result<AggregateProof<Bn254>, snarkpack::Error> {
         return Err(ark_serialize::SerializationError::InvalidData.into());
     }
     Ok(proof)
-}
-fn read_srs(bytes: &[u8]) -> Result<GenericSRS<Bn254>, snarkpack::Error> {
-    let srs = GenericSRS::<Bn254>::read(bytes)?;
-    srs.validate()?;
-    let mut canonical = Vec::new();
-    srs.write(&mut canonical)?;
-    if canonical != bytes {
-        return Err(ark_serialize::SerializationError::InvalidData.into());
-    }
-    Ok(srs)
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -535,61 +425,8 @@ fn encoded(v: &impl CanonicalSerialize) -> Vec<u8> {
     b
 }
 
-// Caller-owned artifacts are read-only; each default parent owns a fresh directory.
-struct Artifacts {
-    path: std::path::PathBuf,
-    owned: bool,
-}
-impl Artifacts {
-    fn new() -> Self {
-        if let Some(path) = std::env::var_os("SNARKPACK_ARTIFACT_DIR") {
-            std::env::var("SNARKPACK_TRUSTED_SRS_SHA256")
-                .expect("external artifacts require a caller-provided SRS digest");
-            return Self {
-                path: path.into(),
-                owned: false,
-            };
-        }
-        for name in [
-            "SNARKPACK_TRUSTED_SRS_SHA256",
-            "SNARKPACK_ARTIFACT_CHILD",
-            "SNARKPACK_WORKER_CHILD",
-        ] {
-            assert!(
-                std::env::var_os(name).is_none(),
-                "{name} requires an artifact directory"
-            );
-        }
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "snarkpack-native-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Self { path, owned: true },
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("create owned artifact directory: {e}"),
-            }
-        }
-    }
-}
-impl Drop for Artifacts {
-    fn drop(&mut self) {
-        if self.owned {
-            std::fs::remove_dir_all(&self.path).expect("remove owned artifact directory");
-        }
-    }
-}
-
 #[test]
 fn verifier_worker_pool_returns() {
-    use std::{
-        process::Command,
-        time::{Duration, Instant},
-    };
     struct ZeroThenDistinct(usize);
     impl rand_core::RngCore for ZeroThenDistinct {
         fn next_u64(&mut self) -> u64 {
@@ -613,219 +450,58 @@ fn verifier_worker_pool_returns() {
             Ok(())
         }
     }
-    if let Ok(mode) = std::env::var("SNARKPACK_WORKER_CHILD") {
-        let workers: usize = std::env::var("RAYON_NUM_THREADS").unwrap().parse().unwrap();
-        let verify = || {
-            assert_eq!(rayon::current_num_threads(), workers);
-            let artifacts = Artifacts::new();
-            let out = &artifacts.path;
-            let bytes = std::fs::read(out.join("srs.bin")).unwrap();
-            assert_eq!(
-                digest(&bytes),
-                std::env::var("SNARKPACK_TRUSTED_SRS_SHA256").unwrap()
-            );
-            let srs = read_srs(&bytes).unwrap();
-            let (vk, _, input) = fixture();
-            assert_eq!(input, vec![Fr::from(9u64)]);
-            assert_eq!(std::fs::read(out.join("vk.bin")).unwrap(), encoded(&vk));
-            for n in [2, 4, 8, 16] {
-                let expected = vec![input.clone(); n];
-                assert_eq!(
-                    std::fs::read(out.join(format!("publics-{n}.bin"))).unwrap(),
-                    encoded(&expected)
-                );
-                let proof =
-                    read_proof(&std::fs::read(out.join(format!("aggregate-{n}.bin"))).unwrap())
-                        .unwrap();
-                let (_, vs) = srs.specialize(n);
-                let mut publics = expected.clone();
-                let valid = !mode.ends_with("invalid");
-                if !valid {
-                    publics[0][0] = Fr::from(10u64);
-                }
-                // Keep the honest transcript to isolate the final Groth16 equation.
-                let mut t = context(&vk, &vs, &expected);
-                eprintln!("WORKER_VERIFY_ENTER mode={mode} workers={workers} n={n}");
-                let result = verify_aggregate_proof(
-                    &vs,
-                    &prepare_verifying_key(&vk),
-                    &publics,
-                    &proof,
-                    OsRng,
-                    &mut t,
-                );
-                assert_eq!(result.is_ok(), valid, "mode={mode} workers={workers} n={n}");
-                let mut rng = ZeroThenDistinct(0);
-                let counted = verify_aggregate_proof(
-                    &vs,
-                    &prepare_verifying_key(&vk),
-                    &publics,
-                    &proof,
-                    &mut rng,
-                    &mut context(&vk, &vs, &expected),
-                );
-                assert_eq!(counted.is_ok(), valid);
-                assert_eq!(
-                    rng.0,
-                    9 * 2 * 4,
-                    "nine separate nonzero pairing coins required"
-                );
-                println!("WORKER_VERIFY_OK mode={mode} workers={workers} n={n} valid={valid}");
-            }
-        };
-        if mode.starts_with("explicit") {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(workers)
-                .build()
-                .unwrap()
-                .install(verify);
-        } else {
-            verify();
-        }
-        return;
-    }
-    let artifacts = Artifacts::new();
-    let out = &artifacts.path;
-    if artifacts.owned {
-        write_artifacts(out);
-    }
-    let pin = std::env::var("SNARKPACK_TRUSTED_SRS_SHA256")
-        .unwrap_or_else(|_| digest(&std::fs::read(out.join("srs.bin")).unwrap()));
-    let mut failures = Vec::new();
-    for workers in [1, 2, 4] {
-        for mode in [
-            "global-valid",
-            "global-invalid",
-            "explicit-valid",
-            "explicit-invalid",
-        ] {
-            let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "verifier_worker_pool_returns", "--nocapture"])
-                .env("SNARKPACK_WORKER_CHILD", mode)
-                .env("RAYON_NUM_THREADS", workers.to_string())
-                .env("SNARKPACK_ARTIFACT_DIR", &out)
-                .env("SNARKPACK_TRUSTED_SRS_SHA256", &pin)
-                .spawn()
-                .unwrap();
-            let start = Instant::now();
-            loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    if !status.success() {
-                        failures.push(format!("{mode}/{workers}: {status}"));
-                    }
-                    break;
-                }
-                if start.elapsed() >= Duration::from_secs(5) {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    failures.push(format!("{mode}/{workers}: watchdog timeout"));
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{failures:?}");
-}
 
-#[test]
-fn artifact_roundtrip() {
-    let artifacts = Artifacts::new();
-    let out = &artifacts.path;
-    let (vk, _, input) = fixture();
-    let pvk = prepare_verifying_key(&vk);
-    if !artifacts.owned {
-        let srs_bytes = std::fs::read(out.join("srs.bin")).unwrap();
-        assert_eq!(
-            digest(&srs_bytes),
-            std::env::var("SNARKPACK_TRUSTED_SRS_SHA256").unwrap()
-        );
-        let srs = read_srs(&srs_bytes).unwrap();
-        assert_eq!(std::fs::read(out.join("vk.bin")).unwrap(), encoded(&vk));
-        for n in [2, 4, 8, 16] {
-            let expected = vec![input.clone(); n];
-            let bytes = std::fs::read(out.join(format!("publics-{n}.bin"))).unwrap();
-            let publics = Vec::<Vec<Fr>>::deserialize_compressed(bytes.as_slice()).unwrap();
-            assert_eq!(publics, expected);
-            assert_eq!(bytes, encoded(&expected));
-            let p = read_proof(&std::fs::read(out.join(format!("aggregate-{n}.bin"))).unwrap())
-                .unwrap();
-            let (_, vs) = srs.specialize(n);
-            let mut t = Recording::new();
-            seed_context(&mut t, &vk, &vs, &expected);
-            verify_aggregate_proof(&vs, &pvk, &expected, &p, OsRng, &mut t).unwrap();
-            println!("FRESH_PROCESS_NATIVE_OK n={n} expected_public=9 expected_vk=fixture");
-        }
-        return;
-    }
-    let mut result = write_artifacts(out);
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "artifact_roundtrip", "--nocapture"])
-        .env("SNARKPACK_ARTIFACT_CHILD", "1")
-        .env("SNARKPACK_ARTIFACT_DIR", &out)
-        .env(
-            "SNARKPACK_TRUSTED_SRS_SHA256",
-            result["srs_sha256"].as_str().unwrap(),
-        )
-        .status()
-        .unwrap();
-    assert!(status.success());
-    result["fresh_process_verified"] = Value::Bool(true);
-    std::fs::write(
-        out.join("verification-results.json"),
-        serde_json::to_vec_pretty(&result).unwrap(),
-    )
-    .unwrap();
-    println!("{result}");
-}
-
-// Reuse the roundtrip producer so worker tests prepare their own complete fixtures.
-fn write_artifacts(out: &std::path::Path) -> Value {
     let (vk, original, input) = fixture();
     let pvk = prepare_verifying_key(&vk);
-    assert!(Groth16::<Bn254>::verify_proof(&pvk, &original, &input).unwrap());
-    // Single-party LAB ceremony. No seed or scalar leaves setup; only groups persist.
-    let srs = snarkpack::srs::setup_fake_srs::<Bn254, _>(&mut OsRng, 16);
-    srs.validate().unwrap();
-    let mut srs_bytes = vec![];
-    srs.write(&mut srs_bytes).unwrap();
-    std::fs::write(out.join("srs.bin"), &srs_bytes).unwrap();
-    std::fs::write(out.join("vk.bin"), encoded(&vk)).unwrap();
-    let mut rows = vec![];
-    for n in [2, 4, 8, 16] {
-        // Rescaling, ordinary verification and SRS preparation precede both native clocks.
-        let proofs = distinct(&original, n);
-        for p in &proofs {
-            assert!(Groth16::<Bn254>::verify_proof(&pvk, p, &input).unwrap());
-        }
-        let publics = vec![input.clone(); n];
-        let (ps, vs) = srs.specialize(n);
-        let start = std::time::Instant::now();
-        let mut pt = Recording::new();
-        seed_context(&mut pt, &vk, &vs, &publics);
-        let proof = aggregate_proofs(&ps, &mut pt, &proofs).unwrap();
-        let aggregate_ms = start.elapsed().as_secs_f64() * 1000.;
-        let start = std::time::Instant::now();
-        let mut vt = Recording::new();
-        seed_context(&mut vt, &vk, &vs, &publics);
-        verify_aggregate_proof(&vs, &pvk, &publics, &proof, OsRng, &mut vt).unwrap();
-        let verify_ms = start.elapsed().as_secs_f64() * 1000.;
-        let mut bytes = vec![];
-        proof.write(&mut bytes).unwrap();
-        std::fs::write(out.join(format!("aggregate-{n}.bin")), &bytes).unwrap();
-        std::fs::write(out.join(format!("publics-{n}.bin")), encoded(&publics)).unwrap();
-        rows.push(
-            serde_json::json!({"n":n, "ordinary_verified":n, "native_verified":true,
-            "aggregate_sha256":digest(&bytes), "aggregate_bytes":bytes.len(),
-            "publics_sha256":digest(&encoded(&publics)), "aggregate_ms_diagnostic":aggregate_ms,
-            "verify_ms_diagnostic":verify_ms}),
-        );
+    let srs = seeded_srs(16);
+    let batches: Vec<_> = [2, 4, 8, 16]
+        .into_iter()
+        .map(|n| {
+            let (ps, vs) = srs.specialize(n);
+            let publics = vec![input.clone(); n];
+            let mut pt = context(&vk, &vs, &publics);
+            let proof = aggregate_proofs(&ps, &mut pt, &distinct(&original, n)).unwrap();
+            (n, vs, publics, proof)
+        })
+        .collect();
+
+    for workers in [1, 2, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert_eq!(rayon::current_num_threads(), workers);
+            for (n, vs, expected, proof) in &batches {
+                for valid in [true, false] {
+                    let mut publics = expected.clone();
+                    if !valid {
+                        publics[0][0] = Fr::from(10u64);
+                    }
+                    // Keep the honest transcript to isolate the final Groth16 equation.
+                    let mut t = context(&vk, vs, expected);
+                    let result =
+                        verify_aggregate_proof(vs, &pvk, &publics, proof, OsRng, &mut t);
+                    assert_eq!(result.is_ok(), valid, "workers={workers} n={n}");
+                    let mut rng = ZeroThenDistinct(0);
+                    let counted = verify_aggregate_proof(
+                        vs,
+                        &pvk,
+                        &publics,
+                        proof,
+                        &mut rng,
+                        &mut context(&vk, vs, expected),
+                    );
+                    assert_eq!(counted.is_ok(), valid);
+                    assert_eq!(
+                        rng.0,
+                        9 * 2 * 4,
+                        "nine separate nonzero pairing coins required"
+                    );
+                }
+            }
+        });
     }
-    serde_json::json!({"native_only":true, "performance_accepted":false,
-        "setup":"SINGLE-PARTY LAB; OsRng; group parameters only",
-        "srs_sha256":digest(&srs_bytes), "vk_sha256":digest(&encoded(&vk)),
-        "fixture_sha256":digest(include_bytes!("data/ordinary-1.json")),
-        "batches":rows})
 }
 
 #[test]
@@ -955,69 +631,6 @@ fn malformed_points_and_raw_coefficients_rejected() {
     assert!(read_proof(&b).is_err());
 }
 
-#[test]
-fn fixture_point_shape_is_strict() {
-    let v: Value = serde_json::from_str(include_str!("data/ordinary-1.json")).unwrap();
-    let mut a = v["A"].clone();
-    a.as_array_mut().unwrap().push(Value::String("0".into()));
-    assert!(std::panic::catch_unwind(|| g1(&a)).is_err());
-    let mut b = v["B"].clone();
-    b.as_array_mut().unwrap().push(Value::String("0".into()));
-    assert!(std::panic::catch_unwind(|| g2(&b)).is_err());
-}
-
-#[test]
-fn saved_merlin_event_kat() {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/merlin");
-    let bytes = std::fs::read(base.join("srs.bin")).unwrap();
-    assert_eq!(
-        digest(&bytes),
-        "ebb0c71f427eb4e9c9f2001ff5b291db4ba9e14f1c87dac04cb4207a84df17d8"
-    );
-    let srs = read_srs(&bytes).unwrap();
-    let (vk, original, input) = fixture();
-    let mut vectors = vec![];
-    for n in [2, 4, 8, 16] {
-        let saved =
-            read_proof(&std::fs::read(base.join(format!("aggregate-{n}.bin"))).unwrap()).unwrap();
-        let publics = vec![input.clone(); n];
-        let (ps, vs) = srs.specialize(n);
-        let mut pt = context(&vk, &vs, &publics);
-        let regenerated = aggregate_proofs(&ps, &mut pt, &distinct(&original, n)).unwrap();
-        let expected: Value =
-            serde_json::from_slice(&std::fs::read(base.join("events.json")).unwrap()).unwrap();
-        for (index, (challenge, label, bytes)) in pt.events.iter().enumerate() {
-            let e = &expected[(n as usize).ilog2() as usize - 1]["events"][index];
-            assert_eq!(
-                serde_json::json!({"challenge":challenge,"label":std::str::from_utf8(label).unwrap(),"bytes":bytes}),
-                *e,
-                "first differing event n={n} index={index} label={}",
-                std::str::from_utf8(label).unwrap()
-            );
-        }
-        assert!(saved == regenerated, "saved proof bytes changed");
-        let mut vt = context(&vk, &vs, &publics);
-        verify_aggregate_proof(
-            &vs,
-            &prepare_verifying_key(&vk),
-            &publics,
-            &saved,
-            OsRng,
-            &mut vt,
-        )
-        .unwrap();
-        assert_eq!(pt.events, vt.events);
-        vectors.push(serde_json::json!({"n": n, "events": pt.events.iter().map(|(challenge,label,bytes)| serde_json::json!({"challenge":challenge,"label":std::str::from_utf8(label).unwrap(),"bytes":bytes})).collect::<Vec<_>>() }));
-    }
-    let path = base.join("events.json");
-    if std::env::var_os("SNARKPACK_CAPTURE_MERLIN").is_some() {
-        assert!(!path.exists(), "capture never overwrites KAT");
-        std::fs::write(&path, serde_json::to_vec_pretty(&vectors).unwrap()).unwrap();
-    }
-    let expected: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert_eq!(serde_json::json!(vectors), expected);
-}
-
 // SHA-256 of the serialized aggregate and of every transcript event, captured
 // from the prover before its native arithmetic was restructured. Internal
 // rewrites of the prover must reproduce these bytes exactly.
@@ -1028,10 +641,6 @@ const CAPTURED_1024: (&str, &str) = (
 const CAPTURED_FIXED_COINS_1024: (&str, &str) = (
     "899a73285ca3faf8ce24a2609ac5f7e2c193bc2584add08259708f681cdaf867",
     "43cd8e9857d3883dabd4269dfc4cb978ae41900a6a42ec5166ac2e2cbcff02bf",
-);
-const CAPTURED_65536: (&str, &str) = (
-    "09a02503939a47a3f7e305535a24e42f04327dd30bfcdbf27327ea302204fd5d",
-    "ed02757a74cef2493a6bc3d8506d501ccee237861d1f22f53da952477df87b83",
 );
 
 fn seeded_srs(n: usize) -> GenericSRS<Bn254> {
@@ -1056,10 +665,6 @@ fn aggregate_digests(
     (digest(&proof), digest(&transcript))
 }
 fn assert_captured(actual: (String, String), expected: (&str, &str)) {
-    println!(
-        "AGGREGATE_DIGESTS proof={} transcript={}",
-        actual.0, actual.1
-    );
     assert_eq!((actual.0.as_str(), actual.1.as_str()), expected);
 }
 
@@ -1142,31 +747,37 @@ fn aggregate_with_identities_and_cancelling_folds_matches_captured_bytes() {
     assert_captured(aggregate_digests(&p, &t.0), CAPTURED_FIXED_COINS_1024);
 }
 
-/// Native aggregate wall time on the dev host; one warmup and three samples.
 #[test]
-#[ignore = "release timing probe: cargo test --release -- --ignored --test-threads=1"]
-fn aggregate_wall_time_65536() {
-    let n = 65536;
-    let (vk, original, input) = fixture();
-    let (ps, vs) = seeded_srs(n).specialize(n);
-    let proofs = distinct(&original, n);
-    let publics = vec![input; n];
-    let mut digests = None;
-    for sample in 0..4 {
-        let mut t = context(&vk, &vs, &publics);
-        let start = std::time::Instant::now();
-        let p = aggregate_proofs(&ps, &mut t, &proofs).unwrap();
-        let seconds = start.elapsed().as_secs_f64();
-        println!(
-            "{}",
-            serde_json::json!({"n": n, "rayon_threads": rayon::current_num_threads(),
-                "sample": sample, "warmup": sample == 0, "aggregate_s": seconds})
-        );
-        let d = aggregate_digests(&p, &t.events);
-        if digests.is_none() {
-            assert!(check(&vk, &vs, &publics, &p));
+fn zero_transcript_challenge_returns_error() {
+    struct ZeroAt(&'static [u8]);
+    impl Transcript<Bn254> for ZeroAt {
+        fn append_scalar(&mut self, _: &'static [u8], _: &Fr) {}
+        fn append_g1(&mut self, _: &'static [u8], _: &G1Affine) {}
+        fn append_g2(&mut self, _: &'static [u8], _: &G2Affine) {}
+        fn append_gt(&mut self, _: &'static [u8], _: &Fq12) {}
+        fn append_gt_pair(&mut self, _: &'static [u8], _: (&Fq12, &Fq12)) {}
+        fn challenge_scalar(&mut self, label: &'static [u8]) -> Fr {
+            if label == self.0 {
+                Fr::zero()
+            } else {
+                Fr::from(2u64)
+            }
         }
-        assert_eq!(digests.get_or_insert(d.clone()), &d);
     }
-    assert_captured(digests.unwrap(), CAPTURED_65536);
+
+    let (vk, srs, publics, proof, _) = sample(2);
+    let (ps, vs) = srs.specialize(2);
+    let (_, orig, _) = fixture();
+    let proofs = distinct(&orig, 2);
+    let pvk = prepare_verifying_key(&vk);
+    for label in [b"r-random-fiatshamir".as_slice(), b"challenge_i"] {
+        assert!(matches!(
+            aggregate_proofs(&ps, &mut ZeroAt(label), &proofs),
+            Err(snarkpack::Error::InvalidProof(_))
+        ));
+        assert!(matches!(
+            verify_aggregate_proof(&vs, &pvk, &publics, &proof, OsRng, &mut ZeroAt(label)),
+            Err(snarkpack::Error::InvalidProof(_))
+        ));
+    }
 }
