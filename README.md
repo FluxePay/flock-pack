@@ -3,10 +3,11 @@
 A Rust implementation of the **Flock** proving system: a prover and verifier for
 R1CS-over-GF(2) statements, built on a zerocheck + lincheck PIOP with a
 multilinear PCS (Ligerito) over the binary field F₂₁₂₈. Tuned for
-Apple silicon (M-series) and AVX-512-capable x86-64 CPUs.
+Apple silicon (M-series) and AVX2/AVX-512 + VPCLMULQDQ x86-64 CPUs.
 
 It ships end-to-end provers for batched hash statements (BLAKE3 and SHA-256
-compressions) and a recursion tower that folds proofs into proofs.
+compressions), a recursion tower that folds proofs into proofs, and a BN254
+Groth16 / SnarkPack proof-aggregation verifier circuit.
 
 ## Layout
 
@@ -24,6 +25,12 @@ The workspace contains these crates:
 - **`crates/flock-prover`** — the end-to-end prover: prove orchestration, the
   hash R1CS encoders, the Merkle-path statements, and the recursion tower.
   Depends on `flock-core` and re-exports it.
+- **`crates/snarkpack-native`** — native BN254 SnarkPack (TIPP/MIPP + GIPA +
+  KZG) Groth16 proof aggregator and verifier, with BN254-specialized x86-64
+  field, GLV, MSM, and multi-Miller pairing kernels.
+- **`crates/flock-bn254`** — BN254 Groth16 and SnarkPack aggregate verifier
+  circuits compiled into Flock R1CS-over-GF(2), producing a single compact Flock
+  outer proof over batches of up to 65,536 Groth16 proofs.
 - **`crates/flock-cuda-ffi`** — the optional interface to CUDA prover kernels.
 
 Architecture-specific field and Merkle kernels live in their owning crates.
@@ -37,8 +44,70 @@ cargo test --release
 ```
 
 Requires a recent stable Rust toolchain (edition 2024). Optimized kernels target
-ARM64 NEON and x86-64 AVX-512/VPCLMULQDQ, with portable fallbacks for other
-targets.
+ARM64 NEON and x86-64 AVX2/AVX-512 + VPCLMULQDQ (+ BMI2/ADX for BN254 native
+field arithmetic), with portable fallbacks for other targets.
+
+## BN254 & SnarkPack Groth16 Aggregation
+
+Flock includes a two-stage BN254 Groth16 aggregation pipeline built from
+`crates/snarkpack-native` and `crates/flock-bn254`:
+
+1. **Native SnarkPack Aggregation (`crates/snarkpack-native`)** — Aggregates `N`
+   BN254 Groth16 proofs (`N = 2^k`, up to `65,536`) into a logarithmic-size
+   SnarkPack TIPP/MIPP + GIPA + KZG proof. On x86-64 it uses BMI2+ADX
+   interleaved-CIOS Montgomery/dot-product kernels for `Fq`, fused
+   step-streaming multi-Miller loops, 2D/4D GLV scalar multiplication on
+   `G1`/`G2`, signed w-NAF MSM, and an exact `GT` r-torsion subgroup check.
+2. **Outer Flock Verifier Circuit (`crates/flock-bn254`)** — Verifies the
+   aggregated SnarkPack proof (plus the weighted public-input accumulation and
+   exact canonicality, curve, `G2` subgroup, `GT` membership, and pairing checks)
+   inside a Flock R1CS-over-GF(2) circuit and emits a single outer Flock proof.
+   The circuit uses fused `Fp2`/`Fp6`/`Fp12` tower relations, 16-way word
+   selection (`Select16`), constrained BLAKE3 Fiat-Shamir transcripts, an AVX2
+   register-allocated boolean witness evaluator, and the `FastAffine` F₁₂₈
+   Ligerito inner-open PCS profile for large domains (`m = 24..=44`).
+
+See [`crates/flock-bn254/README.md`](crates/flock-bn254/README.md) for circuit
+specification details, transcript layout, and Linux cgroup containment controls.
+
+### Building & Testing BN254 / SnarkPack
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo test --release -p snarkpack
+RUSTFLAGS="-C target-cpu=native" cargo test --release -p flock-bn254
+```
+
+Parallelism uses Rayon's default pool (all available logical CPUs) unless
+`RAYON_NUM_THREADS` is explicitly set to bound worker count.
+
+### BN254 SnarkPack Aggregation Benchmarks (N = 65,536 Groth16 Proofs)
+
+End-to-end joint proving (native SnarkPack aggregation + BN254 witness
+generation + outer Flock proof generation and verification) for **N = 65,536**
+ordinary BN254 Groth16 proofs (`m = 37`, `Q = 2^30` committed F₁₂₈ words,
+`D = 969,635,389` dense words, strict 128-bit PoW grinding enabled):
+
+- **Hardware:** AWS `r6a.32xlarge` (AMD EPYC 7R13 Zen 3, 64 physical cores /
+  128 vCPUs, 1 TiB RAM, Linux x86-64)
+- **Build:** `cargo test --release` with `-C target-cpu=native`
+  (AVX2 + VPCLMULQDQ + BMI2 + ADX, release ThinLTO)
+- **Methodology:** Median of 3 timed proofs after 1 verified warm-up proof,
+  executed under enforced Linux systemd cgroup v2 accounting (`memory.peak`,
+  zero swap). Every proof is verified; the 32-core full verification gate also
+  runs independent replay with 16 hostile proof mutations per sample plus
+  wrong-SRS and wrong-VK rejection checks.
+
+| Configuration | Joint Median (s) | Timed Samples (s) | Native SnarkPack (s) | Witness Gen (`pop / pack`) (s) | Outer Flock Prover (s) | Effective Throughput | Peak RAM (`memory.peak`) | Outer Proof Size |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| **32 physical cores** (`RAYON_NUM_THREADS=32`) | **13.79 s** | `13.70, 13.79, 14.05` | 4.63 s | 1.26 s (`0.82 / 0.41`) | 7.89 s | ~4,750 proofs/s | **167.0 GiB** | **591,707 B** (577.8 KiB) |
+| **32 physical cores** (full independent-replay gate) | **14.02 s** | `13.82, 14.20, 14.02` | 4.62 s | 1.25 s (`0.82 / 0.41`) | 8.18 s | ~4,675 proofs/s | **167.0 GiB** | **591,707 B** (577.8 KiB) |
+| **64 physical cores** (`RAYON_NUM_THREADS=64`) | **10.19 s** | `10.00, 10.19, 10.20` | 2.43 s | 1.18 s (`0.82 / 0.33`) | 6.57 s | ~6,430 proofs/s | **167.4 GiB** | **591,707 B** (577.8 KiB) |
+
+> **Security profile note:** At `m = 37`, the outer PCS uses the `FastAffine`
+> F₁₂₈ Ligerito profile (certified at 128-bit security for `m = 24..=44` via
+> `scripts/affine_fold_params.py` Lemma 3.1; see `docs/affine-fold-f128.tex` for
+> open formalization items on Lemma 2 subfield challenges and combined
+> agreement-loss + OOD list-reduction accounting).
 
 ## Benchmarks
 
@@ -131,6 +200,13 @@ Ron Rothblum. Derived files:
 
 - `crates/flock-core/src/pcs/ligerito.rs` — port of `ligerito_recursive.rs` onto
   Flock primitives.
+
+**[snarkpack](https://github.com/nikkolasg/snarkpack)** — Arkworks port of
+[SnarkPack](https://eprint.iacr.org/2021/529.pdf) Groth16 proof aggregation
+(derived from the bellperson/Filecoin implementation and arkworks IPP).
+Dual-licensed MIT OR Apache-2.0. Derived crate:
+
+- `crates/snarkpack-native` — adapted and specialized for BN254 aggregation.
 
 ## License
 

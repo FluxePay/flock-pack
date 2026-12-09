@@ -1,23 +1,17 @@
-![example workflow](https://github.com/nikkolasg/snarkpack/actions/workflows/check.yml/badge.svg)
+# SnarkPack (Native BN254)
 
+A BN254-specialized Rust implementation of [SnarkPack](https://eprint.iacr.org/2021/529.pdf) Groth16 proof aggregation (TIPP/MIPP + GIPA + KZG), adapted from the arkworks port of the [bellperson](https://github.com/filecoin-project/bellperson/tree/master/src/groth16/aggregate) implementation and the arkworks inner pairing product argument ([IPP](https://eprint.iacr.org/2019/1177.pdf)).
 
-# Snarpack on arkwork
+## Features
 
-This is a port in the arkwork framework of the original [implementation in bellperson](https://github.com/filecoin-project/bellperson/tree/master/src/groth16/aggregate) of [Snarkpack](https://eprint.iacr.org/2021/529.pdf). Note both works are derived from the original arkwork implementation of the inner pairing product argument (IPP) [paper](https://eprint.iacr.org/2019/1177.pdf).
+- Aggregates power-of-two batches of BN254 Groth16 proofs (`n = 2^k`) into a logarithmic-size aggregate proof.
+- BN254-specialized x86-64 kernels: BMI2+ADX interleaved-CIOS `Fq` Montgomery/dot-product arithmetic, fused step-streaming multi-Miller pairing loops, 2D/4D GLV scalar multiplication on `G1`/`G2`, signed w-NAF MSM, and exact `GT` r-torsion subgroup validation.
+- Portable fallbacks for non-x86-64 targets.
 
-## Dependency
+## Testing
 
-Add the following to your `Cargo.toml`
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo test --release -p snarkpack
 ```
-snarkpack = { git = "https://github.com/nikkolasg/snarpack" }
-```
 
-## Usage
-
-See the straightforward example in [`tests/aggregation.rs`](https://github.com/nikkolasg/snarkpack/blob/main/tests/aggregation.rs#L14).
-
-## Contribution
-
-There are plenty of issues to tackle so you're more than welcome to contribute.
-
-
+See [`tests/native_bn254.rs`](tests/native_bn254.rs) for end-to-end BN254 aggregation, verification, and soundness tests, and the workspace [`README.md`](../../README.md) for 32-core and 64-core N = 65,536 benchmarks.
