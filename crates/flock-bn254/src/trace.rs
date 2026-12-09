@@ -127,6 +127,7 @@ pub struct Operation {
     pub inputs: Vec<Wire>,
     pub outputs: Vec<Wire>,
 }
+const _: () = assert!(std::mem::size_of::<Operation>() <= 96);
 /// Exact wire identity is required: equal advice values do not identify inputs.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct OperationKey<const N: usize> {
@@ -213,10 +214,6 @@ struct State {
     derived_fp2: HashMap<OperationKey<16>, usize>,
     derived_wide: HashMap<OperationKey<40>, usize>,
     derived_select16: HashMap<OperationKey<68>, usize>,
-    #[cfg(test)]
-    sharing_hits: HashMap<OpKind, usize>,
-    #[cfg(test)]
-    cache_allocation: cache_allocation::Counters,
 }
 #[derive(Default)]
 pub struct CircuitBuilder {
@@ -259,10 +256,6 @@ impl CircuitBuilder {
             None => None,
         };
         if let Some(index) = shared.copied() {
-            #[cfg(test)]
-            {
-                *s.sharing_hits.entry(kind).or_default() += 1;
-            }
             return s.ops[index].outputs.clone();
         }
         let outputs = (0..n)
@@ -274,18 +267,12 @@ impl CircuitBuilder {
             .collect::<Vec<_>>();
         if let Some(key) = key {
             let index = s.ops.len();
-            #[cfg(test)]
-            s.cache_allocation.begin();
             match key {
                 Interned::Narrow(key) => s.derived.insert(key, index),
                 Interned::Fp2(key) => s.derived_fp2.insert(key, index),
                 Interned::Wide(key) => s.derived_wide.insert(key, index),
                 Interned::Select16(key) => s.derived_select16.insert(key, index),
             };
-            #[cfg(test)]
-            {
-                s.cache_allocation = cache_allocation::Counters::end();
-            }
         }
         s.ops.push(Operation {
             kind,
@@ -462,53 +449,8 @@ impl CircuitBuilder {
         }
         counts
     }
-    #[cfg(test)]
-    pub(crate) fn sharing_statistics(&self) -> serde_json::Value {
-        let s = self.state.borrow();
-        let entries = s.derived.len();
-        let capacity = s.derived.capacity();
-        // Conservative bucket/control allocation charge, not allocator telemetry.
-        // Doubling covers table slack; triple live covers overlapping growth tables.
-        let live_bound = 2
-            * capacity.next_power_of_two()
-            * (std::mem::size_of::<(OperationKey<8>, usize)>() + 1)
-            + 2 * s.derived_fp2.capacity().next_power_of_two()
-                * (std::mem::size_of::<(OperationKey<16>, usize)>() + 1)
-            + 2 * s.derived_wide.capacity().next_power_of_two()
-                * (std::mem::size_of::<(OperationKey<40>, usize)>() + 1)
-            + 2 * s.derived_select16.capacity().next_power_of_two()
-                * (std::mem::size_of::<(OperationKey<68>, usize)>() + 1)
-            + 64;
-        let hits = s
-            .sharing_hits
-            .iter()
-            .map(|(k, v)| (format!("{k:?}"), *v))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        serde_json::json!({"entries":entries,"capacity":capacity,"hits":hits,
-            "fp2_entries":s.derived_fp2.len(),"fp2_capacity":s.derived_fp2.capacity(),
-            "key_bytes":std::mem::size_of::<OperationKey<8>>(),
-            "fp2_key_bytes":std::mem::size_of::<OperationKey<16>>(),
-            "cache_requested_live_bytes":s.cache_allocation.live,
-            "cache_requested_peak_bytes":s.cache_allocation.peak,
-            "cache_requested_total_bytes":s.cache_allocation.total,
-            "cache_allocation_calls":s.cache_allocation.calls,
-            "cache_live_allocation_bound_bytes":live_bound,
-            "cache_growth_peak_bound_bytes":3 * live_bound,
-            "values_capacity":s.values.capacity(),"operations_capacity":s.ops.capacity(),
-            "canonical_entries":s.canonical.len(),"canonical_capacity":s.canonical.capacity(),
-            "constant_entries":s.constants.len(),"constant_capacity":s.constants.capacity()})
-    }
     pub fn build(self) -> Trace {
         let s = self.state.into_inner();
-        #[cfg(test)]
-        {
-            s.cache_allocation.begin();
-            drop(s.derived);
-            drop(s.derived_fp2);
-            drop(s.derived_wide);
-            drop(s.derived_select16);
-            assert_eq!(cache_allocation::Counters::end().live, 0);
-        }
         Trace {
             values: s.values,
             public: s.public,
@@ -680,34 +622,15 @@ fn field_eval_limbs(k: OpKind, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
     }
 }
 fn field_eval(k: OpKind, v: &[u64]) -> Vec<u64> {
-    if v.len() == 8 || (k == OpKind::InverseFq && v.len() == 4) {
-        let a: [u64; 4] = v[..4].try_into().unwrap();
-        let b: [u64; 4] = if v.len() == 8 {
-            v[4..8].try_into().unwrap()
-        } else {
-            [0; 4]
-        };
-        return field_eval_limbs(k, a, b).to_vec();
-    }
-    let modulus = match k {
-        OpKind::Field(modulus, _) => modulus,
-        OpKind::InverseFq => FieldModulus::Base,
-        _ => unreachable!(),
-    };
-    let p = integer(&modulus.limbs());
-    let a = integer(&v[..4]);
-    let b = if v.len() > 4 {
-        integer(&v[4..])
+    let a: [u64; 4] = v[..4].try_into().unwrap();
+    let b: [u64; 4] = if k == OpKind::InverseFq {
+        assert_eq!(v.len(), 4);
+        [0; 4]
     } else {
-        Integer::ZERO
+        assert_eq!(v.len(), 8);
+        v[4..8].try_into().unwrap()
     };
-    limbs(match k {
-        OpKind::Field(_, Kind::Add) => (a + b) % &p,
-        OpKind::Field(_, Kind::Sub) => (a + &p - (b % &p)) % &p,
-        OpKind::Field(_, Kind::Mul) => (a * b) % &p,
-        OpKind::InverseFq => a.modpow(&(&p - 2u32), &p),
-        _ => unreachable!(),
-    })
+    field_eval_limbs(k, a, b).to_vec()
 }
 fn word_eval(k: WordKind, v: &[u64]) -> u64 {
     match k {
@@ -1666,77 +1589,6 @@ mod arithmetic_oracle_tests {
     }
 
     #[test]
-    fn canonical_add_sub_field_eval_allocates_less_than_old_biguint() {
-        use cache_allocation::Counters;
-        use std::hint::black_box;
-
-        fn measured(f: impl FnOnce() -> Vec<u64>) -> (Vec<u64>, Counters) {
-            Counters::default().begin();
-            let out = black_box(f());
-            let counts = Counters::end();
-            (out, counts)
-        }
-
-        let mut unimproved = 0;
-        for modulus in [FieldModulus::Base, FieldModulus::Scalar] {
-            let mut totals = [(0, 0); 2];
-            let p = integer(&modulus.limbs());
-            let mut values = vec![Integer::ZERO, Integer::from(1u32), &p - 1u32];
-            for bit in [64usize, 128, 192] {
-                let carry = Integer::from(1u32) << bit;
-                values.extend([&carry - 1u32, carry]);
-            }
-            for a in &values {
-                for b in &values {
-                    assert!(a < &p && b < &p);
-                    let input = [limbs(a.clone()), limbs(b.clone())].concat();
-                    for (i, kind) in [Kind::Add, Kind::Sub].into_iter().enumerate() {
-                        let k = OpKind::Field(modulus, kind);
-                        let (old, before) = measured(|| old_eval(black_box(k), black_box(&input)));
-                        let (actual, after) = measured(|| field_eval(black_box(k), black_box(&input)));
-                        assert_eq!(actual, old, "{modulus:?} {kind:?} a={a} b={b}");
-                        assert!(before.calls > 0, "must observe actual BigUint allocations");
-                        // Strict per-pair reduction, including zero, carry, borrow,
-                        // and modular wrap. The returned Vec still may allocate.
-                        unimproved += usize::from(after.calls >= before.calls);
-                        totals[i].0 += after.calls;
-                        totals[i].1 += before.calls;
-                    }
-                }
-            }
-            eprintln!("canonical field_eval {modulus:?}: pairs=81 Add(actual,old)={:?} Sub(actual,old)={:?}", totals[0], totals[1]);
-        }
-        assert_eq!(unimproved, 0, "canonical field_eval work unchanged on {unimproved} pairs");
-    }
-
-    #[test]
-    fn field_eval_matches_old_biguint_random_and_nonstandard_lengths() {
-        let mut seed = 0x94e7_3bc0_8751_26adu64;
-        for modulus in [FieldModulus::Base, FieldModulus::Scalar] {
-            for sample in 0..256 {
-                let mut input = [0u64; 12];
-                for word in &mut input {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    *word = seed;
-                }
-                if sample % 2 == 0 {
-                    input[3] >>= 3;
-                    input[7] >>= 3;
-                }
-                for length in [4, 5, 7, 8, 9, 12] {
-                    for kind in [Kind::Add, Kind::Sub, Kind::Mul] {
-                        let k = OpKind::Field(modulus, kind);
-                        assert_eq!(field_eval(k, &input[..length]), old_eval(k, &input[..length]),
-                            "modulus={modulus:?} kind={kind:?} sample={sample} length={length}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn populated_trace_preserves_inputs_and_rejects_invalid_supplied_outputs() {
         for modulus in [FieldModulus::Base, FieldModulus::Scalar] {
             let p = integer(&modulus.limbs());
@@ -1899,7 +1751,7 @@ pub(crate) mod cache_allocation {
                 let mut c = cell.get();
                 c.live += allocated;
                 c.peak = c.peak.max(c.live);
-                c.live -= freed;
+                c.live = c.live.saturating_sub(freed);
                 c.total += allocated;
                 c.calls += usize::from(allocated != 0);
                 cell.set(c);

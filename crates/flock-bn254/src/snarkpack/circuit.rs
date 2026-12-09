@@ -380,19 +380,12 @@ pub fn allocation_floor(g: &crate::backend::Geometry) -> Result<u64, String> {
     u64::try_from(bytes).map_err(|_| "touched payload floor overflow".into())
 }
 fn strict_params(g: &crate::backend::Geometry) -> Result<flock_core::pcs::PcsParams, String> {
-    use flock_core::pcs::{PcsParams, ligerito::LigeritoProfile};
     if !g.committed_words.is_power_of_two() || g.committed_words < 64 {
         return Err("invalid committed geometry".into());
     }
     let lanes = g.dense_words.div_ceil(g.committed_words / 64);
-    let params = PcsParams {
-        m: g.committed_words.ilog2() as usize + 7,
-        log_inv_rate: 1,
-        log_batch_size: 6,
-        profile: LigeritoProfile::Fast,
-        num_lanes: (lanes < 64).then_some(lanes),
-        merkle_hash: Default::default(),
-    };
+    let m = g.committed_words.ilog2() as usize + 7;
+    let params = crate::backend::pcs_params(m, (lanes < 64).then_some(lanes));
     params
         .ligerito_prover_config()
         .map_err(|e| format!("strict SnarkPack prover profile m{}: {e}", params.m))?;

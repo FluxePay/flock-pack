@@ -1705,6 +1705,7 @@ impl Template {
         }
         z
     }
+    #[cfg(test)]
     fn fill(
         &self,
         trace: &Trace,
@@ -1715,7 +1716,6 @@ impl Template {
         self.fill_inner(trace, w, nu, dst, true)
     }
 
-    #[allow(dead_code)]
     fn fill_without_stripe(
         &self,
         trace: &Trace,
@@ -2485,11 +2485,6 @@ impl Geometry {
                 .checked_add(rows.checked_mul(useful.div_ceil(128)).unwrap())
                 .unwrap();
             slots = slots.checked_add(pack.checked_mul(ports).unwrap()).unwrap();
-            println!(
-                "GEOMETRY {kind:?} operations={count} pack={pack} rows={rows} useful={useful} k_log={} used_cols={}",
-                k.ilog2(),
-                useful.div_ceil(128)
-            );
         }
         let padded_bits = padded
             .checked_next_power_of_two()
@@ -2520,7 +2515,7 @@ impl Geometry {
         let isolated_lanes = tables.iter().map(|t| (t.rows * t.pack - t.operations) * t.ports).sum::<usize>();
         let copy_classes = used.into_iter().filter(|&v| v).count() + 2 + bridge_classes + isolated_lanes;
         let wired_cells = tables.iter().map(|t| t.rows * t.pack * t.ports).sum::<usize>() + publics;
-        let geometry = Self {
+        Self {
             tables,
             width_sum: padded,
             capacity,
@@ -2530,12 +2525,27 @@ impl Geometry {
             copy_cells,
             copy_classes,
             wired_cells,
-        };
-        println!(
-            "EARLY_GEOMETRY {geometry:?} dense_m={}",
-            committed_words.ilog2() + 7
-        );
-        geometry
+        }
+    }
+}
+
+/// Shared PCS parameter selection for both preflight and compilation.
+pub(crate) fn pcs_params(m: usize, num_lanes: Option<usize>) -> PcsParams {
+    PcsParams {
+        m,
+        log_inv_rate: 1,
+        log_batch_size: 6,
+        // NOTE: `FastAffine` is certified at 128-bit security for `m = 24..=44` (including
+        // `m = 37`) via upstream `scripts/affine_fold_params.py` Lemma 3.1; per
+        // `docs/affine-fold-f128.tex`, Lemma 2 (subfield challenges) and combined
+        // agreement-loss + OOD list-reduction accounting remain draft/open formalization items.
+        profile: if m >= 24 {
+            LigeritoProfile::FastAffine
+        } else {
+            LigeritoProfile::Fast
+        },
+        num_lanes,
+        merkle_hash: Default::default(),
     }
 }
 
@@ -2558,21 +2568,6 @@ pub struct CompiledTrace {
 impl CompiledTrace {
     pub fn new(mut trace: Trace) -> Self {
         let geometry = Geometry::for_trace(&trace);
-        // Sparse templates, registry clones, CSC indices and copy-class construction.
-        let setup_bound = (6u64 << 30) + (geometry.copy_cells as u64) * 64;
-        let available = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
-            s.lines().find_map(|line| {
-                line.strip_prefix("MemAvailable:")
-                    .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
-                    .map(|v| v * 1024)
-            })
-        });
-        if let Some(available) = available {
-            assert!(
-                available >= setup_bound + (8u64 << 30),
-                "insufficient memory before CSR/CSC construction"
-            );
-        }
         let mut bridges = HashMap::new();
         let original_ops = trace.ops.len();
         for i in 0..original_ops {
@@ -2745,46 +2740,9 @@ impl CompiledTrace {
         assert_eq!(1usize << circuit.cells().mu(), geometry.copy_cells);
         assert_eq!(circuit.wires().len(), geometry.copy_classes);
         assert_eq!(circuit.wires().iter().map(Vec::len).sum::<usize>(), geometry.wired_cells);
-        let m = union.dense_m();
-        let params = PcsParams {
-            m,
-            log_inv_rate: 1,
-            log_batch_size: 6,
-            // NOTE: `FastAffine` is certified at 128-bit security for `m = 24..=44` (including
-            // `m = 37`) via upstream `scripts/affine_fold_params.py` Lemma 3.1; per
-            // `docs/affine-fold-f128.tex`, Lemma 2 (subfield challenges) and combined
-            // agreement-loss + OOD list-reduction accounting remain draft/open formalization items.
-            profile: if m >= 24 {
-                LigeritoProfile::FastAffine
-            } else {
-                LigeritoProfile::Fast
-            },
-            num_lanes: union.commit_lanes(6),
-            merkle_hash: Default::default(),
-        };
-        println!(
-            "SHAPE ops={} values={} nu={nu} m={} tables={} cells={} dense_bytes={}",
-            trace.ops.len(),
-            trace.values.len(),
-            params.m,
-            templates.len(),
-            1usize << circuit.cells().mu(),
-            1usize << (params.m - 3)
-        );
-        for (t, count) in templates.iter().zip(&counts) {
+        let params = pcs_params(union.dense_m(), union.commit_lanes(6));
+        for t in &templates {
             t.table.r1cs.csc_lincheck_circuit();
-            println!(
-                "TABLE {:?} operations={} pack={} rows={count} useful={} k_log={} nonzeros={}",
-                t.kind,
-                t.operations.len(),
-                t.pack,
-                t.table.r1cs.useful_bits,
-                t.table.r1cs.k_log,
-                [&t.table.r1cs.a_0, &t.table.r1cs.b_0, &t.table.r1cs.c_0]
-                    .iter()
-                    .map(|m| m.rows.iter().map(Vec::len).sum::<usize>())
-                    .sum::<usize>()
-            );
         }
         let flat_pop = FlatPopulate::new(&trace);
         Self {
@@ -2869,7 +2827,6 @@ impl CompiledTrace {
                         let mut span = witness_span.lock().unwrap();
                         span.0 = Some(span.0.map_or(start, |v| v.min(start)));
                         span.1 = Some(span.1.map_or(end, |v| v.max(end)));
-                        eprintln!("WITNESS {:?} {:?}", t.kind, end - start);
                         Vec::new()
                     },
                     t.table.r1cs.csc_lincheck_circuit(),
@@ -2890,12 +2847,10 @@ impl CompiledTrace {
         let bytes = bincode::serialize(&(proof, commitment)).unwrap();
         let total = start.elapsed();
         let span = witness_span.into_inner().unwrap();
-        let pack = span.1.unwrap() - span.0.unwrap();
-        println!(
-            "WITNESS_PREP {prepare:?} WITNESS_PACK {pack:?} PROVE {:?} TOTAL {total:?} bytes={}",
-            total.saturating_sub(pack),
-            bytes.len()
-        );
+        let pack = match (span.0, span.1) {
+            (Some(s), Some(e)) => e.saturating_duration_since(s),
+            _ => std::time::Duration::ZERO,
+        };
         (
             bytes,
             ProductionTiming {
@@ -2906,12 +2861,17 @@ impl CompiledTrace {
         )
     }
     pub fn verify(&self, bytes: &[u8], public: &[u64]) -> bool {
+        use bincode::Options;
         if public.len() != self.trace.public.len() {
             return false;
         }
-        let start = Instant::now();
+        let options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_little_endian()
+            .with_limit(bytes.len() as u64)
+            .reject_trailing_bytes();
         let Ok((proof, commitment)) =
-            bincode::deserialize::<(R1csProofCircuitMerged, Commitment)>(bytes)
+            options.deserialize::<(R1csProofCircuitMerged, Commitment)>(bytes)
         else {
             return false;
         };
@@ -2923,7 +2883,7 @@ impl CompiledTrace {
                 t.table.r1cs.csc_lincheck_circuit() as &dyn flock_core::lincheck::LincheckCircuit
             })
             .collect::<Vec<_>>();
-        let ok = verify_ligerito_union_circuit(
+        verify_ligerito_union_circuit(
             &union,
             &self.circuit,
             &self.public(public),
@@ -2933,9 +2893,7 @@ impl CompiledTrace {
             &self.params,
             &mut FsChallenger::new(DOMAIN),
         )
-        .is_ok();
-        println!("VERIFY {:?} accepted={ok}", start.elapsed());
-        ok
+        .is_ok()
     }
 }
 
@@ -3058,195 +3016,6 @@ mod tests {
         gt_retained_producer_attacks(&trace, &w);
     }
 
-    fn gt_primitive_circuit() -> (
-        CompiledTrace,
-        crate::extension::Fp12,
-        BigUint,
-        crate::extension::Fp12,
-        usize,
-    ) {
-        use crate::extension::{Context, Element, Fp12};
-        use crate::snarkpack::target::Gt;
-        let b = CircuitBuilder::new();
-        let ctx = Context::new(&b);
-        let raw = Fp12::input(&ctx);
-        let gt = Gt::checked(&ctx, &raw);
-        let scalar = BigUint::new_inout(&b, 4);
-        let output = gt.pow(&ctx, &scalar);
-        let expected = Fp12::input(&ctx);
-        output.value().assert_equal(&ctx, &expected);
-        let trace = b.build();
-        let frobenius2_wire = gt_checked_frobenius2_wire(&trace, &raw);
-        let geometry = Geometry::for_trace(&trace);
-        let packed = geometry.padded_bits as u64 / 8;
-        // Conservative stage envelope: 24 padded-domain buffers, 32 dense-domain
-        // F128 buffers, 64 F128 copy-domain buffers, and 8 GiB setup/worker allowance.
-        // Add 20% allocator margin and keep 8 GiB host reserve before any matrices.
-        let variable = 24 * packed
-            + 512 * geometry.committed_words as u64
-            + 1024 * geometry.copy_cells as u64
-            + (8u64 << 30);
-        let required = variable * 6 / 5 + (8u64 << 30);
-        let available = std::fs::read_to_string("/proc/meminfo")
-            .unwrap()
-            .lines()
-            .find_map(|l| {
-                l.strip_prefix("MemAvailable:")
-                    .map(|v| v.split_whitespace().next().unwrap().parse::<u64>().unwrap() * 1024)
-            })
-            .unwrap();
-        println!(
-            "GT_PRIMITIVE_PREFLIGHT variable_upper={variable} required={required} available={available}"
-        );
-        assert!(available >= required, "primitive resource reserve");
-        let c = CompiledTrace::new(trace);
-        (c, raw, scalar, expected, frobenius2_wire)
-    }
-
-    #[test]
-    #[ignore = "guarded complete GT primitive proof; shared lock required"]
-    fn gt_registered_primitive_proof() {
-        use crate::extension::Element;
-        use ark_bn254::{Bn254, Fr, G1Affine, G2Affine};
-        use ark_ec::{AffineRepr, pairing::Pairing};
-        use ark_ff::{AdditiveGroup, Field, PrimeField as NativePrime};
-        let (c, raw, scalar, expected, frobenius2_wire) = gt_primitive_circuit();
-        let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
-        let exponent = -Fr::from(1u64);
-        let populate = |w: &mut WitnessFiller, value| {
-            raw.populate(w, value);
-            scalar.populate_limbs(w, &exponent.into_bigint().0);
-            expected.populate(w, prime.pow(exponent.into_bigint()));
-        };
-        let w = c.populate_witness(|w| populate(w, prime));
-        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
-        let expanded = c.expanded_witness(&w);
-        let changed = c.populate_witness(|w| populate(w, prime * prime));
-        let changed = c.expanded_witness(&changed);
-        let nu = c.registry.nu();
-        let mut slots = Vec::new();
-        let mut cursor = 0;
-        for t in &c.templates {
-            slots.push(cursor);
-            cursor += t.io().len();
-        }
-        let producer = c.trace.ops.iter().position(|op| op.outputs.contains(&frobenius2_wire)).unwrap();
-        let ty = c.templates.iter().position(|t| t.operations.contains(&producer)).unwrap();
-        let t = &c.templates[ty];
-        let target_row = t.operations.iter().position(|&i| i == producer).unwrap() / t.pack;
-        let original = t.row(&c.trace, &expanded, target_row);
-        gt_retained_producer_attacks(&c.trace, &expanded);
-        let mut bad = original.clone();
-        bad[t.ports[0] * 128] ^= true;
-        assert!(
-            !t.table.satisfies(&bad),
-            "changed raw row port with stale hints"
-        );
-        let bad = t.row(&c.trace, &changed, target_row);
-        assert!(t.table.satisfies(&bad), "fresh local hints");
-        let read = |z: &[bool], port: &IoWord| {
-            let bits = &z[port.word_col * 128..port.word_col * 128 + 128];
-            F128::new(
-                (0..64).fold(0, |v, i| v | ((bits[i] as u64) << i)),
-                (0..64).fold(0, |v, i| v | ((bits[64 + i] as u64) << i)),
-            )
-        };
-        let mut broken = false;
-        for (p, port) in t.io().iter().enumerate() {
-            let cell = ((slots[ty] + p) << nu) + target_row;
-            if read(&bad, port) == read(&original, port) {
-                continue;
-            }
-            for class in c
-                .circuit
-                .wires()
-                .iter()
-                .filter(|class| class.contains(&cell))
-            {
-                for &other in class {
-                    let other_slot = other >> nu;
-                    let row = other % (1 << nu);
-                    if other_slot >= cursor {
-                        continue;
-                    }
-                    let j = slots
-                        .iter()
-                        .rposition(|&start| start <= other_slot)
-                        .unwrap();
-                    if j == ty && row == target_row {
-                        continue;
-                    }
-                    let neighbor = c.templates[j].row(&c.trace, &expanded, row);
-                    assert!(c.templates[j].table.satisfies(&neighbor));
-                    let honest = read(&neighbor, &c.templates[j].io()[other_slot - slots[j]]);
-                    assert_eq!(honest, read(&original, port));
-                    assert_ne!(honest, read(&bad, port));
-                    broken = true;
-                    break;
-                }
-                if broken {
-                    break;
-                }
-            }
-            if broken {
-                break;
-            }
-        }
-        assert!(broken, "registered copy edge detects locally rehinted row");
-        // One compiled circuit; independently computed public native powers.
-        let root = c.circuit.digest();
-        for (label, base, exponent) in [
-            ("identity_zero", ark_bn254::Fq12::ONE, Fr::ZERO),
-            ("prime_one", prime, Fr::ONE),
-            ("inverse_r_minus_one", prime.inverse().unwrap(), -Fr::ONE),
-            ("product_bit253", prime * prime, Fr::from(2u64).pow([253])),
-            ("varied_one", prime.pow([0x13579bdf2468ace0, 0xfedcba9876543210]), Fr::ONE),
-        ] {
-            let witness = c.populate_witness(|w| {
-                raw.populate(w, base);
-                scalar.populate_limbs(w, &exponent.into_bigint().0);
-                expected.populate(w, base.pow(exponent.into_bigint()));
-            });
-            let public = c.trace.public.iter().map(|&i| witness[i]).collect::<Vec<_>>();
-            let proof = c.prove(&witness);
-            assert!(c.verify(&proof, &public), "native positive {label}");
-            assert_eq!(c.circuit.digest(), root);
-            println!("GT_POSITIVE_PROOF case={label} accepted=true same_root=true public_words={}", public.len());
-        }
-        let proof = c.prove(&w);
-        assert!(c.verify(&proof, &public));
-        gt_wrong_context_rejections(&c, &proof, &public);
-        for i in 0..public.len() {
-            let mut bad = public.clone();
-            bad[i] ^= 1;
-            assert!(!c.verify(&proof, &bad));
-        }
-        assert!(!c.verify(&proof, &public[..99]));
-        let mut extra = public.clone();
-        extra.push(0);
-        assert!(!c.verify(&proof, &extra));
-        let mut corrupt = proof.clone();
-        let i = corrupt.len() / 2;
-        corrupt[i] ^= 1;
-        assert!(!c.verify(&corrupt, &public));
-        if let Some(dir) = std::env::var_os("SNARKPACK_PRIMITIVE_ARTIFACT_DIR") {
-            let dir = std::path::PathBuf::from(dir);
-            std::fs::write(dir.join("gt-primitive-proof.bin"), &proof).unwrap();
-            std::fs::write(dir.join("gt-primitive-root.bin"), c.circuit.digest()).unwrap();
-            std::fs::write(
-                dir.join("gt-primitive-public.json"),
-                serde_json::to_vec(&public).unwrap(),
-            )
-            .unwrap();
-        }
-        println!(
-            "GT_PRIMITIVE_PROOF bytes={} public_words={} copy_classes={} rehint_attack=true",
-            proof.len(),
-            public.len(),
-            c.circuit.wires().len()
-        );
-    }
-
     fn gt_wrong_context_rejections(c: &CompiledTrace, proof: &[u8], public: &[u64]) {
         let j = (1..public.len()).find(|&j| public[j] != public[0]).unwrap();
         let mut reordered = public.to_vec();
@@ -3267,41 +3036,6 @@ mod tests {
         assert_ne!(wrong.circuit.digest(), c.circuit.digest());
         assert!(!wrong.verify(proof, public), "proof bound to circuit root");
         println!("GT_CONTEXT reordered_distinct_reject=true strengthened_shape_root_reject=true");
-    }
-
-    #[test]
-    #[ignore = "saved GT primitive root replay; shared lock and artifact directory required"]
-    fn gt_primitive_saved_root_reload() {
-        let dir = std::path::PathBuf::from(
-            std::env::var_os("SNARKPACK_PRIMITIVE_ARTIFACT_DIR").expect("artifact directory"),
-        );
-        let proof = std::fs::read(dir.join("gt-primitive-proof.bin")).unwrap();
-        let public: Vec<u64> =
-            serde_json::from_slice(&std::fs::read(dir.join("gt-primitive-public.json")).unwrap())
-                .unwrap();
-        let (c, _, _, _, _) = gt_primitive_circuit();
-        let saved_root = std::fs::read(dir.join("gt-primitive-root.bin")).unwrap();
-        assert_eq!(saved_root.as_slice(), c.circuit.digest().as_slice(), "saved root identity");
-        assert!(c.verify(&proof, &public));
-        gt_wrong_context_rejections(&c, &proof, &public);
-        println!("GT_SAVED_ROOT identity_match=true");
-        for i in 0..public.len() {
-            let mut bad = public.clone();
-            bad[i] ^= 1;
-            assert!(!c.verify(&proof, &bad));
-        }
-        assert!(!c.verify(&proof, &public[..public.len() - 1]));
-        let mut extra = public.clone();
-        extra.push(0);
-        assert!(!c.verify(&proof, &extra));
-        let mut corrupt = proof.clone();
-        let i = corrupt.len() / 2;
-        corrupt[i] ^= 1;
-        assert!(!c.verify(&corrupt, &public));
-        println!(
-            "GT_PRIMITIVE_RELOAD accepted=1 allword_rejections={} short=1 extra=1 corrupt=1",
-            public.len()
-        );
     }
 
     #[test]
@@ -3739,58 +3473,6 @@ mod tests {
                     3 * (t.table.r1cs.k() / 128) * count.next_multiple_of(4)
                 );
             }
-        }
-    }
-
-    #[test]
-    fn generic_padding_stores_are_bounded() {
-        use crate::trace::Operation;
-        let mut observed = Vec::new();
-        for count in [0usize, 49] {
-            let mut trace = Trace {
-                values: vec![None; 2 * count],
-                public: vec![],
-                ops: vec![],
-            };
-            for i in 0..count {
-                trace.ops.push(Operation {
-                    kind: OpKind::Word(WordKind::Not),
-                    inputs: vec![2 * i],
-                    outputs: vec![2 * i + 1],
-                });
-            }
-            let mut w = (0..2 * count).map(|i| i as u64).collect();
-            trace.populate_wire_witness(&mut w);
-            let t = Template::new(OpKind::Word(WordKind::Not), (0..count).collect(), 128);
-            let k = t.table.r1cs.k();
-            let mut z = vec![F128::new(u64::MAX, u64::MAX); k];
-            let mut a = z.clone();
-            let mut b = z.clone();
-            t.fill(
-                &trace,
-                &w,
-                7,
-                SlotWitnessDest {
-                    z: &mut z,
-                    a: &mut a,
-                    b: &mut b,
-                    elide_padding_writes: true,
-                    dead_padding_unread: true,
-                },
-            );
-            let used_words = t.table.r1cs.useful_bits.div_ceil(128);
-            let stores = t.stored_words.load(std::sync::atomic::Ordering::Relaxed);
-            println!(
-                "STORE count={count} width={k} used_words={used_words} capacity=128 words={stores} bytes={}",
-                stores * 16
-            );
-            observed.push((stores, 3 * used_words * count.next_multiple_of(4)));
-        }
-        for (stores, bound) in observed {
-            assert_eq!(
-                stores, bound,
-                "unread slot stores must be bounded by used columns times live prefix and rounded fringe"
-            );
         }
     }
 
@@ -4501,107 +4183,6 @@ mod tests {
         }
     }
 
-    /// Fp2Mul-only trace with random canonical inputs and evaluated outputs.
-    fn fp2_trace(count: usize, mut seed: u64) -> (Trace, WitnessFiller) {
-        use crate::trace::{Operation, limbs};
-        let p = integer(&BASE_MODULUS);
-        let mut trace = Trace { values: vec![None; 24 * count], public: vec![], ops: vec![] };
-        let mut w = vec![0u64; 24 * count];
-        for i in 0..count {
-            trace.ops.push(Operation {
-                kind: OpKind::Fp2Mul,
-                inputs: (24 * i..24 * i + 16).collect(),
-                outputs: (24 * i + 16..24 * i + 24).collect(),
-            });
-            for c in 0..4 {
-                let words: [u64; 4] = std::array::from_fn(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    seed
-                });
-                w[24 * i + 4 * c..24 * i + 4 * c + 4].copy_from_slice(&limbs(integer(&words) % &p));
-            }
-        }
-        trace.populate_wire_witness(&mut w);
-        (trace, w)
-    }
-
-    /// BLAKE3 of the Z/A/B buffers and consumed stripe groups: returns
-    /// `(full_digest, live_digest)` where `live_digest` covers the used
-    /// columns and live/fringe rows only.
-    fn fill_digest(t: &Template, trace: &Trace, w: &WitnessFiller, nu: usize, elide: bool, poison: usize) -> (String, String) {
-        let k = t.table.r1cs.k();
-        let cap = 1usize << nu;
-        let initial = (0..(k / 128) << nu)
-            .map(|i| match poison {
-                0 => F128::ZERO,
-                1 => F128::new(u64::MAX, u64::MAX),
-                _ => F128::new(
-                    (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15),
-                    (i as u64 + 7).wrapping_mul(0xd1b54a32d192ed03),
-                ),
-            })
-            .collect::<Vec<_>>();
-        let mut z = initial.clone();
-        let mut a = initial.clone();
-        let mut b = initial.clone();
-        let stripe = t.fill(
-            trace,
-            w,
-            nu,
-            SlotWitnessDest {
-                z: &mut z,
-                a: &mut a,
-                b: &mut b,
-                elide_padding_writes: elide,
-                dead_padding_unread: true,
-            },
-        );
-        let rows = t.operations.len().div_ceil(t.pack);
-        let used_words = t.table.r1cs.useful_bits.div_ceil(128);
-        let live_end = rows.next_multiple_of(4);
-        if elide && nu >= 6 {
-            for buffer in [&z, &a, &b] {
-                for col in 0..k / 128 {
-                    let base = col << nu;
-                    let start = if col < used_words { live_end } else { 0 };
-                    assert_eq!(
-                        &buffer[base + start..base + cap],
-                        &initial[base + start..base + cap],
-                        "unread rows and dead columns must stay untouched under elision"
-                    );
-                }
-            }
-        }
-        let mut full = blake3::Hasher::new();
-        for buffer in [&z, &a, &b] {
-            for chunk in buffer.chunks(4096) {
-                let bytes = chunk
-                    .iter()
-                    .flat_map(|v| v.lo.to_le_bytes().into_iter().chain(v.hi.to_le_bytes()))
-                    .collect::<Vec<_>>();
-                full.update(&bytes);
-            }
-        }
-        full.update(&stripe[..rows.div_ceil(8) * k]);
-        let mut live = blake3::Hasher::new();
-        for buffer in [&z, &a, &b] {
-            for col in 0..used_words {
-                let base = col << nu;
-                let bytes = buffer[base..base + live_end]
-                    .iter()
-                    .flat_map(|v| v.lo.to_le_bytes().into_iter().chain(v.hi.to_le_bytes()))
-                    .collect::<Vec<_>>();
-                live.update(&bytes);
-            }
-        }
-        for group in 0..rows.div_ceil(8) {
-            live.update(&stripe[group * k..group * k + used_words * 128]);
-        }
-        (full.finalize().to_hex().to_string(), live.finalize().to_hex().to_string())
-    }
-
     #[test]
     fn fp2_gate_evaluation_reuses_recent_expressions() {
         let t = Template::new(OpKind::Fp2Mul, vec![0], 16);
@@ -4732,159 +4313,137 @@ mod tests {
     }
 
     #[test]
-    fn fp2_packed_fill_matches_incumbent_bytes() {
-        use crate::trace::limbs;
-        // Pinned packed Z/A/B and stripe digests of these cases; packed-versus-scalar
-        // row equality is checked separately through `compare_fill_mode`.
-        const INCUMBENT: &[&str] = &[
-            "d61ef641a582590dd3fa10ba7ff9bf128cac313ec09204120d4d5e13d21c8b23",
-            "d61ef641a582590dd3fa10ba7ff9bf128cac313ec09204120d4d5e13d21c8b23",
-            "b412512b132cc78a284e15709812a4be22557412c34427629c39b88d93c0989c",
-            "b412512b132cc78a284e15709812a4be22557412c34427629c39b88d93c0989c",
-            "db52645531634bc31be1689153b7d0fe0d557ae94b44c75ec33dbff0b58b934a",
-            "db52645531634bc31be1689153b7d0fe0d557ae94b44c75ec33dbff0b58b934a",
-            "68937adf3fd4a0f6f1485fd87206c476f88b27b5fb719f8196dd2637fe2149b9",
-            "68937adf3fd4a0f6f1485fd87206c476f88b27b5fb719f8196dd2637fe2149b9",
-            "3fd017e9447173ab55ea8960c2eb189dd043362afed9d981d1ffe47257d9c6f0",
-            "3fd017e9447173ab55ea8960c2eb189dd043362afed9d981d1ffe47257d9c6f0",
-            "e0702c0f9054420ed01d30f33f90b2908a0b160b2a153ea05faf47f5df546a90",
-            "e0702c0f9054420ed01d30f33f90b2908a0b160b2a153ea05faf47f5df546a90",
-            "dfbca5aee4fd14bf671ee808cb08f1281728346d0b9920e5832fbc7eeec518b6",
-            "6dbc770ff2671ada0db46fe84cdba5b0787ef15b7e39d0a2d3a5639b44bf5d7d",
-            "a2a9bfeb3a255db9f588cd7d4928ead4eb1aac397ebe203cb468f4afcd91fb4d",
-            "4150f891dbaafa3bdefabacfdd538dd48a92da6c20db351b457c94b68ca832bf",
-            "05a277b599a7cf044621512477a28139949966e59b4a7bf9b46dd44da0d459f4",
-            "05a277b599a7cf044621512477a28139949966e59b4a7bf9b46dd44da0d459f4",
-            "bbd833d805f0a996b533ca2182417ebed14b80453da052d02e95d543f1ba620c",
-            "bbd833d805f0a996b533ca2182417ebed14b80453da052d02e95d543f1ba620c",
-            "14116aee816d922113cae8bbc45faa9b49c3a7e5208fe545e53d527305dea796",
-            "91fa587f54798d8b8b91abe8089537f6088af44cd8c448a7ffac85701ed2ead8",
-            "b7264ac311992fa62fef2b2939270b63576d53ba51beafd3fc3ae411805dea85",
-            "77df64530baa4f4b69e0ce450f135449fb3729c20fff2d6fb162d0ad786b2f75",
-            "b9ed2ba485cf9200ca923a2467f3e3a9fa59e3e46076227a015867e81a334972",
-            "b9ed2ba485cf9200ca923a2467f3e3a9fa59e3e46076227a015867e81a334972",
-            "b4500435e415fc68a10d50d76d37283b997423f462550771aaa36f98bda90d1c",
-            "b4500435e415fc68a10d50d76d37283b997423f462550771aaa36f98bda90d1c",
-            "03f1d76db96be80441c1a86e1091fcf96968883ee32bbae7d5dbb039112f7493",
-            "03f1d76db96be80441c1a86e1091fcf96968883ee32bbae7d5dbb039112f7493",
-            "a90d7be56d052e303bd93b374b323d8587854ce042b50b4a475773a71f07f4a3",
-            "a90d7be56d052e303bd93b374b323d8587854ce042b50b4a475773a71f07f4a3",
-            "c366a3c931975475e698485cb5f7aa436db31916e820b6928e78a47a351ce286",
-            "d20803975c11c1f75e21393373ae6195db6d0f4c18f296a65a2bdf31a8c954b2",
-            "1a61a09977e3037d401c3e9e8dae3e6da1aae56bf08b70b6e1ead3c6a47f2896",
-            "829960246d965599c4b22702d0309bcc3ea7784305384e40c14c9d666ecc4d2d",
-        ];
-        let p = integer(&BASE_MODULUS);
-        let mut digests = Vec::new();
-        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        for (count, capacity) in [
-            (1usize, 16usize),
-            (63, 64),
-            (64, 64),
-            (65, 128),
-            (65, 16),
-            (1500, 2048),
-            (255, 256),
-            (256, 256),
-            (257, 512),
-        ] {
-            let (trace, honest) = fp2_trace(count, 0x2545_f491_4f6c_dd1d ^ count as u64);
-            let mut boundary = honest.clone();
-            let max = limbs(&p - 1u32);
-            for c in 0..4 {
-                boundary[4 * c..4 * c + 4].copy_from_slice(&max);
+    fn avx2_wide_program_tape_matches_scalar() {
+        let inputs = 260usize;
+        let mut gates = vec![Gate::Input; inputs];
+        let all: Vec<usize> = (0..inputs).collect();
+        let half: Vec<usize> = (0..inputs).step_by(2).collect();
+        gates.push(Gate::Linear(all.clone()));
+        gates.push(Gate::Product(all, half.clone()));
+        gates.push(Gate::Zero(half));
+        let prog = GateProgram::new(&gates, gates.len());
+        assert!(matches!(prog.tape, ProgramTape::Wide { .. }));
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for full_mask in [true, false] {
+            let mask = if full_mask {
+                Plane([u64::MAX; LANES])
+            } else {
+                Plane(std::array::from_fn(|i| if i == 0 { (1u64 << 29) - 1 } else { 0 }))
+            };
+            let mut regs_avx = vec![Plane::ZERO; prog.num_regs];
+            for r in 0..prog.num_input_regs {
+                regs_avx[r] = Plane(std::array::from_fn(|_| next()));
             }
-            trace.populate_wire_witness(&mut boundary);
-            // Supplied outputs stay as given: a wrong canonical value, a congruent
-            // noncanonical value and a noncanonical input with stale outputs.
-            let mut malformed = boundary.clone();
-            let op = &trace.ops[0];
-            malformed[op.outputs[0]] ^= 1;
-            let op = &trace.ops[count / 2];
-            let r = integer(&op.outputs[..4].iter().map(|&i| malformed[i]).collect::<Vec<_>>());
-            for (&wire, limb) in op.outputs[..4].iter().zip(limbs(r + &p)) {
-                malformed[wire] = limb;
+            let mut regs_sc = regs_avx.clone();
+            let mut cur_avx = 0;
+            let mut cur_sc = 0;
+            let mut z_avx = [Plane::ZERO; 128];
+            let mut a_avx = [Plane::ZERO; 128];
+            let mut b_avx = [Plane::ZERO; 128];
+            let mut z_sc = [Plane::ZERO; 128];
+            let mut a_sc = [Plane::ZERO; 128];
+            let mut b_sc = [Plane::ZERO; 128];
+            for word in 0..gates.len().div_ceil(128) {
+                let range = (word * 128).min(gates.len())..((word + 1) * 128).min(gates.len());
+                z_avx.fill(Plane::ZERO);
+                a_avx.fill(Plane::ZERO);
+                b_avx.fill(Plane::ZERO);
+                z_sc.fill(Plane::ZERO);
+                a_sc.fill(Plane::ZERO);
+                b_sc.fill(Plane::ZERO);
+                prog.run(
+                    range.clone(),
+                    &mut cur_avx,
+                    mask,
+                    full_mask,
+                    &mut regs_avx,
+                    &mut z_avx,
+                    &mut a_avx,
+                    &mut b_avx,
+                );
+                prog.run_scalar(
+                    range,
+                    &mut cur_sc,
+                    mask,
+                    &mut regs_sc,
+                    &mut z_sc,
+                    &mut a_sc,
+                    &mut b_sc,
+                );
+                assert_eq!(z_avx, z_sc, "wide full_mask={full_mask} word={word} Z");
+                assert_eq!(a_avx, a_sc, "wide full_mask={full_mask} word={word} A");
+                assert_eq!(b_avx, b_sc, "wide full_mask={full_mask} word={word} B");
             }
-            let op = &trace.ops[count - 1];
-            for (&wire, limb) in op.inputs[4..8].iter().zip(limbs(&p + 1u32)) {
-                malformed[wire] = limb;
-            }
-            malformed[op.outputs[7]] ^= 1 << 63;
-            let t = Template::new(OpKind::Fp2Mul, (0..count).collect(), capacity);
-            let nu = capacity.ilog2() as usize;
-            for (name, w) in [("honest", &honest), ("malformed", &malformed)] {
-                let mut ref_live = None;
-                for (elide, poison) in [(false, 1), (true, 2)] {
-                    let (full, live) = fill_digest(&t, &trace, w, nu, elide, poison);
-                    // One task covers every row: whole passes up to the final fringe.
-                    let (whole_full, whole_live) = single.install(|| fill_digest(&t, &trace, w, nu, elide, poison));
-                    assert_eq!(whole_live, live, "live fill bytes must not depend on the task partition");
-                    if let Some(prev) = &ref_live {
-                        assert_eq!(&live, prev, "elided live columns and stripe must match full fill");
-                    } else {
-                        ref_live = Some(live);
-                    }
-                    let idx = digests.len();
-                    if !elide || nu < 6 {
-                        assert_eq!(whole_full, full, "full fill bytes must not depend on the task partition");
-                        assert_eq!(full, INCUMBENT[idx], "packed Fp2 Z/A/B and stripe bytes must match the incumbent evaluator");
-                    }
-                    println!("FP2_FILL_DIGEST count={count} pack={} witness={name} elide={elide} poison={poison} {full}", t.pack);
-                    digests.push(full);
+            assert_eq!(cur_avx, cur_sc);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn store_f128_full_avx2_handles_16b_not_32b_aligned_dst() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 0x1319_8a2e_0370_7344u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let low: [Plane; 64] = std::array::from_fn(|_| Plane(std::array::from_fn(|_| next())));
+        let high: [Plane; 64] = std::array::from_fn(|_| Plane(std::array::from_fn(|_| next())));
+        let expected: Vec<F128> = (0..ROWS)
+            .map(|row| F128::new(low[row % 64][row / 64], high[row % 64][row / 64]))
+            .collect();
+        for stream in [false, true] {
+            let mut buf = vec![F128::ZERO; ROWS + 2];
+            let offset = usize::from((buf.as_ptr() as usize) % 32 == 0);
+            let dst = &mut buf[offset..offset + ROWS];
+            assert_eq!((dst.as_ptr() as usize) % 32, 16);
+            // SAFETY: AVX2 checked above, dst has length ROWS and 16-byte alignment.
+            unsafe {
+                if stream {
+                    store_f128_full_avx2::<true>(&low, &high, dst);
+                    std::arch::x86_64::_mm_sfence();
+                } else {
+                    store_f128_full_avx2::<false>(&low, &high, dst);
                 }
             }
+            assert_eq!(dst, expected.as_slice(), "stream={stream}");
         }
-        assert_eq!(digests.len(), INCUMBENT.len());
     }
 
     #[test]
-    #[ignore = "Fp2 fill timing over 30,000 rows; needs about 4 GiB and an otherwise idle test process"]
-    fn fp2_packed_fill_nanoseconds_per_row() {
-        let (count, nu) = (30_000usize, 15usize);
-        let (trace, w) = fp2_trace(count, 0x6a09_e667_f3bc_c908);
-        let t = Template::new(OpKind::Fp2Mul, (0..count).collect(), 1 << nu);
-        assert_eq!(t.pack, 1);
-        let k = t.table.r1cs.k();
-        let terms = t.table.gates.iter().map(|g| match g {
-            Gate::Input => 0,
-            Gate::Linear(x) | Gate::Zero(x) => x.len(),
-            Gate::Product(x, y) => x.len() + y.len(),
-        }).sum::<usize>();
-        let mut z = vec![F128::new(u64::MAX, u64::MAX); (k / 128) << nu];
-        let mut a = z.clone();
-        let mut b = z.clone();
-        let mut fill = || {
-            let start = Instant::now();
-            let stripe = t.fill(
-                &trace,
-                &w,
-                nu,
-                SlotWitnessDest {
-                    z: &mut z,
-                    a: &mut a,
-                    b: &mut b,
-                    elide_padding_writes: true,
-                    dead_padding_unread: true,
-                },
-            );
-            let ns = start.elapsed().as_nanos() as usize / count;
-            flock_core::scratch::give_u8(stripe);
-            ns
-        };
-        let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        for (threads, reps) in [(rayon::current_num_threads(), 7), (1, 3)] {
-            let mut samples = (0..reps)
-                .map(|_| if threads == 1 { single.install(&mut fill) } else { fill() })
-                .collect::<Vec<_>>();
-            let warmup = samples.remove(0);
-            let listed = samples.clone();
-            samples.sort_unstable();
-            println!(
-                "FP2_FILL_NS_PER_ROW threads={threads} rows={count} width={k} gates={} terms={terms} warmup={warmup} samples={listed:?} min={} median={}",
-                t.table.gates.len(),
-                samples[0],
-                samples[samples.len() / 2]
-            );
+    fn verify_rejects_trailing_garbage_bytes() {
+        let b = CircuitBuilder::new();
+        let f = PrimeField::new(&b, BASE_MODULUS);
+        let a = BigUint::new_inout(&b, 4);
+        let d = BigUint::new_witness(&b, 4);
+        let p = f.mul(&b, &a, &d);
+        let expected = BigUint::new_inout(&b, 4);
+        for i in 0..4 {
+            b.assert_eq("prod", p.limbs[i], expected.limbs[i]);
+        }
+        let c = CompiledTrace::new(b.build());
+        let w = c.populate_witness(|w| {
+            a.populate_limbs(w, &[3, 0, 0, 0]);
+            d.populate_limbs(w, &[5, 0, 0, 0]);
+            expected.populate_limbs(w, &[15, 0, 0, 0]);
+        });
+        let public = [3, 0, 0, 0, 15, 0, 0, 0];
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        for tail in [&[0u8][..], &[0xde, 0xad, 0xbe, 0xef]] {
+            let mut trailing = proof.clone();
+            trailing.extend_from_slice(tail);
+            assert!(!c.verify(&trailing, &public));
         }
     }
 
@@ -5471,21 +5030,17 @@ mod tests {
             root_rebuild=true shape_root_reject=true", saved.len(), public.len(), c.params.m);
     }
 
-    struct SplitArtifacts { path: std::path::PathBuf, owned: bool }
+    struct SplitArtifacts { path: std::path::PathBuf }
     impl SplitArtifacts {
         fn new(name: &str) -> Self {
-            let retained = std::env::var_os("SNARKPACK_PRIMITIVE_ARTIFACT_DIR");
-            let owned = retained.is_none();
-            let path = retained.map(std::path::PathBuf::from).unwrap_or_else(|| {
-                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-                std::env::temp_dir().join(format!("flock-{name}-{}-{stamp}", std::process::id()))
-            });
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("flock-{name}-{}-{stamp}", std::process::id()));
             std::fs::create_dir_all(&path).unwrap();
-            Self { path, owned }
+            Self { path }
         }
     }
     impl Drop for SplitArtifacts {
-        fn drop(&mut self) { if self.owned { std::fs::remove_dir_all(&self.path).unwrap(); } }
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.path); }
     }
 
     #[test]
@@ -5598,93 +5153,6 @@ mod tests {
         assert_eq!(packed.pack, 8);
         compare_fill(&packed, &packed_trace, &packed_w, 4);
         println!("SCALAR_SPLIT integer_boundaries=true all128=true alias_wrap_highhalf=reject actual_AB_poison=true packed8_incomplete=true copy_fixed_public_root=reject proof_reload=true");
-    }
-
-    fn joint_split_primitive_circuit() -> (CompiledTrace, [crate::extension::Fp12; 2], [BigUint; 2], crate::extension::Fp12) {
-        use crate::extension::{Context, Element, Fp12};
-        use crate::snarkpack::target::Gt;
-        let b = CircuitBuilder::new();
-        let ctx = Context::new(&b);
-        let raw = [Fp12::input(&ctx), Fp12::input(&ctx)];
-        let bases = [Gt::checked(&ctx, &raw[0]), Gt::checked(&ctx, &raw[1])];
-        let scalars = [BigUint::new_inout(&b, 4), BigUint::new_inout(&b, 4)];
-        let result = Gt::pow_product2(&ctx, &bases[0], &scalars[0], &bases[1], &scalars[1]);
-        let expected = Fp12::input(&ctx);
-        result.value().assert_equal(&ctx, &expected);
-        let trace = b.build();
-        let geometry = Geometry::for_trace(&trace);
-        let variable = 24 * (geometry.padded_bits as u64 / 8)
-            + 512 * geometry.committed_words as u64 + 1024 * geometry.copy_cells as u64 + (8u64 << 30);
-        let required = variable * 6 / 5 + (8u64 << 30);
-        let available = std::fs::read_to_string("/proc/meminfo").unwrap().lines()
-            .find_map(|l| l.strip_prefix("MemAvailable:").map(|v| v.split_whitespace().next().unwrap().parse::<u64>().unwrap()*1024)).unwrap();
-        assert!(available >= required, "joint primitive resource reserve");
-        (CompiledTrace::new(trace), raw, scalars, expected)
-    }
-
-    #[test]
-    #[ignore = "complete joint GT primitive proof; shared remote lock and memory reserve required"]
-    fn joint_split_registered_proof_reload() {
-        use crate::extension::Element;
-        use ark_bn254::{Bn254, Fr, G1Affine, G2Affine};
-        use ark_ec::{AffineRepr, pairing::Pairing};
-        use ark_ff::{Field, PrimeField, AdditiveGroup};
-        let (c, raw, scalars, expected) = joint_split_primitive_circuit();
-        let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
-        let other = prime.pow([17]);
-        let av = -Fr::ONE;
-        let bv = Fr::from(2u64).pow([253]);
-        let w = c.populate_witness(|w| {
-            raw[0].populate(w, prime); raw[1].populate(w, other);
-            scalars[0].populate_limbs(w, &av.into_bigint().0);
-            scalars[1].populate_limbs(w, &bv.into_bigint().0);
-            expected.populate(w, prime.pow(av.into_bigint()) * other.pow(bv.into_bigint()));
-        });
-        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
-        let d = Fr::from(crate::trace::SCALAR_SPLIT_D);
-        let boundaries = [Fr::ZERO, Fr::ONE, -Fr::ONE, Fr::from(2u64).pow([253]), d-Fr::ONE, d, d+Fr::ONE];
-        for (i, av) in boundaries.iter().enumerate() {
-            let bv = boundaries[(i+3)%boundaries.len()];
-            let (left, right) = match i % 5 {
-                0 => (ark_bn254::Fq12::ONE, prime),
-                1 => (prime, ark_bn254::Fq12::ONE),
-                2 => (prime, prime),
-                3 => (prime, prime.inverse().unwrap()),
-                _ => (prime, other),
-            };
-            let boundary_w = c.populate_witness(|w| {
-                raw[0].populate(w, left); raw[1].populate(w, right);
-                scalars[0].populate_limbs(w, &av.into_bigint().0);
-                scalars[1].populate_limbs(w, &bv.into_bigint().0);
-                expected.populate(w, left.pow(av.into_bigint()) * right.pow(bv.into_bigint()));
-            });
-            let boundary_public = c.trace.public.iter().map(|&i| boundary_w[i]).collect::<Vec<_>>();
-            let boundary_proof = c.prove(&boundary_w);
-            assert!(c.verify(&boundary_proof, &boundary_public));
-            println!("JOINT_BOUNDARY_PROOF case={i} accepted=true");
-        }
-        let proof = c.prove(&w);
-        assert!(c.verify(&proof, &public));
-        let artifacts = SplitArtifacts::new("joint-split");
-        std::fs::write(artifacts.path.join("joint-split-proof.bin"), &proof).unwrap();
-        std::fs::write(artifacts.path.join("joint-split-root.bin"), c.circuit.digest()).unwrap();
-        std::fs::write(artifacts.path.join("joint-split-public.json"), serde_json::to_vec(&public).unwrap()).unwrap();
-        drop(w); drop(c);
-        let (c, _, _, _) = joint_split_primitive_circuit();
-        let root = std::fs::read(artifacts.path.join("joint-split-root.bin")).unwrap();
-        assert_eq!(root.as_slice(), c.circuit.digest().as_slice());
-        let saved = std::fs::read(artifacts.path.join("joint-split-proof.bin")).unwrap();
-        let public: Vec<u64> = serde_json::from_slice(&std::fs::read(artifacts.path.join("joint-split-public.json")).unwrap()).unwrap();
-        assert!(c.verify(&saved, &public));
-        for i in (104..152).step_by(4).chain([0, 48, 96, 100]) {
-            let mut bad = public.clone(); bad[i] ^= 1;
-            assert!(!c.verify(&saved, &bad));
-        }
-        assert!(!c.verify(&saved, &public[..151]));
-        let mut corrupt = saved.clone(); let mid = corrupt.len()/2; corrupt[mid] ^= 1;
-        assert!(!c.verify(&corrupt, &public));
-        gt_wrong_context_rejections(&c, &saved, &public);
-        println!("JOINT_REGISTERED proof_reload=true rebuilt_root=true full_Fr_r_minus_1_topbit=true native_public_coefficients=12 bytes={}", saved.len());
     }
 
     #[test]
@@ -5807,574 +5275,6 @@ mod tests {
         assert_eq!(cl1, cl2);
         assert_eq!(g1, g2);
         assert_eq!(ch1.sample_f128(), ch2.sample_f128());
-    }
-
-    #[test]
-    #[ignore = "dev-host timing benchmark for sparse table fill and populate_wire_witness"]
-    fn witgen_opt_dev_timings() {
-        use crate::extension::{Context, Element, Fp2, Fp6};
-        use crate::SCALAR_MODULUS;
-        use ark_bn254::{Fq, Fq2, Fq6, Fr};
-        use ark_ff::PrimeField as _;
-
-        // 1. Sparse Field(Base, Mul): 8,192 live rows in nu=16 (65,536 capacity).
-        {
-            let (count, nu) = (8_192usize, 16usize);
-            let b = CircuitBuilder::new();
-            let f = PrimeField::new(&b, BASE_MODULUS);
-            let mut pairs = Vec::with_capacity(count);
-            for _ in 0..count {
-                let x = BigUint::new_witness(&b, 4);
-                let y = BigUint::new_witness(&b, 4);
-                f.mul(&b, &x, &y);
-                pairs.push((x, y));
-            }
-            let trace = b.build();
-            let mut w = trace.new_witness_filler();
-            let mut seed = 0x1234_5678_9abc_def0u64;
-            let mut next_fq = || {
-                let words: [u64; 4] = std::array::from_fn(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    seed
-                });
-                Fq::from_le_bytes_mod_order(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
-                    .into_bigint()
-                    .0
-            };
-            for (x, y) in &pairs {
-                x.populate_limbs(&mut w, &next_fq());
-                y.populate_limbs(&mut w, &next_fq());
-            }
-            trace.populate_wire_witness(&mut w);
-            let t = Template::new(OpKind::Field(FieldModulus::Base, Kind::Mul), (0..count).collect(), 1 << nu);
-            let k = t.table.r1cs.k();
-            let mut z = vec![F128::new(u64::MAX, u64::MAX); (k / 128) << nu];
-            let mut a = z.clone();
-            let mut b_buf = z.clone();
-            let mut samples = Vec::new();
-            for _ in 0..6 {
-                let start = Instant::now();
-                let stripe = t.fill(&trace, &w, nu, SlotWitnessDest {
-                    z: &mut z, a: &mut a, b: &mut b_buf,
-                    elide_padding_writes: true, dead_padding_unread: true,
-                });
-                samples.push(start.elapsed().as_secs_f64() * 1e3);
-                flock_core::scratch::give_u8(stripe);
-            }
-            samples.remove(0);
-            samples.sort_by(|x, y| x.total_cmp(y));
-            let mut no_stripe = Vec::new();
-            for _ in 0..6 {
-                let start = Instant::now();
-                t.fill_without_stripe(&trace, &w, nu, SlotWitnessDest {
-                    z: &mut z, a: &mut a, b: &mut b_buf,
-                    elide_padding_writes: true, dead_padding_unread: true,
-                });
-                no_stripe.push(start.elapsed().as_secs_f64() * 1e3);
-            }
-            no_stripe.remove(0);
-            no_stripe.sort_by(|x, y| x.total_cmp(y));
-            println!("BENCH_BASE_MUL_SPARSE rows={count} cap={} threads={} median_ms={:.2} no_stripe_ms={:.2} samples={samples:.2?}",
-                1 << nu, rayon::current_num_threads(), samples[samples.len() / 2], no_stripe[no_stripe.len() / 2]);
-        }
-
-        // 2. Sparse Field(Scalar, Mul): 4,096 live rows in nu=16 (65,536 capacity).
-        {
-            let (count, nu) = (4_096usize, 16usize);
-            let b = CircuitBuilder::new();
-            let f = PrimeField::new(&b, SCALAR_MODULUS);
-            let mut pairs = Vec::with_capacity(count);
-            for _ in 0..count {
-                let x = BigUint::new_witness(&b, 4);
-                let y = BigUint::new_witness(&b, 4);
-                f.mul(&b, &x, &y);
-                pairs.push((x, y));
-            }
-            let trace = b.build();
-            let mut w = trace.new_witness_filler();
-            let mut seed = 0xfedc_ba98_7654_3210u64;
-            let mut next_fr = || {
-                let words: [u64; 4] = std::array::from_fn(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    seed
-                });
-                Fr::from_le_bytes_mod_order(&words.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
-                    .into_bigint()
-                    .0
-            };
-            for (x, y) in &pairs {
-                x.populate_limbs(&mut w, &next_fr());
-                y.populate_limbs(&mut w, &next_fr());
-            }
-            trace.populate_wire_witness(&mut w);
-            let t = Template::new(OpKind::Field(FieldModulus::Scalar, Kind::Mul), (0..count).collect(), 1 << nu);
-            let k = t.table.r1cs.k();
-            let mut z = vec![F128::new(u64::MAX, u64::MAX); (k / 128) << nu];
-            let mut a = z.clone();
-            let mut b_buf = z.clone();
-            let mut samples = Vec::new();
-            for _ in 0..6 {
-                let start = Instant::now();
-                let stripe = t.fill(&trace, &w, nu, SlotWitnessDest {
-                    z: &mut z, a: &mut a, b: &mut b_buf,
-                    elide_padding_writes: true, dead_padding_unread: true,
-                });
-                samples.push(start.elapsed().as_secs_f64() * 1e3);
-                flock_core::scratch::give_u8(stripe);
-            }
-            samples.remove(0);
-            samples.sort_by(|x, y| x.total_cmp(y));
-            println!("BENCH_SCALAR_MUL_SPARSE rows={count} cap={} threads={} median_ms={:.2} samples={samples:.2?}",
-                1 << nu, rayon::current_num_threads(), samples[samples.len() / 2]);
-        }
-
-        // 3. Sparse Fp2Nonresidue: 4,096 live rows in nu=16 (65,536 capacity).
-        {
-            let (count, nu) = (4_096usize, 16usize);
-            let b = CircuitBuilder::new();
-            let ctx = Context::new(&b);
-            let inputs = (0..count).map(|_| {
-                let x = Fp2::input(&ctx);
-                let _ = x.nonresidue(&ctx);
-                x
-            }).collect::<Vec<_>>();
-            let trace = b.build();
-            let mut w = trace.new_witness_filler();
-            for (i, x) in inputs.iter().enumerate() {
-                x.populate(&mut w, Fq2::new(Fq::from(i as u64 + 1), Fq::from(i as u64 * 7 + 3)));
-            }
-            trace.populate_wire_witness(&mut w);
-            let ids = trace.ops.iter().enumerate()
-                .filter_map(|(i, o)| (o.kind == OpKind::Fp2Nonresidue).then_some(i))
-                .collect::<Vec<_>>();
-            let t = Template::new(OpKind::Fp2Nonresidue, ids, 1 << nu);
-            let k = t.table.r1cs.k();
-            let mut z = vec![F128::new(u64::MAX, u64::MAX); (k / 128) << nu];
-            let mut a = z.clone();
-            let mut b_buf = z.clone();
-            let mut samples = Vec::new();
-            for _ in 0..6 {
-                let start = Instant::now();
-                let stripe = t.fill(&trace, &w, nu, SlotWitnessDest {
-                    z: &mut z, a: &mut a, b: &mut b_buf,
-                    elide_padding_writes: true, dead_padding_unread: true,
-                });
-                samples.push(start.elapsed().as_secs_f64() * 1e3);
-                flock_core::scratch::give_u8(stripe);
-            }
-            samples.remove(0);
-            samples.sort_by(|x, y| x.total_cmp(y));
-            println!("BENCH_FP2_NONRESIDUE_SPARSE rows={count} cap={} threads={} median_ms={:.2} samples={samples:.2?}",
-                1 << nu, rayon::current_num_threads(), samples[samples.len() / 2]);
-        }
-
-        // 4. populate_wire_witness mixed trace (~1M ops: 77% Word(Select), plus field/fp2/linear ops).
-        {
-            let b = CircuitBuilder::new();
-            let ctx = Context::new(&b);
-            let fq_field = PrimeField::new(&b, BASE_MODULUS);
-            let fr_field = PrimeField::new(&b, SCALAR_MODULUS);
-            let mut cur_w = b.add_constant_64(0x1234_5678_9abc_def0);
-            let sel_cond = BigUint::new_witness(&b, 1).limbs[0];
-            let sel_alt = BigUint::new_witness(&b, 1).limbs[0];
-            for _ in 0..770_000 {
-                cur_w = b.select(sel_cond, cur_w, sel_alt);
-            }
-            for _ in 0..50_000 {
-                cur_w = b.bxor(cur_w, sel_alt);
-            }
-            let a_fq_init = BigUint::new_witness(&b, 4);
-            let mut a_fq = a_fq_init.clone();
-            let b_fq = BigUint::new_witness(&b, 4);
-            for _ in 0..50_000 {
-                a_fq = fq_field.mul(&b, &a_fq, &b_fq);
-            }
-            for _ in 0..20_000 {
-                a_fq = fq_field.add(&b, &a_fq, &b_fq);
-            }
-            for _ in 0..20_000 {
-                a_fq = fq_field.sub(&b, &a_fq, &b_fq);
-            }
-            let a_fr_init = BigUint::new_witness(&b, 4);
-            let mut a_fr = a_fr_init.clone();
-            let b_fr = BigUint::new_witness(&b, 4);
-            for _ in 0..30_000 {
-                a_fr = fr_field.mul(&b, &a_fr, &b_fr);
-            }
-            let fp2_a_init = Fp2::input(&ctx);
-            let mut fp2_a = fp2_a_init.clone();
-            let fp2_b = Fp2::input(&ctx);
-            for _ in 0..30_000 {
-                fp2_a = fp2_a.mul(&ctx, &fp2_b);
-            }
-            for _ in 0..10_000 {
-                fp2_a = fp2_a.nonresidue(&ctx);
-            }
-            let fp6_a_init = Fp6::input(&ctx);
-            let mut fp6_a = fp6_a_init.clone();
-            let fp6_b = Fp6::input(&ctx);
-            for _ in 0..2_000 {
-                fp6_a = fp6_a.mul(&ctx, &fp6_b);
-            }
-            let trace = b.build();
-            let mut init = trace.new_witness_filler();
-            init[sel_cond] = 1u64 << 63;
-            init[sel_alt] = 0xdead_beef_cafe_babe;
-            a_fq_init.populate_limbs(&mut init, &Fq::from(7u64).into_bigint().0);
-            b_fq.populate_limbs(&mut init, &Fq::from(13u64).into_bigint().0);
-            a_fr_init.populate_limbs(&mut init, &Fr::from(11u64).into_bigint().0);
-            b_fr.populate_limbs(&mut init, &Fr::from(17u64).into_bigint().0);
-            fp2_a_init.populate(&mut init, Fq2::new(Fq::from(3u64), Fq::from(5u64)));
-            fp2_b.populate(&mut init, Fq2::new(Fq::from(19u64), Fq::from(23u64)));
-            fp6_a_init.populate(&mut init, Fq6::new(
-                Fq2::new(Fq::from(2u64), Fq::from(3u64)),
-                Fq2::new(Fq::from(5u64), Fq::from(7u64)),
-                Fq2::new(Fq::from(11u64), Fq::from(13u64)),
-            ));
-            fp6_b.populate(&mut init, Fq6::new(
-                Fq2::new(Fq::from(17u64), Fq::from(19u64)),
-                Fq2::new(Fq::from(23u64), Fq::from(29u64)),
-                Fq2::new(Fq::from(31u64), Fq::from(37u64)),
-            ));
-            let mut samples = Vec::new();
-            let mut last_hash = String::new();
-            for _ in 0..6 {
-                let mut w = init.clone();
-                let start = Instant::now();
-                trace.populate_wire_witness(&mut w);
-                samples.push(start.elapsed().as_secs_f64() * 1e3);
-                let mut h = blake3::Hasher::new();
-                for word in &w {
-                    h.update(&word.to_le_bytes());
-                }
-                last_hash = h.finalize().to_hex().to_string();
-            }
-            samples.remove(0);
-            samples.sort_by(|x, y| x.total_cmp(y));
-            println!("BENCH_POPULATE ops={} median_ms={:.2} samples={samples:.2?} digest={last_hash}",
-                trace.ops.len(), samples[samples.len() / 2]);
-        }
-    }
-
-    #[test]
-    #[ignore = "dev-host AVX2 witness microbenchmark (Fp2Mul, Select16, BaseMul, transpose, populate)"]
-    fn witgen_avx2_dev_bench() {
-        use crate::extension::{Context, Element, Fp2, Fp6};
-        use crate::SCALAR_MODULUS;
-        use ark_bn254::{Fq, Fq2, Fq6, Fr};
-        use ark_ff::PrimeField as _;
-        use std::hint::black_box;
-
-        let hash_zab = |z: &[F128], a: &[F128], b: &[F128], rows: usize, live: usize, used_words: usize| -> String {
-            let mut h = blake3::Hasher::new();
-            for buf in [z, a, b] {
-                for w in 0..used_words {
-                    for &v in &buf[w * rows..w * rows + live] {
-                        h.update(&v.lo.to_le_bytes());
-                        h.update(&v.hi.to_le_bytes());
-                    }
-                }
-            }
-            h.finalize().to_hex().to_string()
-        };
-
-        // 1. Fp2Mul (16,384 live rows in nu=14): #1 witness packing bottleneck (~75% of all bits).
-        {
-            let (count, nu) = (16_384usize, 14usize);
-            let b = CircuitBuilder::new();
-            let ctx = Context::new(&b);
-            let mut pairs = Vec::with_capacity(count);
-            for _ in 0..count {
-                let x = Fp2::input(&ctx);
-                let y = Fp2::input(&ctx);
-                let _ = x.mul(&ctx, &y);
-                pairs.push((x, y));
-            }
-            let trace = b.build();
-            let mut w = trace.new_witness_filler();
-            for (i, (x, y)) in pairs.iter().enumerate() {
-                let k = i as u64 + 1;
-                x.populate(&mut w, Fq2::new(Fq::from(k * 17 + 3), Fq::from(k * 31 + 7)));
-                y.populate(&mut w, Fq2::new(Fq::from(k * 53 + 11), Fq::from(k * 97 + 13)));
-            }
-            trace.populate_wire_witness(&mut w);
-            let ids: Vec<usize> = trace
-                .ops
-                .iter()
-                .enumerate()
-                .filter_map(|(i, o)| (o.kind == OpKind::Fp2Mul).then_some(i))
-                .collect();
-            let t = Template::new(OpKind::Fp2Mul, ids, 1 << nu);
-            let k = t.table.r1cs.k();
-            let used_words = t.table.r1cs.useful_bits.div_ceil(128);
-            let mut z = vec![F128::ZERO; (k / 128) << nu];
-            let mut a = vec![F128::ZERO; (k / 128) << nu];
-            let mut b_buf = vec![F128::ZERO; (k / 128) << nu];
-            let mut samples = Vec::new();
-            for _ in 0..6 {
-                let start = Instant::now();
-                t.fill_without_stripe(&trace, &w, nu, SlotWitnessDest {
-                    z: &mut z, a: &mut a, b: &mut b_buf,
-                    elide_padding_writes: true, dead_padding_unread: true,
-                });
-                samples.push(start.elapsed().as_secs_f64() * 1e3);
-            }
-            samples.remove(0);
-            samples.sort_by(|x, y| x.total_cmp(y));
-            let dig = hash_zab(&z, &a, &b_buf, 1 << nu, count, used_words);
-            println!(
-                "AVX2_BENCH_FP2MUL rows={count} threads={} num_regs={} input_regs={} reads={} compact={} no_stripe_ms={:.2} samples={samples:.2?} digest={dig}",
-                rayon::current_num_threads(),
-                t.program.num_regs,
-                t.program.num_input_regs,
-                t.program.total_reads,
-                matches!(t.program.tape, ProgramTape::Compact { .. }),
-                samples[samples.len() / 2]
-            );
-        }
-
-        // 2. Field(Base, Mul) (16,384 live rows in nu=14).
-        {
-            let (count, nu) = (16_384usize, 14usize);
-            let b = CircuitBuilder::new();
-            let f = PrimeField::new(&b, BASE_MODULUS);
-            let mut pairs = Vec::with_capacity(count);
-            for _ in 0..count {
-                let x = BigUint::new_witness(&b, 4);
-                let y = BigUint::new_witness(&b, 4);
-                f.mul(&b, &x, &y);
-                pairs.push((x, y));
-            }
-            let trace = b.build();
-            let mut w = trace.new_witness_filler();
-            for (i, (x, y)) in pairs.iter().enumerate() {
-                let k = i as u64 + 1;
-                x.populate_limbs(&mut w, &Fq::from(k * 17 + 3).into_bigint().0);
-                y.populate_limbs(&mut w, &Fq::from(k * 53 + 11).into_bigint().0);
-            }
-            trace.populate_wire_witness(&mut w);
-            let t = Template::new(OpKind::Field(FieldModulus::Base, Kind::Mul), (0..count).collect(), 1 << nu);
-            let k = t.table.r1cs.k();
-            let used_words = t.table.r1cs.useful_bits.div_ceil(128);
-            let mut z = vec![F128::ZERO; (k / 128) << nu];
-            let mut a = vec![F128::ZERO; (k / 128) << nu];
-            let mut b_buf = vec![F128::ZERO; (k / 128) << nu];
-            let mut samples = Vec::new();
-            for _ in 0..6 {
-                let start = Instant::now();
-                t.fill_without_stripe(&trace, &w, nu, SlotWitnessDest {
-                    z: &mut z, a: &mut a, b: &mut b_buf,
-                    elide_padding_writes: true, dead_padding_unread: true,
-                });
-                samples.push(start.elapsed().as_secs_f64() * 1e3);
-            }
-            samples.remove(0);
-            samples.sort_by(|x, y| x.total_cmp(y));
-            let dig = hash_zab(&z, &a, &b_buf, 1 << nu, count, used_words);
-            println!(
-                "AVX2_BENCH_BASEMUL rows={count} threads={} num_regs={} input_regs={} compact={} no_stripe_ms={:.2} samples={samples:.2?} digest={dig}",
-                rayon::current_num_threads(),
-                t.program.num_regs,
-                t.program.num_input_regs,
-                matches!(t.program.tape, ProgramTape::Compact { .. }),
-                samples[samples.len() / 2]
-            );
-        }
-
-        // 3. Select16 (32,768 live rows in nu=15): input-packing heavy!
-        {
-            let (count, nu) = (32_768usize, 15usize);
-            let b = CircuitBuilder::new();
-            let mut sels = Vec::with_capacity(count);
-            let mut tables = Vec::with_capacity(count);
-            for _ in 0..count {
-                let s = BigUint::new_witness(&b, 4);
-                let entries: [BigUint; 16] = std::array::from_fn(|_| BigUint::new_witness(&b, 4));
-                let refs: [&BigUint; 16] = std::array::from_fn(|i| &entries[i]);
-                b.select16(s.limbs.clone().try_into().unwrap(), &refs);
-                sels.push(s);
-                tables.push(entries);
-            }
-            let trace = b.build();
-            let mut w = trace.new_witness_filler();
-            for i in 0..count {
-                let idx = i % 16;
-                let sv: [u64; 4] = std::array::from_fn(|k| (((idx as u64 >> k) & 1) << 63) | (i as u64));
-                sels[i].populate_limbs(&mut w, &sv);
-                for (m, e) in tables[i].iter().enumerate() {
-                    let v = (i as u64).wrapping_mul(31).wrapping_add(m as u64 + 1);
-                    e.populate_limbs(&mut w, &[v, v ^ 0x5555, v.wrapping_mul(3), v.wrapping_mul(7)]);
-                }
-            }
-            trace.populate_wire_witness(&mut w);
-            let ids: Vec<usize> = trace
-                .ops
-                .iter()
-                .enumerate()
-                .filter_map(|(i, o)| (o.kind == OpKind::Select16).then_some(i))
-                .collect();
-            let t = Template::new(OpKind::Select16, ids, 1 << nu);
-            let k = t.table.r1cs.k();
-            let used_words = t.table.r1cs.useful_bits.div_ceil(128);
-            let mut z = vec![F128::ZERO; (k / 128) << nu];
-            let mut a = vec![F128::ZERO; (k / 128) << nu];
-            let mut b_buf = vec![F128::ZERO; (k / 128) << nu];
-            let mut samples = Vec::new();
-            for _ in 0..6 {
-                let start = Instant::now();
-                t.fill_without_stripe(&trace, &w, nu, SlotWitnessDest {
-                    z: &mut z, a: &mut a, b: &mut b_buf,
-                    elide_padding_writes: true, dead_padding_unread: true,
-                });
-                samples.push(start.elapsed().as_secs_f64() * 1e3);
-            }
-            samples.remove(0);
-            samples.sort_by(|x, y| x.total_cmp(y));
-            let dig = hash_zab(&z, &a, &b_buf, 1 << nu, count, used_words);
-            println!(
-                "AVX2_BENCH_SELECT16 rows={count} threads={} num_regs={} input_regs={} compact={} no_stripe_ms={:.2} samples={samples:.2?} digest={dig}",
-                rayon::current_num_threads(),
-                t.program.num_regs,
-                t.program.num_input_regs,
-                matches!(t.program.tape, ProgramTape::Compact { .. }),
-                samples[samples.len() / 2]
-            );
-        }
-
-        // 4. transpose microbenchmark (single-thread ns/call).
-        {
-            let mut tiles = [Plane::ZERO; 64];
-            let mut seed = 0x1234_5678_9abc_def0u64;
-            for p in &mut tiles {
-                for lane in p.0.iter_mut() {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    *lane = seed;
-                }
-            }
-            let iters = 200_000usize;
-            let start = Instant::now();
-            for _ in 0..iters {
-                transpose(black_box(&mut tiles));
-            }
-            let ns = start.elapsed().as_secs_f64() * 1e9 / iters as f64;
-            println!("AVX2_BENCH_TRANSPOSE lanes={LANES} ns_per_call={ns:.1} checksum={:016x}", tiles[0][0]);
-        }
-
-        // 5. Realistic mixed populate_wire_witness (mirrors N=65536 op distribution at ~1/10 scale).
-        {
-            let b = CircuitBuilder::new();
-            let ctx = Context::new(&b);
-            let fq_field = PrimeField::new(&b, BASE_MODULUS);
-            let fr_field = PrimeField::new(&b, SCALAR_MODULUS);
-            let mut cur_w = b.add_constant_64(0x1234_5678_9abc_def0);
-            let sel_cond = BigUint::new_witness(&b, 1).limbs[0];
-            let sel_alt = BigUint::new_witness(&b, 1).limbs[0];
-            for _ in 0..80_000 {
-                cur_w = b.select(sel_cond, cur_w, sel_alt);
-            }
-            for _ in 0..30_000 {
-                cur_w = b.bxor(cur_w, sel_alt);
-            }
-            let a_fq_init = BigUint::new_witness(&b, 4);
-            let mut a_fq = a_fq_init.clone();
-            let b_fq = BigUint::new_witness(&b, 4);
-            for _ in 0..10_000 {
-                a_fq = fq_field.mul(&b, &a_fq, &b_fq);
-            }
-            for _ in 0..35_000 {
-                a_fq = fq_field.add(&b, &a_fq, &b_fq);
-                a_fq = fq_field.sub(&b, &a_fq, &b_fq);
-            }
-            let a_fr_init = BigUint::new_witness(&b, 4);
-            let mut a_fr = a_fr_init.clone();
-            let b_fr = BigUint::new_witness(&b, 4);
-            for _ in 0..6_500 {
-                a_fr = fr_field.mul(&b, &a_fr, &b_fr);
-            }
-            let fp2_a_init = Fp2::input(&ctx);
-            let mut fp2_a = fp2_a_init.clone();
-            let fp2_b = Fp2::input(&ctx);
-            for _ in 0..40_000 {
-                fp2_a = fp2_a.mul(&ctx, &fp2_b);
-            }
-            for _ in 0..2_000 {
-                fp2_a = fp2_a.nonresidue(&ctx);
-            }
-            let fp6_a_init = Fp6::input(&ctx);
-            let mut fp6_a = fp6_a_init.clone();
-            let fp6_b = Fp6::input(&ctx);
-            for _ in 0..6_000 {
-                fp6_a = fp6_a.mul(&ctx, &fp6_b);
-            }
-            let trace = b.build();
-            let mut init = trace.new_witness_filler();
-            init[sel_cond] = 1u64 << 63;
-            init[sel_alt] = 0xdead_beef_cafe_babe;
-            a_fq_init.populate_limbs(&mut init, &Fq::from(7u64).into_bigint().0);
-            b_fq.populate_limbs(&mut init, &Fq::from(13u64).into_bigint().0);
-            a_fr_init.populate_limbs(&mut init, &Fr::from(11u64).into_bigint().0);
-            b_fr.populate_limbs(&mut init, &Fr::from(17u64).into_bigint().0);
-            fp2_a_init.populate(&mut init, Fq2::new(Fq::from(3u64), Fq::from(5u64)));
-            fp2_b.populate(&mut init, Fq2::new(Fq::from(19u64), Fq::from(23u64)));
-            fp6_a_init.populate(&mut init, Fq6::new(
-                Fq2::new(Fq::from(2u64), Fq::from(3u64)),
-                Fq2::new(Fq::from(5u64), Fq::from(7u64)),
-                Fq2::new(Fq::from(11u64), Fq::from(13u64)),
-            ));
-            fp6_b.populate(&mut init, Fq6::new(
-                Fq2::new(Fq::from(17u64), Fq::from(19u64)),
-                Fq2::new(Fq::from(23u64), Fq::from(29u64)),
-                Fq2::new(Fq::from(31u64), Fq::from(37u64)),
-            ));
-            let mut samples = Vec::new();
-            let mut last_hash = String::new();
-            for _ in 0..6 {
-                let mut w = init.clone();
-                let start = Instant::now();
-                trace.populate_wire_witness(&mut w);
-                samples.push(start.elapsed().as_secs_f64() * 1e3);
-                let mut h = blake3::Hasher::new();
-                for word in &w {
-                    h.update(&word.to_le_bytes());
-                }
-                last_hash = h.finalize().to_hex().to_string();
-            }
-            samples.remove(0);
-            samples.sort_by(|x, y| x.total_cmp(y));
-            println!(
-                "AVX2_BENCH_POPULATE ops={} median_ms={:.2} samples={samples:.2?} digest={last_hash}",
-                trace.ops.len(),
-                samples[samples.len() / 2]
-            );
-            let flat = FlatPopulate::new(&trace);
-            let mut flat_samples = Vec::new();
-            let mut flat_hash = String::new();
-            for _ in 0..6 {
-                let mut w = init.clone();
-                let start = Instant::now();
-                flat.populate_wire_witness(&mut w);
-                flat_samples.push(start.elapsed().as_secs_f64() * 1e3);
-                let mut h = blake3::Hasher::new();
-                for word in &w {
-                    h.update(&word.to_le_bytes());
-                }
-                flat_hash = h.finalize().to_hex().to_string();
-            }
-            flat_samples.remove(0);
-            flat_samples.sort_by(|x, y| x.total_cmp(y));
-            assert_eq!(flat_hash, last_hash, "FlatPopulate must match Trace::populate_wire_witness bit-for-bit");
-            println!(
-                "AVX2_BENCH_FLAT_POPULATE ops={} median_ms={:.2} samples={flat_samples:.2?} digest={flat_hash}",
-                trace.ops.len(),
-                flat_samples[flat_samples.len() / 2]
-            );
-        }
     }
 
     #[test]

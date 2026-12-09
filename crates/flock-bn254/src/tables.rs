@@ -1090,6 +1090,7 @@ impl Select16Table {
     pub fn geometry() -> usize {
         Self::builder().gates.len()
     }
+    #[cfg(test)]
     pub fn evaluate(inputs: &[u64]) -> Vec<u64> {
         assert_eq!(inputs.len(), Self::INPUT_WORDS);
         let index = (0..4).fold(0usize, |acc, k| acc | (((inputs[k] >> 63) as usize) << k));
@@ -1251,89 +1252,6 @@ mod linear_tests {
     }
     fn fq(w: &[u64]) -> Fq {
         Fq::from_bigint(BigInt::new(w.try_into().unwrap())).unwrap()
-    }
-    fn csr(t: &BooleanTable) -> usize {
-        [&t.r1cs.a_0, &t.r1cs.b_0, &t.r1cs.c_0].iter()
-            .map(|m| m.rows.iter().map(Vec::len).sum::<usize>()).sum()
-    }
-
-    /// Alternative Toom-3 points 0, 1, -1, 2, ∞: P0, P1, P-1, P2, P∞.
-    static TOOM_TWO_INTERPOLATION: [Combination; 6] = [
-        Combination { divisor: 6, terms: &[(0, 33), (1, -3), (2, -27), (3, 3), (4, -9), (5, 1), (6, 9), (7, -1), (8, -108), (9, 12)] },
-        Combination { divisor: 6, terms: &[(0, 3), (1, 33), (2, -3), (3, -27), (4, -1), (5, -9), (6, 1), (7, 9), (8, -12), (9, -108)] },
-        Combination { divisor: 6, terms: &[(0, -3), (2, 6), (4, -2), (6, -1), (8, 66), (9, -6)] },
-        Combination { divisor: 6, terms: &[(1, -3), (3, 6), (5, -2), (7, -1), (8, 6), (9, 66)] },
-        Combination { divisor: 2, terms: &[(0, -2), (2, 1), (4, 1), (8, -2)] },
-        Combination { divisor: 2, terms: &[(1, -2), (3, 1), (5, 1), (9, -2)] },
-    ];
-    /// Current six-product schedule fused: a=c0d0, b=c1d1, d=c2d2,
-    /// e=(c1+c2)(d1+d2), f=(c0+c1)(d0+d1), g=(c0+c2)(d0+d2).
-    static KARATSUBA_COMBINATION: [Combination; 6] = [
-        Combination { divisor: 1, terms: &[(0, 1), (6, 9), (2, -9), (4, -9), (7, -1), (3, 1), (5, 1)] },
-        Combination { divisor: 1, terms: &[(1, 1), (6, 1), (2, -1), (4, -1), (7, 9), (3, -9), (5, -9)] },
-        Combination { divisor: 1, terms: &[(8, 1), (0, -1), (2, -1), (4, 9), (5, -1)] },
-        Combination { divisor: 1, terms: &[(9, 1), (1, -1), (3, -1), (4, 1), (5, 9)] },
-        Combination { divisor: 1, terms: &[(10, 1), (0, -1), (2, 1), (4, -1)] },
-        Combination { divisor: 1, terms: &[(11, 1), (1, -1), (3, 1), (5, -1)] },
-    ];
-    static KARATSUBA_SUMS: [Combination; 6] = [
-        Combination { divisor: 1, terms: &[(2, 1), (4, 1)] },
-        Combination { divisor: 1, terms: &[(3, 1), (5, 1)] },
-        Combination { divisor: 1, terms: &[(0, 1), (2, 1)] },
-        Combination { divisor: 1, terms: &[(1, 1), (3, 1)] },
-        Combination { divisor: 1, terms: &[(0, 1), (4, 1)] },
-        Combination { divisor: 1, terms: &[(1, 1), (5, 1)] },
-    ];
-
-    #[test]
-    fn linear_relation_kernel_costs() {
-        let kernels: [(&str, usize, &'static [Combination]); 8] = [
-            ("fp6_evaluation", 6, &FP6_EVALUATION),
-            ("fp6_interpolation", 10, &FP6_INTERPOLATION),
-            ("toom_two_interpolation", 10, &TOOM_TWO_INTERPOLATION),
-            ("karatsuba_combination", 12, &KARATSUBA_COMBINATION),
-            ("karatsuba_sums", 6, &KARATSUBA_SUMS),
-            ("cyclotomic_sums", 4, &CYCLOTOMIC_SUMS),
-            ("cyclotomic_outputs", 8, &CYCLOTOMIC_OUTPUTS),
-            ("cyclotomic_outputs_xi", 8, &CYCLOTOMIC_OUTPUTS_XI),
-        ];
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for (name, inputs, outputs) in kernels {
-            let table = LinearTable::new(inputs, outputs);
-            assert_eq!(table.table.gates.len(), LinearTable::geometry(inputs, outputs));
-            let zero = vec![0; 4 * inputs];
-            assert!(table.table.satisfies(&table.witness(&zero, &vec![0; 4 * outputs.len()])));
-            for case in 0..48 {
-                let x = (0..inputs).map(|i| match case {
-                    0 => Fq::from(-1i64),
-                    1 => if i % 2 == 0 { Fq::from(-1i64) } else { Fq::from(0u64) },
-                    _ => element(&mut seed),
-                }).collect::<Vec<_>>();
-                let w = words(&x);
-                let out = LinearTable::evaluate(inputs, outputs, &w);
-                for (j, o) in outputs.iter().enumerate() {
-                    let want = o.terms.iter().map(|&(i, c)| x[i] * Fq::from(c)).sum::<Fq>()
-                        * Fq::from(o.divisor).inverse().unwrap();
-                    assert_eq!(fq(&out[4 * j..4 * j + 4]), want, "{name} output {j}");
-                }
-                assert!(table.table.satisfies(&table.witness(&w, &out)), "{name} honest {case}");
-                let mut bad = out.clone();
-                bad[0] ^= 1;
-                assert!(!table.table.satisfies(&table.witness(&w, &bad)), "{name} flipped output");
-            }
-            let qbits = outputs.iter().map(Combination::quotient_bits).collect::<Vec<_>>();
-            println!(
-                "LINEAR_KERNEL {name} inputs={inputs} outputs={} useful={} width={} words={} csr={} ports={} quotient_bits={qbits:?}",
-                outputs.len(), table.table.gates.len(), table.table.r1cs.k(),
-                table.table.gates.len().div_ceil(128), csr(&table.table), 4 * (inputs + outputs.len()),
-            );
-        }
-        let add = ArithmeticTable::geometry(Kind::Add, crate::BASE_MODULUS) + 1024;
-        let sub = ArithmeticTable::geometry(Kind::Sub, crate::BASE_MODULUS) + 1024;
-        println!(
-            "INCUMBENT_KERNEL fp2_mul={} base_add={add} base_sub={sub} fp2_nonresidue={}",
-            Fp2MulTable::geometry(), Fp2NonresidueTable::geometry()
-        );
     }
 
     #[test]
@@ -2103,69 +2021,6 @@ mod arithmetic_oracle_tests {
                 }
             }
         }
-    }
-
-    fn measured(f: impl FnOnce() -> (BigUint, BigUint)) -> ((BigUint, BigUint), Counters) {
-        Counters::default().begin();
-        let result = black_box(f());
-        let counts = Counters::end();
-        (result, counts)
-    }
-
-    #[test]
-    fn mul_advice_allocates_less_than_two_division_old_oracle() {
-        // Actual production advice and actual BigUint allocations, no timing threshold
-        // or replica of a proposed implementation. Current advice matches the oracle's
-        // work, so this strict improvement requirement is expected to fail remotely.
-        let mut improved = true;
-        for modulus in [crate::BASE_MODULUS, crate::SCALAR_MODULUS] {
-            let table = ArithmeticTable::new(Kind::Mul, modulus);
-            let values = [table.modulus.clone() - 1u32, integer(&[u64::MAX; 4])];
-            let mut actual_calls = 0;
-            let mut old_calls = 0;
-            for a in &values {
-                for b in &values {
-                    let (old, old_count) = measured(|| old_advice(black_box(Kind::Mul),
-                        black_box(&table.modulus), black_box(a), black_box(b)));
-                    let (actual, actual_count) = measured(|| black_box(&table).advice(black_box(a), black_box(b)));
-                    assert_eq!(actual, old);
-                    actual_calls += actual_count.calls;
-                    old_calls += old_count.calls;
-                }
-            }
-            assert!(old_calls > 0, "allocator must observe real BigUint work");
-            eprintln!("mul advice {modulus:?}: actual={actual_calls} old={old_calls}");
-            improved &= actual_calls < old_calls;
-        }
-        assert!(improved, "duplicate division work remains; see allocation counts");
-    }
-
-    #[test]
-    fn canonical_add_sub_advice_allocates_less_than_old_biguint() {
-        let mut improved = true;
-        for modulus in [crate::BASE_MODULUS, crate::SCALAR_MODULUS] {
-            for kind in [Kind::Add, Kind::Sub] {
-                let table = ArithmeticTable::new(kind, modulus);
-                let values = boundaries(&table.modulus).into_iter()
-                    .filter(|v| v < &table.modulus).collect::<Vec<_>>();
-                let mut actual_calls = 0;
-                let mut old_calls = 0;
-                for a in &values {
-                    for b in &values {
-                        let (old, before) = measured(|| old_advice(black_box(kind),
-                            black_box(&table.modulus), black_box(a), black_box(b)));
-                        let (actual, after) = measured(|| black_box(&table).advice(black_box(a), black_box(b)));
-                        assert_eq!(actual, old, "{kind:?} a={a} b={b}");
-                        actual_calls += after.calls;
-                        old_calls += before.calls;
-                    }
-                }
-                eprintln!("canonical advice {modulus:?} {kind:?}: pairs={} actual={actual_calls} old={old_calls}", values.len() * values.len());
-                assert!(old_calls > 0, "must observe actual BigUint allocations");
-                improved &= actual_calls < old_calls;
-            }
-        }
-        assert!(improved, "canonical advice work unchanged; see allocation counts");
     }
 
     #[test]

@@ -1,6 +1,4 @@
 //! Constrained target-group and scalar building blocks.
-#[cfg(test)]
-mod geometry;
 pub mod scalar;
 pub mod target;
 
