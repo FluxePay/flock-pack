@@ -82,7 +82,7 @@ fn finite_controls_and_pressure_are_mandatory() {
         ("memory.swap.current", "1"),
         ("memory.oom.group", "0"),
         ("pids.max", "max"),
-        ("pids.max", "129"),
+        ("pids.max", "0"),
         ("pids.current", "129"),
         ("pids.events", "max 1"),
         ("memory.peak", "bad"),
@@ -99,6 +99,36 @@ fn finite_controls_and_pressure_are_mandatory() {
     for name in ["memory", "pids"] {
         assert!(reading(&[("/cg/cgroup.controllers", Some(name))]).is_err());
     }
+    assert!(
+        reading(&[
+            ("/cg/parent/pids.max", Some("256")),
+            ("/cg/parent/leaf/pids.max", Some("256")),
+        ])
+        .is_ok(),
+        "finite positive pids.max above 128 must be admitted when ancestor headroom holds"
+    );
+    assert!(
+        reading(&[("/cg/parent/leaf/pids.max", Some("256"))]).is_err(),
+        "leaf pids.max exceeding ancestor headroom must fail closed"
+    );
+}
+#[test]
+fn configured_workers_accepts_unset_or_positive_and_rejects_invalid() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    assert_eq!(configured_workers_from(None).unwrap(), None);
+    for (raw, expected) in [("1", 1), ("32", 32), ("192", 192)] {
+        assert_eq!(
+            configured_workers_from(Some(OsString::from(raw))).unwrap(),
+            Some(expected)
+        );
+    }
+    for bad in ["0", "", "abc", "-1", "32 "] {
+        assert!(
+            configured_workers_from(Some(OsString::from(bad))).is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(configured_workers_from(Some(OsString::from_vec(vec![0xff]))).is_err());
 }
 #[test]
 fn reserve_equality_one_byte_short_and_retained_charge() {
@@ -197,13 +227,23 @@ fn process_limits_and_unreadable_controls_fail_closed() {
 }
 #[test]
 fn strict_grinding_and_unregistered_m45() {
+    use flock_core::pcs::ligerito::LigeritoProfile;
     let mut g = geometry();
+    assert_eq!(crate::backend::pcs_params(22, None).profile, LigeritoProfile::Fast);
+    assert_eq!(crate::backend::pcs_params(24, None).profile, LigeritoProfile::FastAffine);
+    assert_eq!(crate::backend::pcs_params(37, None).profile, LigeritoProfile::FastAffine);
     assert!(profile_preflight_with(&g, false).is_ok());
     assert!(
         profile_preflight_with(&g, true)
             .unwrap_err()
             .contains("grinding")
     );
+    // Registered FastAffine range m=24..=44 succeeds in preflight.
+    for log_words in [17usize, 30, 37] {
+        g.committed_words = 1 << log_words;
+        g.dense_words = (1usize << (log_words - 1)) + 1;
+        assert!(profile_preflight_with(&g, false).is_ok(), "m={}", log_words + 7);
+    }
     g.dense_words = (1usize << 37) + 1;
     g.committed_words = 1 << 38;
     assert!(

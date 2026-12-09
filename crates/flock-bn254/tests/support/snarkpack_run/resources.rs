@@ -1,6 +1,6 @@
 //! One systemd service per existing test child. The controller stays outside it.
 use super::save_json;
-use flock_bn254::snarkpack::circuit::resource::{MAX_TASKS, ResourceMonitor};
+use flock_bn254::snarkpack::circuit::resource::ResourceMonitor;
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -131,6 +131,18 @@ pub fn run(exe: &Path, test: &str, out: &Path, extra: &[(&str, String)]) -> Resu
     {
         return Err("cannot assign worker output ownership".into());
     }
+    let workers = match env::var("RAYON_NUM_THREADS") {
+        Ok(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or("invalid RAYON_NUM_THREADS")?,
+        Err(env::VarError::NotPresent) => std::thread::available_parallelism()
+            .map(|n| n.get() as u64)
+            .unwrap_or(1),
+        Err(_) => return Err("invalid RAYON_NUM_THREADS".into()),
+    };
+    let tasks_max = workers.saturating_add(64).max(128);
     let unit = format!("flock-sp-{}-{}", std::process::id(), tag.replace('_', "-"));
     let service = Service(format!("{unit}.service"), std::cell::Cell::new(false));
     let mut cmd = Command::new("systemd-run");
@@ -155,7 +167,7 @@ pub fn run(exe: &Path, test: &str, out: &Path, extra: &[(&str, String)]) -> Resu
         "MemoryHigh=infinity".into(),
         "MemorySwapMax=0".into(),
         "OOMPolicy=kill".into(),
-        format!("TasksMax={MAX_TASKS}"),
+        format!("TasksMax={tasks_max}"),
         "LimitAS=infinity".into(),
         "LimitDATA=infinity".into(),
         "LimitCORE=0".into(),

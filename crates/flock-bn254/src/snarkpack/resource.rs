@@ -111,7 +111,6 @@ use std::{
 };
 
 pub const HOST_RESERVE: u64 = 8 << 30;
-pub const MAX_TASKS: u64 = 128;
 type Result<T> = std::result::Result<T, String>;
 
 /// The margin is outside the entire worker cap, including retained allocations.
@@ -217,7 +216,7 @@ pub(super) fn read_controls(
     memory_number(&get(&leaf, "memory.peak")?)?;
     let tasks = memory_number(&get(&leaf, "pids.max")?)?;
     let used_tasks = memory_number(&get(&leaf, "pids.current")?)?;
-    if tasks == 0 || tasks > MAX_TASKS || used_tasks > tasks {
+    if tasks == 0 || used_tasks > tasks {
         return Err("invalid finite worker task cap".into());
     }
     let mut available = memory_kib(meminfo, "MemAvailable:")?;
@@ -500,6 +499,22 @@ impl ResourceMonitor {
     }
 }
 
+pub(super) fn configured_workers_from(raw: Option<std::ffi::OsString>) -> Result<Option<usize>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let text = raw.to_str().ok_or("invalid Rayon count")?;
+    let workers = text.parse::<usize>().map_err(|_| "invalid Rayon count")?;
+    if workers == 0 {
+        return Err("invalid Rayon count".into());
+    }
+    Ok(Some(workers))
+}
+
+fn configured_workers() -> Result<Option<usize>> {
+    configured_workers_from(std::env::var_os("RAYON_NUM_THREADS"))
+}
+
 #[derive(Debug)]
 pub struct EnforcedAttempt {
     monitor: ResourceMonitor,
@@ -507,15 +522,12 @@ pub struct EnforcedAttempt {
 }
 impl EnforcedAttempt {
     pub fn current() -> Result<Self> {
-        let workers = std::env::var("RAYON_NUM_THREADS")
-            .map_err(|_| "explicit Rayon count required")?
-            .parse::<usize>()
-            .map_err(|_| "invalid Rayon count")?;
-        if !(1..=32).contains(&workers) {
-            return Err("Rayon count outside supported 1..32".into());
+        let workers = configured_workers()?.unwrap_or_else(rayon::current_num_threads);
+        if workers == 0 {
+            return Err("invalid Rayon count".into());
         }
         let monitor = ResourceMonitor::for_pid(std::process::id())?;
-        if monitor.initial.reading.controls.tasks < workers as u64 + 8 {
+        if monitor.initial.reading.controls.tasks < (workers as u64).saturating_add(16) {
             return Err("task cap leaves insufficient helper slots".into());
         }
         if rayon::current_num_threads() != workers {
@@ -528,12 +540,14 @@ impl EnforcedAttempt {
         self.monitor.cap_bytes()
     }
     pub fn recheck(&self) -> Result<()> {
+        let configured_ok = match configured_workers() {
+            Ok(None) => true,
+            Ok(Some(n)) => n == self.workers,
+            Err(_) => false,
+        };
         if self.monitor.initial.identity.pid != std::process::id()
             || rayon::current_num_threads() != self.workers
-            || std::env::var("RAYON_NUM_THREADS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                != Some(self.workers)
+            || !configured_ok
         {
             return Err("attempt process or worker identity mismatch".into());
         }
