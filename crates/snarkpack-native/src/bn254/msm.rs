@@ -443,24 +443,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn signed_wnaf_msm_matches_ark_bls12_381() {
-        use ark_bls12_381::{Fr as BlsFr, G1Affine as BlsG1Affine, G1Projective as BlsG1};
-        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0x381_6d73);
-        let n = 130;
-        let scalars: Vec<BlsFr> = (0..n)
-            .map(|i| match i {
-                0 => BlsFr::zero(),
-                1 => BlsFr::one(),
-                2 => -BlsFr::one(),
-                _ => BlsFr::rand(&mut rng),
-            })
-            .collect();
-        let bigints: Vec<_> = scalars.iter().map(|s| s.into_bigint()).collect();
-        let bases: Vec<BlsG1Affine> = (0..n)
-            .map(|_| BlsG1::rand(&mut rng).into_affine())
-            .collect();
-        assert_eq!(msm(&bases, &scalars), BlsG1::msm_bigint(&bases, &bigints));
-    }
 }

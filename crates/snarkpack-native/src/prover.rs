@@ -1,7 +1,6 @@
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup};
 use ark_ff::{Field, One};
 use ark_groth16::Proof;
-use ark_poly::polynomial::{univariate::DensePolynomial, DenseUVPolynomial};
 use ark_std::Zero;
 
 use rayon::prelude::*;
@@ -117,7 +116,9 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     let r = transcript.challenge_scalar(b"r-random-fiatshamir");
 
     // 1,r, r^2, ... and 1,r^-1, r^-2, ... computed concurrently in parallel chunks.
-    let r_inv_scalar = r.inverse().unwrap();
+    let r_inv_scalar = r
+        .inverse()
+        .ok_or_else(|| Error::InvalidProof("zero transcript challenge".into()))?;
     let (r_vec, r_inv): (Vec<E::ScalarField>, Vec<E::ScalarField>) = rayon::join(
         || structured_scalar_power(n, &r),
         || structured_scalar_power(n, &r_inv_scalar),
@@ -276,7 +277,9 @@ fn prove_tipp_mipp<E: Pairing, T: Transcript<E>>(
     // challenge point, input must be the last challenge.
     challenges.reverse();
     challenges_inv.reverse();
-    let r_inverse = r_shift.inverse().unwrap();
+    let r_inverse = r_shift
+        .inverse()
+        .ok_or_else(|| Error::InvalidProof("zero transcript challenge".into()))?;
 
     let z = crate::transcript::kzg_challenge(transcript, &proof, &challenges[0]);
     // Complete KZG proofs
@@ -429,7 +432,9 @@ fn gipa_tipp_mipp<E: Pairing>(
         c_inv = transcript.challenge_scalar(b"challenge_i");
 
         // Opposite halves use inverse folding scalars.
-        let c = c_inv.inverse().unwrap();
+        let c = c_inv
+            .inverse()
+            .ok_or_else(|| Error::InvalidProof("zero transcript challenge".into()))?;
 
         // Set up values for next step of recursion concurrently; on BN254,
         // compute each round's GLV decomposition once and share it across vectors.
@@ -580,20 +585,18 @@ fn prove_commitment_v<G: AffineRepr>(
     kzg_challenge: &G::ScalarField,
 ) -> Result<KZGOpening<G>, Error> {
     // f_v
-    let vkey_poly = DensePolynomial::from_coefficients_vec(
-        polynomial_coefficients_from_transcript(transcript, &G::ScalarField::one()),
-    );
+    let vkey_poly = polynomial_coefficients_from_transcript(transcript, &G::ScalarField::one());
 
     // f_v(z)
     let vkey_poly_z = polynomial_evaluation_product_form_from_transcript(
-        &transcript,
+        transcript,
         kzg_challenge,
         &G::ScalarField::one(),
     );
     create_kzg_opening(
         srs_powers_alpha_table,
         srs_powers_beta_table,
-        vkey_poly,
+        &vkey_poly,
         vkey_poly_z,
         kzg_challenge,
     )
@@ -610,7 +613,7 @@ fn prove_commitment_w<G: AffineRepr>(
     create_kzg_opening(
         srs_powers_alpha_table,
         srs_powers_beta_table,
-        DensePolynomial::from_coefficients_vec(fw),
+        &fw,
         fwz,
         kzg_challenge,
     )
@@ -730,38 +733,29 @@ fn divide_by_linear<F: Field>(coeffs: &[F], eval_poly: F, z: F) -> (Vec<F>, F) {
 fn create_kzg_opening<G: AffineRepr>(
     srs_powers_alpha_table: &[G], // h^alpha^i
     srs_powers_beta_table: &[G],  // h^beta^i
-    poly: DensePolynomial<G::ScalarField>,
+    poly_coeffs: &[G::ScalarField],
     eval_poly: G::ScalarField,
     kzg_challenge: &G::ScalarField,
 ) -> Result<KZGOpening<G>, Error> {
-    if poly.coeffs().len() != srs_powers_alpha_table.len() {
-        return Err(Error::InvalidSRS(
-            format!(
-                "SRS len {} != coefficients len {}",
-                srs_powers_alpha_table.len(),
-                poly.coeffs().len(),
-            )
-            .to_string(),
-        ));
+    if poly_coeffs.len() != srs_powers_alpha_table.len()
+        || poly_coeffs.len() != srs_powers_beta_table.len()
+    {
+        return Err(Error::InvalidSRS(format!(
+            "SRS lens ({}, {}) != coefficients len {}",
+            srs_powers_alpha_table.len(),
+            srs_powers_beta_table.len(),
+            poly_coeffs.len(),
+        )));
     }
 
     // f(X) - f(z) = (X - z) q(X) + rem; rem = 0 exactly when eval_poly = f(z)
     let (quotient_polynomial_coeffs, remainder) =
-        divide_by_linear(poly.coeffs(), eval_poly, *kzg_challenge);
+        divide_by_linear(poly_coeffs, eval_poly, *kzg_challenge);
     if !remainder.is_zero() {
         return Err(Error::InvalidProof(
             "KZG evaluation leaves a nonzero remainder".to_string(),
         ));
     }
-
-    assert_eq!(
-        quotient_polynomial_coeffs.len(),
-        srs_powers_alpha_table.len()
-    );
-    assert_eq!(
-        quotient_polynomial_coeffs.len(),
-        srs_powers_beta_table.len()
-    );
 
     // Share parallel signed w-NAF digit extraction across both SRS tables.
     let (a, b) = crate::bn254::msm::msm_pair(
@@ -846,10 +840,9 @@ mod independent_quotient_regression {
 
     #[test]
     fn w_opening_uses_the_shifted_polynomial_and_its_value() {
-        let srs = crate::srs::GenericSRS::<Bn254>::read(
-            include_bytes!("../tests/data/merlin/srs.bin").as_slice(),
-        )
-        .unwrap();
+        use rand_core::SeedableRng;
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0x57_0934);
+        let srs = crate::srs::setup_fake_srs::<Bn254, _>(&mut rng, 4);
         let chronological = [Fr::from(7u64), Fr::from(3u64)];
         let reversed = [chronological[1], chronological[0]];
         let shift = Fr::from(11u64);
@@ -912,7 +905,7 @@ mod independent_quotient_regression {
         assert!(create_kzg_opening::<G1Affine>(
             &srs.g_alpha_powers[..2 * n],
             &srs.g_beta_powers[..2 * n],
-            DensePolynomial::from_coefficients_vec(full.clone()),
+            &full,
             shifted_twice,
             &generic,
         )
@@ -921,17 +914,16 @@ mod independent_quotient_regression {
 
     #[test]
     fn kzg_opening_requires_the_claimed_evaluation() {
-        let srs = crate::srs::GenericSRS::<Bn254>::read(
-            include_bytes!("../tests/data/merlin/srs.bin").as_slice(),
-        )
-        .unwrap();
+        use rand_core::SeedableRng;
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0x4B_5A47);
+        let srs = crate::srs::setup_fake_srs::<Bn254, _>(&mut rng, 4);
         let coefficients = [5u64, 0, 3, 8].map(Fr::from).to_vec();
         let eval = |z: Fr| coefficients.iter().rev().fold(Fr::zero(), |s, c| s * z + c);
         let open = |value: Fr, z: Fr| {
             create_kzg_opening::<G1Affine>(
                 &srs.g_alpha_powers[..4],
                 &srs.g_beta_powers[..4],
-                DensePolynomial::from_coefficients_vec(coefficients.clone()),
+                &coefficients,
                 value,
                 &z,
             )
@@ -1022,117 +1014,5 @@ mod operation_counts {
         // Four commitment outputs and Z_AB, then T/U of both pair commitments, both
         // Z_AB and both single commitments per round.
         assert_eq!(exponentiations, 4 + 1 + 10 * rounds);
-    }
-
-    #[cfg(unix)]
-    fn process_cpu_ns() -> u64 {
-        #[repr(C)]
-        struct Timespec {
-            tv_sec: i64,
-            tv_nsec: i64,
-        }
-        extern "C" {
-            fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
-        }
-        const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
-        let mut ts = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let rc = unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
-        assert_eq!(rc, 0);
-        (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_aggregate_bn254() {
-        use ark_serialize::CanonicalSerialize;
-        use sha2::{Digest, Sha256};
-        use std::time::Instant;
-
-        for &(n, threads) in &[(4096usize, 16usize), (4096, 32), (16384, 32)] {
-            let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0x5A_4096);
-            // Build deterministic SRS and proofs quickly in parallel.
-            let g1_gen = G1Projective::rand(&mut rng);
-            let g2_gen = G2Projective::rand(&mut rng);
-            let make_g1 = |count: usize, seed: u64| -> Vec<ark_bn254::G1Affine> {
-                (0..count)
-                    .into_par_iter()
-                    .map(|i| {
-                        let mut r = rand_chacha::ChaChaRng::seed_from_u64(seed ^ (i as u64));
-                        (g1_gen * ark_bn254::Fr::rand(&mut r)).into_affine()
-                    })
-                    .collect()
-            };
-            let make_g2 = |count: usize, seed: u64| -> Vec<ark_bn254::G2Affine> {
-                (0..count)
-                    .into_par_iter()
-                    .map(|i| {
-                        let mut r = rand_chacha::ChaChaRng::seed_from_u64(seed ^ (i as u64));
-                        (g2_gen * ark_bn254::Fr::rand(&mut r)).into_affine()
-                    })
-                    .collect()
-            };
-            let g_alpha = make_g1(2 * n, 1);
-            let g_beta = make_g1(2 * n, 2);
-            let h_alpha = make_g2(n, 3);
-            let h_beta = make_g2(n, 4);
-            let ps = ProverSRS::<Bn254> {
-                n,
-                vkey: VKey::<Bn254> {
-                    a: h_alpha.clone(),
-                    b: h_beta.clone(),
-                },
-                wkey: WKey::<Bn254> {
-                    a: g_alpha[n..].to_vec(),
-                    b: g_beta[n..].to_vec(),
-                },
-                g_alpha_powers_table: g_alpha,
-                g_beta_powers_table: g_beta,
-                h_alpha_powers_table: h_alpha,
-                h_beta_powers_table: h_beta,
-            };
-            let a = make_g1(n, 5);
-            let b = make_g2(n, 6);
-            let c = make_g1(n, 7);
-            let proofs: Vec<Proof<Bn254>> = (0..n)
-                .map(|i| Proof {
-                    a: a[i],
-                    b: b[i],
-                    c: c[i],
-                })
-                .collect();
-
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
-
-            // Warmup + timed run.
-            let mut digest_hex = String::new();
-            for run in 0..2 {
-                let (wall_ms, cpu_ms, eff, hex) = pool.install(|| {
-                    let t0 = Instant::now();
-                    let c0 = process_cpu_ns();
-                    let mut tr = crate::transcript::new_merlin_transcript(b"bench-native-opt");
-                    let agg = aggregate_proofs(&ps, &mut tr, &proofs).unwrap();
-                    let c1 = process_cpu_ns();
-                    let wall_ns = t0.elapsed().as_nanos() as f64;
-                    let cpu_ns = (c1 - c0) as f64;
-                    let mut buf = Vec::new();
-                    agg.serialize_compressed(&mut buf).unwrap();
-                    let hash = Sha256::digest(&buf);
-                    let hex: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
-                    (wall_ns / 1e6, cpu_ns / 1e6, cpu_ns / wall_ns, hex)
-                });
-                digest_hex = hex;
-                eprintln!(
-                    "BENCH n={n} threads={threads} run={run}: wall={wall_ms:.2} ms cpu={cpu_ms:.2} ms eff_cores={eff:.2}/{threads} ({:.1}%) hash={digest_hex}",
-                    100.0 * eff / (threads as f64)
-                );
-            }
-            let _ = digest_hex;
-        }
     }
 }

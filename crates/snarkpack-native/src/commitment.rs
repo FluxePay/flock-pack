@@ -66,7 +66,7 @@ where
     /// Returns both vectors scaled by the given vector entrywise.
     /// In other words, it returns $\{v_i^{s_i}\}$
     pub fn scale(&self, s_vec: &[G::ScalarField]) -> Result<Self, Error> {
-        if self.a.len() != s_vec.len() {
+        if self.a.len() != s_vec.len() || self.b.len() != s_vec.len() {
             return Err(Error::InvalidKeyLength);
         }
         if let (Some(a), Some(b), Some(s)) = (
@@ -108,63 +108,16 @@ where
         })
     }
 
-    /// Returns the left and right commitment key part. It makes copy.
-    pub fn split(mut self, at: usize) -> (Self, Self) {
-        let a_right = self.a.split_off(at);
-        let b_right = self.b.split_off(at);
-        (
-            Self {
-                a: self.a,
-                b: self.b,
-            },
-            Self {
-                a: a_right,
-                b: b_right,
-            },
-        )
-    }
-
     /// Takes a left and right commitment key and returns a commitment
     /// key $left \circ right^{scale} = (left_i*right_i^{scale} ...)$. This is
     /// required step during GIPA recursion.
     pub fn compress(&self, right: &Self, scale: &G::ScalarField) -> Result<Self, Error> {
         let left = self;
-        if left.a.len() != right.a.len() {
+        if left.a.len() != right.a.len()
+            || left.b.len() != right.b.len()
+            || left.a.len() != left.b.len()
+        {
             return Err(Error::InvalidKeyLength);
-        }
-        if let (Some(la), Some(lb), Some(ra), Some(rb), Some(s)) = (
-            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&left.a),
-            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&left.b),
-            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&right.a),
-            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(&right.b),
-            crate::bn254::cast_ref::<G::ScalarField, ark_bn254::Fr>(scale),
-        ) {
-            let decomp = crate::bn254::glv::G1GlvDecomp::from_scalar(s);
-            let (out_a, out_b) = rayon::join(
-                || crate::bn254::glv::fold_g1_with_decomp(la, ra, &decomp),
-                || crate::bn254::glv::fold_g1_with_decomp(lb, rb, &decomp),
-            );
-            return Ok(Self {
-                a: crate::bn254::cast_vec::<ark_bn254::G1Affine, G>(out_a).unwrap(),
-                b: crate::bn254::cast_vec::<ark_bn254::G1Affine, G>(out_b).unwrap(),
-            });
-        }
-        if let (Some(la), Some(lb), Some(ra), Some(rb), Some(s)) = (
-            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&left.a),
-            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&left.b),
-            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&right.a),
-            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(&right.b),
-            crate::bn254::cast_ref::<G::ScalarField, ark_bn254::Fr>(scale),
-        ) {
-            let decomp = crate::bn254::glv::G2GlvDecomp::from_scalar(s);
-            let (out_a, out_b) = rayon::join(
-                || crate::bn254::glv::fold_g2_with_decomp(la, ra, &decomp),
-                || crate::bn254::glv::fold_g2_with_decomp(lb, rb, &decomp),
-            );
-            return Ok(Self {
-                a: crate::bn254::cast_vec::<ark_bn254::G2Affine, G>(out_a).unwrap(),
-                b: crate::bn254::cast_vec::<ark_bn254::G2Affine, G>(out_b).unwrap(),
-            });
         }
         let (a, b): (Vec<G::Group>, Vec<G::Group>) = left
             .a

@@ -142,7 +142,7 @@ where
         mul_if_not_one::<E>(&mut self.left, &p2.left);
         mul_if_not_one::<E>(&mut self.right, &p2.right);
         // A merged PairingCheck is only randomized if both of its contributors are.
-        self.non_randomized += p2.non_randomized;
+        self.non_randomized = self.non_randomized.saturating_add(p2.non_randomized);
     }
 
     /// Returns false if there is more than 1 non-random check and otherwise
@@ -152,10 +152,6 @@ where
     /// $$
     pub fn verify(&self) -> bool {
         if self.non_randomized > 1 {
-            dbg!(format!(
-                "Pairing checks have more than 1 non-random checks {}",
-                self.non_randomized
-            ));
             return false;
         }
         E::final_exponentiation(MillerLoopOutput(self.left)) == Some(PairingOutput(self.right))
@@ -189,20 +185,21 @@ fn mul_if_not_one<E: Pairing>(
 #[cfg(test)]
 mod test {
     use super::*;
-    use ark_bls12_381::{Bls12_381 as Bls12, G1Projective, G2Projective};
+    use ark_bn254::{Bn254, Fq12, G1Projective, G2Projective};
     use ark_std::{rand::Rng, UniformRand};
     use rand_core::SeedableRng;
 
-    fn gen_pairing_check<R: Rng + Send>(r: &mut R) -> PairingCheck<Bls12> {
+    fn gen_pairing_check<R: Rng + Send>(r: &mut R) -> PairingCheck<Bn254> {
         let g1r = G1Projective::rand(r);
         let g2r = G2Projective::rand(r);
-        let exp = Bls12::pairing(g1r.clone(), g2r.clone());
+        let exp = Bn254::pairing(g1r.clone(), g2r.clone());
         let mr = Mutex::new(r);
         let tuple =
-            PairingCheck::<Bls12>::rand(&mr, &[(&g1r.into_affine(), &g2r.into_affine())], &exp.0);
+            PairingCheck::<Bn254>::rand(&mr, &[(&g1r.into_affine(), &g2r.into_affine())], &exp.0);
         assert!(tuple.verify());
         tuple
     }
+
     #[test]
     fn test_pairing_randomize() {
         let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0u64);
@@ -211,10 +208,29 @@ mod test {
             .collect::<Vec<_>>();
         let final_tuple = tuples
             .iter()
-            .fold(PairingCheck::<Bls12>::new(), |mut acc, tu| {
-                acc.merge(&tu);
+            .fold(PairingCheck::<Bn254>::new(), |mut acc, tu| {
+                acc.merge(tu);
                 acc
             });
         assert!(final_tuple.verify());
+    }
+
+    #[test]
+    fn test_non_randomized_merge_saturates() {
+        let trivial_non_random = PairingCheck::<Bn254>::from_products(vec![Fq12::one()], Fq12::one());
+        let mut acc = PairingCheck::<Bn254>::new();
+        for _ in 0..256 {
+            acc.merge(&trivial_non_random);
+        }
+        assert_eq!(acc.non_randomized, u8::MAX);
+        assert!(!acc.verify());
+
+        let invalid = PairingCheck::<Bn254>::new_invalid();
+        let mut acc_invalid = PairingCheck::<Bn254>::new();
+        for _ in 0..256 {
+            acc_invalid.merge(&invalid);
+        }
+        assert_eq!(acc_invalid.non_randomized, u8::MAX);
+        assert!(!acc_invalid.verify());
     }
 }

@@ -1,11 +1,11 @@
 use crate::bn254::{
-    fq2_mul, fq2_mul_by_fp, fq2_neg, fq_add, fq_double, fq_mul, fq_neg, fq_square, fq_sub,
-    g1_add_mixed_in_place, g1_batch_normalize, g1_double_in_place, g2_add_mixed_in_place,
+    batch_invert_fq, fq2_mul, fq2_mul_by_fp, fq2_neg, fq_add, fq_double, fq_mul, fq_neg, fq_square,
+    fq_sub, g1_add_mixed_in_place, g1_batch_normalize, g1_double_in_place, g2_add_mixed_in_place,
     g2_batch_normalize, g2_double_in_place,
 };
 use ark_bn254::{Config as Bn254Config, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_ec::{bn::BnConfig, AffineRepr};
-use ark_ff::{Field, MontFp, One, PrimeField, Zero};
+use ark_ff::{MontFp, One, PrimeField, Zero};
 use rayon::prelude::*;
 
 /// BN254 curve seed `u = 4965661367192848881`.
@@ -98,26 +98,6 @@ fn mul_4x3_round_shift_256(k: [u64; 4], g: [u64; 3]) -> u128 {
         }
     }
     (prod[4] as u128) | ((prod[5] as u128) << 64)
-}
-
-/// Montgomery batch inversion for guaranteed-nonzero `Fq` elements.
-#[inline]
-fn batch_invert_fq(vals: &mut [Fq], prefix: &mut [Fq]) {
-    let n = vals.len();
-    if n == 0 {
-        return;
-    }
-    prefix[0] = vals[0];
-    for i in 1..n {
-        prefix[i] = fq_mul(prefix[i - 1], vals[i]);
-    }
-    let mut inv = prefix[n - 1].inverse().expect("nonzero Fq batch inv");
-    for i in (1..n).rev() {
-        let v = vals[i];
-        vals[i] = fq_mul(prefix[i - 1], inv);
-        inv = fq_mul(inv, v);
-    }
-    vals[0] = inv;
 }
 
 // ============================================================================
@@ -258,8 +238,9 @@ impl G1GlvDecomp {
     }
 
     /// Single-point G1 scalar multiplication using 2D GLV JSF.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn mul_single(&self, p: G1Affine) -> G1Projective {
+        use ark_ff::Field;
         if p.infinity || (!self.is_one && self.len == 0) {
             return G1Projective::zero();
         }
@@ -520,7 +501,10 @@ impl G2GlvDecomp {
             qs[i] = mul_4x3_round_shift_256(limbs, G2_G[i]);
         }
 
-        // All |k_j| < 2^64, so computing mod 2^128 and casting to i128 is exact.
+        // Lattice coupling `2*(v_0 - v_3) - v_2 = -1` (where `v_i = row0(B^-1)_i * r`)
+        // prevents all four Babai rounding errors from hitting their upper bounds at once,
+        // keeping `|k_0| <= 1.842237e19 < u64::MAX` (~0.13% headroom, worst at `s/r ≈ 0.529`).
+        // All `|k_j| < 2^64`, so computing mod 2^128 and casting to i128 is exact.
         let mut neg = [false; 4];
         let mut mags = [0u64; 4];
         for j in 0..4 {
@@ -579,7 +563,7 @@ impl G2GlvDecomp {
     }
 
     /// Single-point G2 scalar multiplication using 4D Frobenius GLV.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn mul_single(&self, q: G2Affine) -> G2Projective {
         if q.infinity || (!self.is_one && self.len == 0) {
             return G2Projective::zero();
@@ -803,6 +787,7 @@ pub(crate) fn fold_g2_with_decomp(
 }
 
 /// Scales `points[i]` by `scalars[i]` in affine using 4D Frobenius GLV with chunked batch inversion.
+/// Precondition: every non-infinity point in `points` must lie in the prime-order `G2` subgroup.
 pub(crate) fn scale_g2(points: &[G2Affine], scalars: &[Fr]) -> Vec<G2Affine> {
     let len = points.len();
     debug_assert_eq!(len, scalars.len());
@@ -828,6 +813,7 @@ pub(crate) fn scale_g2(points: &[G2Affine], scalars: &[Fr]) -> Vec<G2Affine> {
 mod tests {
     use super::*;
     use ark_ec::CurveGroup;
+    use ark_ff::Field;
     use ark_std::UniformRand;
     use rand_core::SeedableRng;
 
@@ -847,11 +833,20 @@ mod tests {
             Fr::from(U),
             Fr::from(6 * U + 2),
         ];
-        // Include r/2 and r/2 + 1.
+        // Include r/2, r/2 +- 1, and extremal G2 GLV scalar (s/r ≈ 0.529, |k_0| ≈ 1.842233e19).
         let half = Fr::from(2u64).inverse().unwrap();
         out.push(half);
         out.push(half + Fr::one());
         out.push(half - Fr::one());
+        out.push(
+            Fr::from_bigint(ark_ff::BigInt([
+                0xb9bd_7bf6_fd43_0c74,
+                0x8e15_1684_a671_c845,
+                0x7cea_ee7b_9921_4fea,
+                0x1999_88cd_ee80_cee2,
+            ]))
+            .unwrap(),
+        );
         for _ in 0..random_count {
             out.push(Fr::rand(rng));
         }

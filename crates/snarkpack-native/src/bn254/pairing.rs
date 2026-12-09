@@ -1,22 +1,15 @@
+use crate::bn254::batch_invert_fq;
 #[cfg(test)]
 use crate::bn254::field::final_exponentiation_bn254;
 use crate::bn254::field::{
     fq12_mul, fq12_square_in_place, fq2_add, fq2_double, fq2_inverse, fq2_mul, fq2_mul_by_fp,
-    fq2_neg, fq2_square, fq2_sub, fq_mul, fq_neg, mul_by_034_unit,
+    fq2_neg, fq2_square, fq2_sub, fq_mul, fq_neg, mul_by_034_unit, ATE_LOOP_COUNT_NAF,
 };
 use crate::Error;
 use ark_bn254::{Bn254, Config as Bn254Config, Fq, Fq12, Fq2, G1Affine, G2Affine};
 use ark_ec::{bn::BnConfig, pairing::Pairing};
-use ark_ff::{Field, One, Zero};
+use ark_ff::{One, Zero};
 use rayon::prelude::*;
-
-/// Minimal NAF (LSB to MSB) of `6u + 2 = 29793968203157093288`:
-/// 65 entries with only 21 nonzeros in `[0..64]`.
-const ATE_LOOP_COUNT_NAF: [i8; 65] = [
-    0, 0, 0, 1, 0, 1, 0, -1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 0, 1, 0, -1, 0, 0, 0, 0,
-    -1, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, -1, 0, -1, 0,
-    0, 0, 1, 0, 1, 1,
-];
 
 /// Number of line evaluations per BN254 G2 point:
 /// 64 doublings + 21 nonzero NAF bits in `ATE_LOOP_COUNT_NAF[0..64]` + 2 Frobenius additions.
@@ -126,28 +119,6 @@ impl CheckedScratch {
             active_idx: Vec::with_capacity(cap_m),
         }
     }
-}
-
-/// Montgomery batch inversion for a slice of guaranteed-nonzero `Fq` elements.
-#[inline]
-fn batch_invert_fq(vals: &mut [Fq], prefix: &mut [Fq]) {
-    let n = vals.len();
-    if n == 0 {
-        return;
-    }
-    prefix[0] = vals[0];
-    for i in 1..n {
-        prefix[i] = fq_mul(prefix[i - 1], vals[i]);
-    }
-    let mut inv_acc = prefix[n - 1]
-        .inverse()
-        .expect("nonzero batch inversion input");
-    for i in (1..n).rev() {
-        let v = vals[i];
-        vals[i] = fq_mul(prefix[i - 1], inv_acc);
-        inv_acc = fq_mul(inv_acc, v);
-    }
-    vals[0] = inv_acc;
 }
 
 /// Montgomery batch inversion for guaranteed-nonzero `Fq2` elements using `fq2_mul` and `fq2_inverse`.

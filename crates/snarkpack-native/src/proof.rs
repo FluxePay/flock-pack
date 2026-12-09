@@ -57,7 +57,7 @@ impl<E: Pairing> AggregateProof<E> {
             ));
         }
         // 3. Check all vectors are of the same length and of the correct length
-        let ref_len = (gipa.nproofs as f32).log2().ceil() as usize;
+        let ref_len = GipaProof::<E>::log_proofs(gipa.nproofs as usize);
         let all_same = ref_len == gipa.comms_ab.len()
             && ref_len == gipa.comms_c.len()
             && ref_len == gipa.z_ab.len()
@@ -188,11 +188,23 @@ impl<E: Pairing> CanonicalSerialize for GipaProof<E> {
         mut out: W,
         compress: Compress,
     ) -> Result<(), SerializationError> {
+        if self.nproofs < 2
+            || self.nproofs as usize > srs::MAX_SRS_SIZE
+            || !self.nproofs.is_power_of_two()
+        {
+            return Err(SerializationError::InvalidData);
+        }
+        let log_proofs = Self::log_proofs(self.nproofs as usize);
+        if self.comms_ab.len() != log_proofs
+            || self.comms_c.len() != log_proofs
+            || self.z_ab.len() != log_proofs
+            || self.z_c.len() != log_proofs
+        {
+            return Err(SerializationError::InvalidData);
+        }
+
         // number of proofs
         self.nproofs.serialize_with_mode(&mut out, compress)?;
-
-        let log_proofs = Self::log_proofs(self.nproofs as usize);
-        assert_eq!(self.comms_ab.len(), log_proofs);
 
         // comms_ab
         for (x, y) in &self.comms_ab {
@@ -200,21 +212,18 @@ impl<E: Pairing> CanonicalSerialize for GipaProof<E> {
             y.serialize_with_mode(&mut out, compress)?;
         }
 
-        assert_eq!(self.comms_c.len(), log_proofs);
         // comms_c
         for (x, y) in &self.comms_c {
             x.serialize_with_mode(&mut out, compress)?;
             y.serialize_with_mode(&mut out, compress)?;
         }
 
-        assert_eq!(self.z_ab.len(), log_proofs);
         // z_ab
         for (x, y) in &self.z_ab {
             x.serialize_with_mode(&mut out, compress)?;
             y.serialize_with_mode(&mut out, compress)?;
         }
 
-        assert_eq!(self.z_c.len(), log_proofs);
         // z_c
         for (x, y) in &self.z_c {
             x.serialize_with_mode(&mut out, compress)?;
@@ -307,12 +316,12 @@ where
                     Output::<<E as Pairing>::TargetField>::deserialize_with_mode(
                         &mut source,
                         compress,
-                        validate,
+                        Validate::No,
                     )?,
                     Output::<<E as Pairing>::TargetField>::deserialize_with_mode(
                         &mut source,
                         compress,
-                        validate,
+                        Validate::No,
                     )?,
                 ));
             }
@@ -323,12 +332,12 @@ where
                     Output::<<E as Pairing>::TargetField>::deserialize_with_mode(
                         &mut source,
                         compress,
-                        validate,
+                        Validate::No,
                     )?,
                     Output::<<E as Pairing>::TargetField>::deserialize_with_mode(
                         &mut source,
                         compress,
-                        validate,
+                        Validate::No,
                     )?,
                 ));
             }
@@ -339,12 +348,12 @@ where
                     <E as Pairing>::TargetField::deserialize_with_mode(
                         &mut source,
                         compress,
-                        validate,
+                        Validate::No,
                     )?,
                     <E as Pairing>::TargetField::deserialize_with_mode(
                         &mut source,
                         compress,
-                        validate,
+                        Validate::No,
                     )?,
                 ));
             }
@@ -352,36 +361,23 @@ where
             let mut z_c = Vec::with_capacity(log_proofs);
             for _ in 0..log_proofs {
                 z_c.push((
-                    E::G1Affine::deserialize_with_mode(&mut source, compress, validate)?,
-                    E::G1Affine::deserialize_with_mode(&mut source, compress, validate)?,
+                    E::G1Affine::deserialize_with_mode(&mut source, compress, Validate::No)?,
+                    E::G1Affine::deserialize_with_mode(&mut source, compress, Validate::No)?,
                 ));
             }
 
-            let final_a = E::G1Affine::deserialize_with_mode(&mut source, compress, validate)?;
-            let final_b = E::G2Affine::deserialize_with_mode(&mut source, compress, validate)?;
-            let final_c = E::G1Affine::deserialize_with_mode(&mut source, compress, validate)?;
+            let final_a = E::G1Affine::deserialize_with_mode(&mut source, compress, Validate::No)?;
+            let final_b = E::G2Affine::deserialize_with_mode(&mut source, compress, Validate::No)?;
+            let final_c = E::G1Affine::deserialize_with_mode(&mut source, compress, Validate::No)?;
 
             let final_vkey = (
-                E::G2Affine::deserialize_with_mode(&mut source, compress, validate)?,
-                E::G2Affine::deserialize_with_mode(&mut source, compress, validate)?,
+                E::G2Affine::deserialize_with_mode(&mut source, compress, Validate::No)?,
+                E::G2Affine::deserialize_with_mode(&mut source, compress, Validate::No)?,
             );
             let final_wkey = (
-                E::G1Affine::deserialize_with_mode(&mut source, compress, validate)?,
-                E::G1Affine::deserialize_with_mode(&mut source, compress, validate)?,
+                E::G1Affine::deserialize_with_mode(&mut source, compress, Validate::No)?,
+                E::G1Affine::deserialize_with_mode(&mut source, compress, Validate::No)?,
             );
-
-            if let Validate::Yes = validate {
-                nproofs.check()?;
-                comms_ab.check()?;
-                comms_c.check()?;
-                z_ab.check()?;
-                z_c.check()?;
-                final_a.check()?;
-                final_b.check()?;
-                final_c.check()?;
-                final_vkey.check()?;
-                final_wkey.check()?;
-            }
 
             GipaProof {
                 nproofs,
@@ -436,20 +432,20 @@ mod tests {
     use super::*;
 
     use crate::commitment::Output as O;
-    use ark_bls12_381::{Bls12_381 as Bls12, G1Affine, G2Affine};
+    use ark_bn254::{Bn254, G1Affine, G2Affine};
 
-    fn fake_proof() -> AggregateProof<Bls12> {
+    fn fake_proof() -> AggregateProof<Bn254> {
         // create pairing, as pairing results can be compressed
         let p = G1Affine::generator();
         let q = G2Affine::generator();
-        let a = Bls12::pairing(p, q);
+        let a = Bn254::pairing(p, q);
 
-        let proof = AggregateProof::<Bls12> {
+        AggregateProof::<Bn254> {
             com_ab: O(a.0, a.0),
             com_c: O(a.0, a.0),
             ip_ab: a.0,
             agg_c: G1Affine::generator(),
-            tmipp: TippMippProof::<Bls12> {
+            tmipp: TippMippProof::<Bn254> {
                 gipa: GipaProof {
                     nproofs: 4,
                     comms_ab: vec![(O(a.0, a.0), O(a.0, a.0)), (O(a.0, a.0), O(a.0, a.0))],
@@ -468,8 +464,7 @@ mod tests {
                 vkey_opening: KZGOpening(G2Affine::generator(), G2Affine::generator()),
                 wkey_opening: KZGOpening(G1Affine::generator(), G1Affine::generator()),
             },
-        };
-        proof
+        }
     }
 
     #[test]
@@ -477,15 +472,23 @@ mod tests {
         let proof = fake_proof();
         let mut buffer = Vec::new();
         proof.write(&mut buffer).unwrap();
-        let out = AggregateProof::<Bls12>::read(std::io::Cursor::new(&buffer)).unwrap();
+        let out = AggregateProof::<Bn254>::read(std::io::Cursor::new(&buffer)).unwrap();
         assert_eq!(proof, out);
+
+        let mut bad = proof.clone();
+        bad.tmipp.gipa.nproofs = 0;
+        assert!(bad.write(&mut Vec::new()).is_err());
+
+        let mut mismatched = proof.clone();
+        mismatched.tmipp.gipa.comms_ab.pop();
+        assert!(mismatched.write(&mut Vec::new()).is_err());
     }
 
     #[test]
     fn test_proof_check() {
         let p = G1Affine::generator();
         let q = G2Affine::generator();
-        let a = Bls12::pairing(p, q);
+        let a = Bn254::pairing(p, q);
 
         let mut proof = fake_proof();
         proof.parsing_check().expect("proof should be valid");

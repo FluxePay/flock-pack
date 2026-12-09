@@ -36,10 +36,6 @@ impl<E: Pairing> MerlinTranscript<E> {
             .expect("serialization failed");
         self.inner.append_message(label, &bytes);
     }
-    pub fn domain_sep(&mut self) {
-        self.inner
-            .append_message(b"dom-sep", b"groth16-aggregation-snarkpack");
-    }
 }
 /// Original Merlin rejection sampler, also available for small-field boundary tests.
 pub fn merlin_nonzero<F: Field>(inner: &mut Merlin, label: &'static [u8]) -> F {
@@ -77,13 +73,13 @@ impl<E: Pairing> Transcript<E> for MerlinTranscript<E> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use ark_bls12_381::{Bls12_381, G1Affine};
+    use ark_bn254::{Bn254, G1Affine};
     use ark_ec::AffineRepr;
     #[test]
     fn transcript() {
-        let mut a = new_merlin_transcript::<Bls12_381>(b"test");
+        let mut a = new_merlin_transcript::<Bn254>(b"test");
         a.append_g1(b"point", &G1Affine::generator());
-        let mut b = new_merlin_transcript::<Bls12_381>(b"test");
+        let mut b = new_merlin_transcript::<Bn254>(b"test");
         b.append_g1(b"point", &G1Affine::generator());
         assert_eq!(a.challenge_scalar(b"scalar"), b.challenge_scalar(b"scalar"));
     }

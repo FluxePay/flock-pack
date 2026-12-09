@@ -2,7 +2,6 @@ use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, VariableBaseMSM};
 use ark_ff::{Field, PrimeField};
 use ark_groth16::PreparedVerifyingKey;
 use ark_std::{rand::Rng, sync::Mutex, One, Zero};
-use crossbeam_channel::{bounded, unbounded, Sender};
 use rayon::prelude::*;
 use std::ops::{AddAssign, Mul, MulAssign, Neg, SubAssign};
 
@@ -18,12 +17,12 @@ use super::{
 };
 use crate::Error;
 
-use std::default::Default;
-use std::time::Instant;
-
 /// Verifies the aggregated proofs thanks to the Groth16 verifying key, the
 /// verifier SRS from the aggregation scheme, all the public inputs of the
 /// proofs and the aggregated proof.
+///
+/// Precondition: callers must validate an untrusted `ip_verifier_srs` via
+/// `ip_verifier_srs.validate()` before calling this function.
 ///
 /// WARNING: transcript_include represents everything that should be included in
 /// the transcript from outside the boundary of this function. This is especially
@@ -45,9 +44,8 @@ pub fn verify_aggregate_proof<
     public_inputs: &[Vec<<E as Pairing>::ScalarField>],
     proof: &AggregateProof<E>,
     rng: R,
-    mut transcript: &mut T,
+    transcript: &mut T,
 ) -> Result<(), Error> {
-    dbg!("verify_aggregate_proof");
     proof.parsing_check()?;
     if ip_verifier_srs.n != proof.tmipp.gipa.nproofs as usize {
         return Err(Error::InvalidSRS(
@@ -73,120 +71,103 @@ pub fn verify_aggregate_proof<
     transcript.append_gt_pair(b"AB-commitment", (&proof.com_ab.0, &proof.com_ab.1));
     transcript.append_gt_pair(b"C-commitment", (&proof.com_c.0, &proof.com_c.1));
     let r = transcript.challenge_scalar(b"r-random-fiatshamir");
+    let r_inv = r
+        .inverse()
+        .ok_or_else(|| Error::InvalidProof("zero transcript challenge".into()))?;
 
-    // Producers never wait for a consumer. Join all producers before draining
-    // the ten pairing checks and any invalid sentinel from the final MSM.
-    let (send_checks, rcv_checks) = unbounded();
-    rayon::scope(move |s| {
-        // 1.Check TIPA proof ab
-        // 2.Check TIPA proof c
-        let checkclone = send_checks.clone();
-        s.spawn(move |_| {
-            let now = Instant::now();
-            verify_tipp_mipp::<E, R, T>(
-                ip_verifier_srs,
-                proof,
-                &r, // we give the extra r as it's not part of the proof itself - it is simply used on top for the groth16 aggregation
-                &mut transcript,
-                &mut_rng,
-                checkclone,
-            );
-            dbg!("TIPP took {} ms", now.elapsed().as_millis(),);
+    // Join all producers before draining the ten pairing checks and any invalid
+    // sentinel from the final MSM.
+    let checks = Mutex::new(Vec::with_capacity(11));
+    let mut tipp_res = Ok(());
+    {
+        let checks_ref = &checks;
+        let mut_rng_ref = &mut_rng;
+        let tipp_res_ref = &mut tipp_res;
+        rayon::scope(|s| {
+            // 1.Check TIPA proof ab
+            // 2.Check TIPA proof c
+            s.spawn(move |_| {
+                *tipp_res_ref = verify_tipp_mipp::<E, R, T>(
+                    ip_verifier_srs,
+                    proof,
+                    &r,
+                    &r_inv,
+                    transcript,
+                    mut_rng_ref,
+                    checks_ref,
+                );
+            });
+
+            // Check aggregate pairing product equation
+            // SUM of a geometric progression
+            // SUM a^i = (1 - a^n) / (1 - a) = -(1-a^n)/-(1-a)
+            // = (a^n - 1) / (a - 1)
+            let r_sum = if r.is_one() {
+                E::ScalarField::from(public_inputs.len() as u64)
+            } else {
+                (r.pow([public_inputs.len() as u64]) - E::ScalarField::one())
+                    * (r - E::ScalarField::one()).inverse().unwrap()
+            };
+
+            // The following parts 3 4 5 are independently computing the parts of
+            // the Groth16 verification equation NOTE From this point on, we are
+            // only checking *one* pairing check (the Groth16 verification equation)
+            // so we don't need to randomize as all other checks are being
+            // randomized already. When merging all pairing checks together, this
+            // will be the only one non-randomized.
+            let powers = structured_scalar_power(public_inputs.len(), &r);
+
+            par! {
+                // 3. Compute left part of the final pairing equation
+                let left = {
+                    let alpha_g1_r_suma = pvk.vk.alpha_g1;
+                    let alpha_g1_r_sum = alpha_g1_r_suma.mul(r_sum);
+
+                    E::miller_loop(E::G1Prepared::from(alpha_g1_r_sum.into()), E::G2Prepared::from(pvk.vk.beta_g2))
+
+                },
+                // 4. Compute right part of the final pairing equation
+                let right = E::miller_loop(
+                        // e(c^r vector form, h^delta)
+                        E::G1Prepared::from(proof.agg_c),
+                        E::G2Prepared::from(pvk.vk.delta_g2),
+                    ),
+                // 5. compute the middle part of the final pairing equation, the one
+                //    with the public inputs
+                let middle = {
+                        // We want to compute MUL(i:0 -> l) S_i ^ (SUM(j:0 -> n) ai,j * r^j)
+                        let l = public_inputs[0].len();
+                        let mut g_ic:<E as Pairing>::G1 = pvk.vk.gamma_abc_g1[0].into();
+                        g_ic.mul_assign(r_sum);
+
+                        // now we do the multi exponentiation
+                        let summed = (0..l).into_par_iter().map(|i| {
+                            // i denotes the column of the public input, and j denotes which public input
+                            let mut c = public_inputs[0][i];
+                            for j in 1..public_inputs.len() {
+                                let mut ai = public_inputs[j][i];
+                                ai.mul_assign(&powers[j]);
+                                c.add_assign(&ai);
+                            }
+                            c
+                        }).collect::<Vec<_>>();
+
+                        let totsi = <<E as Pairing>::G1 as VariableBaseMSM>::msm(&pvk.vk.gamma_abc_g1[1..],&summed).unwrap();
+
+                        g_ic.add_assign(&totsi);
+
+                        E::miller_loop(E::G1Prepared::from(g_ic.into_affine()), E::G2Prepared::from(pvk.vk.gamma_g2.clone()))
+                }
+            };
+            // final value ip_ab is what we want to compare in the groth16
+            // aggregated equation A * B
+            let check =
+                PairingCheck::from_products(vec![left.0, middle.0, right.0], proof.ip_ab.clone());
+            checks_ref.lock().unwrap().push(check);
         });
-
-        // Check aggregate pairing product equation
-        // SUM of a geometric progression
-        // SUM a^i = (1 - a^n) / (1 - a) = -(1-a^n)/-(1-a)
-        // = (a^n - 1) / (a - 1)
-        dbg!("checking aggregate pairing");
-        let r_sum = if r.is_one() {
-            E::ScalarField::from(public_inputs.len() as u64)
-        } else {
-            (r.pow([public_inputs.len() as u64]) - E::ScalarField::one())
-                * (r - E::ScalarField::one()).inverse().unwrap()
-        };
-
-        // The following parts 3 4 5 are independently computing the parts of
-        // the Groth16 verification equation NOTE From this point on, we are
-        // only checking *one* pairing check (the Groth16 verification equation)
-        // so we don't need to randomize as all other checks are being
-        // randomized already. When merging all pairing checks together, this
-        // will be the only one non-randomized.
-        //
-        let (r_vec_sender, r_vec_receiver) = bounded(1);
-        //        s.spawn(move |_| {
-        let now = Instant::now();
-        r_vec_sender
-            .send(structured_scalar_power(public_inputs.len(), &r))
-            .unwrap();
-        let elapsed = now.elapsed().as_millis();
-        dbg!("generation of r vector: {}ms", elapsed);
-        //        });
-
-        par! {
-            // 3. Compute left part of the final pairing equation
-            let left = {
-                let alpha_g1_r_suma = pvk.vk.alpha_g1;
-                let alpha_g1_r_sum = alpha_g1_r_suma.mul(r_sum);
-
-                E::miller_loop(E::G1Prepared::from(alpha_g1_r_sum.into()), E::G2Prepared::from(pvk.vk.beta_g2))
-
-            },
-            // 4. Compute right part of the final pairing equation
-            let right = E::miller_loop(
-                    // e(c^r vector form, h^delta)
-                    E::G1Prepared::from(proof.agg_c),
-                    E::G2Prepared::from(pvk.vk.delta_g2),
-                ),
-            // 5. compute the middle part of the final pairing equation, the one
-            //    with the public inputs
-            let middle = {
-                    // We want to compute MUL(i:0 -> l) S_i ^ (SUM(j:0 -> n) ai,j * r^j)
-                    // this table keeps tracks of incremental computation of each i-th
-                    // exponent to later multiply with S_i
-                    // The index of the table is i, which is an index of the public
-                    // input element
-                    // We incrementally build the r vector and the table
-                    // NOTE: in this version it's not r^2j but simply r^j
-
-                    let l = public_inputs[0].len();
-                    let mut g_ic:<E as Pairing>::G1 = pvk.vk.gamma_abc_g1[0].into();
-                    g_ic.mul_assign(r_sum);
-
-                    let powers = r_vec_receiver.recv().unwrap();
-
-                    let now = Instant::now();
-                    // now we do the multi exponentiation
-                    let summed = (0..l).into_par_iter().map(|i| {
-                        // i denotes the column of the public input, and j denotes which public input
-                        let mut c = public_inputs[0][i];
-                        for j in 1..public_inputs.len() {
-                            let mut ai = public_inputs[j][i];
-                            ai.mul_assign(&powers[j]);
-                            c.add_assign(&ai);
-                        }
-                        c
-                    }).collect::<Vec<_>>();
-
-                    let totsi = <<E as Pairing>::G1 as VariableBaseMSM>::msm(&pvk.vk.gamma_abc_g1[1..],&summed).unwrap();
-
-                    g_ic.add_assign(&totsi);
-
-                    let ml = E::miller_loop(E::G1Prepared::from(g_ic.into_affine()), E::G2Prepared::from(pvk.vk.gamma_g2.clone()));
-                    let elapsed = now.elapsed().as_millis();
-                    dbg!("table generation: {}ms", elapsed);
-
-                    ml
-            }
-        };
-        // final value ip_ab is what we want to compare in the groth16
-        // aggregated equation A * B
-        let check =
-            PairingCheck::from_products(vec![left.0, middle.0, right.0], proof.ip_ab.clone());
-        send_checks.send(check).unwrap();
-    });
-    let res = verify_checks(rcv_checks.try_iter());
-    dbg!(format!("aggregate verify done: valid ? {}", res));
+    }
+    tipp_res?;
+    let res = verify_checks(checks.into_inner().unwrap().into_iter());
     match res {
         true => Ok(()),
         false => Err(Error::InvalidProof("Proof Verification Failed".to_string())),
@@ -208,19 +189,14 @@ fn verify_tipp_mipp<E: Pairing, R: Rng + Send, T: Transcript<E> + Send>(
     v_srs: &VerifierSRS<E>,
     proof: &AggregateProof<E>,
     r_shift: &E::ScalarField,
+    r_shift_inv: &E::ScalarField,
     transcript: &mut T,
     rng: &Mutex<R>,
-    checks: Sender<PairingCheck<E>>,
-) {
-    dbg!("verify with srs shift");
-    let now = Instant::now();
+    checks: &Mutex<Vec<PairingCheck<E>>>,
+) -> Result<(), Error> {
     // (T,U), Z for TIPP and MIPP  and all challenges
     let (final_res, final_r, challenges, challenges_inv) =
-        gipa_verify_tipp_mipp(&proof, r_shift, transcript);
-    dbg!(
-        "TIPP verify: gipa verify tipp {}ms",
-        now.elapsed().as_millis()
-    );
+        gipa_verify_tipp_mipp(proof, r_shift, transcript)?;
 
     // Verify commitment keys wellformed
     let fvkey = proof.tmipp.gipa.final_vkey;
@@ -236,14 +212,6 @@ fn verify_tipp_mipp<E: Pairing, R: Rng + Send, T: Transcript<E> + Send>(
     let final_tc = &final_res.tc;
     let final_uc = &final_res.uc;
 
-    let now = Instant::now();
-    let vclone = checks.clone();
-    let wclone = checks.clone();
-    let zclone = checks.clone();
-    let ab0clone = checks.clone();
-    let ab1clone = checks.clone();
-    let tclone = checks.clone();
-    let uclone = checks.clone();
     par! {
         // check the opening proof for v
         let _vtuple = verify_kzg_v(
@@ -253,7 +221,7 @@ fn verify_tipp_mipp<E: Pairing, R: Rng + Send, T: Transcript<E> + Send>(
             &challenges_inv,
             &c,
             rng,
-            vclone,
+            checks,
         ),
         // check the opening proof for w - note that w has been rescaled by $r^{-1}$
         let _wtuple = verify_kzg_w(
@@ -261,10 +229,10 @@ fn verify_tipp_mipp<E: Pairing, R: Rng + Send, T: Transcript<E> + Send>(
             &fwkey,
             &proof.tmipp.wkey_opening,
             &challenges,
-            &r_shift.inverse().unwrap(),
+            r_shift_inv,
             &c,
             rng,
-            wclone,
+            checks,
         ),
         //
         // We create a sequence of pairing tuple that we aggregate together at
@@ -272,56 +240,34 @@ fn verify_tipp_mipp<E: Pairing, R: Rng + Send, T: Transcript<E> + Send>(
         //
         // TIPP
         // z = e(A,B)
-        //let _check_z = zclone.send(PairingCheck::rand(&rng,&[(final_a, final_b)], final_zab)).unwrap(),
-        let pcheckz = PairingCheck::rand(&rng,&[(final_a, final_b)], final_zab),
+        let pcheckz = PairingCheck::rand(rng, &[(final_a, final_b)], final_zab),
         //  final_aB.0 = T = e(A,v1)e(w1,B)
-        //let check_ab0 = ab0clone.send(PairingCheck::rand(&rng,&[(final_a, &fvkey.0),(&fwkey.0, final_b)], final_tab)).unwrap(),
-        let pcheck_ab = PairingCheck::rand(&rng,&[(final_a, &fvkey.0),(&fwkey.0, final_b)], final_tab),
-
+        let pcheck_ab = PairingCheck::rand(rng, &[(final_a, &fvkey.0), (&fwkey.0, final_b)], final_tab),
         //  final_aB.1 = U = e(A,v2)e(w2,B)
-        //let _check_ab1 = ab1clone.send(PairingCheck::rand(&rng,&[(final_a, &fvkey.1),(&fwkey.1, final_b)], final_uab)).unwrap(),
-        let pcheckab2 = PairingCheck::rand(&rng,&[(final_a, &fvkey.1),(&fwkey.1, final_b)], final_uab),
-
+        let pcheckab2 = PairingCheck::rand(rng, &[(final_a, &fvkey.1), (&fwkey.1, final_b)], final_uab),
         // MIPP
         // Verify base inner product commitment
         // Z ==  c ^ r
         let final_z =
-            ip::multiexponentiation::<E::G1Affine>(&[final_c.clone()], &[final_r]),
+            ip::multiexponentiation::<E::G1Affine>(&[*final_c], &[final_r]),
         // Check commiment correctness
         // T = e(C,v1)
-        //let _check_t = tclone.send(PairingCheck::rand(&rng,&[(final_c,&fvkey.0)],final_tc)).unwrap(),
-        let pcheckt = PairingCheck::rand(&rng,&[(final_c,&fvkey.0)],final_tc),
-        // U = e(A,v2)
-        //let _check_u = uclone.send(PairingCheck::rand(&rng,&[(final_c,&fvkey.1)],final_uc)).unwrap()
-        let pchecku = PairingCheck::rand(&rng,&[(final_c,&fvkey.1)],final_uc)
+        let pcheckt = PairingCheck::rand(rng, &[(final_c, &fvkey.0)], final_tc),
+        // U = e(C,v2)
+        let pchecku = PairingCheck::rand(rng, &[(final_c, &fvkey.1)], final_uc)
     };
 
-    tclone.send(pcheckt).unwrap();
-    uclone.send(pchecku).unwrap();
-    ab0clone.send(pcheck_ab).unwrap();
-    ab1clone.send(pcheckab2).unwrap();
-    zclone.send(pcheckz).unwrap();
+    let mut out = checks.lock().unwrap();
+    out.extend([pcheckt, pchecku, pcheck_ab, pcheckab2, pcheckz]);
     match final_z {
-        Err(e) => {
-            dbg!("TIPP verify: INVALID with multi exp: {}", e);
-            checks.send(PairingCheck::new_invalid()).unwrap();
-        }
+        Err(_) => out.push(PairingCheck::new_invalid()),
         Ok(z) => {
-            dbg!(format!(
-                "TIPP verify: parallel checks before merge: {}ms",
-                now.elapsed().as_millis()
-            ));
-            // only check that doesn't require pairing so we can give a tuple
-            // that will render the equation wrong in case it's false
             if z != final_res.zc {
-                dbg!(format!(
-                    "tipp verify: INVALID final_z check {} vs {}",
-                    z, final_res.zc
-                ));
-                checks.send(PairingCheck::new_invalid()).unwrap()
+                out.push(PairingCheck::new_invalid());
             }
         }
-    };
+    }
+    Ok(())
 }
 
 /// gipa_verify_tipp_mipp recurse on the proof and statement and produces the final
@@ -337,13 +283,15 @@ fn gipa_verify_tipp_mipp<E: Pairing, T: Transcript<E> + Send>(
     proof: &AggregateProof<E>,
     r_shift: &E::ScalarField,
     transcript: &mut T,
-) -> (
-    GipaTUZ<E>,
-    E::ScalarField,
-    Vec<E::ScalarField>,
-    Vec<E::ScalarField>,
-) {
-    dbg!("gipa verify TIPP");
+) -> Result<
+    (
+        GipaTUZ<E>,
+        E::ScalarField,
+        Vec<E::ScalarField>,
+        Vec<E::ScalarField>,
+    ),
+    Error,
+> {
     let gipa = &proof.tmipp.gipa;
     // COM(A,B) = PROD e(A,B) given by prover
     let comms_ab = &gipa.comms_ab;
@@ -352,8 +300,6 @@ fn gipa_verify_tipp_mipp<E: Pairing, T: Transcript<E> + Send>(
     // Z vectors coming from the GIPA proofs
     let zs_ab = &gipa.z_ab;
     let zs_c = &gipa.z_c;
-
-    let now = Instant::now();
 
     let mut challenges = Vec::new();
     let mut challenges_inv = Vec::new();
@@ -387,26 +333,18 @@ fn gipa_verify_tipp_mipp<E: Pairing, T: Transcript<E> + Send>(
         transcript.append_gt_pair(b"tuc_l", (&tuc_l.0, &tuc_l.1));
         transcript.append_gt_pair(b"tuc_r", (&tuc_r.0, &tuc_r.1));
         c_inv = transcript.challenge_scalar(b"challenge_i");
-        let c = c_inv.inverse().unwrap();
+        let c = c_inv
+            .inverse()
+            .ok_or_else(|| Error::InvalidProof("zero transcript challenge".into()))?;
         challenges.push(c);
         challenges_inv.push(c_inv);
     }
 
-    dbg!(
-        "TIPP verify: gipa challenge gen took {}ms",
-        now.elapsed().as_millis()
-    );
-
-    let now = Instant::now();
     // output of the pair commitment T and U in TIPP -> COM((v,w),A,B)
-    //let comab2 = proof.com_ab.clone();
-    //let Output(t_ab, u_ab) = (comab2.0, comab2.1);
     let Output { 0: t_ab, 1: u_ab } = proof.com_ab.clone();
     let z_ab = proof.ip_ab; // in the end must be equal to Z = A^r * B
 
     // COM(v,C)
-    //let comc2 = proof.com_c.clone();
-    //let (t_c, u_c) = (comc2.0, comc2.1);
     let Output { 0: t_c, 1: u_c } = proof.com_c.clone();
     let z_c = proof.agg_c.into_group(); // in the end must be equal to Z = C^r
 
@@ -529,24 +467,20 @@ fn gipa_verify_tipp_mipp<E: Pairing, T: Transcript<E> + Send>(
         &E::ScalarField::one(),
     );
 
-    dbg!(
-        "TIPP verify: gipa prep and accumulate took {}ms",
-        now.elapsed().as_millis()
-    );
-    (final_res, final_r, challenges, challenges_inv)
+    Ok((final_res, final_r, challenges, challenges_inv))
 }
 
 /// verify_kzg_opening_g2 takes a KZG opening, the final commitment key, SRS and
 /// any shift (in TIPP we shift the v commitment by r^-1) and returns a pairing
 /// tuple to check if the opening is correct or not.
-pub fn verify_kzg_v<E: Pairing, R: Rng + Send>(
+fn verify_kzg_v<E: Pairing, R: Rng + Send>(
     v_srs: &VerifierSRS<E>,
     final_vkey: &(E::G2Affine, E::G2Affine),
     vkey_opening: &KZGOpening<E::G2Affine>,
     challenges: &[E::ScalarField],
     kzg_challenge: &E::ScalarField,
     rng: &Mutex<R>,
-    checks: Sender<PairingCheck<E>>,
+    checks: &Mutex<Vec<PairingCheck<E>>>,
 ) {
     // f_v(z)
     let vpoly_eval_z = polynomial_evaluation_product_form_from_transcript(
@@ -562,9 +496,6 @@ pub fn verify_kzg_v<E: Pairing, R: Rng + Send>(
     ng = ng.neg();
     let ng = ng.into_affine();
 
-    let v1clone = checks.clone();
-    let v2clone = checks.clone();
-
     par! {
         // e(g, C_f * h^{-y}) == e(v1 * g^{-x}, \pi) = 1
         let _check1 = kzg_check_v::<E, R>(
@@ -575,8 +506,8 @@ pub fn verify_kzg_v<E: Pairing, R: Rng + Send>(
             final_vkey.0.into_group(),
             v_srs.g_alpha,
             vkey_opening.0,
-            &rng,
-            v1clone,
+            rng,
+            checks,
         ),
 
         // e(g, C_f * h^{-y}) == e(v2 * g^{-x}, \pi) = 1
@@ -588,8 +519,8 @@ pub fn verify_kzg_v<E: Pairing, R: Rng + Send>(
             final_vkey.1.into_group(),
             v_srs.g_beta,
             vkey_opening.1,
-            &rng,
-            v2clone,
+            rng,
+            checks,
         )
     };
 }
@@ -603,7 +534,7 @@ fn kzg_check_v<E: Pairing, R: Rng + Send>(
     vk: E::G1,
     pi: E::G2Affine,
     rng: &Mutex<R>,
-    checks: Sender<PairingCheck<E>>,
+    checks: &Mutex<Vec<PairingCheck<E>>>,
 ) {
     // KZG Check: e(g, C_f * h^{-y}) = e(vk * g^{-x}, \pi)
     // Transformed, such that
@@ -615,15 +546,15 @@ fn kzg_check_v<E: Pairing, R: Rng + Send>(
     // vk - (g * x)
     let c = sub!(vk, &mul!(v_srs.g, x)).into_affine();
     let p = PairingCheck::rand(
-        &rng,
+        rng,
         &[(&ng, &b), (&c, &pi)],
         &<E as Pairing>::TargetField::one(),
     );
-    checks.send(p).unwrap();
+    checks.lock().unwrap().push(p);
 }
 
 /// Similar to verify_kzg_opening_g2 but for g1.
-pub fn verify_kzg_w<E: Pairing, R: Rng + Send>(
+fn verify_kzg_w<E: Pairing, R: Rng + Send>(
     v_srs: &VerifierSRS<E>,
     final_wkey: &(E::G1Affine, E::G1Affine),
     wkey_opening: &KZGOpening<E::G1Affine>,
@@ -631,7 +562,7 @@ pub fn verify_kzg_w<E: Pairing, R: Rng + Send>(
     r_shift: &E::ScalarField,
     kzg_challenge: &E::ScalarField,
     rng: &Mutex<R>,
-    checks: Sender<PairingCheck<E>>,
+    checks: &Mutex<Vec<PairingCheck<E>>>,
 ) {
     // compute in parallel f(z) and z^n and then combines into f_w(z) = z^n * f(z)
     par! {
@@ -646,8 +577,6 @@ pub fn verify_kzg_w<E: Pairing, R: Rng + Send>(
     nh = nh.neg();
     let nh = nh.into_affine();
 
-    let w1clone = checks.clone();
-    let w2clone = checks.clone();
     par! {
         // e(C_f * g^{-y}, h) = e(\pi, w1 * h^{-x})
         let _check1 = kzg_check_w::<E, R>(
@@ -658,8 +587,8 @@ pub fn verify_kzg_w<E: Pairing, R: Rng + Send>(
             final_wkey.0.into_group(),
             v_srs.h_alpha,
             wkey_opening.0,
-            &rng,
-            w1clone,
+            rng,
+            checks,
         ),
 
         // e(C_f * g^{-y}, h) = e(\pi, w2 * h^{-x})
@@ -671,8 +600,8 @@ pub fn verify_kzg_w<E: Pairing, R: Rng + Send>(
             final_wkey.1.into_group(),
             v_srs.h_beta,
             wkey_opening.1,
-            &rng,
-            w2clone,
+            rng,
+            checks,
         )
     };
 }
@@ -686,7 +615,7 @@ fn kzg_check_w<E: Pairing, R: Rng + Send>(
     wk: E::G2,
     pi: E::G1Affine,
     rng: &Mutex<R>,
-    checks: Sender<PairingCheck<E>>,
+    checks: &Mutex<Vec<PairingCheck<E>>>,
 ) {
     // KZG Check: e(C_f * g^{-y}, h) = e(\pi, wk * h^{-x})
     // Transformed, such that
@@ -698,11 +627,11 @@ fn kzg_check_w<E: Pairing, R: Rng + Send>(
     // wk - (x * h)
     let d = sub!(wk, &mul!(v_srs.h, x)).into_affine();
     let p = PairingCheck::rand(
-        &rng,
+        rng,
         &[(&a, &nh), (&pi, &d)],
         &<E as Pairing>::TargetField::one(),
     );
-    checks.send(p).unwrap();
+    checks.lock().unwrap().push(p);
 }
 
 /// Keeps track of the variables that have been sent by the prover and must
@@ -757,7 +686,7 @@ mod tests {
         // Poison each equation in turn, then the optional final-MSM sentinel.
         for bad in 0..=11 {
             let count = if bad == 10 { 11 } else { 10 };
-            let (send, receive) = unbounded();
+            let checks = Mutex::new(Vec::with_capacity(count));
             for index in 0..count {
                 let check = if index == bad {
                     PairingCheck::<Bn254>::new_invalid()
@@ -766,11 +695,16 @@ mod tests {
                 } else {
                     PairingCheck::new()
                 };
-                send.send(check).unwrap();
+                checks.lock().unwrap().push(check);
             }
-            drop(send);
             let mut consumed = 0;
-            let valid = verify_checks(receive.try_iter().inspect(|_| consumed += 1));
+            let valid = verify_checks(
+                checks
+                    .into_inner()
+                    .unwrap()
+                    .into_iter()
+                    .inspect(|_| consumed += 1),
+            );
             assert_eq!(consumed, count);
             assert_eq!(valid, bad == 11, "lost contribution {bad}");
         }

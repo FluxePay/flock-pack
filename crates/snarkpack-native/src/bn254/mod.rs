@@ -248,6 +248,28 @@ pub(crate) fn g1_batch_normalize(
     }
 }
 
+/// Montgomery batch inversion for guaranteed-nonzero `Fq` elements.
+#[inline]
+pub(crate) fn batch_invert_fq(vals: &mut [Fq], prefix: &mut [Fq]) {
+    let n = vals.len();
+    if n == 0 {
+        return;
+    }
+    prefix[0] = vals[0];
+    for i in 1..n {
+        prefix[i] = fq_mul(prefix[i - 1], vals[i]);
+    }
+    let mut inv_acc = prefix[n - 1]
+        .inverse()
+        .expect("nonzero Fq batch inversion input");
+    for i in (1..n).rev() {
+        let v = vals[i];
+        vals[i] = fq_mul(prefix[i - 1], inv_acc);
+        inv_acc = fq_mul(inv_acc, v);
+    }
+    vals[0] = inv_acc;
+}
+
 /// Zero-allocation batch normalization for BN254 `G2Projective` using interleaved CIOS `fq2_mul`.
 #[inline]
 pub(crate) fn g2_batch_normalize(

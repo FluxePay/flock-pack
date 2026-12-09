@@ -1634,17 +1634,23 @@ pub(crate) fn final_exponentiation_bn254(f: Fq12) -> Option<Fq12> {
     Some(fq12_mul(&y15, &y14))
 }
 
+/// Minimal NAF (LSB to MSB) of `6u + 2 = 29793968203157093288`:
+/// 65 entries with 21 nonzeros in `[0..64]`.
+pub(crate) const ATE_LOOP_COUNT_NAF: [i8; 65] = [
+    0, 0, 0, 1, 0, 1, 0, -1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 0, 1, 0, -1, 0, 0, 0, 0,
+    -1, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, -1, 0, -1, 0,
+    0, 0, 1, 0, 1, 1,
+];
+
 /// Fast cyclotomic exponentiation by `6u + 2` for BN254 `GT` membership checks.
 #[inline]
 pub(crate) fn cyclotomic_exp_six_u_plus_2(v: &Fq12) -> Fq12 {
-    const NAF: [i8; 65] = [
-        0, 0, 0, 1, 0, 1, 0, -1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 0, 1, 0, -1, 0, 0, 0,
-        0, -1, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, -1, 0,
-        -1, 0, 0, 0, 1, 0, 1, 1,
-    ];
     let v_inv = fq12_conjugate(v);
     let mut res = *v;
-    for &bit in NAF[..NAF.len() - 1].iter().rev() {
+    for &bit in ATE_LOOP_COUNT_NAF[..ATE_LOOP_COUNT_NAF.len() - 1]
+        .iter()
+        .rev()
+    {
         fq12_cyclotomic_square_in_place(&mut res);
         if bit > 0 {
             res = fq12_mul(&res, v);
@@ -1802,128 +1808,5 @@ mod tests {
             final_exponentiation_bn254(Fq12::one()),
             Some(Fq12::one())
         );
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_field_ops() {
-        use ark_bn254::{Fq12Config, Fq6Config};
-        use ark_ff::fields::{fp12_2over3over2::Fp12Config, fp6_3over2::Fp6Config};
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        fn orig_fq2_mul(a: Fq2, b: Fq2) -> Fq2 {
-            let v0 = a.c0 * b.c0;
-            let v1 = a.c1 * b.c1;
-            let c1 = (a.c0 + a.c1) * (b.c0 + b.c1) - v0 - v1;
-            Fq2::new(v0 - v1, c1)
-        }
-        fn orig_fp6_mul_by_01(x: &Fq6, c0: &Fq2, c1: &Fq2, c01: &Fq2) -> Fq6 {
-            let a_a = orig_fq2_mul(x.c0, *c0);
-            let b_b = orig_fq2_mul(x.c1, *c1);
-            let mut t1 = orig_fq2_mul(*c1, x.c1 + x.c2) - b_b;
-            Fq6Config::mul_fp2_by_nonresidue_in_place(&mut t1);
-            t1 += a_a;
-            let t3 = orig_fq2_mul(*c0, x.c0 + x.c2) - a_a + b_b;
-            let t2 = orig_fq2_mul(*c01, x.c0 + x.c1) - a_a - b_b;
-            Fq6::new(t1, t2, t3)
-        }
-        fn orig_mul_by_034_unit(f: &mut Fq12, c3: &Fq2, c4: &Fq2) {
-            let c34 = *c3 + c4;
-            let t0 = orig_fp6_mul_by_01(&f.c0, c3, c4, &c34);
-            let mut t1 = orig_fp6_mul_by_01(&f.c1, c3, c4, &c34);
-            f.c1 += &t0;
-            Fq12Config::mul_fp6_by_nonresidue_in_place(&mut t1);
-            f.c0 += &t1;
-        }
-
-        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0xBEEF);
-        let n = 100_000usize;
-        let a2 = Fq2::rand(&mut rng);
-        let b2 = Fq2::rand(&mut rng);
-        let a12 = Fq12::rand(&mut rng);
-        let c3a = Fq2::rand(&mut rng);
-        let c4a = Fq2::rand(&mut rng);
-        let c3b = Fq2::rand(&mut rng);
-        let c4b = Fq2::rand(&mut rng);
-
-        let a01 = [fq_limbs(a2.c0), fq_limbs(a2.c1)];
-        let a23 = [fq_limbs(b2.c0), fq_limbs(b2.c1)];
-        let b4 = [fq_limbs(c3a.c0), fq_limbs(c3a.c1), fq_limbs(c4a.c0), fq_limbs(c4a.c1)];
-        let b2_arr = [fq_limbs(b2.c0), fq_limbs(b2.c1)];
-
-        let t = Instant::now();
-        let mut r = a01[0];
-        for _ in 0..n {
-            let pair = [r, a01[1]];
-            r = imp::dot2_cios(black_box(&pair), black_box(&b2_arr));
-        }
-        let d_dot2 = t.elapsed().as_nanos() as f64 / n as f64;
-        black_box(r);
-
-        let t = Instant::now();
-        let mut r = a01[0];
-        for _ in 0..n {
-            let pair = [r, a01[1]];
-            r = imp::dot4_cios(black_box(&pair), black_box(&a23), black_box(&b4));
-        }
-        let d_dot4 = t.elapsed().as_nanos() as f64 / n as f64;
-        black_box(r);
-
-        let t = Instant::now();
-        let mut x = a2;
-        for _ in 0..n {
-            x = orig_fq2_mul(black_box(x), black_box(b2));
-        }
-        let d_orig_fq2 = t.elapsed().as_nanos() as f64 / n as f64;
-        black_box(x);
-
-        let t = Instant::now();
-        let mut x = a2;
-        for _ in 0..n {
-            x = fq2_mul(black_box(x), black_box(b2));
-        }
-        let d_new_fq2 = t.elapsed().as_nanos() as f64 / n as f64;
-        black_box(x);
-
-        let t = Instant::now();
-        let mut f = a12;
-        for _ in 0..n {
-            orig_mul_by_034_unit(&mut f, black_box(&c3a), black_box(&c4a));
-            orig_mul_by_034_unit(&mut f, black_box(&c3b), black_box(&c4b));
-        }
-        let d_orig_2line = t.elapsed().as_nanos() as f64 / n as f64;
-        black_box(f);
-
-        let t = Instant::now();
-        let mut f = a12;
-        for _ in 0..n {
-            mul_by_034_unit(&mut f, black_box(c3a), black_box(c4a));
-            mul_by_034_unit(&mut f, black_box(c3b), black_box(c4b));
-        }
-        let d_new_2line = t.elapsed().as_nanos() as f64 / n as f64;
-        black_box(f);
-
-        let m_fe = 500usize;
-        let t = Instant::now();
-        let mut out = a12;
-        for _ in 0..m_fe {
-            out = Bn254::final_exponentiation(MillerLoopOutput(black_box(out))).unwrap().0;
-        }
-        let d_orig_fe = t.elapsed().as_nanos() as f64 / (m_fe as f64 * 1000.0);
-        black_box(out);
-
-        let t = Instant::now();
-        let mut out = a12;
-        for _ in 0..m_fe {
-            out = final_exponentiation_bn254(black_box(out)).unwrap();
-        }
-        let d_new_fe = t.elapsed().as_nanos() as f64 / (m_fe as f64 * 1000.0);
-        black_box(out);
-
-        eprintln!("DOT dot2_cios={d_dot2:.1}ns dot4_cios={d_dot4:.1}ns");
-        eprintln!("OP fq2_mul: orig={d_orig_fq2:.1} ns  new={d_new_fq2:.1} ns");
-        eprintln!("OP 2x_line: orig={d_orig_2line:.1} ns  dot4_unit={d_new_2line:.1} ns");
-        eprintln!("OP final_exp: orig={d_orig_fe:.1} us  new={d_new_fe:.1} us");
     }
 }

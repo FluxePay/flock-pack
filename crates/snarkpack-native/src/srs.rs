@@ -7,7 +7,6 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, SerializationError
 use ark_std::Zero;
 use ark_std::{rand::Rng, One, UniformRand};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use zeroize::Zeroize;
 
@@ -95,7 +94,8 @@ impl<E: Pairing> PartialEq for GenericSRS<E> {
 
 impl<E: Pairing> PartialEq for VerifierSRS<E> {
     fn eq(&self, other: &Self) -> bool {
-        self.g == other.g
+        self.n == other.n
+            && self.g == other.g
             && self.h == other.h
             && self.g_alpha == other.g_alpha
             && self.g_beta == other.g_beta
@@ -105,12 +105,20 @@ impl<E: Pairing> PartialEq for VerifierSRS<E> {
 }
 
 impl<E: Pairing> ProverSRS<E> {
-    /// Returns true if commitment keys have the exact required length.
+    /// Returns true if commitment keys and power tables have the exact required lengths.
     /// It is necessary for the IPP scheme to work that commitment
     /// key have the exact same number of arguments as the number of proofs to
     /// aggregate.
     pub fn has_correct_len(&self, n: usize) -> bool {
-        self.vkey.has_correct_len(n) && self.wkey.has_correct_len(n)
+        let Some(two_n) = n.checked_mul(2) else {
+            return false;
+        };
+        self.vkey.has_correct_len(n)
+            && self.wkey.has_correct_len(n)
+            && self.g_alpha_powers_table.len() == two_n
+            && self.g_beta_powers_table.len() == two_n
+            && self.h_alpha_powers_table.len() == n
+            && self.h_beta_powers_table.len() == n
     }
 }
 
@@ -179,7 +187,7 @@ impl<E: Pairing> GenericSRS<E> {
     /// panics otherwise. The number of proofs must be inferior to half of the
     /// size of the generic srs otherwise it panics.
     pub fn specialize(&self, num_proofs: usize) -> (ProverSRS<E>, VerifierSRS<E>) {
-        assert!(num_proofs.is_power_of_two());
+        assert!(num_proofs >= 2 && num_proofs.is_power_of_two());
         let tn = 2 * num_proofs; // size of the CRS we need
         assert!(self.g_alpha_powers.len() >= tn);
         assert!(self.h_alpha_powers.len() >= tn);
@@ -197,13 +205,6 @@ impl<E: Pairing> GenericSRS<E> {
         let g_beta_powers_table = self.g_beta_powers[g_low..g_up].to_vec();
         let h_alpha_powers_table = self.h_alpha_powers[h_low..h_up].to_vec();
         let h_beta_powers_table = self.h_beta_powers[h_low..h_up].to_vec();
-
-        println!(
-            "\nPROVER SRS -- nun_proofs {}, tn {}, alpha_power_table {}\n",
-            num_proofs,
-            tn,
-            g_alpha_powers_table.len()
-        );
 
         let v1 = self.h_alpha_powers[h_low..h_up].to_vec();
         let v2 = self.h_beta_powers[h_low..h_up].to_vec();
@@ -237,59 +238,33 @@ impl<E: Pairing> GenericSRS<E> {
     }
 
     pub fn write<W: Write>(&self, mut writer: W) -> Result<(), Error> {
-        (self.g_alpha_powers.len() as u32).serialize_compressed(&mut writer)?;
-        write_vec(
-            &mut writer,
-            &self
-                .g_alpha_powers
-                .iter()
-                .map(|e| e.into_group())
-                .collect::<Vec<E::G1>>(),
-        )?;
-        write_vec(
-            &mut writer,
-            &self
-                .g_beta_powers
-                .iter()
-                .map(|e| e.into_group())
-                .collect::<Vec<E::G1>>(),
-        )?;
-        write_vec(
-            &mut writer,
-            &self
-                .h_alpha_powers
-                .iter()
-                .map(|e| e.into_group())
-                .collect::<Vec<E::G2>>(),
-        )?;
-        write_vec(
-            &mut writer,
-            &self
-                .h_beta_powers
-                .iter()
-                .map(|e| e.into_group())
-                .collect::<Vec<E::G2>>(),
-        )?;
+        let len = self.g_alpha_powers.len();
+        if self.g_beta_powers.len() != len
+            || self.h_alpha_powers.len() != len
+            || self.h_beta_powers.len() != len
+        {
+            return Err(Error::InvalidSRS("mismatched power vector lengths".into()));
+        }
+        let len_u32 = u32::try_from(len)
+            .map_err(|_| Error::InvalidSRS("SRS len overflows u32".into()))?;
+        len_u32.serialize_compressed(&mut writer)?;
+        write_vec(&mut writer, &self.g_alpha_powers)?;
+        write_vec(&mut writer, &self.g_beta_powers)?;
+        write_vec(&mut writer, &self.h_alpha_powers)?;
+        write_vec(&mut writer, &self.h_beta_powers)?;
         Ok(())
     }
 
-    /// Returns the hash over all powers of this generic srs.
-    pub fn hash(&self) -> Vec<u8> {
-        let mut v = Vec::new();
-        self.write(&mut v).expect("failed to compute hash");
-        Sha256::digest(&v).to_vec()
-    }
-
     pub fn read<R: Read>(mut reader: R) -> Result<Self, Error> {
-        let len = u32::deserialize_compressed(&mut reader).map_err(|e| Error::Serialization(e))?;
-        if len > MAX_SRS_SIZE as u32 {
-            return Err(Error::InvalidSRS("SRS len > maximum".to_string()));
+        let len = u32::deserialize_compressed(&mut reader)?;
+        if (len as usize) < 4 || (len as usize) > MAX_SRS_SIZE || !len.is_power_of_two() {
+            return Err(Error::InvalidSRS("invalid SRS len".to_string()));
         }
 
-        let g_alpha_powers = read_vec(len, &mut reader).map_err(|e| Error::Serialization(e))?;
-        let g_beta_powers = read_vec(len, &mut reader).map_err(|e| Error::Serialization(e))?;
-        let h_alpha_powers = read_vec(len, &mut reader).map_err(|e| Error::Serialization(e))?;
-        let h_beta_powers = read_vec(len, &mut reader).map_err(|e| Error::Serialization(e))?;
+        let g_alpha_powers = read_vec(len, &mut reader)?;
+        let g_beta_powers = read_vec(len, &mut reader)?;
+        let h_alpha_powers = read_vec(len, &mut reader)?;
+        let h_beta_powers = read_vec(len, &mut reader)?;
 
         Ok(Self {
             g_alpha_powers,
@@ -388,7 +363,7 @@ pub(crate) fn structured_generators_scalar_power<G: CurveGroup>(
     powers_of_g.into_iter().map(|v| v.into_affine()).collect()
 }
 
-fn write_vec<G: Group, W: Write>(mut w: W, v: &[G]) -> Result<(), SerializationError> {
+fn write_vec<G: CanonicalSerialize, W: Write>(mut w: W, v: &[G]) -> Result<(), SerializationError> {
     for p in v {
         p.serialize_compressed(&mut w)?;
     }
@@ -407,7 +382,7 @@ fn read_vec<G: CanonicalDeserialize, R: Read>(
 #[cfg(test)]
 mod test {
     use super::*;
-    use ark_bls12_381::Bls12_381 as Bls12;
+    use ark_bn254::Bn254;
     use rand_core::SeedableRng;
     use std::io::Cursor;
 
@@ -415,28 +390,45 @@ mod test {
     fn test_srs_invalid_length() {
         let mut rng = rand_chacha::ChaChaRng::seed_from_u64(0u64);
         let size = 8;
-        let srs = setup_fake_srs::<Bls12, _>(&mut rng, size);
+        let srs = setup_fake_srs::<Bn254, _>(&mut rng, size);
         let vec_len = srs.g_alpha_powers.len();
         let mut buffer = Vec::new();
         srs.write(&mut buffer).expect("writing to buffer failed");
-        // tryingout normal operations
-        GenericSRS::<Bls12>::read(&mut Cursor::new(&buffer)).expect("can't read the srs");
+        let roundtrip =
+            GenericSRS::<Bn254>::read(&mut Cursor::new(&buffer)).expect("can't read the srs");
+        assert_eq!(roundtrip, srs);
 
-        // trying to read the first size
         let read_size = u32::deserialize_compressed(Cursor::new(&buffer)).unwrap() as usize;
         assert_eq!(vec_len, read_size);
 
-        // remove the previous size from the bufer - u32 = 4 bytes
-        // and replace the size by appending the rest
-        let mut new_buffer = Vec::new();
-        let invalid_size = MAX_SRS_SIZE + 1;
-        (invalid_size as u32)
-            .serialize_compressed(&mut new_buffer)
-            .expect("failed to write invalid size");
-        buffer.drain(0..4);
-        new_buffer.append(&mut buffer);
-        GenericSRS::<Bls12>::read(&mut Cursor::new(&new_buffer))
-            .expect_err("this should have failed");
+        for invalid_size in [0usize, 2, 3, 6, MAX_SRS_SIZE + 1] {
+            let mut new_buffer = Vec::new();
+            (invalid_size as u32)
+                .serialize_compressed(&mut new_buffer)
+                .expect("failed to write invalid size");
+            new_buffer.extend_from_slice(&buffer[4..]);
+            GenericSRS::<Bn254>::read(&mut Cursor::new(&new_buffer))
+                .expect_err("invalid SRS length should have failed");
+        }
+
+        let mut mismatched = srs.clone();
+        mismatched.g_beta_powers.pop();
+        mismatched
+            .write(&mut Vec::new())
+            .expect_err("mismatched SRS vector lengths should fail to write");
+    }
+
+    #[test]
+    fn test_verifier_srs_partial_eq_checks_n() {
+        let mut rng = rand_chacha::ChaChaRng::seed_from_u64(1u64);
+        let srs = setup_fake_srs::<Bn254, _>(&mut rng, 8);
+        let (_, vs2) = srs.specialize(2);
+        let (_, vs4) = srs.specialize(4);
+        assert_ne!(vs2, vs4);
+        let mut vs2_clone = vs2.clone();
+        assert_eq!(vs2, vs2_clone);
+        vs2_clone.n = 4;
+        assert_ne!(vs2, vs2_clone);
     }
 }
 

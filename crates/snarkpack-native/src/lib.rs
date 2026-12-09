@@ -78,26 +78,6 @@ const AFFINE_BATCH: usize = 1024;
 /// vec[i+split]^scaler$. The `vec` vector is half of its size after this call.
 pub(crate) fn compress<C: AffineRepr>(vec: &mut Vec<C>, split: usize, scaler: &C::ScalarField) {
     let (left, right) = vec.split_at(split);
-    if let (Some(l), Some(r), Some(s)) = (
-        bn254::cast_slice::<C, ark_bn254::G1Affine>(left),
-        bn254::cast_slice::<C, ark_bn254::G1Affine>(right),
-        bn254::cast_ref::<C::ScalarField, ark_bn254::Fr>(scaler),
-    ) {
-        let decomp = bn254::glv::G1GlvDecomp::from_scalar(s);
-        let out = bn254::glv::fold_g1_with_decomp(l, r, &decomp);
-        *vec = bn254::cast_vec::<ark_bn254::G1Affine, C>(out).unwrap();
-        return;
-    }
-    if let (Some(l), Some(r), Some(s)) = (
-        bn254::cast_slice::<C, ark_bn254::G2Affine>(left),
-        bn254::cast_slice::<C, ark_bn254::G2Affine>(right),
-        bn254::cast_ref::<C::ScalarField, ark_bn254::Fr>(scaler),
-    ) {
-        let decomp = bn254::glv::G2GlvDecomp::from_scalar(s);
-        let out = bn254::glv::fold_g2_with_decomp(l, r, &decomp);
-        *vec = bn254::cast_vec::<ark_bn254::G2Affine, C>(out).unwrap();
-        return;
-    }
     let folded = left
         .par_iter()
         .zip(right.par_iter())
