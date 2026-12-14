@@ -1027,7 +1027,7 @@ impl AdditiveNttF128 {
 
         if fuse_reps {
             let batch_cap = live.min(4);
-            let mut buf = crate::scratch::take_f128(batch_cap * n_positions);
+            let mut buf = crate::scratch::slab_take_f128(batch_cap * n_positions);
             let twiddles: Vec<[F128; 15]> = (0..reps)
                 .map(|b| self.twiddles_4layer(start_layer, b))
                 .collect();
@@ -1116,7 +1116,7 @@ impl AdditiveNttF128 {
                 l0 += batch_cap;
             }
 
-            crate::scratch::give_f128(buf);
+            drop(buf);
             return q_to_unique
                 .into_iter()
                 .map(|ui| unique_rows[ui * num_lanes..(ui + 1) * num_lanes].to_vec())
@@ -1135,7 +1135,7 @@ impl AdditiveNttF128 {
             live.min(pool_match_lanes.min(max_lanes_for_mem)).max(1)
         };
 
-        let mut buf = crate::scratch::take_f128(batch_cap * d);
+        let mut buf = crate::scratch::slab_take_f128(batch_cap * d);
 
         let mut l0 = 0usize;
         while l0 < live {
@@ -1261,7 +1261,7 @@ impl AdditiveNttF128 {
             l0 += batch_cap;
         }
 
-        crate::scratch::give_f128(buf);
+        drop(buf);
 
         q_to_unique
             .into_iter()

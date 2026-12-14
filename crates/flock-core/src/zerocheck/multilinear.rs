@@ -88,7 +88,7 @@ use crate::{
     alloc_zeroed_vec,
     bits::lowest_one,
     field::{F128, F256Unreduced, PHI_8_TABLE},
-    scratch::take_f128,
+    scratch::{SlabBuf, slab_take_f128, take_f128},
     zerocheck::{
         PaddingRun, PaddingSpec,
         univariate_skip::{SplitEqGhash, build_eq, pack_bits},
@@ -1056,7 +1056,7 @@ pub fn fold_in_place_single(a: &mut Vec<F128>, challenge: F128) {
 ///
 /// Used at the tail of the multilinear-round sequence where the polynomial is
 /// small enough that parallel/fusion overhead outweighs benefit.
-pub fn fold_in_place_pair(a: &mut Vec<F128>, b: &mut Vec<F128>, challenge: F128) {
+fn fold_in_place_pair_slices(a: &mut [F128], b: &mut [F128], challenge: F128) -> usize {
     let n = a.len();
     assert_eq!(b.len(), n);
     // Any EVEN length folds exactly — the sparse tail resolves a deferred
@@ -1076,6 +1076,22 @@ pub fn fold_in_place_pair(a: &mut Vec<F128>, b: &mut Vec<F128>, challenge: F128)
         a[x] = a0 + challenge * (a1 + a0);
         b[x] = b0 + challenge * (b1 + b0);
     }
+    half
+}
+
+pub fn fold_in_place_pair(a: &mut Vec<F128>, b: &mut Vec<F128>, challenge: F128) {
+    let half = fold_in_place_pair_slices(a, b, challenge);
+    a.truncate(half);
+    b.truncate(half);
+}
+
+/// [`fold_in_place_pair`] over [`SlabBuf<F128>`] buffers.
+pub fn fold_in_place_pair_slab(
+    a: &mut SlabBuf<F128>,
+    b: &mut SlabBuf<F128>,
+    challenge: F128,
+) {
+    let half = fold_in_place_pair_slices(a, b, challenge);
     a.truncate(half);
     b.truncate(half);
 }
@@ -1691,6 +1707,22 @@ pub fn fold_and_round_pair_sparse_into(
 pub fn expand_to_dense(compact: &[F128], store: &LiveLayout, domain: usize) -> Vec<F128> {
     debug_assert_eq!(compact.len(), store.len());
     let mut out = take_f128(domain);
+    out.fill(F128::ZERO);
+    for (i, &(s, e)) in store.intervals().iter().enumerate() {
+        let off = store.offset_of(i);
+        out[s..e].copy_from_slice(&compact[off..off + (e - s)]);
+    }
+    out
+}
+
+/// Slab-backed counterpart of [`expand_to_dense`] for the multilinear tail.
+pub fn expand_to_dense_slab(
+    compact: &[F128],
+    store: &LiveLayout,
+    domain: usize,
+) -> SlabBuf<F128> {
+    debug_assert_eq!(compact.len(), store.len());
+    let mut out = slab_take_f128(domain);
     out.fill(F128::ZERO);
     for (i, &(s, e)) in store.intervals().iter().enumerate() {
         let off = store.offset_of(i);
@@ -3944,7 +3976,7 @@ pub fn fold2_packed_round4_sparse(
     rho2: F128,
     r_next: &[F128],
     domain: usize,
-) -> (Vec<F128>, Vec<F128>, F128, F128, LiveLayout) {
+) -> (SlabBuf<F128>, SlabBuf<F128>, F128, F128, LiveLayout) {
     let nc = table.n_chunks;
     assert_eq!(nc, 8);
     assert!(domain.is_power_of_two() && domain >= 4);
@@ -3977,8 +4009,8 @@ pub fn fold2_packed_round4_sparse(
 
     let pair_cover = shrink_intervals(groups.intervals());
     let store_out = LiveLayout::new(pair_cover.iter().map(|&(s, e)| (2 * s, 2 * e)).collect());
-    let mut a_out = take_f128(store_out.len());
-    let mut b_out = take_f128(store_out.len());
+    let mut a_out = slab_take_f128(store_out.len());
+    let mut b_out = slab_take_f128(store_out.len());
 
     const CHUNK: usize = 1 << 12;
     let live_total: usize = pair_cover.iter().map(|&(s, e)| e - s).sum();
@@ -4282,14 +4314,14 @@ pub fn uni_skip_fold_and_round_pair_optimized_packed_padded_streaming<
     k_skip: usize,
     table: &UniSkipFoldTable,
     mlv_challenges: &[F128],
-) -> (Vec<F128>, Vec<F128>, F128, F128) {
+) -> (SlabBuf<F128>, SlabBuf<F128>, F128, F128) {
     assert_eq!(k_skip, 6, "streaming fold-and-round-pair is k_skip=6 only");
     assert_eq!(table.n_chunks, 8);
     let n_out = 1usize << (m - k_skip);
     assert_eq!(mlv_challenges.len(), m - k_skip);
 
-    let mut a_folded = take_f128(n_out);
-    let mut b_folded = take_f128(n_out);
+    let mut a_folded = slab_take_f128(n_out);
+    let mut b_folded = slab_take_f128(n_out);
     a_folded
         .par_chunks_mut(1 << 16)
         .for_each(|c| c.fill(F128::ZERO));
@@ -4544,7 +4576,7 @@ pub fn fold2_packed_round4_sparse_streaming<S: crate::zerocheck::AbTileStream>(
     rho2: F128,
     r_next: &[F128],
     domain: usize,
-) -> (Vec<F128>, Vec<F128>, F128, F128, LiveLayout) {
+) -> (SlabBuf<F128>, SlabBuf<F128>, F128, F128, LiveLayout) {
     assert_eq!(table.n_chunks, 8);
     assert!(domain.is_power_of_two() && domain >= 4);
     assert_eq!(r_next.len(), domain.trailing_zeros() as usize);
@@ -4574,8 +4606,8 @@ pub fn fold2_packed_round4_sparse_streaming<S: crate::zerocheck::AbTileStream>(
 
     let pair_cover = shrink_intervals(groups.intervals());
     let store_out = LiveLayout::new(pair_cover.iter().map(|&(s, e)| (2 * s, 2 * e)).collect());
-    let mut a_out = take_f128(store_out.len());
-    let mut b_out = take_f128(store_out.len());
+    let mut a_out = slab_take_f128(store_out.len());
+    let mut b_out = slab_take_f128(store_out.len());
     let a_out_ptr = SendPtrF128(a_out.as_mut_ptr());
     let b_out_ptr = SendPtrF128(b_out.as_mut_ptr());
 
@@ -5084,7 +5116,7 @@ pub fn fold2_packed_round45_sparse(
     rho2: F128,
     r_next: &[F128],
     domain: usize,
-) -> (Vec<F128>, Vec<F128>, F128, F128, DeferredRoundMsg, LiveLayout) {
+) -> (SlabBuf<F128>, SlabBuf<F128>, F128, F128, DeferredRoundMsg, LiveLayout) {
     let nc = table.n_chunks;
     assert_eq!(nc, 8);
     assert!(domain.is_power_of_two() && domain >= 8);
@@ -5134,8 +5166,8 @@ pub fn fold2_packed_round45_sparse(
     let pair_cover = shrink_intervals(groups.intervals());
     let quad_cover = shrink_intervals(&pair_cover);
     let store_out = LiveLayout::new(quad_cover.iter().map(|&(s, e)| (4 * s, 4 * e)).collect());
-    let mut a_out = take_f128(store_out.len());
-    let mut b_out = take_f128(store_out.len());
+    let mut a_out = slab_take_f128(store_out.len());
+    let mut b_out = slab_take_f128(store_out.len());
 
     const CHUNK_QUADS: usize = 1 << 11;
     let live_quads: usize = quad_cover.iter().map(|&(s, e)| e - s).sum();
@@ -5231,7 +5263,7 @@ pub fn fold2_packed_round45_sparse_streaming<S: crate::zerocheck::AbTileStream>(
     rho2: F128,
     r_next: &[F128],
     domain: usize,
-) -> (Vec<F128>, Vec<F128>, F128, F128, DeferredRoundMsg, LiveLayout) {
+) -> (SlabBuf<F128>, SlabBuf<F128>, F128, F128, DeferredRoundMsg, LiveLayout) {
     assert_eq!(table.n_chunks, 8);
     assert!(domain.is_power_of_two() && domain >= 8);
     assert_eq!(r_next.len(), domain.trailing_zeros() as usize);
@@ -5280,8 +5312,8 @@ pub fn fold2_packed_round45_sparse_streaming<S: crate::zerocheck::AbTileStream>(
     let pair_cover = shrink_intervals(groups.intervals());
     let quad_cover = shrink_intervals(&pair_cover);
     let store_out = LiveLayout::new(quad_cover.iter().map(|&(s, e)| (4 * s, 4 * e)).collect());
-    let mut a_out = take_f128(store_out.len());
-    let mut b_out = take_f128(store_out.len());
+    let mut a_out = slab_take_f128(store_out.len());
+    let mut b_out = slab_take_f128(store_out.len());
     let a_out_ptr = SendPtrF128(a_out.as_mut_ptr());
     let b_out_ptr = SendPtrF128(b_out.as_mut_ptr());
 

@@ -3784,7 +3784,7 @@ impl CompiledTrace {
                 }
                 None => union.committed_words(),
             };
-            let mut q = flock_core::scratch::take_f128(q_len);
+            let mut q = flock_core::scratch::take_f128_persistent(q_len);
             q[dense_words..]
                 .par_chunks_mut(1 << 16)
                 .for_each(|c| c.fill(F128::ZERO));

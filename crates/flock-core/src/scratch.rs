@@ -57,8 +57,8 @@ const LARGE_F128_THRESHOLD: usize = 1 << 20;
 const PURGE_F128_THRESHOLD: usize = 1 << 28;
 
 /// Maximum un-purged large (`>= LARGE_F128_THRESHOLD`) element capacity kept
-/// warm and pre-faulted inside `POOL` (`1 << 29` `F128`s = 8 GiB, matching `PREWARM_BUDGET_BYTES`).
-const MAX_UNPURGED_LARGE_ELEMS: usize = 1 << 29;
+/// warm and pre-faulted inside `POOL` (`1 << 28` `F128`s = 4 GiB).
+const MAX_UNPURGED_LARGE_ELEMS: usize = 1 << 28;
 
 /// Maximum number of large (`>= LARGE_F128_THRESHOLD`) buffers retained in `POOL`.
 const MAX_POOLED_LARGE: usize = 32;
@@ -642,10 +642,11 @@ mod slab_os {
     }
 }
 
-/// Return a buffer to the pool for reuse without `MADV_DONTNEED` purging,
-/// keeping persistent buffers (`q`, `L1..Lr`, etc.) warm across phases and proves.
+/// Return a buffer to the pool for reuse. Buffers above [`PURGE_F128_THRESHOLD`]
+/// (or exceeding [`MAX_UNPURGED_LARGE_ELEMS`]) purge physical backing pages via
+/// `MADV_DONTNEED` outside any pool lock.
 pub fn give_f128(v: Vec<F128>) {
-    give_f128_inner(v, 0, false, MAX_POOLED_LARGE_ELEMS);
+    give_f128_inner(v, 0, true, PURGE_F128_THRESHOLD);
 }
 
 fn give_f128_inner(mut v: Vec<F128>, tag: u64, allow_purge: bool, min_purge_elems: usize) {
@@ -696,7 +697,59 @@ pub fn take_f128_tagged(n: usize, tag: u64) -> (Vec<F128>, bool) {
 /// [`give_f128`]-with-provenance: the caller vouches that `v`'s bytes are a
 /// complete output of the layout named by `tag` (see [`take_f128_tagged`]).
 pub fn give_f128_tagged(v: Vec<F128>, tag: u64) {
-    give_f128_inner(v, tag, false, MAX_POOLED_LARGE_ELEMS);
+    give_f128_inner(v, tag, true, PURGE_F128_THRESHOLD);
+}
+
+static PERSISTENT_Q: Mutex<Vec<PooledBuf<F128>>> = Mutex::new(Vec::new());
+const MAX_PERSISTENT_Q: usize = 2;
+
+/// Take a length-`n` `F128` buffer from the dedicated persistent `q` slot
+/// (never purged via `MADV_DONTNEED` and never hijacked by transient `POOL`
+/// allocations), falling back to a fresh zeroed allocation on the first prove.
+pub fn take_f128_persistent(n: usize) -> Vec<F128> {
+    if n >= LARGE_F128_THRESHOLD {
+        let picked = {
+            let mut q_pool = PERSISTENT_Q.lock().unwrap();
+            let mut best: Option<usize> = None;
+            for (i, entry) in q_pool.iter().enumerate() {
+                let cap = entry.capacity();
+                if cap >= n
+                    && cap <= n.saturating_add(n / 2)
+                    && best.is_none_or(|b| cap < q_pool[b].capacity())
+                {
+                    best = Some(i);
+                }
+            }
+            best.map(|i| q_pool.swap_remove(i))
+        };
+        if let Some(entry) = picked {
+            return entry.into_initialized_vec(n, 1 << 16);
+        }
+    }
+    alloc_zeroed_vec(n)
+}
+
+/// Return the persistent `q` witness buffer without `MADV_DONTNEED` purging,
+/// keeping its backing pages warm across samples without occupying `POOL`.
+pub fn give_f128_persistent(v: Vec<F128>) {
+    if v.capacity() < LARGE_F128_THRESHOLD {
+        give_f128(v);
+        return;
+    }
+    let evicted = {
+        let mut q_pool = PERSISTENT_Q.lock().unwrap();
+        q_pool.push(PooledBuf::from_vec(v, 0, false));
+        let mut evicted = Vec::new();
+        while q_pool.len() > MAX_PERSISTENT_Q {
+            if let Some((victim, _)) = q_pool.iter().enumerate().min_by_key(|(_, e)| e.capacity()) {
+                evicted.push(q_pool.swap_remove(victim));
+            } else {
+                break;
+            }
+        }
+        evicted
+    };
+    drop(evicted);
 }
 
 /// [`take_f128`] for `F256` buffers, SHARING the F128 pool: an F256 array is
@@ -1473,6 +1526,83 @@ impl<T: SlabElement> SlabBuf<T> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Wrap an existing `Vec<T>` as a `SlabBuf<T>` (returning it via
+    /// `T::give_fallback` on drop).
+    pub fn from_vec(v: Vec<T>) -> Self {
+        if v.capacity() == 0 {
+            Self::empty()
+        } else {
+            Self {
+                inner: SlabBufInner::Vec(v),
+            }
+        }
+    }
+
+    /// Shorten the logical view of the buffer to `min(self.len(), new_len)`.
+    /// For slab-backed buffers the full underlying slab slice is still returned
+    /// on drop.
+    pub fn truncate(&mut self, new_len: usize) {
+        match &mut self.inner {
+            SlabBufInner::Empty => {}
+            SlabBufInner::Vec(v) => v.truncate(new_len),
+            SlabBufInner::Slab { len, .. } => {
+                *len = (*len).min(new_len);
+            }
+        }
+    }
+}
+
+impl<T: SlabElement> From<Vec<T>> for SlabBuf<T> {
+    fn from(v: Vec<T>) -> Self {
+        Self::from_vec(v)
+    }
+}
+
+impl<T: SlabElement + core::fmt::Debug> core::fmt::Debug for SlabBuf<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T: SlabElement + PartialEq> PartialEq for SlabBuf<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: SlabElement + PartialEq> PartialEq<[T]> for SlabBuf<T> {
+    fn eq(&self, other: &[T]) -> bool {
+        &**self == other
+    }
+}
+
+impl<T: SlabElement + PartialEq> PartialEq<Vec<T>> for SlabBuf<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+impl<T: SlabElement + PartialEq> PartialEq<SlabBuf<T>> for Vec<T> {
+    fn eq(&self, other: &SlabBuf<T>) -> bool {
+        self.as_slice() == &**other
+    }
+}
+
+impl<'a, T: SlabElement> IntoIterator for &'a SlabBuf<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T: SlabElement> IntoIterator for &'a mut SlabBuf<T> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
 }
 
 impl<T: SlabElement> Deref for SlabBuf<T> {
@@ -1575,6 +1705,7 @@ pub fn slab_take_zeroed_f128(n: usize) -> SlabBuf<F128> {
 /// Release every pooled buffer back to the OS.
 pub fn clear() {
     POOL.lock().unwrap().clear();
+    PERSISTENT_Q.lock().unwrap().clear();
     U8_POOL.lock().unwrap().clear();
     ZERO_POOL.lock().unwrap().clear();
     HASH_POOL.lock().unwrap().clear();
@@ -2087,8 +2218,23 @@ mod tests {
         b.fill(F128::new(0xCAFE, 0xBABE));
         drop(a);
         drop(b);
-        let z = slab_take_zeroed_f128(1024);
+        let mut z = slab_take_zeroed_f128(1024);
         assert_eq!(z.len(), 1024);
         assert!(z.iter().all(|w| w.is_zero()));
+        z.truncate(256);
+        assert_eq!(z.len(), 256);
+        drop(z);
+
+        let n = LARGE_F128_THRESHOLD + 777;
+        let q = super::take_f128_persistent(n);
+        let q_ptr = q.as_ptr();
+        super::give_f128_persistent(q);
+        // Transient `take_f128` must not hijack the dedicated persistent `q` slot.
+        let t = take_f128(n);
+        assert_ne!(t.as_ptr(), q_ptr);
+        super::give_f128(t);
+        let q2 = super::take_f128_persistent(n);
+        assert_eq!(q2.as_ptr(), q_ptr);
+        super::give_f128_persistent(q2);
     }
 }

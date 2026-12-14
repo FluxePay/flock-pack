@@ -29,7 +29,7 @@ use crate::{
     challenger::Challenger,
     field::{F8, F128},
     ntt::{AdditiveNttGf8, InvNttTableByteSingleGf8},
-    scratch::{give_f128, take_f128},
+    scratch::{SlabBuf, slab_take_f128},
     zerocheck::univariate_skip_optimized::{
         round1_shift_reduce_extract_c_packed_padded_with_s_hat_v,
         round1_shift_reduce_extract_c_streaming_with_s_hat_v,
@@ -46,8 +46,9 @@ pub mod univariate_skip;
 pub mod univariate_skip_optimized;
 
 use multilinear::{
-    UniSkipFoldTable, eval_deferred_round_msg, expand_to_dense, fold_and_compute_round_pair_into,
-    fold_and_round_pair_sparse_into, fold_in_place_pair, fold1_lookahead_into,
+    UniSkipFoldTable, eval_deferred_round_msg, expand_to_dense_slab,
+    fold_and_compute_round_pair_into, fold_and_round_pair_sparse_into, fold_in_place_pair_slab,
+    fold1_lookahead_into,
     fold2_compact_round45_into, fold2_lookahead_into, fold2_packed_round4_sparse_streaming,
     fold2_packed_round45_sparse_streaming, interpolate_at_z_combined,
     interpolate_at_z_on_lambda, lookahead_msg_first, lookahead_msg_second, round_pair_naive,
@@ -1218,8 +1219,8 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
         }
         let t_k = std::time::Instant::now();
         let n_groups = 1usize << (m - k_skip - 2);
-        let mut a_q = crate::scratch::take_f128(n_groups);
-        let mut b_q = crate::scratch::take_f128(n_groups);
+        let mut a_q = slab_take_f128(n_groups);
+        let mut b_q = slab_take_f128(n_groups);
         let mut r_next4 = vec![F128::ONE; n_mlv - 2];
         r_next4[1..].copy_from_slice(&r[k_skip + 3..]);
         let (m4_1, m4_inf, la5) = fold2_compact_round45_into(
@@ -1272,6 +1273,7 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             &mlv_arg,
             cp,
         );
+        let (a, b) = (SlabBuf::from_vec(a), SlabBuf::from_vec(b));
         // Round 2's message from the Y∈{0,1} columns — identical to the
         // classic kernel's return (mlv_arg[0] = ONE Convention A).
         let (m1a, mia) = lookahead_msg_first(&q, mlv_arg[1]);
@@ -1294,15 +1296,18 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
                 a_packed,
                 b_packed,
                 ..
-            } => uni_skip_fold_and_round_pair_optimized_packed_padded(
-                a_packed,
-                b_packed,
-                m,
-                k_skip,
-                &fold_table,
-                &mlv_arg,
-                padding,
-            ),
+            } => {
+                let (a, b, m1, mi) = uni_skip_fold_and_round_pair_optimized_packed_padded(
+                    a_packed,
+                    b_packed,
+                    m,
+                    k_skip,
+                    &fold_table,
+                    &mlv_arg,
+                    padding,
+                );
+                (SlabBuf::from_vec(a), SlabBuf::from_vec(b), m1, mi)
+            }
             ZcSource::Streaming { stream, .. } => {
                 uni_skip_fold_and_round_pair_optimized_packed_padded_streaming(
                     *stream,
@@ -1354,14 +1359,17 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             } else {
                 st.folded_pair_cover_len()
             };
-            (take_f128(cap), take_f128(cap))
+            (slab_take_f128(cap), slab_take_f128(cap))
         } else {
-            (Vec::new(), Vec::new())
+            (SlabBuf::empty(), SlabBuf::empty())
         }
     } else if a_mlv.len() >= 1024 {
-        (take_f128(a_mlv.len() / 2), take_f128(a_mlv.len() / 2))
+        (
+            slab_take_f128(a_mlv.len() / 2),
+            slab_take_f128(a_mlv.len() / 2),
+        )
     } else {
-        (Vec::new(), Vec::new())
+        (SlabBuf::empty(), SlabBuf::empty())
     };
 
     // `sparse_dirty` tracks whether the current buffers' dead regions hold
@@ -1442,10 +1450,10 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             r_next[1..].copy_from_slice(&r[k_skip + i + 2..]);
             let cap = st.folded2_quad_cover_len();
             if a_nxt.len() < cap {
-                give_f128(a_nxt);
-                give_f128(b_nxt);
-                a_nxt = take_f128(cap);
-                b_nxt = take_f128(cap);
+                a_nxt = SlabBuf::empty();
+                b_nxt = SlabBuf::empty();
+                a_nxt = slab_take_f128(cap);
+                b_nxt = slab_take_f128(cap);
             }
             let (m1a, mia, la_next, store_out) = multilinear::fold2_lookahead_sparse_into(
                 &a_mlv,
@@ -1488,19 +1496,19 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             if let Some(st) = store.take()
                 && sparse_dirty
             {
-                let a_full = expand_to_dense(&a_mlv, &st, domain);
-                let b_full = expand_to_dense(&b_mlv, &st, domain);
-                give_f128(replace(&mut a_mlv, a_full));
-                give_f128(replace(&mut b_mlv, b_full));
+                let a_full = expand_to_dense_slab(&a_mlv, &st, domain);
+                let b_full = expand_to_dense_slab(&b_mlv, &st, domain);
+                a_mlv = a_full;
+                b_mlv = b_full;
                 sparse_dirty = false;
                 if domain / 2 >= 1024 && a_nxt.len() < domain / 4 {
-                    give_f128(a_nxt);
-                    give_f128(b_nxt);
-                    a_nxt = take_f128(domain / 4);
-                    b_nxt = take_f128(domain / 4);
+                    a_nxt = SlabBuf::empty();
+                    b_nxt = SlabBuf::empty();
+                    a_nxt = slab_take_f128(domain / 4);
+                    b_nxt = slab_take_f128(domain / 4);
                 }
             }
-            fold_in_place_pair(&mut a_mlv, &mut b_mlv, rho_prev);
+            fold_in_place_pair_slab(&mut a_mlv, &mut b_mlv, rho_prev);
             domain = a_mlv.len();
             rho_prev = r2;
             continue;
@@ -1526,10 +1534,10 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
         {
             // Back to global indexing: scatter the live span into a full
             // padded buffer and zero the rest.
-            let a_full = expand_to_dense(&a_mlv, &st, domain);
-            let b_full = expand_to_dense(&b_mlv, &st, domain);
-            give_f128(replace(&mut a_mlv, a_full));
-            give_f128(replace(&mut b_mlv, b_full));
+            let a_full = expand_to_dense_slab(&a_mlv, &st, domain);
+            let b_full = expand_to_dense_slab(&b_mlv, &st, domain);
+            a_mlv = a_full;
+            b_mlv = b_full;
             // The ping-pong scratch shrank toward the compacted cap while
             // the tail ran sparse; the dense fold below slices
             // `a_nxt[..domain/2]`, so the scratch must re-grow with the
@@ -1538,10 +1546,10 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             // can force this exit at `domain >= 1024` even at gate = 1 —
             // interval ends round `st.len()` outward past the domain.
             if log_n_before >= 10 && a_nxt.len() < domain / 2 {
-                give_f128(a_nxt);
-                give_f128(b_nxt);
-                a_nxt = take_f128(domain / 2);
-                b_nxt = take_f128(domain / 2);
+                a_nxt = SlabBuf::empty();
+                b_nxt = SlabBuf::empty();
+                a_nxt = slab_take_f128(domain / 2);
+                b_nxt = slab_take_f128(domain / 2);
             }
             sparse_dirty = false;
         }
@@ -1550,10 +1558,10 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             let st = store.as_ref().expect("use_sparse implies store");
             let cap = st.folded_pair_cover_len();
             if a_nxt.len() < cap {
-                give_f128(a_nxt);
-                give_f128(b_nxt);
-                a_nxt = take_f128(cap);
-                b_nxt = take_f128(cap);
+                a_nxt = SlabBuf::empty();
+                b_nxt = SlabBuf::empty();
+                a_nxt = slab_take_f128(cap);
+                b_nxt = slab_take_f128(cap);
             }
             let (m1, mi, store_out) = fold_and_round_pair_sparse_into(
                 &a_mlv,
@@ -1593,7 +1601,7 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             b_mlv.truncate(half);
             (m1, mi)
         } else {
-            fold_in_place_pair(&mut a_mlv, &mut b_mlv, rho_prev);
+            fold_in_place_pair_slab(&mut a_mlv, &mut b_mlv, rho_prev);
             round_pair_naive(&a_mlv, &b_mlv, &r_next)
         };
 
@@ -1613,9 +1621,9 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
 
     // ---- 8. Final binding: one or (after a trailing lookahead pass) two
     // deferred challenges remain unfolded ----
-    fold_in_place_pair(&mut a_mlv, &mut b_mlv, rho_prev);
+    fold_in_place_pair_slab(&mut a_mlv, &mut b_mlv, rho_prev);
     if let Some(r2) = pending2 {
-        fold_in_place_pair(&mut a_mlv, &mut b_mlv, r2);
+        fold_in_place_pair_slab(&mut a_mlv, &mut b_mlv, r2);
     }
     debug_assert_eq!(a_mlv.len(), 1);
     debug_assert_eq!(b_mlv.len(), 1);
@@ -1637,12 +1645,12 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
     challenger.observe_f128(final_a_eval);
     challenger.observe_f128(final_b_eval);
 
-    // Recycle the four tail buffers (the two len-1 survivors still own their
-    // full round-2 capacity) for the next phase/prove.
-    give_f128(a_mlv);
-    give_f128(b_mlv);
-    give_f128(a_nxt);
-    give_f128(b_nxt);
+    // Recycle the four tail buffers immediately so `SCRATCH_SLAB` can reuse
+    // their ranges for downstream phases.
+    drop(a_mlv);
+    drop(b_mlv);
+    drop(a_nxt);
+    drop(b_nxt);
 
     if zc_timing {
         eprintln!(
