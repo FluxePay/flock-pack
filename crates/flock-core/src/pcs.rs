@@ -41,7 +41,7 @@ use ligerito::{
 };
 pub use pack::{LOG_PACKING, pack_witness};
 use rayon::{
-    current_num_threads, join,
+    current_num_threads,
     prelude::{
         IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSlice,
         ParallelSliceMut,
@@ -2499,93 +2499,82 @@ pub fn open_batch_merged<Ch: Challenger>(
         value: q_eval,
         eq_ind: DirectEqInd::EqPoint(rho.clone()),
     };
-    // FORK/JOIN: the assist and the inner open are SIBLINGS, not a chain.
-    // Both consume only `rho` and `q_eval` from the merged sumcheck above,
+    // FORK/JOIN (SEQUENTIAL): the assist and the inner open are SIBLINGS, not a
+    // chain. Both consume only `rho` and `q_eval` from the merged sumcheck above,
     // and neither reads the other's output — the assist's `V` is checked
-    // against the sumcheck's folded claim, not against the opening. So they
-    // run CONCURRENTLY on domain-separated chains: the assist takes a child
-    // seeded from the parent, the inner open continues on the parent, and
-    // the child's closing digest merges after. Sound for the same reason
-    // the wiring fork is: both branches bind only the prefix through ρ,
-    // which the fork point already covers.
-    //
-    // The merge is what binds the child's chain into the parent even though
-    // nothing samples after it here — keep it, so composing this open into
-    // a longer transcript stays sound without revisiting the fork.
+    // against the sumcheck's folded claim, not against the opening. The assist
+    // takes a domain-separated child forked BEFORE `inner` mutates `challenger`,
+    // `inner` runs first across all Rayon cores (freeing `q` once `li == 0`
+    // completes and avoiding L3/DRAM contention with `multipoint`), and then
+    // `multipoint` runs on `ch_a` and merges back into `challenger`.
     let mut ch_a = challenger.fork(b"flock-par-assist-v1");
     // The two-product multipoint replacement
     // (docs/multipoint-twisted-assist.tex): 128R + P claimed dual values +
     // one two-product sumcheck + ONE untwisted anchor, instead of a
     // per-statement assist — family K collapses, and every verifier piece
     // is a shape the recursion circuit already has.
-    let (frobenius, inner) = join(
-        || {
-            prove_multipoint_twisted_with_grinding(
-                &params,
-                &fclaims,
-                &gclaims,
-                &rho,
-                grinding.multipoint,
-                &mut ch_a,
-            )
-        },
-        || {
-            if commitment.params.profile.affine_fold() {
-                let num_lanes = commitment.params.num_ntts();
-                assert!(
-                    num_lanes <= 1usize << lig_config.initial_k,
-                    "the affine inner open: more lanes than 2^initial_k"
-                );
-                let affine = prove_affine_l0(
-                    lig_config,
-                    AffineL0::Lanes {
-                        witness: q,
-                        point: rho.clone(),
-                        gamma: F128::ONE,
-                        seeded_stats,
-                        num_lanes,
-                    },
-                    q_eval,
-                    &prover_data.codeword,
-                    &prover_data.merkle_tree,
-                    challenger,
-                );
-                BatchOpeningProofLigerito {
-                    ring_switches: Vec::new(),
-                    batching_nonces: Vec::new(),
-                    ligerito: LigeritoProof::from_affine(affine),
-                }
-            } else {
-                let q = if q.len() < (1usize << dense_log) {
-                    let mut padded = take_f128(1usize << dense_log);
-                    padded[..q.len()].copy_from_slice(&q);
-                    padded[q.len()..].fill(F128::ZERO);
-                    give_f128(q);
-                    padded
-                } else {
-                    q
-                };
-                open_batch_mixed_ligerito_seeded(
-                    q,
-                    prover_data,
-                    commitment,
-                    &[],
-                    &[],
-                    &[pd],
-                    &PaddingSpec::dense(commitment.params.m),
-                    lig_config,
-                    grinding,
-                    seeded_stats,
-                    challenger,
-                )
-            }
-        },
+    let inner = if commitment.params.profile.affine_fold() {
+        let num_lanes = commitment.params.num_ntts();
+        assert!(
+            num_lanes <= 1usize << lig_config.initial_k,
+            "the affine inner open: more lanes than 2^initial_k"
+        );
+        let affine = prove_affine_l0(
+            lig_config,
+            AffineL0::Lanes {
+                witness: q,
+                point: rho.clone(),
+                gamma: F128::ONE,
+                seeded_stats,
+                num_lanes,
+            },
+            q_eval,
+            &prover_data.codeword,
+            &prover_data.merkle_tree,
+            challenger,
+        );
+        BatchOpeningProofLigerito {
+            ring_switches: Vec::new(),
+            batching_nonces: Vec::new(),
+            ligerito: LigeritoProof::from_affine(affine),
+        }
+    } else {
+        let q = if q.len() < (1usize << dense_log) {
+            let mut padded = take_f128(1usize << dense_log);
+            padded[..q.len()].copy_from_slice(&q);
+            padded[q.len()..].fill(F128::ZERO);
+            give_f128(q);
+            padded
+        } else {
+            q
+        };
+        open_batch_mixed_ligerito_seeded(
+            q,
+            prover_data,
+            commitment,
+            &[],
+            &[],
+            &[pd],
+            &PaddingSpec::dense(commitment.params.m),
+            lig_config,
+            grinding,
+            seeded_stats,
+            challenger,
+        )
+    };
+    let frobenius = prove_multipoint_twisted_with_grinding(
+        &params,
+        &fclaims,
+        &gclaims,
+        &rho,
+        grinding.multipoint,
+        &mut ch_a,
     );
     challenger.merge_child(ch_a);
     if trace {
         eprintln!(
-            "  [open_merged] coeffs + (multipoint assist ∥ inner open): {:6.2} ms \
-             (join wall {:6.2} ms = max of the two branches)",
+            "  [open_merged] coeffs + (inner open -> multipoint assist): {:6.2} ms \
+             (wall {:6.2} ms)",
             t.elapsed().as_secs_f64() * 1e3,
             t_assist.elapsed().as_secs_f64() * 1e3
         );

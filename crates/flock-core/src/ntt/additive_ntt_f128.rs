@@ -141,6 +141,106 @@ pub struct AdditiveNttF128 {
     evals: Vec<Vec<F128>>,
 }
 
+struct PrunedLeaf {
+    global_block: usize,
+    base_pos: usize,
+    u_lo: usize,
+    u_hi: usize,
+}
+
+fn collect_active_leaves(unique_qs: &[usize], sub_d: usize) -> Vec<PrunedLeaf> {
+    let mut leaves = Vec::with_capacity(unique_qs.len());
+    let mut cursor = 0usize;
+    while cursor < unique_qs.len() {
+        let g = unique_qs[cursor] / sub_d;
+        let end_pos = (g + 1) * sub_d;
+        let count = unique_qs[cursor..].partition_point(|&p| p < end_pos);
+        debug_assert!(count > 0);
+        leaves.push(PrunedLeaf {
+            global_block: g,
+            base_pos: g * sub_d,
+            u_lo: cursor,
+            u_hi: cursor + count,
+        });
+        cursor += count;
+    }
+    leaves
+}
+
+fn count_active_blocks(unique_qs: &[usize], sub_d: usize) -> usize {
+    let mut count = 0usize;
+    let mut cursor = 0usize;
+    while cursor < unique_qs.len() {
+        let g = unique_qs[cursor] / sub_d;
+        let end_pos = (g + 1) * sub_d;
+        cursor += unique_qs[cursor..].partition_point(|&p| p < end_pos);
+        count += 1;
+    }
+    count
+}
+
+fn group_leaves_by_b0(
+    leaves: &[PrunedLeaf],
+    top_steps: usize,
+    sub_d: usize,
+    max_elems: usize,
+) -> Vec<(usize, usize)> {
+    let max_group_leaves = (max_elems / sub_d.max(1)).max(1);
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    while start < leaves.len() {
+        let mut end = start;
+        loop {
+            let b0 = leaves[end].global_block >> top_steps;
+            let mut b0_end = end + 1;
+            while b0_end < leaves.len() && (leaves[b0_end].global_block >> top_steps) == b0 {
+                b0_end += 1;
+            }
+            if end > start && b0_end - start > max_group_leaves {
+                break;
+            }
+            end = b0_end;
+            if end == leaves.len() || end - start >= max_group_leaves {
+                break;
+            }
+        }
+        groups.push((start, end));
+        start = end;
+    }
+    groups
+}
+
+fn build_pruned_nodes<'a>(
+    leaf_buf: &'a mut [F128],
+    sub_d: usize,
+    batch_cap: usize,
+    leaves: &[PrunedLeaf],
+    unique_qs: &'a [usize],
+    mut rem_rows: &'a mut [F128],
+    num_lanes: usize,
+) -> Vec<PrunedNode<'a>> {
+    let chunk_len = sub_d * batch_cap;
+    let base_u = leaves.first().map_or(0, |l| l.u_lo);
+    let mut prev_u = base_u;
+    let mut init_nodes = Vec::with_capacity(leaves.len());
+    for (leaf, sub) in leaves.iter().zip(leaf_buf.chunks_exact_mut(chunk_len)) {
+        debug_assert_eq!(leaf.u_lo, prev_u);
+        let count = leaf.u_hi - leaf.u_lo;
+        let (out_leaf, rest) = rem_rows.split_at_mut(count * num_lanes);
+        rem_rows = rest;
+        prev_u = leaf.u_hi;
+        init_nodes.push(PrunedNode {
+            sub,
+            base_pos: leaf.base_pos,
+            global_block: leaf.global_block,
+            qs: &unique_qs[leaf.u_lo..leaf.u_hi],
+            out: out_leaf,
+        });
+    }
+    debug_assert!(rem_rows.is_empty());
+    init_nodes
+}
+
 struct PrunedNode<'a> {
     sub: &'a mut [F128],
     base_pos: usize,
@@ -1004,40 +1104,18 @@ impl AdditiveNttF128 {
         let u = unique_qs.len();
         let mut unique_rows = vec![F128::ZERO; u * num_lanes];
 
-        // When `fused4_lane_major_ok` holds and `4 * n_positions <= 4 GiB`, fuse all
-        // `reps` top blocks into a single `4 * n_positions` buffer (`== batch_buf`
-        // in `POOL` from `commit_lane_major_streaming`), reading & transposing `q`
-        // only ONCE per lane instead of `reps` times.
+        const MAX_ELEMS: usize = 1usize << 27;
+
+        let c0 = log2_pow2(d);
         let fused4_ok = cfg!(all(
             target_arch = "x86_64",
             target_feature = "vpclmulqdq",
             any(target_feature = "avx512f", target_feature = "avx2")
         ));
-        let fused4_lane_major_ok = cfg!(all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            target_feature = "vpclmulqdq",
-            not(target_feature = "avx512f")
-        )) && c0 >= 4;
 
-        let fuse_reps = fused4_lane_major_ok
-            && reps >= 2
-            && reps <= 8
-            && 4usize.saturating_mul(n_positions) <= (1usize << 28);
-
-        if fuse_reps {
-            let batch_cap = live.min(4);
-            let mut buf = crate::scratch::take_f128(batch_cap * n_positions);
-            let twiddles: Vec<[F128; 15]> = (0..reps)
-                .map(|b| self.twiddles_4layer(start_layer, b))
-                .collect();
-            let sixteenth = d >> 4;
-            let l2_rows = ((256 << 10) / (16 * batch_cap * 16)).clamp(4, 32);
-            let tile_rows = (l2_rows & !3).max(4);
-            let num_tiles = sixteenth.div_ceil(tile_rows);
-
-            // Pre-partition `unique_qs` by top-level replica `b0 in 0..reps`.
-            let mut b0_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(reps);
+        if c0 < 4 {
+            let batch_cap = live;
+            let mut buf = vec![F128::ZERO; d * batch_cap];
             let mut cursor = 0usize;
             for b0 in 0..reps {
                 if cursor == unique_qs.len() {
@@ -1045,113 +1123,6 @@ impl AdditiveNttF128 {
                 }
                 let block_start_pos = b0 * d;
                 let block_end_pos = block_start_pos + d;
-                let rel_end = unique_qs[cursor..].partition_point(|&p| p < block_end_pos);
-                if rel_end > 0 {
-                    b0_ranges.push((b0, cursor, cursor + rel_end));
-                    cursor += rel_end;
-                }
-            }
-
-            let mut l0 = 0usize;
-            while l0 < live {
-                let batch_live = (live - l0).min(batch_cap);
-                let q_batch = &q[l0 * d..(l0 + batch_live) * d];
-                let q_addr = q_batch.as_ptr() as usize;
-                let cw_addr = buf.as_mut_ptr() as usize;
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx2",
-                    target_feature = "vpclmulqdq",
-                    not(target_feature = "avx512f")
-                ))]
-                {
-                    if num_tiles <= 1 || sixteenth < 64 {
-                        unsafe {
-                            kernels::butterfly_fused_4layer_from_lane_major_tile(
-                                q_addr as *const F128,
-                                cw_addr as *mut F128,
-                                d,
-                                batch_cap,
-                                batch_live,
-                                0,
-                                sixteenth,
-                                &twiddles,
-                            );
-                        }
-                    } else {
-                        (0..num_tiles).into_par_iter().for_each(|tile| {
-                            let row_start = tile * tile_rows;
-                            let row_end = (row_start + tile_rows).min(sixteenth);
-                            unsafe {
-                                kernels::butterfly_fused_4layer_from_lane_major_tile(
-                                    q_addr as *const F128,
-                                    cw_addr as *mut F128,
-                                    d,
-                                    batch_cap,
-                                    batch_live,
-                                    row_start,
-                                    row_end,
-                                    &twiddles,
-                                );
-                            }
-                        });
-                    }
-                }
-                let _ = (q_addr, cw_addr, num_tiles, tile_rows, &twiddles);
-
-                self.pruned_subtree_eval_multi_b0(
-                    &mut buf,
-                    d,
-                    start_layer + 4,
-                    log_d,
-                    batch_cap,
-                    batch_live,
-                    &b0_ranges,
-                    &unique_qs,
-                    &mut unique_rows,
-                    num_lanes,
-                    l0,
-                    fused4_ok,
-                );
-                l0 += batch_cap;
-            }
-
-            crate::scratch::give_f128(buf);
-            return q_to_unique
-                .into_iter()
-                .map(|ui| unique_rows[ui * num_lanes..(ui + 1) * num_lanes].to_vec())
-                .collect();
-        }
-
-        // Choose a lane batch stride whose `batch_cap * d` working buffer stays
-        // <= 2 GiB and aligns with `commit_lane_major_streaming`'s `4 * n_leaves`
-        // warm POOL buffer (`4 * reps * d`) when `d` is large.
-        let max_elems = 1usize << 27;
-        let max_lanes_for_mem = (max_elems / d.max(1)).max(1);
-        let pool_match_lanes = (4 * reps).max(4);
-        let batch_cap = if live <= pool_match_lanes && live * d <= max_elems {
-            live
-        } else {
-            live.min(pool_match_lanes.min(max_lanes_for_mem)).max(1)
-        };
-
-        let mut buf = crate::scratch::take_f128(batch_cap * d);
-
-        let mut l0 = 0usize;
-        while l0 < live {
-            let batch_live = (live - l0).min(batch_cap);
-            let q_batch = &q[l0 * d..(l0 + batch_live) * d];
-
-            // Partition `unique_qs` across replica blocks `b0 in 0..reps`
-            // (each block owns `[b0 * d, (b0 + 1) * d)`).
-            let mut cursor = 0usize;
-            for b0 in 0..reps {
-                if cursor == unique_qs.len() {
-                    break;
-                }
-                let block_start_pos = b0 * d;
-                let block_end_pos = block_start_pos + d;
-                debug_assert!(unique_qs[cursor] >= block_start_pos);
                 let rel_end = unique_qs[cursor..].partition_point(|&p| p < block_end_pos);
                 if rel_end == 0 {
                     continue;
@@ -1160,108 +1131,73 @@ impl AdditiveNttF128 {
                 let u_hi = cursor + rel_end;
                 cursor = u_hi;
 
-                let qs_b0 = &unique_qs[u_lo..u_hi];
-                let out_b0 = &mut unique_rows[u_lo * num_lanes..u_hi * num_lanes];
-
-                if fused4_lane_major_ok {
-                    let tw = [self.twiddles_4layer(start_layer, b0)];
-                    let sixteenth = d >> 4;
-                    let l2_rows = ((256 << 10) / (16 * batch_cap * 16)).clamp(4, 32);
-                    let tile_rows = (l2_rows & !3).max(4);
-                    let num_tiles = sixteenth.div_ceil(tile_rows);
-                    let q_addr = q_batch.as_ptr() as usize;
-                    let cw_addr = buf.as_mut_ptr() as usize;
-                    #[cfg(all(
-                        target_arch = "x86_64",
-                        target_feature = "avx2",
-                        target_feature = "vpclmulqdq",
-                        not(target_feature = "avx512f")
-                    ))]
-                    {
-                        if num_tiles <= 1 || sixteenth < 64 {
-                            // SAFETY: single tile owns all `0..sixteenth` rows of `buf` (`d * batch_cap`),
-                            // `q_batch` has length `batch_live * d`, and `tw` has length 1.
-                            unsafe {
-                                kernels::butterfly_fused_4layer_from_lane_major_tile(
-                                    q_addr as *const F128,
-                                    cw_addr as *mut F128,
-                                    d,
-                                    batch_cap,
-                                    batch_live,
-                                    0,
-                                    sixteenth,
-                                    &tw,
-                                );
-                            }
-                        } else {
-                            (0..num_tiles).into_par_iter().for_each(|tile| {
-                                let row_start = tile * tile_rows;
-                                let row_end = (row_start + tile_rows).min(sixteenth);
-                                // SAFETY: disjoint `row_start..row_end` tiles inside `buf`.
-                                unsafe {
-                                    kernels::butterfly_fused_4layer_from_lane_major_tile(
-                                        q_addr as *const F128,
-                                        cw_addr as *mut F128,
-                                        d,
-                                        batch_cap,
-                                        batch_live,
-                                        row_start,
-                                        row_end,
-                                        &tw,
-                                    );
-                                }
-                            });
-                        }
+                for p in 0..d {
+                    let row = &mut buf[p * batch_cap..(p + 1) * batch_cap];
+                    for lane in 0..live {
+                        row[lane] = q[lane * d + p];
                     }
-                    let _ = (q_addr, cw_addr, num_tiles, tile_rows, &tw);
-                    self.pruned_subtree_eval(
-                        &mut buf[..d * batch_cap],
-                        block_start_pos,
-                        start_layer + 4,
-                        log_d,
-                        b0 << 4,
-                        batch_cap,
-                        batch_live,
-                        qs_b0,
-                        out_b0,
-                        num_lanes,
-                        l0,
-                        fused4_ok,
-                        Some(4),
-                    );
-                } else {
-                    // Transpose `q_batch` into `buf[..d * batch_cap]`.
-                    for p in 0..d {
-                        let row = &mut buf[p * batch_cap..(p + 1) * batch_cap];
-                        for lane in 0..batch_live {
-                            row[lane] = q_batch[lane * d + p];
-                        }
-                        if batch_live < batch_cap {
-                            row[batch_live..].fill(F128::ZERO);
-                        }
-                    }
-                    self.pruned_subtree_eval(
-                        &mut buf[..d * batch_cap],
-                        block_start_pos,
-                        start_layer,
-                        log_d,
-                        b0,
-                        batch_cap,
-                        batch_live,
-                        qs_b0,
-                        out_b0,
-                        num_lanes,
-                        l0,
-                        fused4_ok,
-                        None,
-                    );
                 }
+                let node = PrunedNode {
+                    sub: &mut buf,
+                    base_pos: block_start_pos,
+                    global_block: b0,
+                    qs: &unique_qs[u_lo..u_hi],
+                    out: &mut unique_rows[u_lo * num_lanes..u_hi * num_lanes],
+                };
+                self.run_pruned_nodes(
+                    start_layer,
+                    log_d,
+                    batch_cap,
+                    live,
+                    num_lanes,
+                    0,
+                    fused4_ok,
+                    vec![node],
+                );
             }
-
-            l0 += batch_cap;
+        } else if c0 < 12 {
+            self.eval_positions_pruned_top4(
+                q,
+                num_lanes,
+                live,
+                d,
+                start_layer,
+                log_d,
+                &unique_qs,
+                &mut unique_rows,
+                fused4_ok,
+                MAX_ELEMS,
+            );
+        } else {
+            let num_active_d8 = count_active_blocks(&unique_qs, d >> 8);
+            if c0 >= 16 && num_active_d8 <= 256 {
+                self.eval_positions_pruned_top12(
+                    q,
+                    num_lanes,
+                    live,
+                    d,
+                    start_layer,
+                    log_d,
+                    &unique_qs,
+                    &mut unique_rows,
+                    fused4_ok,
+                    MAX_ELEMS,
+                );
+            } else {
+                self.eval_positions_pruned_top8(
+                    q,
+                    num_lanes,
+                    live,
+                    d,
+                    start_layer,
+                    log_d,
+                    &unique_qs,
+                    &mut unique_rows,
+                    fused4_ok,
+                    MAX_ELEMS,
+                );
+            }
         }
-
-        crate::scratch::give_f128(buf);
 
         q_to_unique
             .into_iter()
@@ -1270,116 +1206,534 @@ impl AdditiveNttF128 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn pruned_subtree_eval_multi_b0(
+    fn eval_positions_pruned_top4(
         &self,
-        buf: &mut [F128],
+        q: &[F128],
+        num_lanes: usize,
+        live: usize,
         d: usize,
-        root_layer: usize,
+        start_layer: usize,
         log_d: usize,
-        batch_cap: usize,
-        batch_live: usize,
-        b0_ranges: &[(usize, usize, usize)],
         unique_qs: &[usize],
         unique_rows: &mut [F128],
-        num_lanes: usize,
-        l0: usize,
         fused4_ok: bool,
+        max_elems: usize,
     ) {
-        let block_elems = d * batch_cap;
-        let mut init_nodes = Vec::with_capacity(b0_ranges.len() * 16);
-        let mut rem_rows = unique_rows;
-        let mut prev_u = 0usize;
-        let mut block_slices = buf.chunks_exact_mut(block_elems);
-        let mut prev_b0 = 0usize;
-        for &(b0, u_lo, u_hi) in b0_ranges {
-            for _ in prev_b0..b0 {
-                let _ = block_slices.next();
-            }
-            prev_b0 = b0 + 1;
-            let blk_sub = block_slices.next().expect("b0 block in bounds");
-            let (_, after_gap) = rem_rows.split_at_mut((u_lo - prev_u) * num_lanes);
-            let (out_b0, rest_rows) = after_gap.split_at_mut((u_hi - u_lo) * num_lanes);
-            rem_rows = rest_rows;
-            prev_u = u_hi;
-            split_pruned_node(
-                blk_sub,
-                b0 * d,
-                b0,
-                d,
-                batch_cap,
-                4,
-                &unique_qs[u_lo..u_hi],
-                out_b0,
-                num_lanes,
-                &mut init_nodes,
-            );
+        struct B0Top4 {
+            tw1: [F128; 15],
+            active_i0_mask: u16,
+            leaf_idx: [usize; 16],
         }
-        self.run_pruned_nodes(
-            root_layer,
-            log_d,
-            batch_cap,
-            batch_live,
-            num_lanes,
-            l0,
-            fused4_ok,
-            init_nodes,
-        );
+
+        let sub_d = d >> 4;
+        let leaves = collect_active_leaves(unique_qs, sub_d);
+        let groups = group_leaves_by_b0(&leaves, 4, sub_d, max_elems);
+        let nr = sub_d.min(16);
+        let num_tiles = sub_d / nr;
+
+        for (g_lo, g_hi) in groups {
+            let group_leaves = &leaves[g_lo..g_hi];
+            let max_lanes = (max_elems / (group_leaves.len() * sub_d).max(1)).max(1);
+            let batch_cap = live.min(4).min(max_lanes).max(1);
+
+            let mut b0s: Vec<B0Top4> = Vec::new();
+            let mut cur_b0 = usize::MAX;
+            for (rel_i, leaf) in group_leaves.iter().enumerate() {
+                let b0 = leaf.global_block >> 4;
+                let i0 = leaf.global_block & 15;
+                if b0 != cur_b0 {
+                    cur_b0 = b0;
+                    b0s.push(B0Top4 {
+                        tw1: self.twiddles_4layer(start_layer, b0),
+                        active_i0_mask: 0,
+                        leaf_idx: [usize::MAX; 16],
+                    });
+                }
+                let entry = b0s.last_mut().expect("b0 pushed");
+                entry.active_i0_mask |= 1u16 << i0;
+                entry.leaf_idx[i0] = rel_i;
+            }
+
+            let u_lo = group_leaves[0].u_lo;
+            let u_hi = group_leaves.last().expect("nonempty group").u_hi;
+            let mut leaf_buf = crate::scratch::slab_take_f128(group_leaves.len() * sub_d * batch_cap);
+
+            let mut l0 = 0usize;
+            while l0 < live {
+                let batch_live = (live - l0).min(batch_cap);
+                let q_batch = &q[l0 * d..(l0 + batch_live) * d];
+                let leaf_ptr = leaf_buf.as_mut_ptr() as usize;
+
+                let run_tile = |t0: &mut [F128], work: &mut [F128], tile: usize| {
+                    let row_start = tile * nr;
+                    // SAFETY: `q_batch` has `batch_live * d` elems, `t0`/`work` have `16 * nr * batch_cap`
+                    // elems, and distinct `tile`s write disjoint `[row_start..row_start + nr)` slices.
+                    unsafe {
+                        kernels::transpose_lane_major_pts_tile(
+                            q_batch.as_ptr(),
+                            t0.as_mut_ptr(),
+                            d,
+                            batch_cap,
+                            batch_live,
+                            sub_d,
+                            row_start,
+                            16,
+                            nr,
+                        );
+                        for b0 in &b0s {
+                            kernels::butterfly_fused_4layer_rows_io(
+                                t0.as_ptr(),
+                                work.as_mut_ptr(),
+                                nr,
+                                batch_cap,
+                                batch_live,
+                                0,
+                                nr,
+                                &b0.tw1,
+                            );
+                            let mut m0 = b0.active_i0_mask;
+                            while m0 != 0 {
+                                let i0 = m0.trailing_zeros() as usize;
+                                m0 &= m0 - 1;
+                                let leaf_i = b0.leaf_idx[i0];
+                                let dst_off = (leaf_i * sub_d + row_start) * batch_cap;
+                                core::ptr::copy_nonoverlapping(
+                                    work.as_ptr().add(i0 * nr * batch_cap),
+                                    (leaf_ptr as *mut F128).add(dst_off),
+                                    nr * batch_cap,
+                                );
+                            }
+                        }
+                    }
+                };
+
+                if num_tiles <= 1 || group_leaves.len() * sub_d < 4096 {
+                    let mut t0 = vec![F128::ZERO; 16 * nr * batch_cap];
+                    let mut work = vec![F128::ZERO; 16 * nr * batch_cap];
+                    for tile in 0..num_tiles {
+                        run_tile(&mut t0, &mut work, tile);
+                    }
+                } else {
+                    (0..num_tiles).into_par_iter().for_each_init(
+                        || {
+                            (
+                                vec![F128::ZERO; 16 * nr * batch_cap],
+                                vec![F128::ZERO; 16 * nr * batch_cap],
+                            )
+                        },
+                        |(t0, work), tile| run_tile(t0, work, tile),
+                    );
+                }
+
+                let init_nodes = build_pruned_nodes(
+                    &mut leaf_buf,
+                    sub_d,
+                    batch_cap,
+                    group_leaves,
+                    unique_qs,
+                    &mut unique_rows[u_lo * num_lanes..u_hi * num_lanes],
+                    num_lanes,
+                );
+                self.run_pruned_nodes(
+                    start_layer + 4,
+                    log_d,
+                    batch_cap,
+                    batch_live,
+                    num_lanes,
+                    l0,
+                    fused4_ok,
+                    init_nodes,
+                );
+
+                l0 += batch_cap;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn pruned_subtree_eval(
+    fn eval_positions_pruned_top8(
         &self,
-        root_buf: &mut [F128],
-        root_base_pos: usize,
-        root_layer: usize,
-        log_d: usize,
-        root_global_block: usize,
-        batch_cap: usize,
-        batch_live: usize,
-        qs_root: &[usize],
-        out_root: &mut [F128],
+        q: &[F128],
         num_lanes: usize,
-        l0: usize,
+        live: usize,
+        d: usize,
+        start_layer: usize,
+        log_d: usize,
+        unique_qs: &[usize],
+        unique_rows: &mut [F128],
         fused4_ok: bool,
-        already_split_step: Option<usize>,
+        max_elems: usize,
     ) {
-        let nodes = if let Some(pre_step) = already_split_step {
-            let parent_layer = root_layer - pre_step;
-            let parent_gb = root_global_block >> pre_step;
-            let parent_block_size = 1usize << (log_d - parent_layer);
-            let mut init = Vec::new();
-            split_pruned_node(
-                root_buf,
-                root_base_pos,
-                parent_gb,
-                parent_block_size,
-                batch_cap,
-                pre_step,
-                qs_root,
-                out_root,
-                num_lanes,
-                &mut init,
-            );
-            init
-        } else {
-            vec![PrunedNode {
-                sub: root_buf,
-                base_pos: root_base_pos,
-                global_block: root_global_block,
-                qs: qs_root,
-                out: out_root,
-            }]
-        };
-        self.run_pruned_nodes(
-            root_layer,
-            log_d,
-            batch_cap,
-            batch_live,
-            num_lanes,
-            l0,
-            fused4_ok,
-            nodes,
-        );
+        struct B0Top8 {
+            tw1: [F128; 15],
+            active_i0_mask: u16,
+            tw2: [[F128; 15]; 16],
+            active_i1_masks: [u16; 16],
+            leaf_idx: [[usize; 16]; 16],
+        }
+
+        let sub_d = d >> 8;
+        let leaves = collect_active_leaves(unique_qs, sub_d);
+        let groups = group_leaves_by_b0(&leaves, 8, sub_d, max_elems);
+        let nr = sub_d.min(8);
+        let num_tiles = sub_d / nr;
+
+        for (g_lo, g_hi) in groups {
+            let group_leaves = &leaves[g_lo..g_hi];
+            let max_lanes = (max_elems / (group_leaves.len() * sub_d).max(1)).max(1);
+            let batch_cap = live.min(4).min(max_lanes).max(1);
+
+            let mut b0s: Vec<B0Top8> = Vec::new();
+            let mut cur_b0 = usize::MAX;
+            for (rel_i, leaf) in group_leaves.iter().enumerate() {
+                let b0 = leaf.global_block >> 8;
+                let i0 = (leaf.global_block >> 4) & 15;
+                let i1 = leaf.global_block & 15;
+                if b0 != cur_b0 {
+                    cur_b0 = b0;
+                    b0s.push(B0Top8 {
+                        tw1: self.twiddles_4layer(start_layer, b0),
+                        active_i0_mask: 0,
+                        tw2: [[F128::ZERO; 15]; 16],
+                        active_i1_masks: [0; 16],
+                        leaf_idx: [[usize::MAX; 16]; 16],
+                    });
+                }
+                let entry = b0s.last_mut().expect("b0 pushed");
+                if (entry.active_i0_mask >> i0) & 1 == 0 {
+                    entry.active_i0_mask |= 1u16 << i0;
+                    entry.tw2[i0] = self.twiddles_4layer(start_layer + 4, (b0 << 4) + i0);
+                }
+                entry.active_i1_masks[i0] |= 1u16 << i1;
+                entry.leaf_idx[i0][i1] = rel_i;
+            }
+
+            let u_lo = group_leaves[0].u_lo;
+            let u_hi = group_leaves.last().expect("nonempty group").u_hi;
+            let mut leaf_buf = crate::scratch::slab_take_f128(group_leaves.len() * sub_d * batch_cap);
+
+            let mut l0 = 0usize;
+            while l0 < live {
+                let batch_live = (live - l0).min(batch_cap);
+                let q_batch = &q[l0 * d..(l0 + batch_live) * d];
+                let leaf_ptr = leaf_buf.as_mut_ptr() as usize;
+
+                let run_tile = |t0: &mut [F128], work: &mut [F128], tile: usize| {
+                    let row_start = tile * nr;
+                    // SAFETY: `q_batch` has `batch_live * d` elems, `t0`/`work` have `256 * nr * batch_cap`
+                    // elems, and distinct `tile`s write disjoint `[row_start..row_start + nr)` slices.
+                    unsafe {
+                        kernels::transpose_lane_major_pts_tile(
+                            q_batch.as_ptr(),
+                            t0.as_mut_ptr(),
+                            d,
+                            batch_cap,
+                            batch_live,
+                            sub_d,
+                            row_start,
+                            256,
+                            nr,
+                        );
+                        for b0 in &b0s {
+                            kernels::butterfly_fused_4layer_rows_io(
+                                t0.as_ptr(),
+                                work.as_mut_ptr(),
+                                16 * nr,
+                                batch_cap,
+                                batch_live,
+                                0,
+                                16 * nr,
+                                &b0.tw1,
+                            );
+                            let mut m0 = b0.active_i0_mask;
+                            while m0 != 0 {
+                                let i0 = m0.trailing_zeros() as usize;
+                                m0 &= m0 - 1;
+                                let i0_ptr = work.as_mut_ptr().add(i0 * 16 * nr * batch_cap);
+                                kernels::butterfly_fused_4layer_rows(
+                                    i0_ptr,
+                                    nr,
+                                    batch_cap,
+                                    batch_live,
+                                    0,
+                                    nr,
+                                    &b0.tw2[i0],
+                                );
+                                let mut m1 = b0.active_i1_masks[i0];
+                                while m1 != 0 {
+                                    let i1 = m1.trailing_zeros() as usize;
+                                    m1 &= m1 - 1;
+                                    let leaf_i = b0.leaf_idx[i0][i1];
+                                    let dst_off = (leaf_i * sub_d + row_start) * batch_cap;
+                                    core::ptr::copy_nonoverlapping(
+                                        i0_ptr.add(i1 * nr * batch_cap),
+                                        (leaf_ptr as *mut F128).add(dst_off),
+                                        nr * batch_cap,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if num_tiles <= 1 || group_leaves.len() * sub_d < 4096 {
+                    let mut t0 = vec![F128::ZERO; 256 * nr * batch_cap];
+                    let mut work = vec![F128::ZERO; 256 * nr * batch_cap];
+                    for tile in 0..num_tiles {
+                        run_tile(&mut t0, &mut work, tile);
+                    }
+                } else {
+                    (0..num_tiles).into_par_iter().for_each_init(
+                        || {
+                            (
+                                vec![F128::ZERO; 256 * nr * batch_cap],
+                                vec![F128::ZERO; 256 * nr * batch_cap],
+                            )
+                        },
+                        |(t0, work), tile| run_tile(t0, work, tile),
+                    );
+                }
+
+                let init_nodes = build_pruned_nodes(
+                    &mut leaf_buf,
+                    sub_d,
+                    batch_cap,
+                    group_leaves,
+                    unique_qs,
+                    &mut unique_rows[u_lo * num_lanes..u_hi * num_lanes],
+                    num_lanes,
+                );
+                self.run_pruned_nodes(
+                    start_layer + 8,
+                    log_d,
+                    batch_cap,
+                    batch_live,
+                    num_lanes,
+                    l0,
+                    fused4_ok,
+                    init_nodes,
+                );
+
+                l0 += batch_cap;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_positions_pruned_top12(
+        &self,
+        q: &[F128],
+        num_lanes: usize,
+        live: usize,
+        d: usize,
+        start_layer: usize,
+        log_d: usize,
+        unique_qs: &[usize],
+        unique_rows: &mut [F128],
+        fused4_ok: bool,
+        max_elems: usize,
+    ) {
+        struct B0Top12 {
+            tw1: [F128; 15],
+            active_i0_mask: u16,
+            tw2: [[F128; 15]; 16],
+            active_i1_masks: [u16; 16],
+            d8_idx: [[usize; 16]; 16],
+        }
+        struct D8Node {
+            tw3: [F128; 15],
+            active_i2_mask: u16,
+            leaf_idx: [usize; 16],
+        }
+
+        let sub_d = d >> 12;
+        let pt_stride = d >> 8;
+        let leaves = collect_active_leaves(unique_qs, sub_d);
+        let groups = group_leaves_by_b0(&leaves, 12, sub_d, max_elems);
+        let nr = if sub_d >= 128 { 8 } else { 4 };
+        let num_tiles = sub_d / nr;
+
+        for (g_lo, g_hi) in groups {
+            let group_leaves = &leaves[g_lo..g_hi];
+            let max_lanes = (max_elems / (group_leaves.len() * sub_d).max(1)).max(1);
+            let batch_cap = live.min(4).min(max_lanes).max(1);
+
+            let mut b0s: Vec<B0Top12> = Vec::new();
+            let mut d8s: Vec<D8Node> = Vec::new();
+            let mut cur_b0 = usize::MAX;
+            for (rel_i, leaf) in group_leaves.iter().enumerate() {
+                let b0 = leaf.global_block >> 12;
+                let i0 = (leaf.global_block >> 8) & 15;
+                let i1 = (leaf.global_block >> 4) & 15;
+                let i2 = leaf.global_block & 15;
+                if b0 != cur_b0 {
+                    cur_b0 = b0;
+                    b0s.push(B0Top12 {
+                        tw1: self.twiddles_4layer(start_layer, b0),
+                        active_i0_mask: 0,
+                        tw2: [[F128::ZERO; 15]; 16],
+                        active_i1_masks: [0; 16],
+                        d8_idx: [[usize::MAX; 16]; 16],
+                    });
+                }
+                let entry = b0s.last_mut().expect("b0 pushed");
+                if (entry.active_i0_mask >> i0) & 1 == 0 {
+                    entry.active_i0_mask |= 1u16 << i0;
+                    entry.tw2[i0] = self.twiddles_4layer(start_layer + 4, (b0 << 4) + i0);
+                }
+                if (entry.active_i1_masks[i0] >> i1) & 1 == 0 {
+                    entry.active_i1_masks[i0] |= 1u16 << i1;
+                    let d8i = d8s.len();
+                    entry.d8_idx[i0][i1] = d8i;
+                    d8s.push(D8Node {
+                        tw3: self.twiddles_4layer(start_layer + 8, (b0 << 8) | (i0 << 4) | i1),
+                        active_i2_mask: 0,
+                        leaf_idx: [usize::MAX; 16],
+                    });
+                }
+                let d8i = entry.d8_idx[i0][i1];
+                d8s[d8i].active_i2_mask |= 1u16 << i2;
+                d8s[d8i].leaf_idx[i2] = rel_i;
+            }
+
+            let u_lo = group_leaves[0].u_lo;
+            let u_hi = group_leaves.last().expect("nonempty group").u_hi;
+            let mut leaf_buf = crate::scratch::slab_take_f128(group_leaves.len() * sub_d * batch_cap);
+
+            let mut l0 = 0usize;
+            while l0 < live {
+                let batch_live = (live - l0).min(batch_cap);
+                let q_batch = &q[l0 * d..(l0 + batch_live) * d];
+                let leaf_ptr = leaf_buf.as_mut_ptr() as usize;
+
+                let run_tile = |t0: &mut [F128], work: &mut [F128], stage: &mut [F128], tile: usize| {
+                    let row_start = tile * nr;
+                    // SAFETY: `q_batch` has `batch_live * d` elems, `t0`/`work` have `256 * nr * batch_cap`
+                    // elems, `stage` has `d8s.len() * 16 * nr * batch_cap` elems, and distinct `tile`s
+                    // write disjoint `[row_start..row_start + nr)` slices of `leaf_buf`.
+                    unsafe {
+                        for i2 in 0..16 {
+                            kernels::transpose_lane_major_pts_tile(
+                                q_batch.as_ptr(),
+                                t0.as_mut_ptr(),
+                                d,
+                                batch_cap,
+                                batch_live,
+                                pt_stride,
+                                i2 * sub_d + row_start,
+                                256,
+                                nr,
+                            );
+                            for b0 in &b0s {
+                                kernels::butterfly_fused_4layer_rows_io(
+                                    t0.as_ptr(),
+                                    work.as_mut_ptr(),
+                                    16 * nr,
+                                    batch_cap,
+                                    batch_live,
+                                    0,
+                                    16 * nr,
+                                    &b0.tw1,
+                                );
+                                let mut m0 = b0.active_i0_mask;
+                                while m0 != 0 {
+                                    let i0 = m0.trailing_zeros() as usize;
+                                    m0 &= m0 - 1;
+                                    let i0_ptr = work.as_mut_ptr().add(i0 * 16 * nr * batch_cap);
+                                    kernels::butterfly_fused_4layer_rows(
+                                        i0_ptr,
+                                        nr,
+                                        batch_cap,
+                                        batch_live,
+                                        0,
+                                        nr,
+                                        &b0.tw2[i0],
+                                    );
+                                    let mut m1 = b0.active_i1_masks[i0];
+                                    while m1 != 0 {
+                                        let i1 = m1.trailing_zeros() as usize;
+                                        m1 &= m1 - 1;
+                                        let d8i = b0.d8_idx[i0][i1];
+                                        core::ptr::copy_nonoverlapping(
+                                            i0_ptr.add(i1 * nr * batch_cap),
+                                            stage.as_mut_ptr().add((d8i * 16 + i2) * nr * batch_cap),
+                                            nr * batch_cap,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        for (d8i, d8) in d8s.iter().enumerate() {
+                            let s_ptr = stage.as_mut_ptr().add(d8i * 16 * nr * batch_cap);
+                            kernels::butterfly_fused_4layer_rows(
+                                s_ptr,
+                                nr,
+                                batch_cap,
+                                batch_live,
+                                0,
+                                nr,
+                                &d8.tw3,
+                            );
+                            let mut m2 = d8.active_i2_mask;
+                            while m2 != 0 {
+                                let i2 = m2.trailing_zeros() as usize;
+                                m2 &= m2 - 1;
+                                let leaf_i = d8.leaf_idx[i2];
+                                let dst_off = (leaf_i * sub_d + row_start) * batch_cap;
+                                core::ptr::copy_nonoverlapping(
+                                    s_ptr.add(i2 * nr * batch_cap),
+                                    (leaf_ptr as *mut F128).add(dst_off),
+                                    nr * batch_cap,
+                                );
+                            }
+                        }
+                    }
+                };
+
+                let stage_elems = d8s.len() * 16 * nr * batch_cap;
+                if num_tiles <= 1 {
+                    let mut t0 = vec![F128::ZERO; 256 * nr * batch_cap];
+                    let mut work = vec![F128::ZERO; 256 * nr * batch_cap];
+                    let mut stage = vec![F128::ZERO; stage_elems];
+                    for tile in 0..num_tiles {
+                        run_tile(&mut t0, &mut work, &mut stage, tile);
+                    }
+                } else {
+                    (0..num_tiles).into_par_iter().for_each_init(
+                        || {
+                            (
+                                vec![F128::ZERO; 256 * nr * batch_cap],
+                                vec![F128::ZERO; 256 * nr * batch_cap],
+                                vec![F128::ZERO; stage_elems],
+                            )
+                        },
+                        |(t0, work, stage), tile| run_tile(t0, work, stage, tile),
+                    );
+                }
+
+                let init_nodes = build_pruned_nodes(
+                    &mut leaf_buf,
+                    sub_d,
+                    batch_cap,
+                    group_leaves,
+                    unique_qs,
+                    &mut unique_rows[u_lo * num_lanes..u_hi * num_lanes],
+                    num_lanes,
+                );
+                self.run_pruned_nodes(
+                    start_layer + 12,
+                    log_d,
+                    batch_cap,
+                    batch_live,
+                    num_lanes,
+                    l0,
+                    fused4_ok,
+                    init_nodes,
+                );
+
+                l0 += batch_cap;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3325,6 +3679,92 @@ mod tests {
                     got[qi].as_slice(),
                     &full[pos * t..(pos + 1) * t],
                     "eval_positions mismatch (log_dim={log_dim}, t={t}, live={live}, r={log_inv_rate}, pos={pos})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eval_positions_from_lane_major_pruned_regimes_and_sparse_qs() {
+        let mut rng = Rng::new(0x5A11_7140);
+
+        // 1. Degenerate cases: empty queries, zero live lanes, and reps = 1 (log_inv_rate = 0).
+        {
+            let d = 1usize << 10;
+            let ntt = AdditiveNttF128::standard(10);
+            let q = rand_vec(&mut rng, 5 * d);
+            assert!(ntt.eval_positions_from_lane_major(&q, 5, 3, d, 0, &[]).is_empty());
+            let zero_rows = ntt.eval_positions_from_lane_major(&q, 5, 0, d, 0, &[0, 7, d - 1]);
+            assert_eq!(zero_rows, vec![vec![F128::ZERO; 5]; 3]);
+
+            let mut expect = vec![F128::ZERO; d * 5];
+            for p in 0..d {
+                for lane in 0..3 {
+                    expect[p * 5 + lane] = q[lane * d + p];
+                }
+            }
+            ntt.forward_transform_interleaved_scalar(&mut expect, 5);
+            let qs = [d - 1, 3, 511, 3, 0];
+            let got = ntt.eval_positions_from_lane_major(&q, 5, 3, d, 0, &qs);
+            for (qi, &pos) in qs.iter().enumerate() {
+                assert_eq!(got[qi].as_slice(), &expect[pos * 5..(pos + 1) * 5]);
+            }
+        }
+
+        // 2. Large c0 >= 16 regimes:
+        //    - c0 = 16, r = 3 (reps = 8, n_pos = 2^19, top12 nr = 4) with sparse & dense >256 d8 queries
+        //    - c0 = 19, r = 3 (reps = 8, n_pos = 2^22, top12 nr = 8) with odd live < t
+        for (log_dim, t, live, log_inv_rate, n_queries) in [
+            (16usize, 7usize, 5usize, 3usize, 1usize),   // single sparse query in top12 (nr=4)
+            (16, 13, 11, 3, 400),                        // >256 active d8 blocks -> top8 fallback
+            (17, 17, 13, 2, 148),                        // top12 (sub_d=32, nr=4)
+            (19, 11, 9, 3, 148),                         // top12 (sub_d=128, nr=8), odd live=9
+        ] {
+            let d = 1usize << log_dim;
+            let reps = 1usize << log_inv_rate;
+            let n_pos = d * reps;
+            let log_d = log_dim + log_inv_rate;
+            let ntt = AdditiveNttF128::standard(log_d);
+            let mut q = vec![F128::ZERO; t * d];
+            for lane in 0..live {
+                for p in 0..d {
+                    q[lane * d + p] = rng.f128();
+                }
+            }
+
+            let mut full = vec![F128::ZERO; n_pos * t];
+            ntt.forward_transform_interleaved_from_lane_major_with(&mut full, &q, t, live, d, None);
+
+            let queries: Vec<usize> = if n_queries == 1 {
+                vec![(n_pos / 3) | 7]
+            } else if n_queries == 400 {
+                // Force >256 distinct d8 blocks across reps * 256 blocks.
+                let step_d8 = d >> 8;
+                (0..400)
+                    .map(|i| ((i * 5 + 3) % (reps * 256)) * step_d8 + (i % step_d8))
+                    .collect()
+            } else {
+                let mut qs = vec![n_pos - 1, 0, d + 17, n_pos / 2, 0];
+                for _ in 0..n_queries {
+                    qs.push((rng.next_u64() as usize) % n_pos);
+                }
+                qs
+            };
+
+            let got = ntt.eval_positions_from_lane_major(
+                &q,
+                t,
+                live,
+                d,
+                log_inv_rate,
+                &queries,
+            );
+            assert_eq!(got.len(), queries.len());
+            for (qi, &pos) in queries.iter().enumerate() {
+                assert_eq!(
+                    got[qi].as_slice(),
+                    &full[pos * t..(pos + 1) * t],
+                    "pruned eval_positions mismatch (log_dim={log_dim}, t={t}, live={live}, r={log_inv_rate}, pos={pos})"
                 );
             }
         }
