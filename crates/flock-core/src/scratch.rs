@@ -33,17 +33,24 @@ use crate::{
 };
 
 /// Element-count threshold (`1 << 20` `F128`s = 16 MiB) above which pooled
-/// buffers enforce a tight 1.5× capacity window (never hijacked by smaller
-/// requests) and [`drop_and_purge_f128`] discards pages on drop.
+/// buffers enforce a tight 1.5× capacity window for un-purged entries, purge
+/// physical backing pages on [`give_f128`] / [`release_f128`] / [`drop_and_purge_f128`],
+/// and never get hijacked by sub-threshold (`< 16 MiB`) requests.
 const LARGE_F128_THRESHOLD: usize = 1 << 20;
 
-/// Element-count threshold (`1 << 26` `F128`s = 1 GiB) above which
-/// [`release_f128`] and [`release_zeroed_f128`] immediately discard physical
-/// backing pages via `MADV_DONTNEED` before parking the virtual mapping in the
-/// pool. Keeping sub-GiB buffers resident preserves warm-prove page reuse at
-/// M <= 32, while multi-GiB buffers (e.g., 64 GiB sparse witnesses and 1–4 GiB
-/// GKR layers at N = 65,536) drop their physical RSS immediately.
-const PURGE_F128_THRESHOLD: usize = 1 << 26;
+/// Element-count threshold (`1 << 20` `F128`s = 16 MiB) above which
+/// [`give_f128`], [`release_f128`], and [`release_zeroed_f128`] immediately
+/// discard physical backing pages via `MADV_DONTNEED` (outside any pool lock)
+/// so sequential prover phases reuse virtual slots without stacking physical RSS.
+const PURGE_F128_THRESHOLD: usize = LARGE_F128_THRESHOLD;
+
+/// Maximum number of large (`>= LARGE_F128_THRESHOLD`) buffers retained in `POOL`.
+const MAX_POOLED_LARGE: usize = 12;
+
+/// Maximum cumulative virtual capacity (in `F128` elements: `2 << 30` = 32 GiB)
+/// of large buffers retained in `POOL`. Excess large entries are evicted and
+/// dropped outside `POOL.lock()`.
+const MAX_POOLED_LARGE_ELEMS: usize = 2 << 30;
 
 /// Element-count floor (`1 << 16` `F128`s = 1 MiB) below which untagged buffers
 /// are treated as tiny: they are not pooled once large buffers are present and
@@ -175,13 +182,25 @@ fn purge_f128_pages(v: &mut Vec<F128>, min_elems: usize) -> Option<(usize, usize
     unsafe { os_mem::purge_interior(v.as_mut_ptr().cast::<u8>(), cap_bytes) }
 }
 
+/// Discard the physical backing pages of a `u8` buffer whose capacity is at
+/// least `min_bytes` via `MADV_DONTNEED` on Linux while leaving its virtual
+/// allocation intact.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn purge_u8_pages(v: &mut Vec<u8>, min_bytes: usize) -> Option<(usize, usize)> {
+    let cap_bytes = v.capacity();
+    if cap_bytes < min_bytes || cap_bytes == 0 {
+        return None;
+    }
+    // SAFETY: `v` is uniquely owned and `u8: Zeroable`, so replacing strictly
+    // interior pages with demand-zero pages preserves element validity.
+    unsafe { os_mem::purge_interior(v.as_mut_ptr(), cap_bytes) }
+}
+
 /// Release a buffer back to the scratch pool, discarding physical backing pages
-/// (`MADV_DONTNEED` on Linux) for multi-GiB buffers (`>= 1 GiB`) so peak RSS
-/// drops immediately while sub-GiB buffers stay resident for warm-prove reuse.
-pub fn release_f128(mut v: Vec<F128>) {
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = purge_f128_pages(&mut v, PURGE_F128_THRESHOLD);
-    give_f128(v);
+/// (`MADV_DONTNEED` on Linux, outside `POOL.lock()`) for large buffers
+/// (`>= 16 MiB`) so peak RSS drops immediately between sequential phases.
+pub fn release_f128(v: Vec<F128>) {
+    give_f128_inner(v, 0, true);
 }
 
 /// Discard the physical backing pages of a large `F128` buffer (`>= 16 MiB`)
@@ -227,15 +246,17 @@ struct PooledBuf<T> {
     buf: Vec<MaybeUninit<T>>,
     init_len: usize,
     tag: u64,
+    purged: bool,
 }
 
 impl<T: Zeroable + Send> PooledBuf<T> {
-    fn from_vec(v: Vec<T>, tag: u64) -> Self {
+    fn from_vec(v: Vec<T>, tag: u64, purged: bool) -> Self {
         let init_len = v.len();
         Self {
             buf: vec_into_maybe_uninit(v),
             init_len,
             tag,
+            purged,
         }
     }
 
@@ -296,19 +317,34 @@ impl F128Pool {
         };
         let mut best_small: Option<usize> = None;
         let mut best_windowed: Option<usize> = None;
+        let mut best_purged_large: Option<usize> = None;
         for (i, entry) in self.entries.iter().enumerate() {
             let cap = entry.capacity();
             if cap < n {
                 continue;
             }
             if cap >= LARGE_F128_THRESHOLD {
-                // Large buffers (>= 16 MiB) require a tight <= 1.5x capacity match
-                // and never enter the unbounded fallback so smaller requests cannot
-                // hijack multi-GiB allocations.
-                if cap <= n.saturating_add(n / 2)
-                    && best_windowed.is_none_or(|b: usize| better(entry, &self.entries[b]))
+                // Large buffers (>= 16 MiB) are never hijacked by < 16 MiB requests.
+                if n < LARGE_F128_THRESHOLD {
+                    continue;
+                }
+                // Un-purged large buffers require a tight <= 1.5x capacity match.
+                if cap <= n.saturating_add(n / 2) {
+                    if best_windowed.is_none_or(|b: usize| better(entry, &self.entries[b])) {
+                        best_windowed = Some(i);
+                    }
+                } else if entry.purged
+                    && cap <= n.saturating_mul(4)
+                    && best_purged_large.is_none_or(|b: usize| {
+                        let cur = &self.entries[b];
+                        entry.capacity() < cur.capacity()
+                            || (entry.capacity() == cur.capacity() && better(entry, cur))
+                    })
                 {
-                    best_windowed = Some(i);
+                    // Purged large buffers have 0 physical RSS on untouched tail pages,
+                    // so halving/sequential phases can reuse them up to 4x without
+                    // stacking distinct size classes.
+                    best_purged_large = Some(i);
                 }
                 continue;
             }
@@ -321,7 +357,10 @@ impl F128Pool {
                 best_windowed = Some(i);
             }
         }
-        best_windowed.or(best_small).map(|i| self.entries.swap_remove(i))
+        best_windowed
+            .or(best_purged_large)
+            .or(best_small)
+            .map(|i| self.entries.swap_remove(i))
     }
 
     fn try_take_tagged_entry(&mut self, n: usize, tag: u64) -> Option<PooledBuf<F128>> {
@@ -336,9 +375,19 @@ impl F128Pool {
     }
 
     fn give_tagged(&mut self, v: Vec<F128>, tag: u64) {
+        let _ = self.give_tagged_collect_evicted(v, tag, false);
+    }
+
+    fn give_tagged_collect_evicted(
+        &mut self,
+        v: Vec<F128>,
+        tag: u64,
+        purged: bool,
+    ) -> Vec<PooledBuf<F128>> {
+        let mut evicted = Vec::new();
         let cap = v.capacity();
         if cap == 0 {
-            return;
+            return evicted;
         }
         // Once large buffers (>= 16 MiB) are resident in the pool, skip pooling
         // tiny untagged buffers (< 1 MiB) so small GKR layers never churn or evict
@@ -350,10 +399,42 @@ impl F128Pool {
                 .iter()
                 .any(|e| e.capacity() >= LARGE_F128_THRESHOLD)
         {
-            return;
+            evicted.push(PooledBuf::from_vec(v, tag, purged));
+            return evicted;
         }
-        self.entries.push(PooledBuf::from_vec(v, tag));
-        if self.entries.len() > MAX_POOLED {
+        self.entries.push(PooledBuf::from_vec(v, tag, purged));
+
+        // Cap total large virtual buffers & cumulative virtual capacity so sequential
+        // size classes do not pin unbounded address space in the pool.
+        loop {
+            let large_count = self
+                .entries
+                .iter()
+                .filter(|e| e.capacity() >= LARGE_F128_THRESHOLD)
+                .count();
+            let large_elems: usize = self
+                .entries
+                .iter()
+                .filter(|e| e.capacity() >= LARGE_F128_THRESHOLD)
+                .map(|e| e.capacity())
+                .sum();
+            if large_count <= MAX_POOLED_LARGE && large_elems <= MAX_POOLED_LARGE_ELEMS {
+                break;
+            }
+            if let Some((victim, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.capacity() >= LARGE_F128_THRESHOLD)
+                .min_by_key(|(_, e)| e.capacity())
+            {
+                evicted.push(self.entries.swap_remove(victim));
+            } else {
+                break;
+            }
+        }
+
+        while self.entries.len() > MAX_POOLED {
             // Evict any tiny (< 1 MiB) buffer first; otherwise evict from the
             // most-populated log2 size class, breaking ties toward the SMALLEST
             // size class (and smallest buffer within that class).
@@ -364,8 +445,8 @@ impl F128Pool {
                 .filter(|(_, e)| e.capacity() < TINY_F128_THRESHOLD)
                 .min_by_key(|(_, e)| e.capacity())
             {
-                self.entries.swap_remove(victim);
-                return;
+                evicted.push(self.entries.swap_remove(victim));
+                continue;
             }
             let class_of = |c: usize| usize::BITS - c.leading_zeros();
             let mut counts = [0u32; 65];
@@ -383,8 +464,9 @@ impl F128Pool {
                 .min_by_key(|(_, e)| e.capacity())
                 .map(|(i, _)| i)
                 .expect("crowded class non-empty");
-            self.entries.swap_remove(victim);
+            evicted.push(self.entries.swap_remove(victim));
         }
+        evicted
     }
 }
 
@@ -438,10 +520,29 @@ pub(crate) fn try_take_f128(n: usize) -> Option<Vec<F128>> {
     None
 }
 
-/// Return a buffer to the pool for reuse. When the pool is full, the
-/// smallest-capacity buffer in the most-populated log2 size class is evicted.
+/// Return a buffer to the pool for reuse, discarding physical backing pages
+/// (`MADV_DONTNEED` on Linux, outside `POOL.lock()`) for buffers
+/// `>= LARGE_F128_THRESHOLD`.
 pub fn give_f128(v: Vec<F128>) {
-    give_f128_tagged(v, 0)
+    give_f128_inner(v, 0, true);
+}
+
+fn give_f128_inner(mut v: Vec<F128>, tag: u64, allow_purge: bool) {
+    if v.capacity() == 0 {
+        return;
+    }
+    let mut purged = false;
+    if allow_purge {
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        if purge_f128_pages(&mut v, PURGE_F128_THRESHOLD).is_some() {
+            purged = true;
+        }
+    }
+    let evicted = POOL
+        .lock()
+        .unwrap()
+        .give_tagged_collect_evicted(v, tag, purged);
+    drop(evicted);
 }
 
 /// [`take_f128`] with provenance: returns `(buffer, hit)`. `hit` is true only
@@ -464,7 +565,7 @@ pub fn take_f128_tagged(n: usize, tag: u64) -> (Vec<F128>, bool) {
 /// [`give_f128`]-with-provenance: the caller vouches that `v`'s bytes are a
 /// complete output of the layout named by `tag` (see [`take_f128_tagged`]).
 pub fn give_f128_tagged(v: Vec<F128>, tag: u64) {
-    POOL.lock().unwrap().give_tagged(v, tag);
+    give_f128_inner(v, tag, tag == 0);
 }
 
 /// [`take_f128`] for `F256` buffers, SHARING the F128 pool: an F256 array is
@@ -582,19 +683,24 @@ pub fn give_zeroed_f128(mut v: Vec<F128>, dirty: &[Range<usize>]) {
         "a zero-pool give-back held nonzero words outside its declared dirty \
          ranges — the caller's dirty accounting is unsound"
     );
-    let mut pool = ZERO_POOL.lock().unwrap();
-    pool.push(v);
-    if pool.len() > MAX_POOLED_ZERO {
-        // Evict the smallest buffer: large ones are the expensive ones to
-        // re-fault and re-zero (same rationale as `give_f128`).
-        let victim = pool
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, b)| b.capacity())
-            .map(|(i, _)| i)
-            .expect("pool non-empty");
-        pool.swap_remove(victim);
-    }
+    let evicted = {
+        let mut pool = ZERO_POOL.lock().unwrap();
+        pool.push(v);
+        if pool.len() > MAX_POOLED_ZERO {
+            // Evict the smallest buffer: large ones are the expensive ones to
+            // re-fault and re-zero (same rationale as `give_f128`).
+            let victim = pool
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.capacity())
+                .map(|(i, _)| i)
+                .expect("pool non-empty");
+            Some(pool.swap_remove(victim))
+        } else {
+            None
+        }
+    };
+    drop(evicted);
 }
 
 // ---------------------------------------------------------------------------
@@ -651,10 +757,14 @@ impl U8Pool {
     }
 
     fn give(&mut self, v: Vec<u8>) {
+        let _ = self.give_collect_evicted(v);
+    }
+
+    fn give_collect_evicted(&mut self, v: Vec<u8>) -> Option<PooledBuf<u8>> {
         if v.capacity() == 0 {
-            return;
+            return None;
         }
-        self.entries.push(PooledBuf::from_vec(v, 0));
+        self.entries.push(PooledBuf::from_vec(v, 0, false));
         if self.entries.len() > MAX_POOLED_U8 {
             let smallest = self
                 .entries
@@ -663,8 +773,9 @@ impl U8Pool {
                 .min_by_key(|(_, e)| e.capacity())
                 .map(|(i, _)| i)
                 .expect("pool non-empty");
-            self.entries.swap_remove(smallest);
+            return Some(self.entries.swap_remove(smallest));
         }
+        None
     }
 }
 
@@ -687,9 +798,16 @@ pub fn take_u8(n: usize) -> Vec<u8> {
     alloc_zeroed_vec(n)
 }
 
-/// Return a byte buffer for reuse. Smallest-capacity eviction.
-pub fn give_u8(v: Vec<u8>) {
-    U8_POOL.lock().unwrap().give(v);
+/// Return a byte buffer for reuse, purging large buffers (`>= 16 MiB`)
+/// outside the pool lock. Smallest-capacity eviction.
+pub fn give_u8(mut v: Vec<u8>) {
+    if v.capacity() == 0 {
+        return;
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = purge_u8_pages(&mut v, LARGE_U8_THRESHOLD);
+    let evicted = U8_POOL.lock().unwrap().give_collect_evicted(v);
+    drop(evicted);
 }
 
 /// Pre-warm the pool for proves at witness size `2^m`: allocate and
@@ -767,7 +885,8 @@ fn prewarm_sets(sets: &[(usize, usize, usize)]) {
     });
     for b in bufs {
         // SAFETY: every element in `0..b.len()` was zero-initialized above.
-        give_f128(unsafe { assume_init_vec(b) });
+        // Prewarmed buffers intentionally remain resident (not purged).
+        give_f128_inner(unsafe { assume_init_vec(b) }, 0, false);
     }
 }
 
@@ -787,9 +906,9 @@ mod tests {
         field::F256,
         scratch::{
             F128, F128Pool, LARGE_F128_THRESHOLD, LARGE_U8_THRESHOLD, MAX_POOLED,
-            TINY_F128_THRESHOLD, U8Pool, advise_nohugepage, drop_and_purge_f128, give_zeroed_f128,
-            prewarm_sets, release_f128, release_zeroed_f128, take_f128, take_f128_nohuge,
-            take_zeroed_f128, take_zeroed_f128_nohuge,
+            PURGE_F128_THRESHOLD, TINY_F128_THRESHOLD, U8Pool, advise_nohugepage,
+            drop_and_purge_f128, give_zeroed_f128, prewarm_sets, release_f128, release_zeroed_f128,
+            take_f128, take_f128_nohuge, take_zeroed_f128, take_zeroed_f128_nohuge,
         },
     };
 
@@ -1164,5 +1283,36 @@ mod tests {
         release_zeroed_f128(z, core::slice::from_ref(&(0..LARGE_F128_THRESHOLD)));
         let z2 = take_zeroed_f128(LARGE_F128_THRESHOLD);
         assert!(z2.iter().all(|w| w.is_zero()));
+    }
+
+    #[test]
+    fn purged_large_buffers_reuse_without_stacking_and_resist_small_hijack() {
+        let mut pool = F128Pool::new();
+        let mut big = pool_take_f128(&mut pool, 4 * LARGE_F128_THRESHOLD);
+        big[0] = F128 { lo: 1, hi: 2 };
+        big[2 * LARGE_F128_THRESHOLD] = F128 { lo: 3, hi: 4 };
+        let big_ptr = big.as_ptr();
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let purged = crate::scratch::purge_f128_pages(&mut big, PURGE_F128_THRESHOLD).is_some();
+        #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+        let purged = false;
+
+        let evicted = pool.give_tagged_collect_evicted(big, 0, purged);
+        assert!(evicted.is_empty());
+
+        // Sub-threshold (< 16 MiB) requests must never hijack a large buffer.
+        let small = pool_take_f128(&mut pool, LARGE_F128_THRESHOLD / 2);
+        assert_ne!(small.as_ptr(), big_ptr);
+
+        // Halving and quartering requests (>= 16 MiB) reuse the purged 4M buffer.
+        if purged {
+            let half = pool_take_f128(&mut pool, 2 * LARGE_F128_THRESHOLD);
+            assert_eq!(half.as_ptr(), big_ptr);
+            let evicted = pool.give_tagged_collect_evicted(half, 0, true);
+            assert!(evicted.is_empty());
+
+            let quarter = pool_take_f128(&mut pool, LARGE_F128_THRESHOLD);
+            assert_eq!(quarter.as_ptr(), big_ptr);
+        }
     }
 }
