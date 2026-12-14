@@ -1,6 +1,6 @@
 //! Bounded integer arithmetic with linear expressions folded into sparse rows.
-use ark_bn254::{Fq, FqConfig, Fr, FrConfig};
-use ark_ff::{AdditiveGroup, BigInt, Field, MontConfig};
+use ark_bn254::{Fq, Fq2, Fq6Config, FqConfig, Fq12Config, Fr, FrConfig};
+use ark_ff::{AdditiveGroup, BigInt, Field, Fp6Config, Fp12Config, MontConfig, PrimeField as _};
 #[cfg(test)]
 use ark_ff::PrimeField;
 use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix, WitnessLayout};
@@ -517,14 +517,15 @@ fn odd_multiples_5(b: &mut BooleanBuilder, q: &[Expr]) -> [Vec<Expr>; 8] {
     [q1, q3, q5, q7, q9, q11, q13, q15]
 }
 
-/// Accumulate `+p * q` into `columns` (modulo `2^width`) using `w = 5` wNAF of `p`,
-/// updating `fixed` for negative digits.
-fn add_const_mul_wnaf(
+/// Accumulate `±p * q` into `columns` (modulo `2^width`) using `w = 5` wNAF of `p`,
+/// updating `fixed` for subtracted terms.
+fn add_const_mul_wnaf_signed(
     b: &mut BooleanBuilder,
     p: &BigUint,
     multiples: &[Vec<Expr>; 8],
     columns: &mut [Vec<Expr>],
     fixed: &mut BigUint,
+    negate: bool,
 ) {
     let width = columns.len();
     let modulus = BigUint::from(1u32) << width;
@@ -536,7 +537,7 @@ fn add_const_mul_wnaf(
         for x in &m[max_bits..] {
             b.zero(x.clone());
         }
-        if digit > 0 {
+        if (digit > 0) ^ negate {
             for k in 0..max_bits {
                 if !m[k].is_empty() {
                     columns[shift + k].push(m[k].clone());
@@ -550,6 +551,18 @@ fn add_const_mul_wnaf(
             *fixed = (&*fixed + &modulus - (&term_max % &modulus)) % &modulus;
         }
     }
+}
+
+/// Accumulate `+p * q` into `columns` (modulo `2^width`) using `w = 5` wNAF of `p`,
+/// updating `fixed` for negative digits.
+fn add_const_mul_wnaf(
+    b: &mut BooleanBuilder,
+    p: &BigUint,
+    multiples: &[Vec<Expr>; 8],
+    columns: &mut [Vec<Expr>],
+    fixed: &mut BigUint,
+) {
+    add_const_mul_wnaf_signed(b, p, multiples, columns, fixed, false);
 }
 
 /// Fq-only exact joint reduction for (a+bu)(c+du), u²=-1.
@@ -2417,6 +2430,501 @@ mod attacks {
                     }
                     assert!(!table.satisfies(&bad), "faulty gate {bit}");
                 }
+            }
+        }
+    }
+}
+
+/// Fixed pure-Fq constants occurring in BN254 tower Frobenius maps (even powers p ∈ {2, 4}).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrobFpId {
+    Fp6C1_2,
+    Fp6C1_4,
+}
+impl FrobFpId {
+    pub const ALL: [Self; 2] = [Self::Fp6C1_2, Self::Fp6C1_4];
+    #[inline]
+    pub fn constant_fq(self) -> Fq {
+        match self {
+            Self::Fp6C1_2 => Fq6Config::FROBENIUS_COEFF_FP6_C1[2].c0,
+            Self::Fp6C1_4 => Fq6Config::FROBENIUS_COEFF_FP6_C1[4].c0,
+        }
+    }
+    #[inline]
+    pub fn constant_limbs(self) -> [u64; 4] {
+        self.constant_fq().into_bigint().0
+    }
+}
+
+/// Fixed Fp2 constants occurring in BN254 tower Frobenius maps (odd powers p ∈ {1, 3}).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrobFp2Id {
+    Fp6C1_1,
+    Fp6C2_1,
+    Fp12C1_1,
+    Fp6C1_3,
+    Fp6C2_3,
+    Fp12C1_3,
+}
+impl FrobFp2Id {
+    pub const ALL: [Self; 6] = [
+        Self::Fp6C1_1,
+        Self::Fp6C2_1,
+        Self::Fp12C1_1,
+        Self::Fp6C1_3,
+        Self::Fp6C2_3,
+        Self::Fp12C1_3,
+    ];
+    #[inline]
+    pub const fn conjugate_input(self) -> bool {
+        matches!(
+            self,
+            Self::Fp6C1_1 | Self::Fp6C2_1 | Self::Fp6C1_3 | Self::Fp6C2_3
+        )
+    }
+    #[inline]
+    pub fn constant_fq2(self) -> Fq2 {
+        match self {
+            Self::Fp6C1_1 => Fq6Config::FROBENIUS_COEFF_FP6_C1[1],
+            Self::Fp6C2_1 => Fq6Config::FROBENIUS_COEFF_FP6_C2[1],
+            Self::Fp12C1_1 => Fq12Config::FROBENIUS_COEFF_FP12_C1[1],
+            Self::Fp6C1_3 => Fq6Config::FROBENIUS_COEFF_FP6_C1[3],
+            Self::Fp6C2_3 => Fq6Config::FROBENIUS_COEFF_FP6_C2[3],
+            Self::Fp12C1_3 => Fq12Config::FROBENIUS_COEFF_FP12_C1[3],
+        }
+    }
+    #[inline]
+    pub fn constant_limbs(self) -> ([u64; 4], [u64; 4]) {
+        let c = self.constant_fq2();
+        (c.c0.into_bigint().0, c.c1.into_bigint().0)
+    }
+}
+
+/// Fq-only exact multiplication by a fixed BN254 Frobenius Fp constant: x * c = q * p + r.
+/// External 128-bit words: x in 0..4, r in 4..8.
+/// Internal canonical quotient q (< p) occupies raw Boolean bits 1024..1280.
+pub(crate) struct FpMulConstTable {
+    pub id: FrobFpId,
+    pub table: BooleanTable,
+}
+impl FpMulConstTable {
+    pub const OUTPUT_WORD: usize = 4;
+    pub const QUOTIENT_BIT: usize = 1024;
+    pub const INITIAL_BITS: usize = 1280;
+    pub(crate) fn builder(id: FrobFpId) -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        for word in 0..8 {
+            for bit in 64..128 {
+                b.gates[word * 128 + bit] = Gate::Linear(vec![]);
+            }
+        }
+        let mut x: Vec<Expr> = (0..256)
+            .map(|bit| vec![(bit / 64) * 128 + bit % 64])
+            .collect();
+        let mut q: Vec<Expr> = (0..256).map(|bit| vec![Self::QUOTIENT_BIT + bit]).collect();
+        let mut r: Vec<Expr> = (0..256)
+            .map(|bit| vec![(Self::OUTPUT_WORD + bit / 64) * 128 + bit % 64])
+            .collect();
+        for v in [&x, &q, &r] {
+            b.canonical(v, &crate::BASE_MODULUS);
+        }
+        for v in [&mut x, &mut q, &mut r] {
+            for bit in &mut v[254..] {
+                b.zero(bit.clone());
+                bit.clear();
+            }
+        }
+        let p = crate::trace::integer(&crate::BASE_MODULUS);
+        let c = crate::trace::integer(&id.constant_limbs());
+        // Width 512 keeps every w=5 shift+258 <= 512 without truncation and covers |q*p + r - x*c| < p^2 < 2^508.
+        const WIDTH: usize = 512;
+        let mut fixed = BigUint::ZERO;
+        let mut cols = vec![Vec::new(); WIDTH];
+        let q_mults = odd_multiples_5(&mut b, &q[..254]);
+        let x_mults = odd_multiples_5(&mut b, &x[..254]);
+        add_const_mul_wnaf_signed(&mut b, &p, &q_mults, &mut cols, &mut fixed, false);
+        add_const_mul_wnaf_signed(&mut b, &c, &x_mults, &mut cols, &mut fixed, true);
+        for (k, rk) in r[..254].iter().enumerate() {
+            if !rk.is_empty() {
+                cols[k].push(rk.clone());
+            }
+        }
+        let one = b.one();
+        for (t, col) in cols.iter_mut().enumerate() {
+            if fixed.bit(t as u64) {
+                col.push(one.clone());
+            }
+        }
+        b.zero_sum(cols);
+        b
+    }
+    pub fn new(id: FrobFpId) -> Self {
+        Self {
+            id,
+            table: Self::builder(id).finish(),
+        }
+    }
+    pub fn geometry(id: FrobFpId) -> usize {
+        Self::builder(id).gates.len()
+    }
+    #[inline]
+    pub fn evaluate_fixed(id: FrobFpId, inputs: &[u64; 4]) -> [u64; 4] {
+        let v = reduce_limbs(*inputs, crate::BASE_MODULUS);
+        (Fq::new_unchecked(BigInt::new(v)) * id.constant_fq()).0.0
+    }
+    #[inline]
+    pub fn advice(id: FrobFpId, inputs: &[u64]) -> ([u64; 4], [u64; 4]) {
+        assert_eq!(inputs.len(), 4);
+        let raw: [u64; 4] = inputs.try_into().unwrap();
+        let r = Self::evaluate_fixed(id, &raw);
+        let c_limbs = id.constant_limbs();
+        let q = mul_low(wrapping_sub(mul_low(raw, c_limbs), r), P_INVERSE);
+        (q, r)
+    }
+    pub fn witness(&self, inputs: &[u64], outputs: &[u64]) -> Vec<bool> {
+        assert_eq!(outputs.len(), 4);
+        let (q, r) = Self::advice(self.id, inputs);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+            for bit in 0..64 {
+                z[j * 128 + bit] = (word >> bit) & 1 != 0;
+            }
+        }
+        for (j, &word) in q.iter().enumerate() {
+            for bit in 0..64 {
+                z[Self::QUOTIENT_BIT + j * 64 + bit] = (word >> bit) & 1 != 0;
+            }
+        }
+        self.table.fill(&mut z);
+        for (j, &word) in outputs.iter().enumerate() {
+            for bit in 0..64 {
+                z[(Self::OUTPUT_WORD + j) * 128 + bit] = (word >> bit) & 1 != 0;
+            }
+        }
+        z
+    }
+}
+
+/// Fq-only exact BN254 Fp2 Frobenius constant multiplication:
+/// `(a - b*u)*(k0 + k1*u)` when `id.conjugate_input()`, else `(a + b*u)*(k0 + k1*u)`.
+/// External 128-bit words: a, b in 0..8; r0, r1 in 8..16.
+/// Internal q0, q1 (< 2p) occupy raw Boolean bits 2048..2304 and 2304..2560.
+pub(crate) struct Fp2FrobeniusTable {
+    pub id: FrobFp2Id,
+    pub table: BooleanTable,
+}
+impl Fp2FrobeniusTable {
+    pub const OUTPUT_WORD: usize = 8;
+    pub const QUOTIENT_BIT: usize = 2048;
+    pub const INITIAL_BITS: usize = 2560;
+    pub(crate) fn builder(id: FrobFp2Id) -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        for word in 0..16 {
+            for bit in 64..128 {
+                b.gates[word * 128 + bit] = Gate::Linear(vec![]);
+            }
+        }
+        let value = |word: usize| {
+            (0..256)
+                .map(|bit| vec![(word + bit / 64) * 128 + bit % 64])
+                .collect::<Vec<_>>()
+        };
+        let mut a = value(0);
+        let mut bb = value(4);
+        let mut q0: Vec<Expr> = (0..256).map(|bit| vec![Self::QUOTIENT_BIT + bit]).collect();
+        let mut q1: Vec<Expr> = (0..256)
+            .map(|bit| vec![Self::QUOTIENT_BIT + 256 + bit])
+            .collect();
+        let mut r0 = value(Self::OUTPUT_WORD);
+        let mut r1 = value(Self::OUTPUT_WORD + 4);
+
+        let p = crate::trace::integer(&crate::BASE_MODULUS);
+        let two_p: [u64; 4] = crate::trace::limbs(&p * 2u32).try_into().unwrap();
+        for v in [&a, &bb, &r0, &r1] {
+            b.canonical(v, &crate::BASE_MODULUS);
+        }
+        for v in [&q0, &q1] {
+            b.canonical(v, &two_p);
+        }
+        for v in [&mut a, &mut bb, &mut r0, &mut r1] {
+            for bit in &mut v[254..] {
+                b.zero(bit.clone());
+                bit.clear();
+            }
+        }
+        for v in [&mut q0, &mut q1] {
+            for bit in &mut v[255..] {
+                b.zero(bit.clone());
+                bit.clear();
+            }
+        }
+
+        let (k0_limbs, k1_limbs) = id.constant_limbs();
+        let k0 = crate::trace::integer(&k0_limbs);
+        let k1 = crate::trace::integer(&k1_limbs);
+        let a_mults = odd_multiples_5(&mut b, &a[..254]);
+        let b_mults = odd_multiples_5(&mut b, &bb[..254]);
+        let q0_mults = odd_multiples_5(&mut b, &q0[..255]);
+        let q1_mults = odd_multiples_5(&mut b, &q1[..255]);
+
+        const WIDTH: usize = 512;
+        let modulus = BigUint::from(1u32) << WIDTH;
+        let p_sq = &p * &p;
+        let one = b.one();
+
+        let (mut fixed0, mut fixed1) = if id.conjugate_input() {
+            // Eq 0: q0*p + r0 - a*k0 - b*k1 = 0 (mod 2^512)
+            // Eq 1: b*k0 + q1*p + r1 - a*k1 - p^2 = 0 (mod 2^512)
+            (BigUint::ZERO, &modulus - &p_sq)
+        } else {
+            // Eq 0: b*k1 + q0*p + r0 - a*k0 - p^2 = 0 (mod 2^512)
+            // Eq 1: q1*p + r1 - a*k1 - b*k0 = 0 (mod 2^512)
+            (&modulus - &p_sq, BigUint::ZERO)
+        };
+        let mut cols0 = vec![Vec::new(); WIDTH];
+        let mut cols1 = vec![Vec::new(); WIDTH];
+
+        if id.conjugate_input() {
+            add_const_mul_wnaf_signed(&mut b, &k0, &a_mults, &mut cols0, &mut fixed0, true);
+            add_const_mul_wnaf_signed(&mut b, &k1, &b_mults, &mut cols0, &mut fixed0, true);
+            add_const_mul_wnaf_signed(&mut b, &p, &q0_mults, &mut cols0, &mut fixed0, false);
+
+            add_const_mul_wnaf_signed(&mut b, &k0, &b_mults, &mut cols1, &mut fixed1, false);
+            add_const_mul_wnaf_signed(&mut b, &k1, &a_mults, &mut cols1, &mut fixed1, true);
+            add_const_mul_wnaf_signed(&mut b, &p, &q1_mults, &mut cols1, &mut fixed1, false);
+        } else {
+            add_const_mul_wnaf_signed(&mut b, &k1, &b_mults, &mut cols0, &mut fixed0, false);
+            add_const_mul_wnaf_signed(&mut b, &k0, &a_mults, &mut cols0, &mut fixed0, true);
+            add_const_mul_wnaf_signed(&mut b, &p, &q0_mults, &mut cols0, &mut fixed0, false);
+
+            add_const_mul_wnaf_signed(&mut b, &k1, &a_mults, &mut cols1, &mut fixed1, true);
+            add_const_mul_wnaf_signed(&mut b, &k0, &b_mults, &mut cols1, &mut fixed1, true);
+            add_const_mul_wnaf_signed(&mut b, &p, &q1_mults, &mut cols1, &mut fixed1, false);
+        }
+
+        for k in 0..254 {
+            if !r0[k].is_empty() {
+                cols0[k].push(r0[k].clone());
+            }
+            if !r1[k].is_empty() {
+                cols1[k].push(r1[k].clone());
+            }
+        }
+        for (t, col) in cols0.iter_mut().enumerate() {
+            if fixed0.bit(t as u64) {
+                col.push(one.clone());
+            }
+        }
+        for (t, col) in cols1.iter_mut().enumerate() {
+            if fixed1.bit(t as u64) {
+                col.push(one.clone());
+            }
+        }
+        b.zero_sum(cols0);
+        b.zero_sum(cols1);
+        b
+    }
+    pub fn new(id: FrobFp2Id) -> Self {
+        Self {
+            id,
+            table: Self::builder(id).finish(),
+        }
+    }
+    pub fn geometry(id: FrobFp2Id) -> usize {
+        Self::builder(id).gates.len()
+    }
+    #[inline]
+    pub fn evaluate_fixed(id: FrobFp2Id, inputs: &[u64; 8]) -> [u64; 8] {
+        let v0 = reduce_limbs(inputs[..4].try_into().unwrap(), crate::BASE_MODULUS);
+        let v1 = reduce_limbs(inputs[4..8].try_into().unwrap(), crate::BASE_MODULUS);
+        let f0 = Fq::new_unchecked(BigInt::new(v0));
+        let f1 = Fq::new_unchecked(BigInt::new(v1));
+        let c = id.constant_fq2();
+        let a_k0 = f0 * c.c0;
+        let b_k1 = f1 * c.c1;
+        let a_k1 = f0 * c.c1;
+        let b_k0 = f1 * c.c0;
+        let (r0, r1) = if id.conjugate_input() {
+            ((a_k0 + b_k1).0.0, (a_k1 - b_k0).0.0)
+        } else {
+            ((a_k0 - b_k1).0.0, (a_k1 + b_k0).0.0)
+        };
+        std::array::from_fn(|i| if i < 4 { r0[i] } else { r1[i - 4] })
+    }
+    #[inline]
+    pub fn advice(id: FrobFp2Id, inputs: &[u64]) -> ([u64; 8], [u64; 8]) {
+        assert_eq!(inputs.len(), 8);
+        let raw_a: [u64; 4] = inputs[..4].try_into().unwrap();
+        let raw_b: [u64; 4] = inputs[4..8].try_into().unwrap();
+        let r = Self::evaluate_fixed(id, inputs.try_into().unwrap());
+        let r0: [u64; 4] = r[..4].try_into().unwrap();
+        let r1: [u64; 4] = r[4..8].try_into().unwrap();
+        let (k0, k1) = id.constant_limbs();
+        let ak0 = mul_low(raw_a, k0);
+        let bk1 = mul_low(raw_b, k1);
+        let ak1 = mul_low(raw_a, k1);
+        let bk0 = mul_low(raw_b, k0);
+        let (x0, x1) = if id.conjugate_input() {
+            (
+                wrapping_add(ak0, bk1),
+                wrapping_sub(wrapping_add(P_SQUARED_LOW, ak1), bk0),
+            )
+        } else {
+            (
+                wrapping_sub(wrapping_add(P_SQUARED_LOW, ak0), bk1),
+                wrapping_add(ak1, bk0),
+            )
+        };
+        let q0 = mul_low(wrapping_sub(x0, r0), P_INVERSE);
+        let q1 = mul_low(wrapping_sub(x1, r1), P_INVERSE);
+        let q = std::array::from_fn(|i| if i < 4 { q0[i] } else { q1[i - 4] });
+        (q, r)
+    }
+    pub fn witness(&self, inputs: &[u64], outputs: &[u64]) -> Vec<bool> {
+        assert_eq!(outputs.len(), 8);
+        let (q, r) = Self::advice(self.id, inputs);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+            for bit in 0..64 {
+                z[j * 128 + bit] = (word >> bit) & 1 != 0;
+            }
+        }
+        for (j, &word) in q.iter().enumerate() {
+            for bit in 0..64 {
+                z[Self::QUOTIENT_BIT + j * 64 + bit] = (word >> bit) & 1 != 0;
+            }
+        }
+        self.table.fill(&mut z);
+        for (j, &word) in outputs.iter().enumerate() {
+            for bit in 0..64 {
+                z[(Self::OUTPUT_WORD + j) * 128 + bit] = (word >> bit) & 1 != 0;
+            }
+        }
+        z
+    }
+}
+
+#[cfg(test)]
+mod frobenius_table_tests {
+    use super::*;
+    use crate::trace::{integer, limbs};
+
+    #[test]
+    fn fp_mul_const_tables_exact_and_reject_invalid() {
+        let p = integer(&crate::BASE_MODULUS);
+        let max = &p - 1u32;
+        for id in FrobFpId::ALL {
+            let table = FpMulConstTable::new(id);
+            assert_eq!(table.table.one, FpMulConstTable::INITIAL_BITS);
+            assert!(
+                table.table.gates.len() <= 32_768,
+                "{id:?} gates={} exceeded 32768",
+                table.table.gates.len()
+            );
+            let c_int = integer(&id.constant_limbs());
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (id as u64);
+            let mut cases = vec![BigUint::ZERO, BigUint::from(1u32), max.clone()];
+            for _ in 0..8 {
+                let words: [u64; 4] = std::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                });
+                cases.push(integer(&words) % &p);
+            }
+            for x in &cases {
+                let x_limbs: [u64; 4] = limbs(x.clone()).try_into().unwrap();
+                let out = FpMulConstTable::evaluate_fixed(id, &x_limbs);
+                assert_eq!(integer(&out), (x * &c_int) % &p);
+                let z = table.witness(&x_limbs, &out);
+                assert!(table.table.satisfies(&z), "honest {id:?}");
+                // Forged output and congruent alias rejected.
+                for bad_r in [(integer(&out) + 1u32) % &p, integer(&out) + &p] {
+                    if bad_r.bits() <= 256 {
+                        let bad_limbs = limbs(bad_r);
+                        assert!(!table.table.satisfies(&table.witness(&x_limbs, &bad_limbs)));
+                    }
+                }
+                // Noncanonical input rejected.
+                let mut bad_in = table.witness(&crate::BASE_MODULUS, &[0; 4]);
+                table.table.fill(&mut bad_in);
+                assert!(!table.table.satisfies(&bad_in));
+                // Nonzero high half rejected.
+                let mut hi = z.clone();
+                hi[64] = true;
+                assert!(!table.table.satisfies(&hi));
+            }
+        }
+    }
+
+    #[test]
+    fn fp2_frobenius_tables_exact_and_reject_invalid() {
+        let p = integer(&crate::BASE_MODULUS);
+        let max = &p - 1u32;
+        for id in FrobFp2Id::ALL {
+            let table = Fp2FrobeniusTable::new(id);
+            assert_eq!(table.table.one, Fp2FrobeniusTable::INITIAL_BITS);
+            let c_fq2 = id.constant_fq2();
+            let mut seed = 0x517c_c1b7_2722_0a95u64 ^ (id as u64);
+            let mut rand_fq = || {
+                let words: [u64; 4] = std::array::from_fn(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed
+                });
+                integer(&words) % &p
+            };
+            let mut cases = vec![
+                [BigUint::ZERO, BigUint::ZERO],
+                [BigUint::from(1u32), BigUint::ZERO],
+                [BigUint::ZERO, BigUint::from(1u32)],
+                [max.clone(), max.clone()],
+                [BigUint::from(1u32), max.clone()],
+                [max.clone(), BigUint::from(1u32)],
+            ];
+            for _ in 0..8 {
+                cases.push([rand_fq(), rand_fq()]);
+            }
+            for [a, b] in &cases {
+                let ins: [u64; 8] = [limbs(a.clone()), limbs(b.clone())]
+                    .concat()
+                    .try_into()
+                    .unwrap();
+                let out = Fp2FrobeniusTable::evaluate_fixed(id, &ins);
+                let fa = Fq::from_bigint(BigInt::new(ins[..4].try_into().unwrap())).unwrap();
+                let fb = Fq::from_bigint(BigInt::new(ins[4..8].try_into().unwrap())).unwrap();
+                let in_fq2 = if id.conjugate_input() {
+                    Fq2::new(fa, -fb)
+                } else {
+                    Fq2::new(fa, fb)
+                };
+                let expected = in_fq2 * c_fq2;
+                assert_eq!(out[..4], expected.c0.into_bigint().0);
+                assert_eq!(out[4..8], expected.c1.into_bigint().0);
+                let z = table.witness(&ins, &out);
+                assert!(table.table.satisfies(&z), "honest {id:?}");
+                // Forged output bit & congruent alias rejected.
+                for comp in [0usize, 1] {
+                    let cur = integer(&out[4 * comp..4 * comp + 4]);
+                    for bad_val in [(&cur + 1u32) % &p, &cur + &p] {
+                        if bad_val.bits() <= 256 {
+                            let mut bad_out = out;
+                            bad_out[4 * comp..4 * comp + 4].copy_from_slice(&limbs(bad_val));
+                            assert!(!table.table.satisfies(&table.witness(&ins, &bad_out)));
+                        }
+                    }
+                }
+                // Noncanonical input rejected.
+                let mut bad_ins = ins;
+                bad_ins[..4].copy_from_slice(&crate::BASE_MODULUS);
+                let bad_out = Fp2FrobeniusTable::evaluate_fixed(id, &bad_ins);
+                assert!(!table.table.satisfies(&table.witness(&bad_ins, &bad_out)));
+                // Nonzero high half rejected.
+                let mut hi = z.clone();
+                hi[64] = true;
+                assert!(!table.table.satisfies(&hi));
             }
         }
     }

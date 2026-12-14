@@ -141,6 +141,30 @@ fn diagnostics(trace: &Trace, w: &WitnessFiller) -> bool {
                     && r[0] == (&v[0] * 9u32 + &p - &v[1]) % &p
                     && r[1] == (&v[0] + &v[1] * 9u32) % &p
             }
+            OpKind::FpMulConst(id) => {
+                let fq = |v: &[u64]| Fq::from_bigint(ark_ff::BigInt(v.try_into().unwrap()));
+                match (fq(&input), fq(&output)) {
+                    (Some(x), Some(r)) => x * id.constant_fq() == r,
+                    _ => false,
+                }
+            }
+            OpKind::Fp2Frobenius(id) => {
+                let fq = |v: &[u64]| Fq::from_bigint(ark_ff::BigInt(v.try_into().unwrap()));
+                match (
+                    input.chunks_exact(4).map(fq).collect::<Option<Vec<_>>>(),
+                    output.chunks_exact(4).map(fq).collect::<Option<Vec<_>>>(),
+                ) {
+                    (Some(v), Some(r)) if v.len() == 2 && r.len() == 2 => {
+                        let a = if id.conjugate_input() {
+                            Fq2::new(v[0], -v[1])
+                        } else {
+                            Fq2::new(v[0], v[1])
+                        };
+                        a * id.constant_fq2() == Fq2::new(r[0], r[1])
+                    }
+                    _ => false,
+                }
+            }
             OpKind::InverseFq => field(BASE_MODULUS, Kind::Mul, &input, &output, true),
             OpKind::Fp6Evaluate | OpKind::Fp6Interpolate => {
                 let fq = |v: &[u64]| Fq::from_bigint(ark_ff::BigInt(v.try_into().unwrap()));

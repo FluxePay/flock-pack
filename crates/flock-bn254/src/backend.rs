@@ -3,8 +3,9 @@ use crate::transcript::{self, DOMAIN};
 use crate::weighted_scalar::ScalarTable;
 use crate::{
     tables::{
-        ArithmeticTable, BooleanBuilder, BooleanTable, Combination, Fp2MulTable,
-        Fp2NonresidueTable, Gate, Kind, LinearTable, Select16Table,
+        ArithmeticTable, BooleanBuilder, BooleanTable, Combination, Fp2FrobeniusTable, Fp2MulTable,
+        Fp2NonresidueTable, FpMulConstTable, FrobFp2Id, FrobFpId, Gate, Kind, LinearTable,
+        Select16Table,
     },
     trace::{FieldModulus, FlatPopulate, OpKind, Trace, WitnessFiller, WordKind, WordTable},
 };
@@ -55,6 +56,12 @@ enum Source {
     Scalar,
     Fp2Mul,
     Fp2Nonresidue,
+    FpMulConst {
+        id: FrobFpId,
+    },
+    Fp2Frobenius {
+        id: FrobFp2Id,
+    },
     Linear {
         inputs: usize,
         outputs: &'static [Combination],
@@ -1589,6 +1596,16 @@ impl Template {
                 Fp2NonresidueTable::builder(),
                 (0..16).collect(),
             ),
+            OpKind::FpMulConst(id) => (
+                Source::FpMulConst { id },
+                FpMulConstTable::builder(id),
+                (0..8).collect(),
+            ),
+            OpKind::Fp2Frobenius(id) => (
+                Source::Fp2Frobenius { id },
+                Fp2FrobeniusTable::builder(id),
+                (0..16).collect(),
+            ),
             kind if kind.linear().is_some() => {
                 let (inputs, outputs) = kind.linear().unwrap();
                 let ports = (0..4 * (inputs + outputs.len())).collect();
@@ -1698,6 +1715,8 @@ impl Template {
             Source::Hash => self.op_stride,
             Source::Fp2Mul => 16,
             Source::Fp2Nonresidue => 8,
+            Source::FpMulConst { .. } => 4,
+            Source::Fp2Frobenius { .. } => 8,
             Source::Linear { inputs, .. } => 4 * inputs,
             Source::Select16 => Select16Table::PORTS,
             Source::Scalar => 12,
@@ -1737,6 +1756,26 @@ impl Template {
                 }
             }
             Source::Fp2Nonresidue => {
+                self.op_stride = 16;
+                self.compact_wires = Vec::with_capacity(self.num_ops * 16);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    assert_eq!((op.inputs.len(), op.outputs.len()), (8, 8));
+                    self.compact_wires
+                        .extend(op.inputs.iter().chain(&op.outputs).map(|&w| encode_wire(w)));
+                }
+            }
+            Source::FpMulConst { .. } => {
+                self.op_stride = 8;
+                self.compact_wires = Vec::with_capacity(self.num_ops * 8);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    assert_eq!((op.inputs.len(), op.outputs.len()), (4, 4));
+                    self.compact_wires
+                        .extend(op.inputs.iter().chain(&op.outputs).map(|&w| encode_wire(w)));
+                }
+            }
+            Source::Fp2Frobenius { .. } => {
                 self.op_stride = 16;
                 self.compact_wires = Vec::with_capacity(self.num_ops * 16);
                 for &idx in &self.operations {
@@ -1940,6 +1979,50 @@ impl Template {
                         }
                     }
                     restore.push((offset + Fp2NonresidueTable::OUTPUT_WORD * 128, outs.to_vec()));
+                }
+                Source::FpMulConst { id } => {
+                    let ins: [u64; 4] = if op.is_some() {
+                        inputs.as_slice().try_into().unwrap()
+                    } else {
+                        [0; 4]
+                    };
+                    let outs: [u64; 4] = if op.is_some() {
+                        outputs.as_slice().try_into().unwrap()
+                    } else {
+                        [0; 4]
+                    };
+                    let (q, r) = FpMulConstTable::advice(id, &ins);
+                    for (j, &word) in ins.iter().chain(&r).enumerate() {
+                        write_word(&mut z, offset + j * 128, word);
+                    }
+                    for (j, &word) in q.iter().enumerate() {
+                        write_word(&mut z, offset + FpMulConstTable::QUOTIENT_BIT + j * 64, word);
+                    }
+                    restore.push((offset + FpMulConstTable::OUTPUT_WORD * 128, outs.to_vec()));
+                }
+                Source::Fp2Frobenius { id } => {
+                    let ins: [u64; 8] = if op.is_some() {
+                        inputs.as_slice().try_into().unwrap()
+                    } else {
+                        [0; 8]
+                    };
+                    let outs: [u64; 8] = if op.is_some() {
+                        outputs.as_slice().try_into().unwrap()
+                    } else {
+                        [0; 8]
+                    };
+                    let (q, r) = Fp2FrobeniusTable::advice(id, &ins);
+                    for (j, &word) in ins.iter().chain(&r).enumerate() {
+                        write_word(&mut z, offset + j * 128, word);
+                    }
+                    for (j, &word) in q.iter().enumerate() {
+                        write_word(
+                            &mut z,
+                            offset + Fp2FrobeniusTable::QUOTIENT_BIT + j * 64,
+                            word,
+                        );
+                    }
+                    restore.push((offset + Fp2FrobeniusTable::OUTPUT_WORD * 128, outs.to_vec()));
                 }
                 Source::Linear {
                     inputs: n_el,
@@ -2278,6 +2361,52 @@ impl Template {
                             }
                         }
                     }
+                    Source::FpMulConst { id } => {
+                        let (inputs, out): ([u64; 4], [u64; 4]) = if let Some(op) = op {
+                            assert_eq!((op.inputs_len(), op.outputs_len()), (4, 4));
+                            (
+                                std::array::from_fn(|j| op.input(w, j)),
+                                std::array::from_fn(|j| op.output(w, j)),
+                            )
+                        } else {
+                            ([0; 4], [0; 4])
+                        };
+                        let (q, r) = FpMulConstTable::advice(id, &inputs);
+                        changed |= out != r;
+                        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                        for (j, &word) in q.iter().enumerate() {
+                            let reg = self
+                                .program
+                                .input_word_reg(offset + FpMulConstTable::QUOTIENT_BIT + j * 64);
+                            stage_word(regs, reg, row, word);
+                        }
+                    }
+                    Source::Fp2Frobenius { id } => {
+                        let (inputs, out): ([u64; 8], [u64; 8]) = if let Some(op) = op {
+                            assert_eq!((op.inputs_len(), op.outputs_len()), (8, 8));
+                            (
+                                std::array::from_fn(|j| op.input(w, j)),
+                                std::array::from_fn(|j| op.output(w, j)),
+                            )
+                        } else {
+                            ([0; 8], [0; 8])
+                        };
+                        let (q, r) = Fp2FrobeniusTable::advice(id, &inputs);
+                        changed |= out != r;
+                        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                        for (j, &word) in q.iter().enumerate() {
+                            let reg = self
+                                .program
+                                .input_word_reg(offset + Fp2FrobeniusTable::QUOTIENT_BIT + j * 64);
+                            stage_word(regs, reg, row, word);
+                        }
+                    }
                     Source::Linear {
                         inputs: n_el,
                         outputs: combs,
@@ -2456,6 +2585,30 @@ impl Template {
                 Source::Fp2Nonresidue => {
                     for j in 0..16 {
                         transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::FpMulConst { .. } => {
+                    for j in 0..8 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                    for j in 0..4 {
+                        transpose_word(
+                            regs,
+                            self.program
+                                .input_word_reg(offset + FpMulConstTable::QUOTIENT_BIT + j * 64),
+                        );
+                    }
+                }
+                Source::Fp2Frobenius { .. } => {
+                    for j in 0..16 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                    for j in 0..8 {
+                        transpose_word(
+                            regs,
+                            self.program
+                                .input_word_reg(offset + Fp2FrobeniusTable::QUOTIENT_BIT + j * 64),
+                        );
                     }
                 }
                 Source::Linear { inputs, outputs } => {
@@ -2880,6 +3033,8 @@ impl Template {
                 | Source::Scalar
                 | Source::Fp2Mul
                 | Source::Fp2Nonresidue
+                | Source::FpMulConst { .. }
+                | Source::Fp2Frobenius { .. }
                 | Source::Linear { .. }
         )
     }
@@ -2887,7 +3042,7 @@ impl Template {
     /// Supplied output bits per lane.
     fn output_bits(&self) -> usize {
         match self.source {
-            Source::Fp2Mul | Source::Fp2Nonresidue => 512,
+            Source::Fp2Mul | Source::Fp2Nonresidue | Source::Fp2Frobenius { .. } => 512,
             Source::Linear { outputs, .. } => 256 * outputs.len(),
             _ => 256,
         }
@@ -2900,6 +3055,12 @@ impl Template {
                 Source::Fp2Mul => Fp2MulTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64,
                 Source::Fp2Nonresidue => {
                     Fp2NonresidueTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
+                }
+                Source::FpMulConst { .. } => {
+                    FpMulConstTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
+                }
+                Source::Fp2Frobenius { .. } => {
+                    Fp2FrobeniusTable::OUTPUT_WORD * 128 + (bit / 64) * 128 + bit % 64
                 }
                 Source::Linear { inputs, .. } => 4 * inputs * 128 + (bit / 64) * 128 + bit % 64,
                 Source::Scalar => 2048 + (bit / 64) * 128 + bit % 64,
@@ -3069,6 +3230,8 @@ impl Geometry {
             let (base_useful, ports) = match kind {
                 OpKind::Fp2Mul => (Fp2MulTable::geometry(), 24),
                 OpKind::Fp2Nonresidue => (Fp2NonresidueTable::geometry(), 16),
+                OpKind::FpMulConst(id) => (FpMulConstTable::geometry(id), 8),
+                OpKind::Fp2Frobenius(id) => (Fp2FrobeniusTable::geometry(id), 16),
                 kind if kind.linear().is_some() => {
                     let (inputs, outputs) = kind.linear().unwrap();
                     (LinearTable::geometry(inputs, outputs), 4 * (inputs + outputs.len()))
@@ -3938,9 +4101,9 @@ mod tests {
         assert_eq!(producers.len(), 1, "original Frobenius producer unique");
         let (producer, op) = producers[0];
         assert!(producer < equalities[1]);
-        assert_eq!(op.kind, OpKind::Fp2Mul);
-        assert_eq!(op.outputs, outputs, "all eight original premise RHS wires");
-        assert_eq!(&op.inputs[..8], &raw[8..16], "even Frobenius keeps raw Fp2 inputs");
+        assert_eq!(op.kind, OpKind::FpMulConst(FrobFpId::Fp6C1_2));
+        assert_eq!(op.outputs, outputs[..4], "even Frobenius c0 premise RHS wires");
+        assert_eq!(&op.inputs[..], &raw[8..12], "even Frobenius keeps raw Fp inputs");
         outputs[0]
     }
 
@@ -4001,7 +4164,7 @@ mod tests {
             assert_eq!(forged[wire], retained, "forgery retained {label}");
             assert!(!local.table.satisfies(&local.row(trace, &forged, 0)), "producer rejects {label}");
             let consumer = checked.ops.iter().enumerate().skip(producer + 1)
-                .find(|(_, op)| (matches!(op.kind, OpKind::Field(_, _) | OpKind::Fp2Mul | OpKind::Fp2Nonresidue)
+                .find(|(_, op)| (matches!(op.kind, OpKind::Field(_, _) | OpKind::Fp2Mul | OpKind::Fp2Nonresidue | OpKind::FpMulConst(_) | OpKind::Fp2Frobenius(_))
                     || op.kind.linear().is_some()) && op.inputs.contains(&wire))
                 .map(|(i, _)| i);
             if let Some(consumer) = consumer {
@@ -6658,5 +6821,84 @@ mod tests {
         let bytes_compact = c_compact.prove(&w);
         assert_eq!(bytes_compact, bytes_full);
         assert!(c_compact.verify(&bytes_compact, &variable));
+    }
+
+    #[test]
+    fn frobenius_packed_and_registered_proof() {
+        use crate::extension::{Context, Element, Fp12};
+        use ark_bn254::{Fq, Fq2, Fq6, Fq12};
+        use ark_ff::Field;
+
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let x = Fp12::input(&ctx);
+        let mut outs = Vec::new();
+        let mut cur = x.clone();
+        for p in [1usize, 2, 3, 4] {
+            cur = cur.frobenius(&ctx, p);
+            outs.push(cur.clone());
+        }
+        // Emit extra Frobenius ops (> 16) to exercise pack > 1 and valid Fast geometry.
+        let mut extra = x.clone();
+        for _ in 0..20 {
+            extra = extra.frobenius(&ctx, 1).frobenius(&ctx, 2);
+        }
+        let expected = Fp12::input(&ctx);
+        extra.assert_equal(&ctx, &expected);
+
+        let trace = b.build();
+        let q = |a, b| Fq2::new(Fq::from(a), Fq::from(b));
+        let val = Fq12::new(
+            Fq6::new(q(2u64, 3), q(5, 7), q(11, 13)),
+            Fq6::new(q(17, 19), q(23, 29), q(31, 37)),
+        );
+        let mut exp_val = val;
+        for _ in 0..20 {
+            exp_val = exp_val.frobenius_map(1).frobenius_map(2);
+        }
+
+        // Packed Template oracle (pack > 1) for both FpMulConst and Fp2Frobenius, including forged outputs.
+        let mut w_raw = trace.new_witness_filler();
+        x.populate(&mut w_raw, val);
+        expected.populate(&mut w_raw, exp_val);
+        trace.populate_wire_witness(&mut w_raw);
+        for kind in [
+            OpKind::FpMulConst(FrobFpId::Fp6C1_2),
+            OpKind::Fp2Frobenius(FrobFp2Id::Fp6C1_1),
+            OpKind::Fp2Frobenius(FrobFp2Id::Fp12C1_1),
+        ] {
+            let ids: Vec<usize> = trace
+                .ops
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| (o.kind == kind).then_some(i))
+                .collect();
+            assert!(ids.len() > 16, "{kind:?} count={}", ids.len());
+            let t = Template::new(kind, ids.clone(), 16);
+            assert!(t.pack >= 2);
+            compare_fill(&t, &trace, &w_raw, 4);
+            let mut bad = w_raw.clone();
+            bad[trace.ops[ids[0]].outputs[0]] ^= 1;
+            compare_fill(&t, &trace, &bad, 4);
+            assert!(!t.table.satisfies(&t.row(&trace, &bad, 0)));
+        }
+
+        // Full CompiledTrace check / prove / verify.
+        let c = CompiledTrace::new(trace);
+        let w = c.populate_witness(|w| {
+            x.populate(w, val);
+            expected.populate(w, exp_val);
+        });
+        assert!(c.check(&w));
+        let expanded = c.expanded_witness(&w);
+        for t in &c.templates {
+            compare_fill(t, c.trace(), &expanded, c.registry.nu());
+        }
+        let public: Vec<u64> = c.trace().public.iter().map(|&i| w[i]).collect();
+        let proof = c.prove(&w);
+        assert!(c.verify(&proof, &public));
+        let mut bad_pub = public.clone();
+        bad_pub[0] ^= 1;
+        assert!(!c.verify(&proof, &bad_pub));
     }
 }

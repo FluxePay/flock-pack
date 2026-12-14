@@ -1,4 +1,5 @@
 //! Constrained BN254 extension tower: u²=-1, v³=9+u, w²=v.
+use crate::tables::{FrobFp2Id, FrobFpId};
 use crate::trace::{BigUint, select};
 use crate::trace::{CircuitBuilder, OpKind, Wire, WitnessFiller};
 use crate::{BASE_MODULUS, PrimeField};
@@ -133,6 +134,11 @@ impl Element for Fp {
         Self(c.b.select16(selectors, &limbs))
     }
 }
+impl Fp {
+    pub(crate) fn mul_frob_const(&self, c: &Context<'_>, id: FrobFpId) -> Self {
+        Self(c.b.fp_mul_const(id, &self.0))
+    }
+}
 
 macro_rules! tower {
     ($name:ident,$native:ty,$base:ty,$($field:ident),+ $(; $($method:item)*)?) => {
@@ -213,6 +219,16 @@ impl Fp2 {
     /// (a + bu)(9 + u) = (9a - b) + (a + 9b)u as one exact two-output relation.
     pub fn nonresidue(&self, c: &Context<'_>) -> Self {
         let (c0, c1) = c.b.fp2_nonresidue([&self.c0.0, &self.c1.0]);
+        Self { c0: Fp(c0), c1: Fp(c1) }
+    }
+    pub(crate) fn scale_frob_const(&self, c: &Context<'_>, id: FrobFpId) -> Self {
+        Self {
+            c0: self.c0.mul_frob_const(c, id),
+            c1: self.c1.mul_frob_const(c, id),
+        }
+    }
+    pub(crate) fn frobenius_mul(&self, c: &Context<'_>, id: FrobFp2Id) -> Self {
+        let (c0, c1) = c.b.fp2_frobenius(id, [&self.c0.0, &self.c1.0]);
         Self { c0: Fp(c0), c1: Fp(c1) }
     }
 }
@@ -306,16 +322,39 @@ impl Fp6 {
         }
     }
     pub fn frobenius(&self, c: &Context<'_>, p: usize) -> Self {
-        Self {
-            c0: self.c0.frobenius(c, p),
-            c1: self.c1.frobenius(c, p).mul(
-                c,
-                &Fp2::constant(c, Fq6Config::FROBENIUS_COEFF_FP6_C1[p % 6]),
-            ),
-            c2: self.c2.frobenius(c, p).mul(
-                c,
-                &Fp2::constant(c, Fq6Config::FROBENIUS_COEFF_FP6_C2[p % 6]),
-            ),
+        match p % 6 {
+            0 => self.clone(),
+            1 => Self {
+                c0: self.c0.frobenius(c, 1),
+                c1: self.c1.frobenius_mul(c, FrobFp2Id::Fp6C1_1),
+                c2: self.c2.frobenius_mul(c, FrobFp2Id::Fp6C2_1),
+            },
+            2 => Self {
+                c0: self.c0.clone(),
+                c1: self.c1.scale_frob_const(c, FrobFpId::Fp6C1_2),
+                c2: self.c2.scale_frob_const(c, FrobFpId::Fp6C1_4),
+            },
+            3 => Self {
+                c0: self.c0.frobenius(c, 3),
+                c1: self.c1.frobenius_mul(c, FrobFp2Id::Fp6C1_3),
+                c2: self.c2.frobenius_mul(c, FrobFp2Id::Fp6C2_3),
+            },
+            4 => Self {
+                c0: self.c0.clone(),
+                c1: self.c1.scale_frob_const(c, FrobFpId::Fp6C1_4),
+                c2: self.c2.scale_frob_const(c, FrobFpId::Fp6C1_2),
+            },
+            _ => Self {
+                c0: self.c0.frobenius(c, 5),
+                c1: self.c1.frobenius(c, 5).mul(
+                    c,
+                    &Fp2::constant(c, Fq6Config::FROBENIUS_COEFF_FP6_C1[5]),
+                ),
+                c2: self.c2.frobenius(c, 5).mul(
+                    c,
+                    &Fp2::constant(c, Fq6Config::FROBENIUS_COEFF_FP6_C2[5]),
+                ),
+            },
         }
     }
     /// Product with x + y·v: Toom-3 with a zero top coefficient, P∞ = 0.
@@ -372,13 +411,58 @@ impl Fp12 {
         }
     }
     pub fn frobenius(&self, c: &Context<'_>, p: usize) -> Self {
-        Self {
-            c0: self.c0.frobenius(c, p),
-            c1: self.c1.frobenius(c, p).scale(
-                c,
-                &Fp2::constant(c, Fq12Config::FROBENIUS_COEFF_FP12_C1[p % 12]),
-            ),
-        }
+        let p12 = p % 12;
+        let res = match p12 % 6 {
+            0 => self.clone(),
+            1 => Self {
+                c0: self.c0.frobenius(c, 1),
+                c1: {
+                    let f = self.c1.frobenius(c, 1);
+                    Fp6 {
+                        c0: f.c0.frobenius_mul(c, FrobFp2Id::Fp12C1_1),
+                        c1: f.c1.frobenius_mul(c, FrobFp2Id::Fp12C1_1),
+                        c2: f.c2.frobenius_mul(c, FrobFp2Id::Fp12C1_1),
+                    }
+                },
+            },
+            2 => Self {
+                c0: self.c0.frobenius(c, 2),
+                c1: Fp6 {
+                    // Fp12 C1[2] = -Fp6 C1[4]; Fp6 C1[2] * Fp12 C1[2] = -1; Fp6 C2[2] * Fp12 C1[2] = -Fp6 C1[2].
+                    c0: self.c1.c0.scale_frob_const(c, FrobFpId::Fp6C1_4).neg(c),
+                    c1: self.c1.c1.neg(c),
+                    c2: self.c1.c2.scale_frob_const(c, FrobFpId::Fp6C1_2).neg(c),
+                },
+            },
+            3 => Self {
+                c0: self.c0.frobenius(c, 3),
+                c1: {
+                    let f = self.c1.frobenius(c, 3);
+                    Fp6 {
+                        c0: f.c0.frobenius_mul(c, FrobFp2Id::Fp12C1_3),
+                        c1: f.c1.frobenius_mul(c, FrobFp2Id::Fp12C1_3),
+                        c2: f.c2.frobenius_mul(c, FrobFp2Id::Fp12C1_3),
+                    }
+                },
+            },
+            4 => Self {
+                c0: self.c0.frobenius(c, 4),
+                c1: Fp6 {
+                    // Fp12 C1[4] = Fp6 C1[2]; Fp6 C1[4] * Fp12 C1[4] = 1; Fp6 C2[4] * Fp12 C1[4] = Fp6 C1[4].
+                    c0: self.c1.c0.scale_frob_const(c, FrobFpId::Fp6C1_2),
+                    c1: self.c1.c1.clone(),
+                    c2: self.c1.c2.scale_frob_const(c, FrobFpId::Fp6C1_4),
+                },
+            },
+            _ => Self {
+                c0: self.c0.frobenius(c, 5),
+                c1: self.c1.frobenius(c, 5).scale(
+                    c,
+                    &Fp2::constant(c, Fq12Config::FROBENIUS_COEFF_FP12_C1[5]),
+                ),
+            },
+        };
+        if p12 >= 6 { res.conjugate(c) } else { res }
     }
     pub fn mul_034(&self, c: &Context<'_>, x: &Fp2, y: &Fp2, z: &Fp2) -> Self {
         let a = self.c0.scale(c, x);
@@ -391,6 +475,140 @@ impl Fp12 {
                 .mul_01(c, &x.add(c, y), z)
                 .sub(c, &a)
                 .sub(c, &b),
+        }
+    }
+}
+
+#[cfg(test)]
+mod frobenius_tests {
+    use super::*;
+    use crate::trace::{OpKind, WordKind};
+
+    fn dense_fq6() -> Fq6 {
+        let q = |a, b| Fq2::new(Fq::from(a), Fq::from(b));
+        Fq6::new(q(2u64, 3), q(5, 7), q(11, 13))
+    }
+
+    fn dense_fq12() -> Fq12 {
+        let q = |a, b| Fq2::new(Fq::from(a), Fq::from(b));
+        Fq12::new(
+            Fq6::new(q(2u64, 3), q(5, 7), q(11, 13)),
+            Fq6::new(q(17, 19), q(23, 29), q(31, 37)),
+        )
+    }
+
+    #[test]
+    fn fp6_and_fp12_all_frobenius_powers_match_ark_and_reject_forgeries() {
+        // Test every Fp6::frobenius(p) for p in 0..=7.
+        let b6 = CircuitBuilder::new();
+        let c6 = Context::new(&b6);
+        let x6 = Fp6::input(&c6);
+        let maps6: Vec<(usize, Fp6)> = (0..=7).map(|p| (p, x6.frobenius(&c6, p))).collect();
+        let trace6 = b6.build();
+        assert_eq!(
+            trace6
+                .ops
+                .iter()
+                .filter(|o| o.kind == OpKind::Fp2Mul)
+                .count(),
+            2,
+            "only p=5 fallback should emit Fp2Mul in Fp6::frobenius"
+        );
+        let val6 = dense_fq6();
+        let mut w6 = trace6.new_witness_filler();
+        x6.populate(&mut w6, val6);
+        trace6.populate_wire_witness(&mut w6);
+        assert!(trace6.satisfies(&w6));
+        for (p, out) in &maps6 {
+            assert_eq!(out.read(&w6), val6.frobenius_map(*p), "Fp6 frobenius p={p}");
+        }
+        // Forged output wires for p in 1..=5 must be rejected.
+        for (p, out) in &maps6[1..=5] {
+            for &wire in &[out.c1.c0.wires()[0], out.c2.c1.wires()[0]] {
+                let mut bad = w6.clone();
+                bad[wire] ^= 1;
+                assert!(!trace6.satisfies(&bad), "Fp6 p={p} forged output accepted");
+            }
+        }
+        // Noncanonical input limb must be rejected.
+        let mut noncanon6 = trace6.new_witness_filler();
+        x6.populate(&mut noncanon6, val6);
+        noncanon6[x6.c1.c0.0.limbs[0]] = BASE_MODULUS[0];
+        noncanon6[x6.c1.c0.0.limbs[1]] = BASE_MODULUS[1];
+        noncanon6[x6.c1.c0.0.limbs[2]] = BASE_MODULUS[2];
+        noncanon6[x6.c1.c0.0.limbs[3]] = BASE_MODULUS[3];
+        trace6.populate_wire_witness(&mut noncanon6);
+        assert!(!trace6.satisfies(&noncanon6));
+
+        // Test every Fp12::frobenius(p) for p in 0..=13.
+        let b12 = CircuitBuilder::new();
+        let c12 = Context::new(&b12);
+        let x12 = Fp12::input(&c12);
+        let maps12: Vec<(usize, Fp12)> = (0..=13).map(|p| (p, x12.frobenius(&c12, p))).collect();
+        // Also verify constant-folded Fp6 and Fp12 Frobenius match ark_bn254 with zero extra non-constant ops.
+        let const6: Vec<(usize, Fp6)> = (0..=7)
+            .map(|p| (p, Fp6::constant(&c12, val6).frobenius(&c12, p)))
+            .collect();
+        let val12 = dense_fq12();
+        let const12: Vec<(usize, Fp12)> = (0..=13)
+            .map(|p| (p, Fp12::constant(&c12, val12).frobenius(&c12, p)))
+            .collect();
+        let trace12 = b12.build();
+        assert_eq!(
+            trace12
+                .ops
+                .iter()
+                .filter(|o| o.kind == OpKind::Fp2Mul)
+                .count(),
+            7,
+            "only p=5 (shared by p=11) fallback should emit Fp2Mul in Fp12::frobenius"
+        );
+        let mut w12 = trace12.new_witness_filler();
+        x12.populate(&mut w12, val12);
+        trace12.populate_wire_witness(&mut w12);
+        assert!(trace12.satisfies(&w12));
+        for (p, out) in &maps12 {
+            assert_eq!(out.read(&w12), val12.frobenius_map(*p), "Fp12 frobenius p={p}");
+        }
+        for (p, out) in &const6 {
+            assert_eq!(out.read(&w12), val6.frobenius_map(*p), "const Fp6 p={p}");
+        }
+        for (p, out) in &const12 {
+            assert_eq!(out.read(&w12), val12.frobenius_map(*p), "const Fp12 p={p}");
+        }
+        // Forged output wires for p in 1..=11 (excluding trivial p=6 neg) and p=6 must be rejected.
+        for (p, out) in &maps12[1..=11] {
+            for &wire in &[out.c0.c1.c0.wires()[0], out.c1.c0.c0.wires()[0], out.c1.c2.c1.wires()[0]] {
+                let mut bad = w12.clone();
+                bad[wire] ^= 1;
+                assert!(!trace12.satisfies(&bad), "Fp12 p={p} forged output accepted");
+            }
+        }
+        // Raw noncanonical wire passed directly into FpMulConst and Fp2Frobenius must be rejected without RangeQ.
+        for even in [false, true] {
+            let b = CircuitBuilder::new();
+            let c = Context::new(&b);
+            let raw = Fp12 {
+                c0: Fp6 {
+                    c0: Fp2::constant(&c, Fq2::ONE),
+                    c1: Fp2 {
+                        c0: Fp(BigUint::new_witness(&b, 4)),
+                        c1: Fp::constant(&c, Fq::ONE),
+                    },
+                    c2: Fp2::constant(&c, Fq2::ONE),
+                },
+                c1: Fp6::constant(&c, Fq6::ONE),
+            };
+            let _ = raw.frobenius(&c, if even { 2 } else { 1 });
+            let t = b.build();
+            assert_eq!(
+                t.ops.iter().filter(|o| o.kind == OpKind::Word(WordKind::RangeQ)).count(),
+                0
+            );
+            let mut w = t.new_witness_filler();
+            raw.c0.c1.c0.0.populate_limbs(&mut w, &BASE_MODULUS);
+            t.populate_wire_witness(&mut w);
+            assert!(!t.satisfies(&w), "table itself must reject noncanonical input even={even}");
         }
     }
 }
