@@ -30,7 +30,10 @@ use crate::{
     field::{F8, F128},
     ntt::{AdditiveNttGf8, InvNttTableByteSingleGf8},
     scratch::{give_f128, take_f128},
-    zerocheck::univariate_skip_optimized::round1_shift_reduce_extract_c_packed_padded_with_s_hat_v,
+    zerocheck::univariate_skip_optimized::{
+        round1_shift_reduce_extract_c_packed_padded_with_s_hat_v,
+        round1_shift_reduce_extract_c_streaming_with_s_hat_v,
+    },
 };
 // The AG-skip prover half (round-1 kernel drivers, friendly-Horner tail,
 // r1 nonce grind) is only reachable from aarch64-gated entry points; the
@@ -45,10 +48,13 @@ pub mod univariate_skip_optimized;
 use multilinear::{
     UniSkipFoldTable, eval_deferred_round_msg, expand_to_dense, fold_and_compute_round_pair_into,
     fold_and_round_pair_sparse_into, fold_in_place_pair, fold1_lookahead_into,
-    fold2_compact_round45_into, fold2_lookahead_into, interpolate_at_z_combined,
+    fold2_compact_round45_into, fold2_lookahead_into, fold2_packed_round4_sparse_streaming,
+    fold2_packed_round45_sparse_streaming, interpolate_at_z_combined,
     interpolate_at_z_on_lambda, lookahead_msg_first, lookahead_msg_second, round_pair_naive,
     uni_skip_fold_and_round_pair_lookahead_packed_padded,
-    uni_skip_fold_and_round_pair_optimized_packed_padded, uni_skip_fold_round23_compact_padded,
+    uni_skip_fold_and_round_pair_optimized_packed_padded,
+    uni_skip_fold_and_round_pair_optimized_packed_padded_streaming,
+    uni_skip_fold_round23_compact_padded, uni_skip_round23_msgs_sparse_streaming,
 };
 use univariate_skip_optimized::{
     c_s_f128, medium_challenges_ghash, round1_shift_reduce_extract_c_packed_padded,
@@ -58,6 +64,29 @@ use univariate_skip_optimized::{
 /// |Λ| = 2^K_SKIP = 64 elements; the round-1 prover message is two length-64
 /// vectors of F128.
 pub const K_SKIP: usize = 6;
+
+/// Streaming tile producer of packed `(a, b)` witness bytes for zerocheck R1
+/// (`k_skip = 6`) and R2 (`sparse_from_round2` Pass 1/Pass 2 and dense fallback).
+///
+/// Each emitted tile covers contiguous packed `F128` words
+/// `[word_start .. word_start + live_words)` inside a zero-padded slice
+/// `[word_start .. word_start + tile_words)` where `word_start % 64 == 0`,
+/// `tile_words % 64 == 0`, `1 <= live_words <= tile_words`, and
+/// `a_tile.len() == b_tile.len() == tile_words * 16` with bytes
+/// `[live_words * 16 .. tile_words * 16)` guaranteed zero.
+pub trait AbTileStream: Sync {
+    fn stream_ab_tiles<S, Init, OnTile, Merge>(
+        &self,
+        init_state: Init,
+        on_tile: OnTile,
+        merge: Merge,
+    ) -> S
+    where
+        S: Send,
+        Init: Fn() -> S + Sync + Send,
+        OnTile: Fn(&mut S, usize, usize, usize, &[u8], &[u8]) + Sync + Send,
+        Merge: Fn(S, S) -> S + Sync + Send;
+}
 
 /// Test-only oracle for the compact variant-K round-2..5 pipeline: the
 /// transcript tests set this to run the incumbent route as their oracle arm.
@@ -664,11 +693,103 @@ pub fn prove_packed_padded_capture_s_hat_v_c_with_grinding<C: Challenger>(
     )
 }
 
+/// Streaming counterpart to [`prove_packed_padded_capture_s_hat_v_c_with_grinding`]:
+/// consumes `(a, b)` via `ab_stream` and reads `c` directly from dense `q`
+/// via `dense_slots`, producing a bit-identical proof, claim, and `s_hat_v_c`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_packed_padded_streaming_capture_s_hat_v_c_with_grinding<
+    C: Challenger,
+    S: AbTileStream,
+>(
+    ab_stream: &S,
+    q: &[F128],
+    dense_slots: &[crate::union::BooleanDenseSlot],
+    nu: usize,
+    m: usize,
+    padding: &PaddingSpec,
+    grinding: ZerocheckGrinding,
+    challenger: &mut C,
+) -> (ZerocheckProof, ZerocheckClaim, Vec<F128>) {
+    let (proof, claim, captured) = prove_packed_padded_core(
+        ZcSource::Streaming {
+            stream: ab_stream,
+            q,
+            dense_slots,
+            nu,
+        },
+        m,
+        padding,
+        grinding,
+        true,
+        challenger,
+    );
+    (
+        proof,
+        claim,
+        captured.expect("capture=true must produce s_hat_v_c"),
+    )
+}
+
+enum ZcSource<'a, S: AbTileStream> {
+    Packed {
+        a_packed: &'a [u8],
+        b_packed: &'a [u8],
+        c_packed: &'a [u8],
+    },
+    Streaming {
+        stream: &'a S,
+        q: &'a [F128],
+        dense_slots: &'a [crate::union::BooleanDenseSlot],
+        nu: usize,
+    },
+}
+
+struct NoAbStream;
+impl AbTileStream for NoAbStream {
+    fn stream_ab_tiles<S, Init, OnTile, Merge>(
+        &self,
+        init_state: Init,
+        _on_tile: OnTile,
+        _merge: Merge,
+    ) -> S
+    where
+        S: Send,
+        Init: Fn() -> S + Sync + Send,
+        OnTile: Fn(&mut S, usize, usize, usize, &[u8], &[u8]) + Sync + Send,
+        Merge: Fn(S, S) -> S + Sync + Send,
+    {
+        init_state()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prove_packed_padded_inner<C: Challenger>(
     a_packed: &[u8],
     b_packed: &[u8],
     c_packed: &[u8],
+    m: usize,
+    padding: &PaddingSpec,
+    grinding: ZerocheckGrinding,
+    capture_s_hat_v_c: bool,
+    challenger: &mut C,
+) -> (ZerocheckProof, ZerocheckClaim, Option<Vec<F128>>) {
+    prove_packed_padded_core(
+        ZcSource::<NoAbStream>::Packed {
+            a_packed,
+            b_packed,
+            c_packed,
+        },
+        m,
+        padding,
+        grinding,
+        capture_s_hat_v_c,
+        challenger,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
+    src: ZcSource<'_, S>,
     m: usize,
     padding: &PaddingSpec,
     grinding: ZerocheckGrinding,
@@ -683,9 +804,17 @@ fn prove_packed_padded_inner<C: Challenger>(
         k_skip + N_INNER
     );
     let expected_bytes = (1usize << m) / 8;
-    assert_eq!(a_packed.len(), expected_bytes);
-    assert_eq!(b_packed.len(), expected_bytes);
-    assert_eq!(c_packed.len(), expected_bytes);
+    if let ZcSource::Packed {
+        a_packed,
+        b_packed,
+        c_packed,
+    } = &src
+    {
+        assert_eq!(a_packed.len(), expected_bytes);
+        assert_eq!(b_packed.len(), expected_bytes);
+        assert_eq!(c_packed.len(), expected_bytes);
+    }
+    let is_streaming = matches!(src, ZcSource::Streaming { .. });
     let n_mlv = m - k_skip;
     let mut grinding_nonces = Vec::with_capacity(grinding.nonce_count(m));
 
@@ -730,16 +859,43 @@ fn prove_packed_padded_inner<C: Challenger>(
     let ntt_s = AdditiveNttGf8::new(k_skip, F8::ZERO);
     let ntt_l = AdditiveNttGf8::new(k_skip, F8(1u8 << k_skip));
     let inv_table = InvNttTableByteSingleGf8::new(&ntt_s, &ntt_l);
-    let (round1_ab_opt, round1_c_opt, s_hat_v_c) = if capture_s_hat_v_c {
-        let (ab, c, s) = round1_shift_reduce_extract_c_packed_padded_with_s_hat_v(
-            a_packed, b_packed, c_packed, m, k_skip, &r, &inv_table, padding,
-        );
-        (ab, c, Some(s))
-    } else {
-        let (ab, c) = round1_shift_reduce_extract_c_packed_padded(
-            a_packed, b_packed, c_packed, m, k_skip, &r, &inv_table, padding,
-        );
-        (ab, c, None)
+    let (round1_ab_opt, round1_c_opt, s_hat_v_c) = match &src {
+        ZcSource::Packed {
+            a_packed,
+            b_packed,
+            c_packed,
+        } => {
+            if capture_s_hat_v_c {
+                let (ab, c, s) = round1_shift_reduce_extract_c_packed_padded_with_s_hat_v(
+                    a_packed, b_packed, c_packed, m, k_skip, &r, &inv_table, padding,
+                );
+                (ab, c, Some(s))
+            } else {
+                let (ab, c) = round1_shift_reduce_extract_c_packed_padded(
+                    a_packed, b_packed, c_packed, m, k_skip, &r, &inv_table, padding,
+                );
+                (ab, c, None)
+            }
+        }
+        ZcSource::Streaming {
+            stream,
+            q,
+            dense_slots,
+            nu,
+        } => {
+            let (ab, c, s) = round1_shift_reduce_extract_c_streaming_with_s_hat_v(
+                *stream,
+                q,
+                dense_slots,
+                *nu,
+                m,
+                k_skip,
+                &r,
+                &inv_table,
+                padding,
+            );
+            (ab, c, capture_s_hat_v_c.then_some(s))
+        }
     };
     let c_s = c_s_f128();
     let round1_ab: Vec<F128> = round1_ab_opt.iter().map(|x| c_s * *x).collect();
@@ -831,14 +987,16 @@ fn prove_packed_padded_inner<C: Challenger>(
             .map(|run| PaddingSpec::uniform(run.k_log, run.useful_bits_per_block, run.n_blocks))
     };
     let dense_single_run = cascade_padding.is_some();
-    let use_r2_lookahead = lookahead_on
+    let use_r2_lookahead = !is_streaming
+        && lookahead_on
         && dense_single_run
         && cfg!(all(target_arch = "aarch64", target_feature = "aes"))
         && n_mlv >= 4
         && (1usize << (m - k_skip)) >= 1024;
     // ρ-nonzero gates cover the two parity unscalings (each misses w.p.
     // 2^-128); fallback is the incumbent route, values identical.
-    let use_compact_k = lookahead_on
+    let use_compact_k = !is_streaming
+        && lookahead_on
         && dense_single_run
         && cfg!(all(target_arch = "aarch64", target_feature = "aes"))
         && n_mlv >= 7
@@ -888,15 +1046,29 @@ fn prove_packed_padded_inner<C: Challenger>(
         // with zero intermediate state; Pass 2 binds rho1 and rho2 via four
         // scaled byte LUTs into the quarter level and emits round 4's message.
         let t_p1 = Instant::now();
-        let (pairs, groups, m1a, mia, la3) = multilinear::uni_skip_round23_msgs_sparse(
-            a_packed,
-            b_packed,
-            m,
-            k_skip,
-            &fold_table,
-            &mlv_arg,
-            padding,
-        );
+        let (pairs, groups, m1a, mia, la3) = match &src {
+            ZcSource::Packed {
+                a_packed,
+                b_packed,
+                ..
+            } => multilinear::uni_skip_round23_msgs_sparse(
+                a_packed,
+                b_packed,
+                m,
+                k_skip,
+                &fold_table,
+                &mlv_arg,
+                padding,
+            ),
+            ZcSource::Streaming { stream, .. } => uni_skip_round23_msgs_sparse_streaming(
+                *stream,
+                m,
+                k_skip,
+                &fold_table,
+                &mlv_arg,
+                padding,
+            ),
+        };
         if zc_timing {
             eprintln!(
                 "[zc-timing] round2 pass1 msgs: {:.2} ms",
@@ -919,17 +1091,32 @@ fn prove_packed_padded_inner<C: Challenger>(
         r_next4[1..].copy_from_slice(&r[k_skip + 3..]);
         let t_p2 = Instant::now();
         if lookahead_on && quarter >= 8 && r_next4[1] != F128::ZERO {
-            let (a_q, b_q, m4_1, m4_inf, la5, st) = multilinear::fold2_packed_round45_sparse(
-                a_packed,
-                b_packed,
-                &pairs,
-                &groups,
-                &fold_table,
-                rho1,
-                rho2,
-                &r_next4,
-                quarter,
-            );
+            let (a_q, b_q, m4_1, m4_inf, la5, st) = match &src {
+                ZcSource::Packed {
+                    a_packed,
+                    b_packed,
+                    ..
+                } => multilinear::fold2_packed_round45_sparse(
+                    a_packed,
+                    b_packed,
+                    &pairs,
+                    &groups,
+                    &fold_table,
+                    rho1,
+                    rho2,
+                    &r_next4,
+                    quarter,
+                ),
+                ZcSource::Streaming { stream, .. } => fold2_packed_round45_sparse_streaming(
+                    *stream,
+                    &groups,
+                    &fold_table,
+                    rho1,
+                    rho2,
+                    &r_next4,
+                    quarter,
+                ),
+            };
             if zc_timing {
                 eprintln!(
                     "[zc-timing] round2 pass2 fold4: {:.2} ms",
@@ -951,17 +1138,32 @@ fn prove_packed_padded_inner<C: Challenger>(
             (a_mlv, b_mlv, store, rho_prev, pending2, i) =
                 (a_q, b_q, Some(st), rho3, Some(rho4), 3);
         } else {
-            let (a_q, b_q, m4_1, m4_inf, st) = multilinear::fold2_packed_round4_sparse(
-                a_packed,
-                b_packed,
-                &pairs,
-                &groups,
-                &fold_table,
-                rho1,
-                rho2,
-                &r_next4,
-                quarter,
-            );
+            let (a_q, b_q, m4_1, m4_inf, st) = match &src {
+                ZcSource::Packed {
+                    a_packed,
+                    b_packed,
+                    ..
+                } => multilinear::fold2_packed_round4_sparse(
+                    a_packed,
+                    b_packed,
+                    &pairs,
+                    &groups,
+                    &fold_table,
+                    rho1,
+                    rho2,
+                    &r_next4,
+                    quarter,
+                ),
+                ZcSource::Streaming { stream, .. } => fold2_packed_round4_sparse_streaming(
+                    *stream,
+                    &groups,
+                    &fold_table,
+                    rho1,
+                    rho2,
+                    &r_next4,
+                    quarter,
+                ),
+            };
             if zc_timing {
                 eprintln!(
                     "[zc-timing] round2 pass2 fold4: {:.2} ms",
@@ -977,6 +1179,14 @@ fn prove_packed_padded_inner<C: Challenger>(
             (a_mlv, b_mlv, store, rho_prev, pending2, i) = (a_q, b_q, Some(st), rho3, None, 2);
         }
     } else if use_compact_k {
+        let ZcSource::Packed {
+            a_packed,
+            b_packed,
+            ..
+        } = &src
+        else {
+            unreachable!("use_compact_k disabled for streaming");
+        };
         let cp = cascade_padding
             .as_ref()
             .expect("use_compact_k implies single-run");
@@ -1042,6 +1252,14 @@ fn prove_packed_padded_inner<C: Challenger>(
         domain = n_groups;
         (a_mlv, b_mlv, store, rho_prev, pending2, i) = (a_q, b_q, None, rho3, Some(rho4), 3);
     } else if use_r2_lookahead {
+        let ZcSource::Packed {
+            a_packed,
+            b_packed,
+            ..
+        } = &src
+        else {
+            unreachable!("use_r2_lookahead disabled for streaming");
+        };
         let cp = cascade_padding
             .as_ref()
             .expect("use_r2_lookahead implies single-run");
@@ -1071,15 +1289,30 @@ fn prove_packed_padded_inner<C: Challenger>(
         mlv_rhos.push(rho_b);
         (a_mlv, b_mlv, store, rho_prev, pending2, i) = (a, b, None, rho_a, Some(rho_b), 1);
     } else {
-        let (a, b, m1, mi) = uni_skip_fold_and_round_pair_optimized_packed_padded(
-            a_packed,
-            b_packed,
-            m,
-            k_skip,
-            &fold_table,
-            &mlv_arg,
-            padding,
-        );
+        let (a, b, m1, mi) = match &src {
+            ZcSource::Packed {
+                a_packed,
+                b_packed,
+                ..
+            } => uni_skip_fold_and_round_pair_optimized_packed_padded(
+                a_packed,
+                b_packed,
+                m,
+                k_skip,
+                &fold_table,
+                &mlv_arg,
+                padding,
+            ),
+            ZcSource::Streaming { stream, .. } => {
+                uni_skip_fold_and_round_pair_optimized_packed_padded_streaming(
+                    *stream,
+                    m,
+                    k_skip,
+                    &fold_table,
+                    &mlv_arg,
+                )
+            }
+        };
         multilinear_msgs.push((m1, mi));
         challenger.observe_f128(m1);
         challenger.observe_f128(mi);
@@ -2716,5 +2949,168 @@ mod tests {
         assert_eq!(proof1.final_c_eval, proof2.final_c_eval);
         assert_eq!(claim1.z, claim2.z);
         assert_eq!(claim1.mlv_challenges, claim2.mlv_challenges);
+    }
+
+    #[test]
+    fn streaming_zerocheck_matches_packed_byte_identical() {
+        use super::{
+            AbTileStream, prove_packed_padded_capture_s_hat_v_c_with_grinding,
+            prove_packed_padded_streaming_capture_s_hat_v_c_with_grinding,
+        };
+        use crate::{
+            r1cs::SparseBinaryMatrix,
+            schedule::{Registry, TableClass, TableType},
+            union::{BooleanDenseSlot, UnionInstance},
+        };
+
+        struct SliceStream<'a> {
+            a: &'a [F128],
+            b: &'a [F128],
+            slots: &'a [BooleanDenseSlot],
+            nu: usize,
+        }
+        impl AbTileStream for SliceStream<'_> {
+            fn stream_ab_tiles<S, Init, OnTile, Merge>(
+                &self,
+                init_state: Init,
+                on_tile: OnTile,
+                _merge: Merge,
+            ) -> S
+            where
+                S: Send,
+                Init: Fn() -> S + Sync + Send,
+                OnTile: Fn(&mut S, usize, usize, usize, &[u8], &[u8]) + Sync + Send,
+                Merge: Fn(S, S) -> S + Sync + Send,
+            {
+                let mut st = init_state();
+                let mut a_tile = [F128::ZERO; 256];
+                let mut b_tile = [F128::ZERO; 256];
+                for s in self.slots {
+                    for col in 0..s.used_cols {
+                        for row_start in (0..s.n_t).step_by(256) {
+                            let live = (s.n_t - row_start).min(256);
+                            let tile_words = live.next_multiple_of(64);
+                            let word_start = s.padded_word_start + (col << self.nu) + row_start;
+                            a_tile[..live].copy_from_slice(&self.a[word_start..word_start + live]);
+                            a_tile[live..tile_words].fill(F128::ZERO);
+                            b_tile[..live].copy_from_slice(&self.b[word_start..word_start + live]);
+                            b_tile[live..tile_words].fill(F128::ZERO);
+                            let ab = unsafe {
+                                core::slice::from_raw_parts(
+                                    a_tile.as_ptr().cast::<u8>(),
+                                    tile_words * 16,
+                                )
+                            };
+                            let bb = unsafe {
+                                core::slice::from_raw_parts(
+                                    b_tile.as_ptr().cast::<u8>(),
+                                    tile_words * 16,
+                                )
+                            };
+                            on_tile(&mut st, word_start, live, tile_words, ab, bb);
+                        }
+                    }
+                }
+                st
+            }
+        }
+
+        let nu = 8usize;
+        let s0 = SparseBinaryMatrix::new(1 << 9, 1 << 9, vec![Vec::new(); 1 << 9]);
+        let s1 = SparseBinaryMatrix::new(1 << 8, 1 << 8, vec![Vec::new(); 1 << 8]);
+        let reg = Registry::new(
+            vec![
+                TableType {
+                    k_log: 9,
+                    useful_bits: 211,
+                    a_0: s0.clone(),
+                    b_0: s0.clone(),
+                    c_0: s0,
+                    const_pin: None,
+                    class: TableClass::Boolean,
+                    io_schema: Vec::new(),
+                },
+                TableType {
+                    k_log: 8,
+                    useful_bits: 130,
+                    a_0: s1.clone(),
+                    b_0: s1.clone(),
+                    c_0: s1,
+                    const_pin: None,
+                    class: TableClass::Boolean,
+                    io_schema: Vec::new(),
+                },
+            ],
+            nu,
+        );
+        let union = UnionInstance::new(&reg, vec![197, 131]);
+        let m = union.m_bool();
+        let padding = union.boolean_padding_spec();
+        let dense_slots = union.boolean_dense_slots();
+
+        let mut rng = Rng::new(0xA2_03);
+        let n_words = 1usize << (m - 7);
+        let mut a_words = vec![F128::ZERO; n_words];
+        let mut b_words = vec![F128::ZERO; n_words];
+        let mut c_words = vec![F128::ZERO; n_words];
+        let mut q = vec![F128::ZERO; union.committed_words()];
+        for s in &dense_slots {
+            for col in 0..s.used_cols {
+                for row in 0..s.n_t {
+                    let w_idx = s.padded_word_start + (col << nu) + row;
+                    let av = rng.next_u64();
+                    let bv = rng.next_u64();
+                    let cv = av & bv;
+                    let av2 = rng.next_u64();
+                    let bv2 = rng.next_u64();
+                    let cv2 = av2 & bv2;
+                    let a_val = F128::new(av, av2);
+                    let b_val = F128::new(bv, bv2);
+                    let c_val = F128::new(cv, cv2);
+                    a_words[w_idx] = a_val;
+                    b_words[w_idx] = b_val;
+                    c_words[w_idx] = c_val;
+                    q[s.dense_word_start + col * s.n_t + row] = c_val;
+                }
+            }
+        }
+        let as_bytes = |v: &[F128]| -> &[u8] {
+            unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 16) }
+        };
+
+        let mut ch_ref = FsChallenger::new(b"flock-test-v0");
+        let (p_ref, cl_ref, sv_ref) = prove_packed_padded_capture_s_hat_v_c_with_grinding(
+            as_bytes(&a_words),
+            as_bytes(&b_words),
+            as_bytes(&c_words),
+            m,
+            &padding,
+            ZerocheckGrinding::default(),
+            &mut ch_ref,
+        );
+
+        let stream = SliceStream {
+            a: &a_words,
+            b: &b_words,
+            slots: &dense_slots,
+            nu,
+        };
+        let mut ch_got = FsChallenger::new(b"flock-test-v0");
+        let (p_got, cl_got, sv_got) = prove_packed_padded_streaming_capture_s_hat_v_c_with_grinding(
+            &stream,
+            &q,
+            &dense_slots,
+            nu,
+            m,
+            &padding,
+            ZerocheckGrinding::default(),
+            &mut ch_got,
+        );
+
+        assert_eq!(p_got, p_ref);
+        assert_eq!(cl_got, cl_ref);
+        assert_eq!(sv_got, sv_ref);
+        let mut ch_v = FsChallenger::new(b"flock-test-v0");
+        verify(m, &p_got, &mut ch_v).expect("streaming proof must verify");
     }
 }

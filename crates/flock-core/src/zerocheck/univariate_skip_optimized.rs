@@ -1878,6 +1878,575 @@ fn round1_with_s_hat_v_impl(
     (res_ab.to_vec(), res_c_lifted, s_hat_v_c, banked_s_hat_v_c)
 }
 
+/// Streaming variant of [`round1_shift_reduce_extract_c_packed_padded_with_s_hat_v`]:
+/// consumes `(a, b)` in L1/L2-resident tiles via `ab_stream` (eliminating
+/// `a_packed`/`b_packed` DRAM materialization) and reads `c` directly from dense
+/// `q` using `dense_slots` (`BooleanDenseSlot`, height-`n_t` dense stacking).
+#[allow(clippy::too_many_arguments)]
+pub fn round1_shift_reduce_extract_c_streaming_with_s_hat_v<S: super::AbTileStream>(
+    ab_stream: &S,
+    q: &[F128],
+    dense_slots: &[crate::union::BooleanDenseSlot],
+    nu: usize,
+    m: usize,
+    k_skip: usize,
+    r: &[F128],
+    inv_table: &InvNttTableByteSingleGf8,
+    padding: &PaddingSpec,
+) -> (Vec<F128>, Vec<F128>, Vec<F128>) {
+    assert_eq!(k_skip, K_SKIP, "optimized variant is k_skip=6 only");
+    assert!(nu >= 8, "streaming round 1 requires nu >= 8 (2^nu >= 256 rows)");
+    assert!(
+        m >= k_skip + N_INNER,
+        "m must be >= k_skip + N_INNER ({})",
+        k_skip + N_INNER
+    );
+    assert_eq!(r.len(), m);
+    assert_eq!(inv_table.k, k_skip);
+
+    let eq = SplitEqGhash::new(&r[k_skip + N_INNER..]);
+    let big_lo_size = 1usize << eq.n_lo;
+    let hi_size = 1usize << eq.n_hi;
+    let lo_mask = big_lo_size - 1;
+
+    let d_inv_val = d_inv();
+    let eq_lo_scaled: Vec<F128> = eq.lo.iter().map(|v| *v * d_inv_val).collect();
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    )))]
+    let convert = convert_table();
+    let eq_hi = &eq.hi;
+
+    let (within_outer_mask, b_med_counts) = build_b_med_counts(padding, m);
+
+    // ---- 1. AB side: stream (a, b) tiles in parallel ----
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ))]
+    struct R1AbWorker {
+        partial_ab: [kernels::x86_64::WideAccX2; ELL / 2],
+        chunk_ab_bytes: [[u8; 64]; 1 << N_MEDIUM],
+        #[cfg(target_feature = "gfni")]
+        a_col: [F8; ELL],
+        #[cfg(target_feature = "gfni")]
+        b_col: [F8; ELL],
+        local_res_ab: [F128; ELL],
+        active_x_hi: Option<usize>,
+    }
+
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    )))]
+    struct R1AbWorker {
+        partial_ab: [F128; ELL],
+        chunk_ab_bytes: [[u8; 64]; 1 << N_MEDIUM],
+        a_col: [F8; ELL],
+        b_col: [F8; ELL],
+        local_res_ab: [F128; ELL],
+        active_x_hi: Option<usize>,
+    }
+
+    impl R1AbWorker {
+        #[inline(never)]
+        fn new_boxed() -> Box<Self> {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "vpclmulqdq",
+                not(target_feature = "avx512f")
+            ))]
+            {
+                Box::new(Self {
+                    partial_ab: [kernels::x86_64::WideAccX2::zero(); ELL / 2],
+                    chunk_ab_bytes: [[0u8; 64]; 1 << N_MEDIUM],
+                    #[cfg(target_feature = "gfni")]
+                    a_col: [F8::ZERO; ELL],
+                    #[cfg(target_feature = "gfni")]
+                    b_col: [F8::ZERO; ELL],
+                    local_res_ab: [F128::ZERO; ELL],
+                    active_x_hi: None,
+                })
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx2",
+                target_feature = "vpclmulqdq",
+                not(target_feature = "avx512f")
+            )))]
+            {
+                Box::new(Self {
+                    partial_ab: [F128::ZERO; ELL],
+                    chunk_ab_bytes: [[0u8; 64]; 1 << N_MEDIUM],
+                    a_col: [F8::ZERO; ELL],
+                    b_col: [F8::ZERO; ELL],
+                    local_res_ab: [F128::ZERO; ELL],
+                    active_x_hi: None,
+                })
+            }
+        }
+
+        #[inline]
+        fn flush(&mut self, eq_hi: &[F128]) {
+            if let Some(prev) = self.active_x_hi.take() {
+                let eq_h = eq_hi[prev];
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq",
+                    not(target_feature = "avx512f")
+                ))]
+                // SAFETY: cfg guarantees avx2+vpclmulqdq.
+                unsafe {
+                    kernels::x86_64::flush_wide_x2_to_res(
+                        &mut self.partial_ab,
+                        eq_h,
+                        &mut self.local_res_ab,
+                    );
+                }
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq",
+                    not(target_feature = "avx512f")
+                )))]
+                {
+                    for lane in 0..ELL {
+                        self.local_res_ab[lane] += eq_h * self.partial_ab[lane];
+                        self.partial_ab[lane] = F128::ZERO;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f"),
+        not(target_feature = "gfni")
+    ))]
+    let tower = kernels::x86_64::tower_inv_table_for(inv_table);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f"),
+        not(target_feature = "gfni")
+    ))]
+    let tower_addr = tower.as_ptr() as usize;
+
+    let mut ab_worker = ab_stream.stream_ab_tiles(
+        R1AbWorker::new_boxed,
+        |state, word_start, live_words, tile_words, a_tile, b_tile| {
+            debug_assert!(word_start.is_multiple_of(64));
+            debug_assert!(tile_words.is_multiple_of(64));
+            debug_assert_eq!(a_tile.len(), tile_words * 16);
+            debug_assert_eq!(b_tile.len(), tile_words * 16);
+            let n_windows = live_words.div_ceil(64);
+            for w in 0..n_windows {
+                let x_outer = (word_start / 64) + w;
+                let n_b_med = b_med_counts[x_outer & within_outer_mask] as usize;
+                if n_b_med == 0 {
+                    continue;
+                }
+                let x_hi = x_outer >> eq.n_lo;
+                let x_outer_lo = x_outer & lo_mask;
+                if state.active_x_hi != Some(x_hi) {
+                    state.flush(eq_hi);
+                    state.active_x_hi = Some(x_hi);
+                }
+                let eq_lo_val = eq_lo_scaled[x_outer_lo];
+                let win_byte_base = w * 64 * 16;
+
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq",
+                    not(target_feature = "avx512f")
+                ))]
+                // SAFETY: cfg guarantees avx2+vpclmulqdq; tile_words >= n_windows * 64 so
+                // `win_byte_base + n_b_med * 64 <= a_tile.len()`.
+                unsafe {
+                    #[cfg(not(target_feature = "gfni"))]
+                    let gf8_tables = kernels::x86_64::Gf8TowerTablesAvx2::load();
+                    #[cfg(not(target_feature = "gfni"))]
+                    let raw_base = inv_table.data_ptr();
+                    #[cfg(not(target_feature = "gfni"))]
+                    let tower_ptr = tower_addr as *const u8;
+                    for b_med in 0..n_b_med {
+                        let byte_base_b = win_byte_base + b_med * N_CHUNKS * 8;
+                        #[cfg(not(target_feature = "gfni"))]
+                        kernels::x86_64::shift_reduce_inner_ab_x86_avx2_with_tower(
+                            a_tile.as_ptr().add(byte_base_b),
+                            b_tile.as_ptr().add(byte_base_b),
+                            raw_base,
+                            tower_ptr,
+                            &gf8_tables,
+                            state.chunk_ab_bytes.get_unchecked_mut(b_med),
+                        );
+                        #[cfg(target_feature = "gfni")]
+                        shift_reduce_inner_ab(
+                            a_tile,
+                            b_tile,
+                            inv_table,
+                            win_byte_base,
+                            b_med,
+                            state.chunk_ab_bytes.get_unchecked_mut(b_med),
+                            &mut state.a_col,
+                            &mut state.b_col,
+                        );
+                    }
+                    kernels::x86_64::accumulate_convert_ab_only_wide_x86_avx2(
+                        &state.chunk_ab_bytes,
+                        n_b_med,
+                        eq_lo_val,
+                        &mut state.partial_ab,
+                    );
+                }
+
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq",
+                    not(target_feature = "avx512f")
+                )))]
+                {
+                    for b_med in 0..n_b_med {
+                        shift_reduce_inner_ab(
+                            a_tile,
+                            b_tile,
+                            inv_table,
+                            win_byte_base,
+                            b_med,
+                            &mut state.chunk_ab_bytes[b_med],
+                            &mut state.a_col,
+                            &mut state.b_col,
+                        );
+                    }
+                    kernels::accumulate_convert_ab_only(
+                        &state.chunk_ab_bytes,
+                        n_b_med,
+                        &convert,
+                        eq_lo_val,
+                        &mut state.partial_ab,
+                    );
+                }
+            }
+        },
+        |mut a, mut b| {
+            a.flush(eq_hi);
+            b.flush(eq_hi);
+            for i in 0..ELL {
+                a.local_res_ab[i] += b.local_res_ab[i];
+            }
+            a
+        },
+    );
+    ab_worker.flush(eq_hi);
+    let res_ab = ab_worker.local_res_ab;
+
+    // ---- 2. C side: stream directly from dense q via BooleanDenseSlot ----
+    let (pieces, tasks) =
+        build_r1_live_tasks(hi_size, big_lo_size, eq.n_lo, within_outer_mask, &b_med_counts);
+
+    let (res_c_s_0, res_c_s_1) = if tasks.is_empty() {
+        ([F128::ZERO; ELL], [F128::ZERO; ELL])
+    } else {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        ))]
+        {
+            struct R1CWorkerAvx2 {
+                partial_c_0: [kernels::x86_64::WideAccX2; ELL / 2],
+                partial_c_1: [kernels::x86_64::WideAccX2; ELL / 2],
+                c_pad: [[u8; 64]; 1 << N_MEDIUM],
+                local_res_c_s_0: [F128; ELL],
+                local_res_c_s_1: [F128; ELL],
+            }
+            impl R1CWorkerAvx2 {
+                #[inline(never)]
+                fn new_boxed() -> Box<Self> {
+                    let z = kernels::x86_64::WideAccX2::zero();
+                    Box::new(Self {
+                        partial_c_0: [z; ELL / 2],
+                        partial_c_1: [z; ELL / 2],
+                        c_pad: [[0u8; 64]; 1 << N_MEDIUM],
+                        local_res_c_s_0: [F128::ZERO; ELL],
+                        local_res_c_s_1: [F128::ZERO; ELL],
+                    })
+                }
+            }
+            let row_mask = (1usize << nu) - 1;
+            tasks
+                .into_par_iter()
+                .fold(R1CWorkerAvx2::new_boxed, |mut state, t_range| {
+                    let mut active_x_hi: Option<usize> = None;
+                    let mut slot_cur = 0usize;
+                    for piece in &pieces[t_range] {
+                        if let Some(prev) = active_x_hi
+                            && prev != piece.x_hi
+                        {
+                            let eq_h = eq_hi[prev];
+                            // SAFETY: cfg guarantees avx2+vpclmulqdq.
+                            unsafe {
+                                kernels::x86_64::flush_wide_x2_to_res_strided8(
+                                    &mut state.partial_c_0,
+                                    eq_h,
+                                    &mut state.local_res_c_s_0,
+                                );
+                                kernels::x86_64::flush_wide_x2_to_res_strided8(
+                                    &mut state.partial_c_1,
+                                    eq_h,
+                                    &mut state.local_res_c_s_1,
+                                );
+                            }
+                        }
+                        active_x_hi = Some(piece.x_hi);
+                        let x_hi = piece.x_hi;
+                        let hi_outer = x_hi << eq.n_lo;
+                        for x_outer_lo in piece.lo_start..piece.lo_end {
+                            let x_outer = x_outer_lo | hi_outer;
+                            let n_b_med = b_med_counts[x_outer & within_outer_mask] as usize;
+                            let word_base = x_outer * 64;
+                            while slot_cur < dense_slots.len() {
+                                let s = &dense_slots[slot_cur];
+                                let end = s.padded_word_start + (s.used_cols << nu);
+                                if word_base < end {
+                                    break;
+                                }
+                                slot_cur += 1;
+                            }
+                            let Some(s) = dense_slots.get(slot_cur) else {
+                                continue;
+                            };
+                            if word_base < s.padded_word_start {
+                                continue;
+                            }
+                            let rel = word_base - s.padded_word_start;
+                            let col = rel >> nu;
+                            let row = rel & row_mask;
+                            if col >= s.used_cols || row >= s.n_t {
+                                continue;
+                            }
+                            let avail_words = (s.n_t - row).min(n_b_med * 4);
+                            let q_base = s.dense_word_start + col * s.n_t + row;
+                            // SAFETY: `c_pad` is 16*64 = 1024 bytes; `avail_words <= 64`,
+                            // so `avail_words * 16 <= 1024`.
+                            unsafe {
+                                let dst = state.c_pad.as_mut_ptr() as *mut u8;
+                                core::ptr::copy_nonoverlapping(
+                                    q.as_ptr().add(q_base) as *const u8,
+                                    dst,
+                                    avail_words * 16,
+                                );
+                                core::ptr::write_bytes(
+                                    dst.add(avail_words * 16),
+                                    0,
+                                    (1 << N_MEDIUM) * ELL - avail_words * 16,
+                                );
+                                kernels::x86_64::accumulate_c_packed_only_wide_x86_avx2(
+                                    &state.c_pad,
+                                    eq_lo_scaled[x_outer_lo],
+                                    &mut state.partial_c_0,
+                                    &mut state.partial_c_1,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(last) = active_x_hi {
+                        let eq_h = eq_hi[last];
+                        // SAFETY: cfg guarantees avx2+vpclmulqdq.
+                        unsafe {
+                            kernels::x86_64::flush_wide_x2_to_res_strided8(
+                                &mut state.partial_c_0,
+                                eq_h,
+                                &mut state.local_res_c_s_0,
+                            );
+                            kernels::x86_64::flush_wide_x2_to_res_strided8(
+                                &mut state.partial_c_1,
+                                eq_h,
+                                &mut state.local_res_c_s_1,
+                            );
+                        }
+                    }
+                    state
+                })
+                .map(|s| (s.local_res_c_s_0, s.local_res_c_s_1))
+                .reduce(
+                    || ([F128::ZERO; ELL], [F128::ZERO; ELL]),
+                    |(mut c0_1, mut c1_1), (c0_2, c1_2)| {
+                        for i in 0..ELL {
+                            c0_1[i] += c0_2[i];
+                            c1_1[i] += c1_2[i];
+                        }
+                        (c0_1, c1_1)
+                    },
+                )
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        )))]
+        {
+            struct R1CWorkerGeneric {
+                partial_ab_dummy: [F128; ELL],
+                partial_c_0: [F128; ELL],
+                partial_c_1: [F128; ELL],
+                zero_ab: [[u8; 64]; 1 << N_MEDIUM],
+                chunk_c_bytes: [[u8; 64]; 1 << N_MEDIUM],
+                c_raw: [[u8; 64]; 1 << N_MEDIUM],
+                local_res_c_s_0: [F128; ELL],
+                local_res_c_s_1: [F128; ELL],
+            }
+            impl R1CWorkerGeneric {
+                #[inline(never)]
+                fn new_boxed() -> Box<Self> {
+                    Box::new(Self {
+                        partial_ab_dummy: [F128::ZERO; ELL],
+                        partial_c_0: [F128::ZERO; ELL],
+                        partial_c_1: [F128::ZERO; ELL],
+                        zero_ab: [[0u8; 64]; 1 << N_MEDIUM],
+                        chunk_c_bytes: [[0u8; 64]; 1 << N_MEDIUM],
+                        c_raw: [[0u8; 64]; 1 << N_MEDIUM],
+                        local_res_c_s_0: [F128::ZERO; ELL],
+                        local_res_c_s_1: [F128::ZERO; ELL],
+                    })
+                }
+            }
+            let row_mask = (1usize << nu) - 1;
+            tasks
+                .into_par_iter()
+                .fold(R1CWorkerGeneric::new_boxed, |mut state, t_range| {
+                    let mut active_x_hi: Option<usize> = None;
+                    let mut slot_cur = 0usize;
+                    let flush = |x_hi: usize, state: &mut R1CWorkerGeneric| {
+                        let eq_h = eq_hi[x_hi];
+                        for lane in 0..ELL {
+                            state.local_res_c_s_0[lane] += eq_h * state.partial_c_0[lane];
+                            state.local_res_c_s_1[lane] += eq_h * state.partial_c_1[lane];
+                            state.partial_c_0[lane] = F128::ZERO;
+                            state.partial_c_1[lane] = F128::ZERO;
+                        }
+                    };
+                    for piece in &pieces[t_range] {
+                        if let Some(prev) = active_x_hi
+                            && prev != piece.x_hi
+                        {
+                            flush(prev, &mut state);
+                        }
+                        active_x_hi = Some(piece.x_hi);
+                        let x_hi = piece.x_hi;
+                        let hi_outer = x_hi << eq.n_lo;
+                        for x_outer_lo in piece.lo_start..piece.lo_end {
+                            let x_outer = x_outer_lo | hi_outer;
+                            let n_b_med = b_med_counts[x_outer & within_outer_mask] as usize;
+                            let word_base = x_outer * 64;
+                            while slot_cur < dense_slots.len() {
+                                let s = &dense_slots[slot_cur];
+                                let end = s.padded_word_start + (s.used_cols << nu);
+                                if word_base < end {
+                                    break;
+                                }
+                                slot_cur += 1;
+                            }
+                            let Some(s) = dense_slots.get(slot_cur) else {
+                                continue;
+                            };
+                            if word_base < s.padded_word_start {
+                                continue;
+                            }
+                            let rel = word_base - s.padded_word_start;
+                            let col = rel >> nu;
+                            let row = rel & row_mask;
+                            if col >= s.used_cols || row >= s.n_t {
+                                continue;
+                            }
+                            let avail_words = (s.n_t - row).min(n_b_med * 4);
+                            let q_base = s.dense_word_start + col * s.n_t + row;
+                            // SAFETY: `c_raw` has 16 * 64 = 1024 bytes.
+                            unsafe {
+                                let dst = state.c_raw.as_mut_ptr() as *mut u8;
+                                core::ptr::copy_nonoverlapping(
+                                    q.as_ptr().add(q_base) as *const u8,
+                                    dst,
+                                    avail_words * 16,
+                                );
+                                core::ptr::write_bytes(
+                                    dst.add(avail_words * 16),
+                                    0,
+                                    n_b_med * 64 - avail_words * 16,
+                                );
+                            }
+                            for b_med in 0..n_b_med {
+                                kernels::bit_transpose_64bytes(
+                                    &state.c_raw[b_med],
+                                    &mut state.chunk_c_bytes[b_med],
+                                );
+                            }
+                            kernels::accumulate_convert_with_s_hat_v(
+                                &state.zero_ab,
+                                &state.chunk_c_bytes,
+                                n_b_med,
+                                &convert,
+                                eq_lo_scaled[x_outer_lo],
+                                &mut state.partial_ab_dummy,
+                                &mut state.partial_c_0,
+                                &mut state.partial_c_1,
+                            );
+                        }
+                    }
+                    if let Some(last) = active_x_hi {
+                        flush(last, &mut state);
+                    }
+                    state
+                })
+                .map(|s| (s.local_res_c_s_0, s.local_res_c_s_1))
+                .reduce(
+                    || ([F128::ZERO; ELL], [F128::ZERO; ELL]),
+                    |(mut c0_1, mut c1_1), (c0_2, c1_2)| {
+                        for i in 0..ELL {
+                            c0_1[i] += c0_2[i];
+                            c1_1[i] += c1_2[i];
+                        }
+                        (c0_1, c1_1)
+                    },
+                )
+        }
+    };
+
+    let mut res_c_s_combined = [F128::ZERO; ELL];
+    for i in 0..ELL {
+        res_c_s_combined[i] = res_c_s_0[i] + res_c_s_1[i];
+    }
+    let res_c_lifted = ntt_extend_f128_vec_ghash(&res_c_s_combined, inv_table);
+
+    let c_2 = c_2_small_f128();
+    let alpha_inv = alpha_inv_f128();
+    let c_2_alpha_inv = c_2 * alpha_inv;
+    let mut s_hat_v_c = vec![F128::ZERO; 2 * ELL];
+    for lane in 0..ELL {
+        s_hat_v_c[lane] = c_2 * res_c_s_0[lane];
+        s_hat_v_c[ELL + lane] = c_2_alpha_inv * res_c_s_1[lane];
+    }
+
+    (res_ab.to_vec(), res_c_lifted, s_hat_v_c)
+}
+
 /// Serial reference — same I/O as [`round1_shift_reduce_extract_c_packed`],
 /// no rayon. Kept under `#[cfg(test)]` as the cross-check oracle for the
 /// parallel version: future "optimizations" to the parallel path must still
@@ -2852,5 +3421,148 @@ mod tests {
                 "s_hat_v_c mismatch vs scalar oracle at m={m}"
             );
         }
+    }
+
+    #[test]
+    fn streaming_round1_matches_packed_multi_slot_bit_identical() {
+        use super::round1_shift_reduce_extract_c_streaming_with_s_hat_v;
+        use crate::r1cs::SparseBinaryMatrix;
+        use crate::schedule::{Registry, TableClass, TableType};
+        use crate::union::{BooleanDenseSlot, UnionInstance};
+        use crate::zerocheck::AbTileStream;
+
+        let nu = 8usize;
+        let s0 = SparseBinaryMatrix::new(1 << 9, 1 << 9, vec![Vec::new(); 1 << 9]);
+        let s1 = SparseBinaryMatrix::new(1 << 8, 1 << 8, vec![Vec::new(); 1 << 8]);
+        let reg = Registry::new(
+            vec![
+                TableType {
+                    k_log: 9,
+                    useful_bits: 211,
+                    a_0: s0.clone(),
+                    b_0: s0.clone(),
+                    c_0: s0,
+                    const_pin: None,
+                    class: TableClass::Boolean,
+                    io_schema: Vec::new(),
+                },
+                TableType {
+                    k_log: 8,
+                    useful_bits: 130,
+                    a_0: s1.clone(),
+                    b_0: s1.clone(),
+                    c_0: s1,
+                    const_pin: None,
+                    class: TableClass::Boolean,
+                    io_schema: Vec::new(),
+                },
+            ],
+            nu,
+        );
+        let union = UnionInstance::new(&reg, vec![197, 256]); // partial + full
+        let m = union.m_bool();
+        let padding = union.boolean_padding_spec();
+        let dense_slots = union.boolean_dense_slots();
+
+        let mut rng = Rng::new(0xA2_01);
+        let n_words = 1usize << (m - 7);
+        let mut a_words = vec![F128::ZERO; n_words];
+        let mut b_words = vec![F128::ZERO; n_words];
+        let mut c_words = vec![F128::ZERO; n_words];
+        let mut q = vec![F128::ZERO; union.committed_words()];
+        for s in &dense_slots {
+            for col in 0..s.used_cols {
+                for row in 0..s.n_t {
+                    let w_idx = s.padded_word_start + (col << nu) + row;
+                    let a_val = F128::new(rng.next_u64(), rng.next_u64());
+                    let b_val = F128::new(rng.next_u64(), rng.next_u64());
+                    let c_val = F128::new(rng.next_u64(), rng.next_u64());
+                    a_words[w_idx] = a_val;
+                    b_words[w_idx] = b_val;
+                    c_words[w_idx] = c_val;
+                    q[s.dense_word_start + col * s.n_t + row] = c_val;
+                }
+            }
+        }
+        let as_bytes = |v: &[F128]| -> &[u8] {
+            unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 16) }
+        };
+        let a_packed = as_bytes(&a_words);
+        let b_packed = as_bytes(&b_words);
+        let c_packed = as_bytes(&c_words);
+
+        struct SliceStream<'a> {
+            a: &'a [F128],
+            b: &'a [F128],
+            slots: &'a [BooleanDenseSlot],
+            nu: usize,
+        }
+        impl AbTileStream for SliceStream<'_> {
+            fn stream_ab_tiles<S, Init, OnTile, Merge>(
+                &self,
+                init_state: Init,
+                on_tile: OnTile,
+                _merge: Merge,
+            ) -> S
+            where
+                S: Send,
+                Init: Fn() -> S + Sync + Send,
+                OnTile: Fn(&mut S, usize, usize, usize, &[u8], &[u8]) + Sync + Send,
+                Merge: Fn(S, S) -> S + Sync + Send,
+            {
+                let mut st = init_state();
+                let mut a_tile = [F128::ZERO; 256];
+                let mut b_tile = [F128::ZERO; 256];
+                for s in self.slots {
+                    for col in 0..s.used_cols {
+                        for row_start in (0..s.n_t).step_by(256) {
+                            let live = (s.n_t - row_start).min(256);
+                            let tile_words = live.next_multiple_of(64);
+                            let word_start = s.padded_word_start + (col << self.nu) + row_start;
+                            a_tile[..live].copy_from_slice(&self.a[word_start..word_start + live]);
+                            a_tile[live..tile_words].fill(F128::ZERO);
+                            b_tile[..live].copy_from_slice(&self.b[word_start..word_start + live]);
+                            b_tile[live..tile_words].fill(F128::ZERO);
+                            let ab = unsafe {
+                                core::slice::from_raw_parts(a_tile.as_ptr().cast::<u8>(), tile_words * 16)
+                            };
+                            let bb = unsafe {
+                                core::slice::from_raw_parts(b_tile.as_ptr().cast::<u8>(), tile_words * 16)
+                            };
+                            on_tile(&mut st, word_start, live, tile_words, ab, bb);
+                        }
+                    }
+                }
+                st
+            }
+        }
+
+        let outer = rng.f128_vec(m - K_SKIP - N_INNER);
+        let r = build_protocol_r(m, &outer);
+        let inv_table = make_inv_table();
+
+        let (ref_ab, ref_c, ref_sv) = round1_shift_reduce_extract_c_packed_padded_with_s_hat_v(
+            a_packed, b_packed, c_packed, m, K_SKIP, &r, &inv_table, &padding,
+        );
+        let stream = SliceStream {
+            a: &a_words,
+            b: &b_words,
+            slots: &dense_slots,
+            nu,
+        };
+        let (got_ab, got_c, got_sv) = round1_shift_reduce_extract_c_streaming_with_s_hat_v(
+            &stream,
+            &q,
+            &dense_slots,
+            nu,
+            m,
+            K_SKIP,
+            &r,
+            &inv_table,
+            &padding,
+        );
+        assert_eq!(got_ab, ref_ab, "streaming R1 res_ab mismatch");
+        assert_eq!(got_c, ref_c, "streaming R1 res_c_lifted mismatch");
+        assert_eq!(got_sv, ref_sv, "streaming R1 s_hat_v_c mismatch");
     }
 }

@@ -2086,6 +2086,57 @@ pub fn generate_witness_batch_major_partial_into(
     )
 }
 
+/// Generate ONLY `z` directly into dense `q_slot` for dynamic count `n_declared`.
+pub fn generate_z_dense_into_indexed<Get>(
+    n_declared: usize,
+    q_slot: &mut [F128],
+    get_block: Get,
+) where
+    Get: Fn(usize) -> Compression + Sync + Send,
+{
+    super::common::drive_z_dense_into_indexed(
+        n_declared,
+        K_LOG,
+        USEFUL_BITS,
+        q_slot,
+        get_block,
+        build_group_batch_major,
+    );
+}
+
+/// Stream `(a, b)` tiles directly into zerocheck without materializing
+/// `a_packed`/`b_packed`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_ab_tiles_indexed<State, Get, Init, OnTile, Merge>(
+    n_declared: usize,
+    n_blocks_log: usize,
+    slot_word_start: usize,
+    get_block: Get,
+    init_state: Init,
+    on_tile: OnTile,
+    merge: Merge,
+) -> State
+where
+    State: Send,
+    Get: Fn(usize) -> Compression + Sync + Send,
+    Init: Fn() -> State + Sync + Send,
+    OnTile: Fn(&mut State, usize, usize, usize, &[u8], &[u8]) + Sync + Send,
+    Merge: Fn(State, State) -> State + Sync + Send,
+{
+    super::common::drive_ab_tiles_stream_indexed(
+        n_declared,
+        n_blocks_log,
+        K_LOG,
+        USEFUL_BITS,
+        slot_word_start,
+        get_block,
+        build_group_batch_major,
+        init_state,
+        on_tile,
+        merge,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::{array::from_fn, collections::HashSet};

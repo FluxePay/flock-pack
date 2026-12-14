@@ -59,7 +59,8 @@ use lincheck::{
 };
 use pcs::{
     BatchOpeningProofLigerito, DirectEqInd, LOG_PACKING, MergedOpenProof, OpeningGrinding,
-    PackedDirectClaim, ProverData, commit, commit_into, commit_lane_major, ligerito::ProverConfig,
+    PackedDirectClaim, ProverData, commit, commit_into, commit_lane_major,
+    commit_lane_major_streaming, ligerito::ProverConfig,
     open_batch_merged, open_batch_mixed_ligerito_with_precomputed_s_hat_v_and_grinding,
     ring_switch::s_hat_v_from_z_vec,
 };
@@ -604,6 +605,219 @@ pub fn prove_fast_ligerito_union_circuit<Ch: Challenger>(
     )
 }
 
+fn wiring_pool(global_threads: usize) -> &'static rayon::ThreadPool {
+    static WIRING_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    WIRING_POOL.get_or_init(|| {
+        let n = (global_threads / 5).clamp(2, 6);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .stack_size(8 << 20)
+            .thread_name(|i| format!("flock-wiring-{i}"))
+            .build()
+            .expect("build dedicated wiring rayon pool")
+    })
+}
+
+/// Zero-packed-buffer counterpart to [`prove_fast_ligerito_union_circuit`] for
+/// boolean-only circuits with `nu >= 8`: accepts pre-generated dense `q`
+/// directly (no `z_packed`, no `compact_witness`) and streams `(a, b)` in L1/L2
+/// tiles via `ab_stream` into zerocheck R1 and R2 (no `a_packed`/`b_packed`).
+///
+/// Produces a 100% byte-identical proof and commitment to
+/// [`prove_fast_ligerito_union_circuit`].
+#[allow(clippy::too_many_arguments)]
+pub fn prove_fast_ligerito_union_circuit_streaming<Ch: Challenger, S: zerocheck::AbTileStream>(
+    union: &UnionInstance<'_>,
+    circuit: &Circuit,
+    public: &[F128],
+    pcs_params: &PcsParams,
+    q: Vec<F128>,
+    bool_circuits: &[&dyn LincheckCircuit],
+    ab_stream: &S,
+    challenger: &mut Ch,
+) -> (R1csProofCircuitMerged, Commitment, UnionClassClaims) {
+    assert!(
+        circuit.check_instance(union),
+        "the circuit and the union instance must be the same statement"
+    );
+    assert!(
+        circuit.check_public(public),
+        "the public segment must have the circuit's declared length and fixed constants"
+    );
+    assert_eq!(
+        pcs_params.m,
+        union.dense_m(),
+        "PcsParams.m must equal the union's dense_m"
+    );
+    assert!(
+        !union.has_element() && union.num_boolean() > 0,
+        "streaming prover requires a non-empty boolean-only union"
+    );
+    assert_eq!(bool_circuits.len(), union.num_boolean());
+    assert_eq!(q.len(), union.committed_words());
+    let nu = union.n_log();
+    let m_bool = union.m_bool();
+    assert!(nu >= 8, "streaming prover requires nu >= 8");
+    assert!(m_bool >= 13 && m_bool - nu >= LOG_PACKING);
+    assert!(
+        circuit.dense_gate_bases(union).is_some(),
+        "streaming prover requires dense_gate_bases"
+    );
+
+    let lig_config = pcs_params
+        .ligerito_prover_config()
+        .expect("Ligerito default config; bump m for tiny instances");
+
+    let (commitment, prover_data) = if pcs_params.profile.affine_fold() {
+        commit_lane_major_streaming(&q, pcs_params)
+    } else if pcs_params.num_lanes.is_some() {
+        commit_lane_major(&q, pcs_params)
+    } else {
+        commit(&q, pcs_params)
+    };
+    union.bind_statement_circuit(challenger, &commitment, &circuit.digest(), public);
+
+    let padding = union.padding_spec();
+    let bool_padding = union.boolean_padding_spec();
+    let dense_slots = union.boolean_dense_slots();
+    let mut ch_w = challenger.fork(b"flock-par-wiring-v1");
+    let gkr_grinding = pcs_params.product_gkr_grinding();
+    let global_threads = rayon::current_num_threads();
+
+    let run_boolean = |challenger: &mut Ch| {
+        let (zc_proof, zc_claim, s_hat_v_c) =
+            zerocheck::prove_packed_padded_streaming_capture_s_hat_v_c_with_grinding(
+                ab_stream,
+                &q,
+                &dense_slots,
+                nu,
+                m_bool,
+                &bool_padding,
+                pcs_params.zerocheck_grinding(),
+                challenger,
+            );
+        let z_skip = SkipPoint::Phi8(zc_claim.z);
+        let x_ab = union.x_ab_from_multilinear_values(z_skip, &zc_claim.mlv_challenges);
+        let (lc_proof, lc_claim, z_vec_pre) =
+            lincheck::UnionLincheckSlot::prove_union_from_dense_q_with_grinding(
+                union,
+                bool_circuits,
+                &q,
+                &x_ab,
+                pcs_params.lincheck_grinding(),
+                challenger,
+            );
+        let ab = ZClaim {
+            point: union.ab_claim_point(
+                lc_claim.r_inner_skip,
+                &lc_claim.r_inner_rest,
+                &x_ab.x_outer,
+            ),
+            value: lc_claim.w,
+        };
+        let c = ZClaim {
+            point: union.c_claim_point(z_skip, &zc_claim.r_rest),
+            value: zc_claim.c_eval,
+        };
+        let s_hat_v_ab = s_hat_v_from_z_vec(&z_vec_pre, &lc_claim.r_inner_rest[1..]);
+        let piop = BooleanPiopProof {
+            zerocheck: zc_proof,
+            lincheck: lc_proof,
+        };
+        let banks = if pcs::rectangular_prefix_columns(&union.jagged_heights(), nu).is_some() {
+            assert!(zc_claim.r_rest.len() > nu, "C claim point too short");
+            let bank_c = lincheck::UnionLincheckSlot::bitbank_fold_from_dense_q(
+                union,
+                &q,
+                &zc_claim.r_rest[1..1 + nu],
+            );
+            Some((z_vec_pre, bank_c))
+        } else {
+            None
+        };
+        (piop, R1csClaim { ab, c }, s_hat_v_ab, s_hat_v_c, banks)
+    };
+
+    let (boolean, wiring_res) = if global_threads <= 1 {
+        let b = run_boolean(challenger);
+        let w = prove_wiring_from_dense_with_grinding(
+            circuit,
+            union,
+            &q,
+            public,
+            gkr_grinding,
+            &mut ch_w,
+        );
+        (b, w)
+    } else {
+        let pool = wiring_pool(global_threads);
+        std::thread::scope(|s| {
+            let handle = s.spawn(|| {
+                pool.install(|| {
+                    prove_wiring_from_dense_with_grinding(
+                        circuit,
+                        union,
+                        &q,
+                        public,
+                        gkr_grinding,
+                        &mut ch_w,
+                    )
+                })
+            });
+            let b = run_boolean(challenger);
+            let w = handle.join().expect("wiring prover thread panicked");
+            (b, w)
+        })
+    };
+    challenger.merge_child(ch_w);
+
+    let (bool_proof, bool_claim, s_hat_v_ab, s_hat_v_c, banks_opt) = boolean;
+    let (wiring_proof, packed_direct) = wiring_res;
+    let heights = union.jagged_heights();
+    let z_claims = vec![bool_claim.ab.clone(), bool_claim.c.clone()];
+    let pre: Vec<Option<&[F128]>> = vec![Some(s_hat_v_ab.as_slice()), Some(s_hat_v_c.as_slice())];
+    let banks: Vec<Option<&[F128]>> = match &banks_opt {
+        Some((ab, c)) => vec![Some(ab.as_slice()), Some(c.as_slice())],
+        None => vec![None, None],
+    };
+    let x_fulls: Vec<Vec<F128>> = z_claims
+        .iter()
+        .map(|cl| quirky_x_outer_full(&cl.point))
+        .collect();
+    let x_refs: Vec<&[F128]> = x_fulls.iter().map(|v| v.as_slice()).collect();
+
+    let pcs_open = open_batch_merged(
+        q,
+        Some(&[]),
+        &prover_data,
+        &commitment,
+        &x_refs,
+        &pre,
+        &banks,
+        &packed_direct,
+        &padding,
+        &heights,
+        nu,
+        &lig_config,
+        pcs_params.opening_grinding(),
+        challenger,
+    );
+
+    (
+        R1csProofCircuitMerged {
+            boolean: Some(bool_proof),
+            element: None,
+            wiring: wiring_proof,
+            pcs_open,
+        },
+        commitment,
+        UnionClassClaims {
+            boolean: Some(bool_claim),
+            element: None,
+        },
+    )
+}
+
 /// Proves a Boolean-only registry with the merged opening transport.
 ///
 /// This wraps [`prove_union_with_binding`] and packages the Boolean subproofs as
@@ -1005,7 +1219,9 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
     // 128, so t = 61 of 64 lanes at M = 30). Both arms therefore dispatch on
     // `num_lanes` alone.
     let t = Instant::now();
-    let (commitment, prover_data) = if pcs_params.num_lanes.is_some() {
+    let (commitment, prover_data) = if pcs_params.profile.affine_fold() {
+        commit_lane_major_streaming(q, pcs_params)
+    } else if pcs_params.num_lanes.is_some() {
         commit_lane_major(q, pcs_params)
     } else {
         commit(q, pcs_params)
@@ -1271,19 +1487,7 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
             );
             (b, w)
         } else {
-            // Dedicated small Rayon pool for Product-GKR wiring so its ~50
-            // per-layer barriers never experience Rayon work-stealing latch
-            // contamination from zerocheck's coarse parallel tasks.
-            static WIRING_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-            let pool = WIRING_POOL.get_or_init(|| {
-                let n = (global_threads / 5).clamp(2, 6);
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(n)
-                    .stack_size(8 << 20)
-                    .thread_name(|i| format!("flock-wiring-{i}"))
-                    .build()
-                    .expect("build dedicated wiring rayon pool")
-            });
+            let pool = wiring_pool(global_threads);
             std::thread::scope(|s| {
                 let handle = s.spawn(|| {
                     pool.install(|| {

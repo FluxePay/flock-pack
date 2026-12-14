@@ -335,6 +335,60 @@ unsafe fn merge8_parents(
     }
 }
 
+/// Load 8 contiguous 32-byte CVs at `src` into 8 transposed `__m256i` words.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load_cvs(src: *const u8) -> [__m256i; 8] {
+    // SAFETY: caller carries avx2 and guarantees 256 readable bytes at `src`.
+    unsafe {
+        transpose8([
+            _mm256_loadu_si256(src as *const __m256i),
+            _mm256_loadu_si256(src.add(32) as *const __m256i),
+            _mm256_loadu_si256(src.add(64) as *const __m256i),
+            _mm256_loadu_si256(src.add(96) as *const __m256i),
+            _mm256_loadu_si256(src.add(128) as *const __m256i),
+            _mm256_loadu_si256(src.add(160) as *const __m256i),
+            _mm256_loadu_si256(src.add(192) as *const __m256i),
+            _mm256_loadu_si256(src.add(224) as *const __m256i),
+        ])
+    }
+}
+
+/// Absorb one 64-byte (zero-padded if `valid_bytes < 64`) block from 8
+/// strided leaves at `data` into 8 contiguous CVs at `cvs` (`counter = 0`,
+/// never setting `BLAKE3_ROOT`).
+///
+/// # Safety
+/// `data` must hold at least `7 * stride + valid_bytes` readable bytes (`1 <= valid_bytes <= 64`,
+/// `valid_bytes <= stride`); `cvs` must hold 256 writable bytes; CPU must support AVX2.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn absorb8_blocks(
+    data: *const u8,
+    stride: usize,
+    valid_bytes: usize,
+    flags: u8,
+    cvs: *mut u8,
+) {
+    debug_assert!((1..=64).contains(&valid_bytes));
+    debug_assert!(valid_bytes <= stride);
+    // SAFETY: caller upholds safety contract above and AVX2 availability.
+    unsafe {
+        let r16 = _mm256_loadu_si256(ROT16_MASK.as_ptr() as *const __m256i);
+        let r8 = _mm256_loadu_si256(ROT8_MASK.as_ptr() as *const __m256i);
+        let mut cv = load_cvs(cvs);
+        let zero = _mm256_set1_epi32(0);
+        let blen = _mm256_set1_epi32(valid_bytes as i32);
+        let flv = _mm256_set1_epi32(flags as i32);
+        let m = if valid_bytes == 64 {
+            load_block_transposed(data, stride, 0)
+        } else {
+            load_block_transposed_partial(data, stride, 0, valid_bytes)
+        };
+        compress8(&mut cv, &m, zero, zero, blen, flv, r16, r8);
+        store_cvs(cv, cvs);
+    }
+}
+
 /// Store 8 transposed CVs into 8 contiguous 32-byte digests at `out`.
 #[inline]
 #[target_feature(enable = "avx2")]

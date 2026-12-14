@@ -16,14 +16,31 @@ use flock_core::{
     schedule::{IoWord, Registry, TableType},
     union::{SlotWitnessDest, UnionInstance},
     verifier::verify_ligerito_union_circuit,
+    zerocheck::AbTileStream,
 };
 use flock_prover::r1cs_hashes::blake3 as hash;
 use flock_prover::{
     challenger::FsChallenger,
-    prover::{UnionSlotProverInput, prove_fast_ligerito_union_circuit},
+    prover::{
+        UnionSlotProverInput, prove_fast_ligerito_union_circuit,
+        prove_fast_ligerito_union_circuit_streaming,
+    },
 };
 use rayon::prelude::*;
 use std::{collections::HashMap, sync::Mutex, time::Instant};
+
+unsafe extern "C" {
+    fn mi_collect(force: bool);
+}
+
+#[inline]
+fn purge_mimalloc() {
+    let _ = core::any::type_name::<mimalloc::MiMalloc>();
+    // SAFETY: `mi_collect` is safe to invoke with `force = true` from any thread;
+    // when `MiMalloc` is the global allocator (e.g. `snarkpack_run`), it purges
+    // freed segments back to the OS.
+    unsafe { mi_collect(true) };
+}
 enum Source {
     Arithmetic {
         kind: Kind,
@@ -48,10 +65,16 @@ struct Template {
     kind: OpKind,
     source: Source,
     table: BooleanTable,
+    gates_len: usize,
     pack: usize,
     base_k: usize,
     ports: Vec<usize>,
     operations: Vec<usize>,
+    compacted: bool,
+    num_ops: usize,
+    op_stride: usize,
+    compact_wires: Vec<u32>,
+    compact_is_inverse: Vec<bool>,
     program: GateProgram,
     #[cfg(test)]
     task_rows: Mutex<Vec<usize>>,
@@ -59,6 +82,67 @@ struct Template {
     scalar_rows: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     stored_words: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Clone, Copy)]
+enum OpRef<'a> {
+    Compact {
+        wires: &'a [u32],
+        is_inverse: bool,
+        in_len: usize,
+    },
+    Trace(&'a crate::trace::Operation),
+}
+
+impl OpRef<'_> {
+    #[inline(always)]
+    fn read_wire(w: &WitnessFiller, wire: u32) -> u64 {
+        if wire == u32::MAX {
+            0
+        } else {
+            w[wire as usize]
+        }
+    }
+
+    #[inline(always)]
+    fn is_inverse(&self) -> bool {
+        match *self {
+            OpRef::Compact { is_inverse, .. } => is_inverse,
+            OpRef::Trace(op) => op.kind == OpKind::InverseFq,
+        }
+    }
+
+    #[inline(always)]
+    fn input(&self, w: &WitnessFiller, j: usize) -> u64 {
+        match *self {
+            OpRef::Compact { wires, .. } => Self::read_wire(w, wires[j]),
+            OpRef::Trace(op) => w[op.inputs[j]],
+        }
+    }
+
+    #[inline(always)]
+    fn inputs_len(&self) -> usize {
+        match *self {
+            OpRef::Compact { in_len, .. } => in_len,
+            OpRef::Trace(op) => op.inputs.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn output(&self, w: &WitnessFiller, j: usize) -> u64 {
+        match *self {
+            OpRef::Compact { wires, in_len, .. } => Self::read_wire(w, wires[in_len + j]),
+            OpRef::Trace(op) => w[op.outputs[j]],
+        }
+    }
+
+    #[inline(always)]
+    fn outputs_len(&self) -> usize {
+        match *self {
+            OpRef::Compact { wires, in_len, .. } => wires.len() - in_len,
+            OpRef::Trace(op) => op.outputs.len(),
+        }
+    }
 }
 fn expanded(i: usize) -> usize {
     if i < 1024 {
@@ -1471,14 +1555,23 @@ impl Template {
     fn new(kind: OpKind, operations: Vec<usize>, capacity: usize) -> Self {
         if kind == OpKind::Blake3 {
             assert!(operations.len() <= capacity, "hash capacity");
+            let table = transcript::hash_table();
+            let gates_len = table.gates.len();
+            let num_ops = operations.len();
             return Self {
                 kind,
                 source: Source::Hash,
-                table: transcript::hash_table(),
+                table,
+                gates_len,
                 pack: 1,
                 base_k: hash::K,
                 ports: hash::io_schema().iter().map(|p| p.word_col).collect(),
                 operations,
+                compacted: false,
+                num_ops,
+                op_stride: 0,
+                compact_wires: Vec::new(),
+                compact_is_inverse: Vec::new(),
                 program: GateProgram::new(&[], 0),
                 #[cfg(test)]
                 task_rows: Mutex::new(Vec::new()),
@@ -1562,14 +1655,22 @@ impl Template {
             b.finish()
         };
         let program = GateProgram::new(&table.gates, table.r1cs.k());
+        let gates_len = table.gates.len();
+        let num_ops = operations.len();
         let template = Self {
             kind,
             source,
             table,
+            gates_len,
             pack,
             base_k,
             ports,
             operations,
+            compacted: false,
+            num_ops,
+            op_stride: 0,
+            compact_wires: Vec::new(),
+            compact_is_inverse: Vec::new(),
             program,
             #[cfg(test)]
             task_rows: Mutex::new(Vec::new()),
@@ -1591,6 +1692,170 @@ impl Template {
         }
         template
     }
+
+    fn op_in_len(&self) -> usize {
+        match self.source {
+            Source::Hash => self.op_stride,
+            Source::Fp2Mul => 16,
+            Source::Fp2Nonresidue => 8,
+            Source::Linear { inputs, .. } => 4 * inputs,
+            Source::Select16 => Select16Table::PORTS,
+            Source::Scalar => 12,
+            Source::Bridge => 2,
+            Source::Arithmetic { .. } => 8,
+            Source::Word { inputs, .. } => inputs,
+        }
+    }
+
+    fn compact_for_prove(&mut self, ops: &[crate::trace::Operation]) {
+        self.compacted = true;
+        self.num_ops = self.operations.len();
+        if self.num_ops == 0 {
+            return;
+        }
+        let encode_wire = |w: usize| -> u32 { u32::try_from(w).expect("wire index exceeds u32") };
+        match self.source {
+            Source::Hash => {
+                let stride = ops[self.operations[0]].inputs.len();
+                self.op_stride = stride;
+                self.compact_wires = Vec::with_capacity(self.num_ops * stride);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    assert_eq!(op.inputs.len(), stride);
+                    self.compact_wires
+                        .extend(op.inputs.iter().map(|&w| encode_wire(w)));
+                }
+            }
+            Source::Fp2Mul => {
+                self.op_stride = 24;
+                self.compact_wires = Vec::with_capacity(self.num_ops * 24);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    assert_eq!((op.inputs.len(), op.outputs.len()), (16, 8));
+                    self.compact_wires
+                        .extend(op.inputs.iter().chain(&op.outputs).map(|&w| encode_wire(w)));
+                }
+            }
+            Source::Fp2Nonresidue => {
+                self.op_stride = 16;
+                self.compact_wires = Vec::with_capacity(self.num_ops * 16);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    assert_eq!((op.inputs.len(), op.outputs.len()), (8, 8));
+                    self.compact_wires
+                        .extend(op.inputs.iter().chain(&op.outputs).map(|&w| encode_wire(w)));
+                }
+            }
+            Source::Linear { inputs, outputs } => {
+                let n_in = 4 * inputs;
+                let n_out = 4 * outputs.len();
+                self.op_stride = n_in + n_out;
+                self.compact_wires = vec![u32::MAX; self.num_ops * self.op_stride];
+                for (k, &idx) in self.operations.iter().enumerate() {
+                    let op = &ops[idx];
+                    let base = k * self.op_stride;
+                    for (j, &w) in op.inputs.iter().enumerate() {
+                        self.compact_wires[base + j] = encode_wire(w);
+                    }
+                    for (j, &w) in op.outputs.iter().enumerate() {
+                        self.compact_wires[base + n_in + j] = encode_wire(w);
+                    }
+                }
+            }
+            Source::Select16 => {
+                self.op_stride = Select16Table::PORTS;
+                self.compact_wires = Vec::with_capacity(self.num_ops * Select16Table::PORTS);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    assert_eq!(op.inputs.len() + op.outputs.len(), Select16Table::PORTS);
+                    self.compact_wires
+                        .extend(op.inputs.iter().chain(&op.outputs).map(|&w| encode_wire(w)));
+                }
+            }
+            Source::Scalar => {
+                self.op_stride = 16;
+                self.compact_wires = Vec::with_capacity(self.num_ops * 16);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    assert_eq!((op.inputs.len(), op.outputs.len()), (12, 4));
+                    self.compact_wires
+                        .extend(op.inputs.iter().chain(&op.outputs).map(|&w| encode_wire(w)));
+                }
+            }
+            Source::Bridge => {
+                self.op_stride = 2;
+                self.compact_wires = Vec::with_capacity(self.num_ops * 2);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    assert_eq!(op.inputs.len(), 2);
+                    self.compact_wires
+                        .extend(op.inputs.iter().map(|&w| encode_wire(w)));
+                }
+            }
+            Source::Arithmetic { .. } => {
+                self.op_stride = 12;
+                self.compact_wires = Vec::with_capacity(self.num_ops * 12);
+                self.compact_is_inverse = Vec::with_capacity(self.num_ops);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    if op.kind == OpKind::InverseFq {
+                        assert_eq!((op.inputs.len(), op.outputs.len()), (4, 4));
+                        self.compact_is_inverse.push(true);
+                        self.compact_wires
+                            .extend(op.inputs.iter().chain(&op.outputs).map(|&w| encode_wire(w)));
+                        self.compact_wires.extend([u32::MAX; 4]);
+                    } else {
+                        assert_eq!((op.inputs.len(), op.outputs.len()), (8, 4));
+                        self.compact_is_inverse.push(false);
+                        self.compact_wires
+                            .extend(op.inputs.iter().chain(&op.outputs).map(|&w| encode_wire(w)));
+                    }
+                }
+            }
+            Source::Word { inputs, outputs } => {
+                self.op_stride = inputs + outputs;
+                self.compact_wires = Vec::with_capacity(self.num_ops * self.op_stride);
+                for &idx in &self.operations {
+                    let op = &ops[idx];
+                    assert_eq!((op.inputs.len(), op.outputs.len()), (inputs, outputs));
+                    self.compact_wires
+                        .extend(op.inputs.iter().chain(&op.outputs).map(|&w| encode_wire(w)));
+                }
+            }
+        }
+    }
+
+    fn drop_compile_bloat(&mut self) {
+        self.operations = Vec::new();
+        self.table.gates = Vec::new();
+    }
+
+    #[inline(always)]
+    fn num_ops(&self) -> usize {
+        if self.compacted {
+            self.num_ops
+        } else {
+            self.operations.len()
+        }
+    }
+
+    #[inline(always)]
+    fn op_at<'a>(&'a self, trace: Option<&'a Trace>, idx: usize) -> Option<OpRef<'a>> {
+        if idx >= self.num_ops() {
+            return None;
+        }
+        if self.compacted {
+            let start = idx * self.op_stride;
+            return Some(OpRef::Compact {
+                wires: &self.compact_wires[start..start + self.op_stride],
+                is_inverse: self.compact_is_inverse.get(idx).copied().unwrap_or(false),
+                in_len: self.op_in_len(),
+            });
+        }
+        let trace = trace.expect("trace required for uncompacted Template");
+        Some(OpRef::Trace(&trace.ops[self.operations[idx]]))
+    }
+
     fn io(&self) -> Vec<IoWord> {
         if matches!(self.source, Source::Hash) {
             return hash::io_schema();
@@ -1797,12 +2062,12 @@ impl Template {
         nu: usize,
         dst: SlotWitnessDest<'_>,
     ) -> Vec<u8> {
-        self.fill_inner(trace, w, nu, dst, true)
+        self.fill_inner(Some(trace), w, nu, dst, true)
     }
 
     fn fill_without_stripe(
         &self,
-        trace: &Trace,
+        trace: Option<&Trace>,
         w: &WitnessFiller,
         nu: usize,
         dst: SlotWitnessDest<'_>,
@@ -1815,31 +2080,27 @@ impl Template {
 
     fn fill_inner(
         &self,
-        trace: &Trace,
+        trace: Option<&Trace>,
         w: &WitnessFiller,
         nu: usize,
         dst: SlotWitnessDest<'_>,
         emit_stripe: bool,
     ) -> Vec<u8> {
         if matches!(self.source, Source::Hash) {
-            let blocks = self
-                .operations
-                .iter()
-                .map(|&i| {
-                    transcript::compression(
-                        &trace.ops[i]
-                            .inputs
-                            .iter()
-                            .map(|&wire| w[wire])
-                            .collect::<Vec<_>>(),
-                    )
+            let blocks = (0..self.num_ops())
+                .map(|idx| {
+                    let op = self.op_at(trace, idx).expect("hash op in bounds");
+                    let inputs = (0..op.inputs_len())
+                        .map(|j| op.input(w, j))
+                        .collect::<Vec<_>>();
+                    transcript::compression(&inputs)
                 })
                 .collect::<Vec<_>>();
             return hash::generate_witness_batch_major_partial_into(&blocks, nu, dst);
         }
         let k = self.table.r1cs.k();
         let rows = 1 << nu;
-        let live_rows = self.operations.len().div_ceil(self.pack);
+        let live_rows = self.num_ops().div_ceil(self.pack);
         // elide_padding_writes guarantees zeroed or unread dropped words.
         // Skip kernels read 512-bit windows: four packed rows. Below 64
         // rows, an 8192-bit window spans columns and can read their gaps.
@@ -1948,10 +2209,519 @@ impl Template {
     }
 
     #[inline(never)]
+    fn stage_and_transpose_regs(
+        &self,
+        trace: Option<&Trace>,
+        w: &WitnessFiller,
+        row_base: usize,
+        live: usize,
+        regs: &mut [Plane],
+    ) -> bool {
+        let one_reg = self.program.input_reg(self.table.one);
+        regs[..self.program.num_input_regs].fill(Plane::ZERO);
+        let mask = Plane(std::array::from_fn(|t| match live.saturating_sub(64 * t).min(64) {
+            0 => 0,
+            rows => u64::MAX >> (64 - rows),
+        }));
+        regs[one_reg] = mask;
+        let mut changed = false;
+        for row in 0..live {
+            for lane in 0..self.pack {
+                let offset = lane * self.base_k;
+                let op = self.op_at(trace, (row_base + row) * self.pack + lane);
+                match self.source {
+                    Source::Fp2Mul => {
+                        let (inputs, out): ([u64; 16], [u64; 8]) = if let Some(op) = op {
+                            assert_eq!((op.inputs_len(), op.outputs_len()), (16, 8));
+                            (
+                                std::array::from_fn(|j| op.input(w, j)),
+                                std::array::from_fn(|j| op.output(w, j)),
+                            )
+                        } else {
+                            ([0; 16], [0; 8])
+                        };
+                        let (q, r) = Fp2MulTable::advice(&inputs);
+                        changed |= out != r;
+                        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                        for (j, &word) in q.iter().enumerate() {
+                            let reg = self
+                                .program
+                                .input_word_reg(offset + Fp2MulTable::QUOTIENT_BIT + j * 64);
+                            stage_word(regs, reg, row, word);
+                        }
+                    }
+                    Source::Fp2Nonresidue => {
+                        let (inputs, out): ([u64; 8], [u64; 8]) = if let Some(op) = op {
+                            assert_eq!((op.inputs_len(), op.outputs_len()), (8, 8));
+                            (
+                                std::array::from_fn(|j| op.input(w, j)),
+                                std::array::from_fn(|j| op.output(w, j)),
+                            )
+                        } else {
+                            ([0; 8], [0; 8])
+                        };
+                        let (q, r) = Fp2NonresidueTable::advice(&inputs);
+                        changed |= out != r;
+                        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                        for (j, &value) in q.iter().enumerate() {
+                            for bit in 0..4 {
+                                let reg = self.program.input_reg(
+                                    offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit,
+                                );
+                                regs[reg][row / 64] |= ((value >> bit) & 1) << (row % 64);
+                            }
+                        }
+                    }
+                    Source::Linear {
+                        inputs: n_el,
+                        outputs: combs,
+                    } => {
+                        let n_in = 4 * n_el;
+                        let n_out = 4 * combs.len();
+                        let mut inputs = [0u64; 64];
+                        let mut out = [0u64; 64];
+                        if let Some(op) = op {
+                            for j in 0..op.inputs_len() {
+                                inputs[j] = op.input(w, j);
+                            }
+                            for j in 0..op.outputs_len() {
+                                out[j] = op.output(w, j);
+                            }
+                        }
+                        let mut q = [0u64; 16];
+                        let mut r = [0u64; 64];
+                        LinearTable::advice_into(
+                            n_el,
+                            combs,
+                            &inputs[..n_in],
+                            &mut q[..combs.len()],
+                            &mut r[..n_out],
+                        );
+                        changed |= out[..n_out] != r[..n_out];
+                        for (j, &word) in inputs[..n_in].iter().chain(&r[..n_out]).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                        let mut at = offset + 512 * (n_el + combs.len());
+                        for (combination, &value) in combs.iter().zip(&q) {
+                            for bit in 0..combination.quotient_bits() {
+                                let reg = self.program.input_reg(at + bit);
+                                regs[reg][row / 64] |= ((value >> bit) & 1) << (row % 64);
+                            }
+                            at += combination.quotient_bits();
+                        }
+                    }
+                    Source::Select16 => {
+                        if let Some(op) = op {
+                            match op {
+                                OpRef::Compact { wires, .. } => {
+                                    for (j, &wire) in wires.iter().enumerate() {
+                                        let reg = self.program.input_word_reg(offset + j * 128);
+                                        stage_word(regs, reg, row, OpRef::read_wire(w, wire));
+                                    }
+                                }
+                                OpRef::Trace(t_op) => {
+                                    for (j, &wire) in
+                                        t_op.inputs.iter().chain(&t_op.outputs).enumerate()
+                                    {
+                                        let reg = self.program.input_word_reg(offset + j * 128);
+                                        stage_word(regs, reg, row, w[wire]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Source::Hash => unreachable!(),
+                    Source::Scalar => {
+                        let (inputs, out) = if let Some(op) = op {
+                            (
+                                (0..op.inputs_len())
+                                    .map(|j| op.input(w, j))
+                                    .collect::<Vec<_>>(),
+                                (0..op.outputs_len())
+                                    .map(|j| op.output(w, j))
+                                    .collect::<Vec<_>>(),
+                            )
+                        } else {
+                            let mut inputs = vec![0; 12];
+                            inputs[0] = 1;
+                            (inputs, vec![0; 4])
+                        };
+                        let (q, r) = ScalarTable::advice(&inputs);
+                        let mut q = q.to_u64_digits();
+                        q.resize(4, 0);
+                        let mut r = r.to_u64_digits();
+                        r.resize(4, 0);
+                        changed |= out != r;
+                        for (j, &word) in inputs.iter().chain(&q).chain(&r).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                    }
+                    Source::Bridge => {
+                        if let Some(op) = op {
+                            for j in 0..op.inputs_len() {
+                                let reg = self.program.input_word_reg(offset + j * 128);
+                                stage_word(regs, reg, row, op.input(w, j));
+                            }
+                        }
+                    }
+                    Source::Arithmetic { kind, modulus } => {
+                        let (left, right, result): ([u64; 4], [u64; 4], [u64; 4]) =
+                            if let Some(op) = op {
+                                if op.is_inverse() {
+                                    let right = match op {
+                                        OpRef::Compact { .. } => {
+                                            std::array::from_fn(|j| op.input(w, 4 + j))
+                                        }
+                                        OpRef::Trace(_) => std::array::from_fn(|j| op.output(w, j)),
+                                    };
+                                    (
+                                        std::array::from_fn(|j| op.input(w, j)),
+                                        right,
+                                        [1, 0, 0, 0],
+                                    )
+                                } else {
+                                    (
+                                        std::array::from_fn(|j| op.input(w, j)),
+                                        std::array::from_fn(|j| op.input(w, 4 + j)),
+                                        std::array::from_fn(|j| op.output(w, j)),
+                                    )
+                                }
+                            } else {
+                                ([0; 4], [0; 4], [0; 4])
+                            };
+                        let (q, r) = ArithmeticTable::advice_limbs_for(kind, modulus, left, right);
+                        changed |= result != r;
+                        for (j, value) in [left, right, q, r].iter().enumerate() {
+                            for (limb, &word) in value.iter().enumerate() {
+                                let reg = self
+                                    .program
+                                    .input_word_reg(offset + (j * 4 + limb) * 128);
+                                stage_word(regs, reg, row, word);
+                            }
+                        }
+                    }
+                    Source::Word { inputs: n_in, .. } => {
+                        if let Some(op) = op {
+                            match op {
+                                OpRef::Compact { wires, .. } => {
+                                    for (j, &wire) in wires.iter().enumerate() {
+                                        let reg = self.program.input_word_reg(offset + j * 128);
+                                        stage_word(regs, reg, row, OpRef::read_wire(w, wire));
+                                    }
+                                }
+                                OpRef::Trace(t_op) => {
+                                    for (j, &wire) in
+                                        t_op.inputs.iter().chain(&t_op.outputs).enumerate()
+                                    {
+                                        let reg = self.program.input_word_reg(offset + j * 128);
+                                        stage_word(regs, reg, row, w[wire]);
+                                    }
+                                }
+                            }
+                        } else if matches!(
+                            self.kind,
+                            OpKind::Word(WordKind::Not | WordKind::Eq)
+                        ) {
+                            let reg = self.program.input_word_reg(offset + n_in * 128);
+                            stage_word(regs, reg, row, u64::MAX);
+                        }
+                    }
+                }
+            }
+        }
+        // Transpose staged 64-bit input words into bit planes in place inside `regs`.
+        for lane in 0..self.pack {
+            let offset = lane * self.base_k;
+            match self.source {
+                Source::Fp2Mul => {
+                    for j in 0..24 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                    for j in 0..8 {
+                        transpose_word(
+                            regs,
+                            self.program
+                                .input_word_reg(offset + Fp2MulTable::QUOTIENT_BIT + j * 64),
+                        );
+                    }
+                }
+                Source::Fp2Nonresidue => {
+                    for j in 0..16 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Linear { inputs, outputs } => {
+                    let total = 4 * (inputs + outputs.len());
+                    for j in 0..total {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Select16 => {
+                    for j in 0..Select16Table::PORTS {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Hash => unreachable!(),
+                Source::Scalar => {
+                    for j in 0..20 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Bridge => {
+                    for j in 0..2 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Arithmetic { .. } => {
+                    for j in 0..16 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Word { inputs, outputs } => {
+                    for j in 0..inputs + outputs {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    #[inline(never)]
+    fn eval_changed_full_planes(
+        &self,
+        trace: Option<&Trace>,
+        w: &WitnessFiller,
+        row_base: usize,
+        live: usize,
+        used_words: usize,
+        mask: Plane,
+        full_mask: bool,
+        regs: &mut [Plane],
+        compute_ab: bool,
+    ) -> (Vec<Plane>, Vec<Plane>, Vec<Plane>) {
+        let gates = self.gates_len;
+        let clear_planes = used_words * 128;
+        let mut full_z = vec![Plane::ZERO; clear_planes];
+        let mut src_cursor = 0usize;
+        let mut z_word = [Plane::ZERO; 128];
+        let mut a = [Plane::ZERO; 128];
+        let mut b = [Plane::ZERO; 128];
+        for word in 0..used_words {
+            let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
+            if range.len() < 128 {
+                z_word.fill(Plane::ZERO);
+            }
+            self.program.run(
+                range,
+                &mut src_cursor,
+                mask,
+                full_mask,
+                regs,
+                &mut z_word,
+                &mut a,
+                &mut b,
+            );
+            full_z[word * 128..(word + 1) * 128].copy_from_slice(&z_word);
+        }
+        let out_words = self.output_bits() / 64;
+        for lane in 0..self.pack {
+            for limb in 0..out_words {
+                let base_idx = self.output_index(lane, limb * 64);
+                full_z[base_idx..base_idx + 64].fill(Plane::ZERO);
+            }
+        }
+        for row in 0..live {
+            for lane in 0..self.pack {
+                let op = self.op_at(trace, (row_base + row) * self.pack + lane);
+                for limb in 0..out_words {
+                    let val = if let Some(op) = op {
+                        if op.is_inverse() {
+                            if limb == 0 { 1 } else { 0 }
+                        } else {
+                            op.output(w, limb)
+                        }
+                    } else {
+                        0
+                    };
+                    stage_word(&mut full_z, self.output_index(lane, limb * 64), row, val);
+                }
+            }
+        }
+        for lane in 0..self.pack {
+            for limb in 0..out_words {
+                transpose_word(&mut full_z, self.output_index(lane, limb * 64));
+            }
+        }
+        if !compute_ab {
+            return (full_z, Vec::new(), Vec::new());
+        }
+        let mut full_a = vec![Plane::ZERO; clear_planes];
+        let mut full_b = vec![Plane::ZERO; clear_planes];
+        for i in 0..gates {
+            full_a[i] = eval_planes(&self.table.r1cs.a_0.rows[i], &full_z);
+            full_b[i] = eval_planes(&self.table.r1cs.b_0.rows[i], &full_z);
+        }
+        (full_z, full_a, full_b)
+    }
+
+    /// Generate ONLY `z` directly into compacted dense `q_slot` (length
+    /// `real_used_words * n_t`, column stride `n_t`).
+    fn fill_z_dense_into(
+        &self,
+        trace: Option<&Trace>,
+        w: &WitnessFiller,
+        n_t: usize,
+        q_slot: &mut [F128],
+    ) {
+        if n_t == 0 {
+            return;
+        }
+        if matches!(self.source, Source::Hash) {
+            hash::generate_z_dense_into_indexed(n_t, q_slot, |idx| {
+                let op = self.op_at(trace, idx).expect("hash op in bounds");
+                let inputs = (0..op.inputs_len())
+                    .map(|j| op.input(w, j))
+                    .collect::<Vec<_>>();
+                transcript::compression(&inputs)
+            });
+            return;
+        }
+        let real_used_words = self.table.r1cs.useful_bits.div_ceil(128);
+        assert_eq!(q_slot.len(), real_used_words * n_t, "dense q_slot length");
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = if threads == 1 {
+            n_t
+        } else if n_t >= threads * ROWS {
+            (n_t / (threads * 4) / ROWS * ROWS).max(ROWS)
+        } else {
+            n_t.div_ceil(threads).next_multiple_of(8).min(ROWS)
+        };
+        let mut ranges = Vec::with_capacity(n_t.div_ceil(chunk));
+        let mut first = 0;
+        while first < n_t {
+            let task_live = (n_t - first).min(chunk);
+            ranges.push((first, task_live, first + task_live));
+            first += task_live;
+        }
+        let gates = self.gates_len;
+        let use_stream = real_used_words * n_t >= 65_536;
+        partition_columns_ranges(q_slot, n_t, real_used_words, &ranges)
+            .into_par_iter()
+            .zip(ranges.into_par_iter())
+            .for_each_init(
+                || vec![Plane::ZERO; self.program.num_regs],
+                |regs, (mut z_cols, (first, count, _))| {
+                    for start in (0..count).step_by(ROWS) {
+                        let live = (count - start).min(ROWS);
+                        let full_mask = live == ROWS;
+                        let mask = Plane(std::array::from_fn(|t| {
+                            match live.saturating_sub(64 * t).min(64) {
+                                0 => 0,
+                                rows => u64::MAX >> (64 - rows),
+                            }
+                        }));
+                        let changed =
+                            self.stage_and_transpose_regs(trace, w, first + start, live, regs);
+                        if !changed {
+                            let mut src_cursor = 0usize;
+                            let mut z_word = [Plane::ZERO; 128];
+                            let mut a = [Plane::ZERO; 128];
+                            let mut b = [Plane::ZERO; 128];
+                            for word in 0..real_used_words {
+                                let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
+                                if range.len() < 128 {
+                                    z_word.fill(Plane::ZERO);
+                                }
+                                self.program.run(
+                                    range,
+                                    &mut src_cursor,
+                                    mask,
+                                    full_mask,
+                                    regs,
+                                    &mut z_word,
+                                    &mut a,
+                                    &mut b,
+                                );
+                                let (low_s, high_s) = z_word.split_at_mut(64);
+                                let low: &mut [Plane; 64] = low_s.try_into().unwrap();
+                                let high: &mut [Plane; 64] = high_s.try_into().unwrap();
+                                transpose(low);
+                                transpose(high);
+                                let dst = &mut z_cols[word][start..start + live];
+                                #[cfg(target_arch = "x86_64")]
+                                if live == ROWS && std::is_x86_feature_detected!("avx2") {
+                                    unsafe {
+                                        if use_stream {
+                                            store_f128_full_avx2::<true>(low, high, dst);
+                                        } else {
+                                            store_f128_full_avx2::<false>(low, high, dst);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                for (row, value) in dst.iter_mut().enumerate() {
+                                    *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
+                                }
+                            }
+                        } else {
+                            let (full_z, _, _) = self.eval_changed_full_planes(
+                                trace,
+                                w,
+                                first + start,
+                                live,
+                                real_used_words,
+                                mask,
+                                full_mask,
+                                regs,
+                                false,
+                            );
+                            for word in 0..real_used_words {
+                                let mut low: [Plane; 64] =
+                                    full_z[word * 128..word * 128 + 64].try_into().unwrap();
+                                let mut high: [Plane; 64] =
+                                    full_z[word * 128 + 64..(word + 1) * 128].try_into().unwrap();
+                                transpose(&mut low);
+                                transpose(&mut high);
+                                let dst = &mut z_cols[word][start..start + live];
+                                #[cfg(target_arch = "x86_64")]
+                                if live == ROWS && std::is_x86_feature_detected!("avx2") {
+                                    unsafe {
+                                        if use_stream {
+                                            store_f128_full_avx2::<true>(&low, &high, dst);
+                                        } else {
+                                            store_f128_full_avx2::<false>(&low, &high, dst);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                for (row, value) in dst.iter_mut().enumerate() {
+                                    *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+        #[cfg(target_arch = "x86_64")]
+        if use_stream && std::is_x86_feature_detected!("avx2") {
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        }
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn fill_rows(
         &self,
-        trace: &Trace,
+        trace: Option<&Trace>,
         w: &WitnessFiller,
         first: usize,
         count: usize,
@@ -1982,254 +2752,16 @@ impl Template {
             return;
         }
         let clear_planes = used_words * 128;
-        let one_reg = self.program.input_reg(self.table.one);
+        let gates = self.gates_len;
+        let use_stream = used_words * count >= 65_536;
         for start in (0..count).step_by(ROWS) {
-            regs[..self.program.num_input_regs].fill(Plane::ZERO);
             let live = (count - start).min(ROWS);
             let full_mask = live == ROWS;
             let mask = Plane(std::array::from_fn(|t| match live.saturating_sub(64 * t).min(64) {
                 0 => 0,
                 rows => u64::MAX >> (64 - rows),
             }));
-            regs[one_reg] = mask;
-            let mut changed = false;
-            for row in 0..live {
-                for lane in 0..self.pack {
-                    let offset = lane * self.base_k;
-                    let op = self
-                        .operations
-                        .get((first + start + row) * self.pack + lane)
-                        .map(|&i| &trace.ops[i]);
-                    match self.source {
-                        Source::Fp2Mul => {
-                            let (inputs, out): ([u64; 16], [u64; 8]) = if let Some(op) = op {
-                                assert_eq!((op.inputs.len(), op.outputs.len()), (16, 8));
-                                (
-                                    std::array::from_fn(|j| w[op.inputs[j]]),
-                                    std::array::from_fn(|j| w[op.outputs[j]]),
-                                )
-                            } else {
-                                ([0; 16], [0; 8])
-                            };
-                            let (q, r) = Fp2MulTable::advice(&inputs);
-                            changed |= out != r;
-                            for (j, &word) in inputs.iter().chain(&r).enumerate() {
-                                let reg = self.program.input_word_reg(offset + j * 128);
-                                stage_word(regs, reg, row, word);
-                            }
-                            for (j, &word) in q.iter().enumerate() {
-                                let reg = self
-                                    .program
-                                    .input_word_reg(offset + Fp2MulTable::QUOTIENT_BIT + j * 64);
-                                stage_word(regs, reg, row, word);
-                            }
-                        }
-                        Source::Fp2Nonresidue => {
-                            let (inputs, out): ([u64; 8], [u64; 8]) = if let Some(op) = op {
-                                assert_eq!((op.inputs.len(), op.outputs.len()), (8, 8));
-                                (
-                                    std::array::from_fn(|j| w[op.inputs[j]]),
-                                    std::array::from_fn(|j| w[op.outputs[j]]),
-                                )
-                            } else {
-                                ([0; 8], [0; 8])
-                            };
-                            let (q, r) = Fp2NonresidueTable::advice(&inputs);
-                            changed |= out != r;
-                            for (j, &word) in inputs.iter().chain(&r).enumerate() {
-                                let reg = self.program.input_word_reg(offset + j * 128);
-                                stage_word(regs, reg, row, word);
-                            }
-                            for (j, &value) in q.iter().enumerate() {
-                                for bit in 0..4 {
-                                    let reg = self.program.input_reg(
-                                        offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit,
-                                    );
-                                    regs[reg][row / 64] |= ((value >> bit) & 1) << (row % 64);
-                                }
-                            }
-                        }
-                        Source::Linear {
-                            inputs: n_el,
-                            outputs: combs,
-                        } => {
-                            let n_in = 4 * n_el;
-                            let n_out = 4 * combs.len();
-                            let mut inputs = [0u64; 64];
-                            let mut out = [0u64; 64];
-                            if let Some(op) = op {
-                                for (j, &wire) in op.inputs.iter().enumerate() {
-                                    inputs[j] = w[wire];
-                                }
-                                for (j, &wire) in op.outputs.iter().enumerate() {
-                                    out[j] = w[wire];
-                                }
-                            }
-                            let mut q = [0u64; 16];
-                            let mut r = [0u64; 64];
-                            LinearTable::advice_into(
-                                n_el,
-                                combs,
-                                &inputs[..n_in],
-                                &mut q[..combs.len()],
-                                &mut r[..n_out],
-                            );
-                            changed |= out[..n_out] != r[..n_out];
-                            for (j, &word) in inputs[..n_in].iter().chain(&r[..n_out]).enumerate() {
-                                let reg = self.program.input_word_reg(offset + j * 128);
-                                stage_word(regs, reg, row, word);
-                            }
-                            let mut at = offset + 512 * (n_el + combs.len());
-                            for (combination, &value) in combs.iter().zip(&q) {
-                                for bit in 0..combination.quotient_bits() {
-                                    let reg = self.program.input_reg(at + bit);
-                                    regs[reg][row / 64] |= ((value >> bit) & 1) << (row % 64);
-                                }
-                                at += combination.quotient_bits();
-                            }
-                        }
-                        Source::Select16 => {
-                            if let Some(op) = op {
-                                for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
-                                    let reg = self.program.input_word_reg(offset + j * 128);
-                                    stage_word(regs, reg, row, w[wire]);
-                                }
-                            }
-                        }
-                        Source::Hash => unreachable!(),
-                        Source::Scalar => {
-                            let (inputs, out) = if let Some(op) = op {
-                                (
-                                    op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
-                                    op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
-                                )
-                            } else {
-                                let mut inputs = vec![0; 12];
-                                inputs[0] = 1;
-                                (inputs, vec![0; 4])
-                            };
-                            let (q, r) = ScalarTable::advice(&inputs);
-                            let mut q = q.to_u64_digits();
-                            q.resize(4, 0);
-                            let mut r = r.to_u64_digits();
-                            r.resize(4, 0);
-                            changed |= out != r;
-                            for (j, &word) in inputs.iter().chain(&q).chain(&r).enumerate() {
-                                let reg = self.program.input_word_reg(offset + j * 128);
-                                stage_word(regs, reg, row, word);
-                            }
-                        }
-                        Source::Bridge => {
-                            if let Some(op) = op {
-                                for (j, &wire) in op.inputs.iter().enumerate() {
-                                    let reg = self.program.input_word_reg(offset + j * 128);
-                                    stage_word(regs, reg, row, w[wire]);
-                                }
-                            }
-                        }
-                        Source::Arithmetic { kind, modulus } => {
-                            let (left, right, result): ([u64; 4], [u64; 4], [u64; 4]) = if let Some(op) = op {
-                                if op.kind == OpKind::InverseFq {
-                                    (
-                                        std::array::from_fn(|j| w[op.inputs[j]]),
-                                        std::array::from_fn(|j| w[op.outputs[j]]),
-                                        [1, 0, 0, 0],
-                                    )
-                                } else {
-                                    (
-                                        std::array::from_fn(|j| w[op.inputs[j]]),
-                                        std::array::from_fn(|j| w[op.inputs[4 + j]]),
-                                        std::array::from_fn(|j| w[op.outputs[j]]),
-                                    )
-                                }
-                            } else {
-                                ([0; 4], [0; 4], [0; 4])
-                            };
-                            let (q, r) = ArithmeticTable::advice_limbs_for(kind, modulus, left, right);
-                            changed |= result != r;
-                            for (j, value) in [left, right, q, r].iter().enumerate() {
-                                for (limb, &word) in value.iter().enumerate() {
-                                    let reg = self
-                                        .program
-                                        .input_word_reg(offset + (j * 4 + limb) * 128);
-                                    stage_word(regs, reg, row, word);
-                                }
-                            }
-                        }
-                        Source::Word { inputs: n_in, .. } => {
-                            if let Some(op) = op {
-                                for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
-                                    let reg = self.program.input_word_reg(offset + j * 128);
-                                    stage_word(regs, reg, row, w[wire]);
-                                }
-                            } else if matches!(
-                                self.kind,
-                                OpKind::Word(WordKind::Not | WordKind::Eq)
-                            ) {
-                                let reg = self.program.input_word_reg(offset + n_in * 128);
-                                stage_word(regs, reg, row, u64::MAX);
-                            }
-                        }
-                    }
-                }
-            }
-            // Transpose staged 64-bit input words into bit planes in place inside `regs`.
-            for lane in 0..self.pack {
-                let offset = lane * self.base_k;
-                match self.source {
-                    Source::Fp2Mul => {
-                        for j in 0..24 {
-                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
-                        }
-                        for j in 0..8 {
-                            transpose_word(
-                                regs,
-                                self.program
-                                    .input_word_reg(offset + Fp2MulTable::QUOTIENT_BIT + j * 64),
-                            );
-                        }
-                    }
-                    Source::Fp2Nonresidue => {
-                        for j in 0..16 {
-                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
-                        }
-                    }
-                    Source::Linear { inputs, outputs } => {
-                        let total = 4 * (inputs + outputs.len());
-                        for j in 0..total {
-                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
-                        }
-                    }
-                    Source::Select16 => {
-                        for j in 0..Select16Table::PORTS {
-                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
-                        }
-                    }
-                    Source::Hash => unreachable!(),
-                    Source::Scalar => {
-                        for j in 0..20 {
-                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
-                        }
-                    }
-                    Source::Bridge => {
-                        for j in 0..2 {
-                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
-                        }
-                    }
-                    Source::Arithmetic { .. } => {
-                        for j in 0..16 {
-                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
-                        }
-                    }
-                    Source::Word { inputs, outputs } => {
-                        for j in 0..inputs + outputs {
-                            transpose_word(regs, self.program.input_word_reg(offset + j * 128));
-                        }
-                    }
-                }
-            }
-            let gates = self.table.gates.len();
-            let use_stream = used_words * count >= 65_536;
+            let changed = self.stage_and_transpose_regs(trace, w, first + start, live, regs);
             let mut src_cursor = 0usize;
             let mut z_word = [Plane::ZERO; 128];
             let mut a = [Plane::ZERO; 128];
@@ -2295,16 +2827,13 @@ impl Template {
                 }
                 for row in 0..live {
                     for lane in 0..self.pack {
-                        let op = self
-                            .operations
-                            .get((first + start + row) * self.pack + lane)
-                            .map(|&i| &trace.ops[i]);
+                        let op = self.op_at(trace, (first + start + row) * self.pack + lane);
                         for limb in 0..out_words {
                             let val = if let Some(op) = op {
-                                if op.kind == OpKind::InverseFq {
+                                if op.is_inverse() {
                                     if limb == 0 { 1 } else { 0 }
                                 } else {
-                                    w[op.outputs[limb]]
+                                    op.output(w, limb)
                                 }
                             } else {
                                 0
@@ -2642,8 +3171,14 @@ pub struct ProductionTiming {
     pub prove_ns: u128,
 }
 
-pub struct CompiledTrace {
+struct CheckData {
     trace: Trace,
+}
+
+pub struct CompiledTrace {
+    public_wires: Vec<usize>,
+    trace_values_len: usize,
+    check_data: Option<Box<CheckData>>,
     flat_pop: FlatPopulate,
     templates: Vec<Template>,
     pub registry: Registry,
@@ -2652,12 +3187,317 @@ pub struct CompiledTrace {
     pub params: PcsParams,
     fixed: Vec<u64>,
 }
+struct CompiledTraceAbStream<'a> {
+    templates: &'a [Template],
+    w: &'a WitnessFiller,
+    dense_slots: &'a [flock_core::union::BooleanDenseSlot],
+    nu: usize,
+}
+
+impl AbTileStream for CompiledTraceAbStream<'_> {
+    fn stream_ab_tiles<S, Init, OnTile, Merge>(
+        &self,
+        init_state: Init,
+        on_tile: OnTile,
+        merge: Merge,
+    ) -> S
+    where
+        S: Send,
+        Init: Fn() -> S + Sync + Send,
+        OnTile: Fn(&mut S, usize, usize, usize, &[u8], &[u8]) + Sync + Send,
+        Merge: Fn(S, S) -> S + Sync + Send,
+    {
+        let threads = rayon::current_num_threads().max(1);
+        let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut max_regs = 0usize;
+        for (idx, (t, slot)) in self.templates.iter().zip(self.dense_slots).enumerate() {
+            if matches!(t.source, Source::Hash) || slot.n_t == 0 {
+                continue;
+            }
+            max_regs = max_regs.max(t.program.num_regs);
+            let live_rows = slot.n_t;
+            // Every task's `first` MUST be a multiple of 64 (hence `word_start % 64 == 0`),
+            // and when `live_rows >= threads * ROWS`, chunks are multiples of `ROWS = 256`.
+            let chunk = if threads == 1 {
+                live_rows
+            } else if live_rows >= threads * ROWS {
+                (live_rows / (threads * 4) / ROWS * ROWS).max(ROWS)
+            } else {
+                live_rows.div_ceil(threads).next_multiple_of(64).min(ROWS)
+            };
+            let mut first = 0usize;
+            while first < live_rows {
+                let task_live = (live_rows - first).min(chunk);
+                tasks.push((idx, first, task_live));
+                first += task_live;
+            }
+        }
+
+        const MAX_BATCH_BLOCKS: usize = 16;
+        let has_avx2 = cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2");
+        let max_batch_regs = max_regs * MAX_BATCH_BLOCKS;
+        let mut acc = if tasks.is_empty() {
+            init_state()
+        } else {
+            tasks
+                .into_par_iter()
+                .fold(
+                    || {
+                        (
+                            init_state(),
+                            vec![Plane::ZERO; max_batch_regs],
+                            vec![F128::ZERO; MAX_BATCH_BLOCKS * ROWS],
+                            vec![F128::ZERO; MAX_BATCH_BLOCKS * ROWS],
+                        )
+                    },
+                    |(mut state, mut regs_batch, mut a_tile, mut b_tile),
+                     (t_idx, first, count)| {
+                        let t = &self.templates[t_idx];
+                        let slot = &self.dense_slots[t_idx];
+                        let real_used_words = slot.used_cols;
+                        let gates = t.gates_len;
+                        let num_regs = t.program.num_regs;
+                        let batch_blocks = (16384 / num_regs.max(1)).clamp(1, MAX_BATCH_BLOCKS);
+                        let batch_stride = batch_blocks * ROWS;
+                        for batch_start in (0..count).step_by(batch_stride) {
+                            let batch_live = (count - batch_start).min(batch_stride);
+                            let n_blocks = batch_live.div_ceil(ROWS);
+                            let batch_tile_words = batch_live.next_multiple_of(64);
+                            let batch_row_global = first + batch_start;
+                            debug_assert!(batch_row_global.is_multiple_of(64));
+
+                            let mut lives = [0usize; MAX_BATCH_BLOCKS];
+                            let mut masks = [Plane::ZERO; MAX_BATCH_BLOCKS];
+                            let mut changed_any = false;
+                            for blk in 0..n_blocks {
+                                let live = (batch_live - blk * ROWS).min(ROWS);
+                                lives[blk] = live;
+                                masks[blk] = Plane(std::array::from_fn(|k| {
+                                    match live.saturating_sub(64 * k).min(64) {
+                                        0 => 0,
+                                        rows => u64::MAX >> (64 - rows),
+                                    }
+                                }));
+                                let regs = &mut regs_batch[blk * num_regs..(blk + 1) * num_regs];
+                                changed_any |= t.stage_and_transpose_regs(
+                                    None,
+                                    self.w,
+                                    batch_row_global + blk * ROWS,
+                                    live,
+                                    regs,
+                                );
+                            }
+
+                            if !changed_any {
+                                let mut src_cursors = [0usize; MAX_BATCH_BLOCKS];
+                                let mut z_word = [Plane::ZERO; 128];
+                                let mut a = [Plane::ZERO; 128];
+                                let mut b = [Plane::ZERO; 128];
+                                for word in 0..real_used_words {
+                                    let range =
+                                        (word * 128).min(gates)..((word + 1) * 128).min(gates);
+                                    let partial_word = range.len() < 128;
+                                    for blk in 0..n_blocks {
+                                        if partial_word {
+                                            a.fill(Plane::ZERO);
+                                            b.fill(Plane::ZERO);
+                                        }
+                                        let live = lives[blk];
+                                        let regs =
+                                            &mut regs_batch[blk * num_regs..(blk + 1) * num_regs];
+                                        t.program.run(
+                                            range.clone(),
+                                            &mut src_cursors[blk],
+                                            masks[blk],
+                                            live == ROWS,
+                                            regs,
+                                            &mut z_word,
+                                            &mut a,
+                                            &mut b,
+                                        );
+                                        let dst_off = blk * ROWS;
+                                        for (planes, tile) in
+                                            [(&mut a, &mut a_tile), (&mut b, &mut b_tile)]
+                                        {
+                                            let (low_s, high_s) = planes.split_at_mut(64);
+                                            let low: &mut [Plane; 64] = low_s.try_into().unwrap();
+                                            let high: &mut [Plane; 64] = high_s.try_into().unwrap();
+                                            transpose(low);
+                                            transpose(high);
+                                            #[cfg(target_arch = "x86_64")]
+                                            if live == ROWS && has_avx2 {
+                                                // SAFETY: `has_avx2` verified, `tile[dst_off..dst_off + ROWS]` in bounds.
+                                                unsafe {
+                                                    store_f128_full_avx2::<false>(
+                                                        low,
+                                                        high,
+                                                        &mut tile[dst_off..dst_off + ROWS],
+                                                    );
+                                                }
+                                                continue;
+                                            }
+                                            for (row, dst) in tile[dst_off..dst_off + live]
+                                                .iter_mut()
+                                                .enumerate()
+                                            {
+                                                *dst = F128::new(
+                                                    low[row % 64][row / 64],
+                                                    high[row % 64][row / 64],
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if batch_live < batch_tile_words {
+                                        a_tile[batch_live..batch_tile_words].fill(F128::ZERO);
+                                        b_tile[batch_live..batch_tile_words].fill(F128::ZERO);
+                                    }
+                                    let (a_bytes, b_bytes) = unsafe {
+                                        (
+                                            std::slice::from_raw_parts(
+                                                a_tile.as_ptr().cast::<u8>(),
+                                                batch_tile_words * 16,
+                                            ),
+                                            std::slice::from_raw_parts(
+                                                b_tile.as_ptr().cast::<u8>(),
+                                                batch_tile_words * 16,
+                                            ),
+                                        )
+                                    };
+                                    on_tile(
+                                        &mut state,
+                                        slot.padded_word_start
+                                            + (word << self.nu)
+                                            + batch_row_global,
+                                        batch_live,
+                                        batch_tile_words,
+                                        a_bytes,
+                                        b_bytes,
+                                    );
+                                }
+                            } else {
+                                let mut a_blk = [F128::ZERO; ROWS];
+                                let mut b_blk = [F128::ZERO; ROWS];
+                                for blk in 0..n_blocks {
+                                    let live = lives[blk];
+                                    let tile_words = live.next_multiple_of(64);
+                                    let row_global = batch_row_global + blk * ROWS;
+                                    let regs =
+                                        &mut regs_batch[blk * num_regs..(blk + 1) * num_regs];
+                                    let (_, full_a, full_b) = t.eval_changed_full_planes(
+                                        None,
+                                        self.w,
+                                        row_global,
+                                        live,
+                                        real_used_words,
+                                        masks[blk],
+                                        live == ROWS,
+                                        regs,
+                                        true,
+                                    );
+                                    for word in 0..real_used_words {
+                                        for (src_planes, tile) in
+                                            [(&full_a, &mut a_blk), (&full_b, &mut b_blk)]
+                                        {
+                                            let mut low: [Plane; 64] = src_planes
+                                                [word * 128..word * 128 + 64]
+                                                .try_into()
+                                                .unwrap();
+                                            let mut high: [Plane; 64] = src_planes
+                                                [word * 128 + 64..(word + 1) * 128]
+                                                .try_into()
+                                                .unwrap();
+                                            transpose(&mut low);
+                                            transpose(&mut high);
+                                            for (row, dst) in tile[..live].iter_mut().enumerate() {
+                                                *dst = F128::new(
+                                                    low[row % 64][row / 64],
+                                                    high[row % 64][row / 64],
+                                                );
+                                            }
+                                            if live < tile_words {
+                                                tile[live..tile_words].fill(F128::ZERO);
+                                            }
+                                        }
+                                        let (a_bytes, b_bytes) = unsafe {
+                                            (
+                                                std::slice::from_raw_parts(
+                                                    a_blk.as_ptr().cast::<u8>(),
+                                                    tile_words * 16,
+                                                ),
+                                                std::slice::from_raw_parts(
+                                                    b_blk.as_ptr().cast::<u8>(),
+                                                    tile_words * 16,
+                                                ),
+                                            )
+                                        };
+                                        on_tile(
+                                            &mut state,
+                                            slot.padded_word_start + (word << self.nu) + row_global,
+                                            live,
+                                            tile_words,
+                                            a_bytes,
+                                            b_bytes,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        (state, regs_batch, a_tile, b_tile)
+                    },
+                )
+                .map(|(s, _, _, _)| s)
+                .reduce(&init_state, &merge)
+        };
+
+        for (t, slot) in self.templates.iter().zip(self.dense_slots) {
+            if !matches!(t.source, Source::Hash) || slot.n_t == 0 {
+                continue;
+            }
+            let s_hash = hash::stream_ab_tiles_indexed(
+                slot.n_t,
+                self.nu,
+                slot.padded_word_start,
+                |idx| {
+                    let op = t.op_at(None, idx).expect("hash op in bounds");
+                    let n_in = op.inputs_len();
+                    if n_in <= 32 {
+                        let mut stack_in = [0u64; 32];
+                        for (j, slot) in stack_in[..n_in].iter_mut().enumerate() {
+                            *slot = op.input(self.w, j);
+                        }
+                        transcript::compression(&stack_in[..n_in])
+                    } else {
+                        let inputs = (0..n_in).map(|j| op.input(self.w, j)).collect::<Vec<_>>();
+                        transcript::compression(&inputs)
+                    }
+                },
+                &init_state,
+                &on_tile,
+                &merge,
+            );
+            acc = merge(acc, s_hash);
+        }
+        acc
+    }
+}
+
 impl CompiledTrace {
+    #[cfg(test)]
+    fn trace(&self) -> &Trace {
+        &self
+            .check_data
+            .as_ref()
+            .expect("CompiledTrace check_data unavailable (constructed via new_with_geometry)")
+            .trace
+    }
     pub fn new(trace: Trace) -> Self {
         let geometry = Geometry::for_trace(&trace);
-        Self::new_with_geometry(trace, &geometry)
+        Self::new_inner(trace, &geometry, true)
     }
-    pub(crate) fn new_with_geometry(mut trace: Trace, geometry: &Geometry) -> Self {
+    pub(crate) fn new_with_geometry(trace: Trace, geometry: &Geometry) -> Self {
+        Self::new_inner(trace, geometry, false)
+    }
+    fn new_inner(mut trace: Trace, geometry: &Geometry, keep_check_data: bool) -> Self {
         let mut bridges = HashMap::new();
         let original_ops = trace.ops.len();
         for i in 0..original_ops {
@@ -2835,8 +3675,25 @@ impl CompiledTrace {
             t.table.r1cs.csc_lincheck_circuit();
         }
         let flat_pop = FlatPopulate::new(&trace);
+        for t in &mut templates {
+            t.compact_for_prove(&trace.ops);
+            if !keep_check_data {
+                t.drop_compile_bloat();
+            }
+        }
+        let public_wires = trace.public.clone();
+        let trace_values_len = trace.values.len();
+        let check_data = if keep_check_data {
+            Some(Box::new(CheckData { trace }))
+        } else {
+            drop(trace);
+            purge_mimalloc();
+            None
+        };
         Self {
-            trace,
+            public_wires,
+            trace_values_len,
+            check_data,
             flat_pop,
             templates,
             registry,
@@ -2859,13 +3716,17 @@ impl CompiledTrace {
         w
     }
     pub fn check(&self, w: &WitnessFiller) -> bool {
+        let trace = &self
+            .check_data
+            .as_ref()
+            .expect("CompiledTrace::check requires CompiledTrace::new")
+            .trace;
         // The caller's witness excludes the appended fixed one/zero words.
-        if w.len() + 2 != self.trace.values.len() {
+        if w.len() + 2 != trace.values.len() {
             return false;
         }
         let w = self.expanded_witness(w);
-        if self
-            .trace
+        if trace
             .values
             .iter()
             .zip(&w)
@@ -2875,7 +3736,7 @@ impl CompiledTrace {
         }
         self.templates.iter().all(|t| {
             (0..t.operations.len().div_ceil(t.pack))
-                .all(|row| t.table.satisfies(&t.row(&self.trace, &w, row)))
+                .all(|row| t.table.satisfies(&t.row(trace, &w, row)))
         })
     }
     fn public(&self, variable: &[u64]) -> Vec<F128> {
@@ -2896,12 +3757,74 @@ impl CompiledTrace {
         self.params
             .ligerito_prover_config()
             .expect("strict registered Fast geometry");
+        purge_mimalloc();
         let prepare = Instant::now();
-        let variable = self.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let _ = self.trace_values_len;
+        let variable = self.public_wires.iter().map(|&i| w[i]).collect::<Vec<_>>();
         let public = self.public(&variable);
         let w = self.expanded_witness(w);
         let union = UnionInstance::new(&self.registry, self.counts.clone());
         let nu = self.registry.nu();
+        let m_bool = union.m_bool();
+        let use_streaming = nu >= 8
+            && union.num_boolean() > 0
+            && !union.has_element()
+            && m_bool >= 13
+            && m_bool - nu >= flock_core::pcs::LOG_PACKING
+            && self.circuit.dense_gate_bases(&union).is_some();
+        if use_streaming {
+            let prepare = prepare.elapsed();
+            let start = Instant::now();
+            let pack_start = Instant::now();
+            let mut q = flock_core::scratch::take_f128(union.committed_words());
+            let dense_words = union.dense_words();
+            q[dense_words..]
+                .par_chunks_mut(1 << 16)
+                .for_each(|c| c.fill(F128::ZERO));
+            {
+                let q_slots = union.boolean_dense_slot_slices(&mut q);
+                self.templates
+                    .par_iter()
+                    .zip(q_slots)
+                    .zip(&self.counts)
+                    .for_each(|((t, q_slot), &n_t)| {
+                        t.fill_z_dense_into(None, &w, n_t, q_slot);
+                    });
+            }
+            let pack = pack_start.elapsed();
+            let bool_circuits = self
+                .templates
+                .iter()
+                .map(|t| t.table.r1cs.csc_lincheck_circuit() as &dyn flock_core::lincheck::LincheckCircuit)
+                .collect::<Vec<_>>();
+            let dense_slots = union.boolean_dense_slots();
+            let ab_stream = CompiledTraceAbStream {
+                templates: &self.templates,
+                w: &w,
+                dense_slots: &dense_slots,
+                nu,
+            };
+            let (proof, commitment, _) = prove_fast_ligerito_union_circuit_streaming(
+                &union,
+                &self.circuit,
+                &public,
+                &self.params,
+                q,
+                &bool_circuits,
+                &ab_stream,
+                &mut FsChallenger::new(DOMAIN),
+            );
+            let bytes = bincode::serialize(&(proof, commitment)).unwrap();
+            let total = start.elapsed();
+            return (
+                bytes,
+                ProductionTiming {
+                    prepare_ns: prepare.as_nanos(),
+                    pack_ns: pack.as_nanos(),
+                    prove_ns: total.saturating_sub(pack).as_nanos(),
+                },
+            );
+        }
         let witness_span: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
         let inputs = self
             .templates
@@ -2912,7 +3835,7 @@ impl CompiledTrace {
                 UnionSlotProverInput::in_place(
                     move |dst| {
                         let start = Instant::now();
-                        t.fill_without_stripe(&self.trace, w, nu, dst);
+                        t.fill_without_stripe(None, w, nu, dst);
                         let end = Instant::now();
                         let mut span = witness_span.lock().unwrap();
                         span.0 = Some(span.0.map_or(start, |v| v.min(start)));
@@ -2952,7 +3875,7 @@ impl CompiledTrace {
     }
     pub fn verify(&self, bytes: &[u8], public: &[u64]) -> bool {
         use bincode::Options;
-        if public.len() != self.trace.public.len() {
+        if public.len() != self.public_wires.len() {
             return false;
         }
         let options = bincode::DefaultOptions::new()
@@ -3115,14 +4038,14 @@ mod tests {
         // Duplicate an existing equality: preserve every original constraint.
         // Recompile the real registered backend with a different circuit shape.
         let mut trace = Trace {
-            values: c.trace.values[..c.trace.values.len() - 2].to_vec(),
-            public: c.trace.public.clone(),
-            ops: c.trace.ops.clone(),
+            values: c.trace().values[..c.trace().values.len() - 2].to_vec(),
+            public: c.trace().public.clone(),
+            ops: c.trace().ops.clone(),
         };
         let equality = trace.ops.iter().find(|op| op.kind == OpKind::Word(WordKind::AssertEq)).unwrap().clone();
         trace.ops.push(equality);
         let wrong = CompiledTrace::new(trace);
-        assert_eq!(wrong.trace.public, c.trace.public);
+        assert_eq!(wrong.trace().public, c.trace().public);
         assert_ne!(wrong.circuit.digest(), c.circuit.digest());
         assert!(!wrong.verify(proof, public), "proof bound to circuit root");
         println!("GT_CONTEXT reordered_distinct_reject=true strengthened_shape_root_reject=true");
@@ -3151,20 +4074,20 @@ mod tests {
         let w = c.populate_witness(|w| { x.populate(w, value); y.populate(w, value); });
         assert_eq!(square.read(&w), value.square());
         assert_eq!(fx.read(&w), fy.read(&w));
-        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let public = c.trace().public.iter().map(|&i| w[i]).collect::<Vec<_>>();
         let expanded = c.expanded_witness(&w);
         let mut rows = c.templates.iter().map(|t| {
-            (0..t.operations.len().div_ceil(t.pack)).map(|r| t.row(&c.trace, &expanded, r)).collect::<Vec<_>>()
+            (0..t.operations.len().div_ceil(t.pack)).map(|r| t.row(c.trace(), &expanded, r)).collect::<Vec<_>>()
         }).collect::<Vec<_>>();
         assert!(wiring_ok(&c, &rows, &public));
         let wire = fx.c0.c1.c0.wires()[0];
-        let producer = c.trace.ops.iter().position(|op| op.outputs.contains(&wire)).unwrap();
+        let producer = c.trace().ops.iter().position(|op| op.outputs.contains(&wire)).unwrap();
         let ty = c.templates.iter().position(|t| t.operations.contains(&producer)).unwrap();
         let t = &c.templates[ty];
         let row = t.operations.iter().position(|&i| i == producer).unwrap() / t.pack;
         let original = rows[ty][row].clone();
         let changed = c.populate_witness(|w| { x.populate(w, value.square()); y.populate(w, value); });
-        rows[ty][row] = t.row(&c.trace, &c.expanded_witness(&changed), row);
+        rows[ty][row] = t.row(c.trace(), &c.expanded_witness(&changed), row);
         assert!(t.table.satisfies(&rows[ty][row]), "transplanted Frobenius row locally valid");
         assert!(!wiring_ok(&c, &rows, &public), "same-raw registered copy rejects transplant");
         rows[ty][row] = original.clone();
@@ -3191,14 +4114,14 @@ mod tests {
             square.read(&w),
             Fq2::new(Fq::from(3u64), Fq::from(5u64)) * Fq2::new(Fq::from(3u64), Fq::from(5u64))
         );
-        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let public = c.trace().public.iter().map(|&i| w[i]).collect::<Vec<_>>();
         let expanded = c.expanded_witness(&w);
         let mut rows = c
             .templates
             .iter()
             .map(|t| {
                 (0..t.operations.len().div_ceil(t.pack))
-                    .map(|r| t.row(&c.trace, &expanded, r))
+                    .map(|r| t.row(c.trace(), &expanded, r))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -3211,11 +4134,11 @@ mod tests {
             .iter()
             .position(|t| t.kind == OpKind::Field(FieldModulus::Base, Kind::Mul))
             .unwrap();
-        rows[i][0] = c.templates[i].row(&c.trace, &changed, 0);
+        rows[i][0] = c.templates[i].row(c.trace(), &changed, 0);
         assert!(c.templates[i].table.satisfies(&rows[i][0]));
         assert!(!wiring_ok(&c, &rows, &public));
         for t in &c.templates {
-            compare_fill(t, &c.trace, &expanded, c.registry.nu());
+            compare_fill(t, c.trace(), &expanded, c.registry.nu());
         }
         let proof = c.prove(&w);
         assert!(c.verify(&proof, &public));
@@ -3377,7 +4300,7 @@ mod tests {
                 .iter()
                 .zip(union.slot_dests(&mut z, &mut a, &mut b, elide, true))
             {
-                t.fill(&c.trace, &expanded, nu, dst);
+                t.fill(c.trace(), &expanded, nu, dst);
             }
             union.compact_witness_unchecked(&z)
         };
@@ -3391,14 +4314,14 @@ mod tests {
             if attack == 2 {
                 changed[seven] = 8;
             }
-            c.trace.populate_wire_witness(&mut changed);
+            c.trace().populate_wire_witness(&mut changed);
             let slots = c
                 .templates
                 .iter()
                 .map(|t| {
                     let changed = &changed;
                     let expanded = &expanded;
-                    let trace = &c.trace;
+                    let trace = c.trace();
                     UnionSlotProverInput::in_place(
                         move |dst| {
                             assert!(
@@ -3890,7 +4813,7 @@ mod tests {
         let w = c.expanded_witness(&w);
         for poison in 0..3 {
             let rows = c.templates.iter().map(|t| {
-                let stripe = check(t, &c.trace, &w, c.registry.nu(), true, true, poison);
+                let stripe = check(t, c.trace(), &w, c.registry.nu(), true, true, poison);
                 let k = t.table.r1cs.k();
                 (0..t.operations.len().div_ceil(t.pack)).map(|row| {
                     (0..k).map(|i| (stripe[row / 8 * k + i] >> (row % 8)) & 1 != 0).collect()
@@ -4094,13 +5017,13 @@ mod tests {
         });
         w = c.expanded_witness(&w);
         let mut rows = vec![vec![
-            c.templates[0].row(&c.trace, &w, 0),
-            c.templates[0].row(&c.trace, &w, 1),
+            c.templates[0].row(c.trace(), &w, 0),
+            c.templates[0].row(c.trace(), &w, 1),
         ]];
         assert!(wiring_ok(&c, &rows, &[9, 0, 0, 0]));
         w[rho.limbs[0]] = 11;
-        c.trace.populate_wire_witness(&mut w);
-        rows[0][1] = c.templates[0].row(&c.trace, &w, 1);
+        c.trace().populate_wire_witness(&mut w);
+        rows[0][1] = c.templates[0].row(c.trace(), &w, 1);
         assert!(c.templates[0].table.satisfies(&rows[0][1]));
         assert!(!wiring_ok(&c, &rows, &[9, 0, 0, 0]));
     }
@@ -4120,7 +5043,7 @@ mod tests {
                 .iter()
                 .map(|t| {
                     (0..t.operations.len().div_ceil(t.pack))
-                        .map(|row| t.row(&c.trace, w, row))
+                        .map(|row| t.row(c.trace(), w, row))
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>()
@@ -4128,12 +5051,12 @@ mod tests {
         let rows = rows_for(&w);
         assert!(wiring_ok(&c, &rows, &[19, 23]));
         for t in &c.templates {
-            compare_fill(t, &c.trace, &w, c.registry.nu());
+            compare_fill(t, c.trace(), &w, c.registry.nu());
         }
         // All rows locally valid after a public-input alteration and full advice regeneration.
         let mut changed = w.clone();
         changed[input.limbs[0]] ^= 1;
-        c.trace.populate_wire_witness(&mut changed);
+        c.trace().populate_wire_witness(&mut changed);
         let changed_rows = rows_for(&changed);
         for (t, rows) in c.templates.iter().zip(&changed_rows) {
             assert!(rows.iter().all(|z| t.table.satisfies(z)));
@@ -4152,13 +5075,13 @@ mod tests {
         // A different IV plus every recomputed descendant still fails fixed binding.
         let mut seed = w.clone();
         let hash_op = c
-            .trace
+            .trace()
             .ops
             .iter()
             .find(|o| o.kind == OpKind::Blake3)
             .unwrap();
         seed[hash_op.inputs[0]] ^= 1;
-        c.trace.populate_wire_witness(&mut seed);
+        c.trace().populate_wire_witness(&mut seed);
         let seed_rows = rows_for(&seed);
         for (t, rows) in c.templates.iter().zip(&seed_rows) {
             assert!(rows.iter().all(|z| t.table.satisfies(z)));
@@ -4168,16 +5091,16 @@ mod tests {
         let mut supplied = w.clone();
         supplied[output[0]] ^= 1;
         let t = &c.templates[hash_index];
-        assert!(!t.table.satisfies(&t.row(&c.trace, &supplied, 0)));
+        assert!(!t.table.satisfies(&t.row(c.trace(), &supplied, 0)));
         let arithmetic = c
-            .trace
+            .trace()
             .ops
             .iter()
             .position(|o| o.outputs == rho.limbs)
             .unwrap();
         let mut forged = w.clone();
         forged[output[0]] ^= 1;
-        let op = &c.trace.ops[arithmetic];
+        let op = &c.trace().ops[arithmetic];
         let a = integer(
             &op.inputs[..4]
                 .iter()
@@ -4221,7 +5144,7 @@ mod tests {
             .iter()
             .map(|t| {
                 (0..t.operations.len().div_ceil(t.pack))
-                    .map(|r| t.row(&c.trace, &w, r))
+                    .map(|r| t.row(c.trace(), &w, r))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -4236,7 +5159,7 @@ mod tests {
         let mut changed = w.clone();
         changed[d.limbs[0]] = 4;
         changed[first.limbs[0]] = 12;
-        rows[0][0] = t.row(&c.trace, &changed, 0);
+        rows[0][0] = t.row(c.trace(), &changed, 0);
         assert!(t.table.satisfies(&rows[0][0]));
         assert!(!wiring_ok(&c, &rows, &[3, 0, 0, 0]));
         rows[0][0] = original;
@@ -4555,14 +5478,14 @@ mod tests {
         let fv=Fq2::new(Fq::from(7u64),Fq::from(11u64));
         let w=c.populate_witness(|w| { x.populate(w,xv); y.populate(w,yv); expected.populate(w,xv*yv*fv); });
         assert!(c.check(&w));
-        let public=c.trace.public.iter().map(|&i|w[i]).collect::<Vec<_>>();
+        let public=c.trace().public.iter().map(|&i|w[i]).collect::<Vec<_>>();
         let expanded=c.expanded_witness(&w);
         let mut rows=c.templates.iter().map(|t|(0..t.operations.len().div_ceil(t.pack))
-            .map(|r|t.row(&c.trace,&expanded,r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+            .map(|r|t.row(c.trace(),&expanded,r)).collect::<Vec<_>>()).collect::<Vec<_>>();
         assert!(wiring_ok(&c,&rows,&public));
         let changed=c.populate_witness(|w| { x.populate(w,xv+xv); y.populate(w,yv); expected.populate(w,(xv+xv)*yv*fv); });
         let ty=c.templates.iter().position(|t|t.kind==OpKind::Fp2Mul).unwrap();
-        rows[ty][0]=c.templates[ty].row(&c.trace,&c.expanded_witness(&changed),0);
+        rows[ty][0]=c.templates[ty].row(c.trace(),&c.expanded_witness(&changed),0);
         assert!(c.templates[ty].table.satisfies(&rows[ty][0]));
         assert!(!wiring_ok(&c,&rows,&public));
         let mut bad=w.clone(); bad[fixed.wires()[0]]^=1;
@@ -4700,15 +5623,15 @@ mod tests {
         let xv = Fq2::new(-Fq::from(1u64), Fq::from(5u64));
         let w = c.populate_witness(|w| { x.populate(w, xv); expected.populate(w, image(xv)); });
         assert!(c.check(&w));
-        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let public = c.trace().public.iter().map(|&i| w[i]).collect::<Vec<_>>();
         let expanded = c.expanded_witness(&w);
         let mut rows = c.templates.iter().map(|t| (0..t.operations.len().div_ceil(t.pack))
-            .map(|r| t.row(&c.trace, &expanded, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+            .map(|r| t.row(c.trace(), &expanded, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
         assert!(wiring_ok(&c, &rows, &public));
         // Copy binding: a locally valid row from another witness.
         let changed = c.populate_witness(|w| { x.populate(w, xv + xv); expected.populate(w, image(xv + xv)); });
         let original = rows[ty][0].clone();
-        rows[ty][0] = c.templates[ty].row(&c.trace, &c.expanded_witness(&changed), 0);
+        rows[ty][0] = c.templates[ty].row(c.trace(), &c.expanded_witness(&changed), 0);
         assert!(c.templates[ty].table.satisfies(&rows[ty][0]));
         assert!(!wiring_ok(&c, &rows, &public));
         // Packed lanes: exchanging two valid lanes keeps the row valid but breaks copy binding.
@@ -4722,7 +5645,7 @@ mod tests {
         rows[ty][0] = original;
         assert!(wiring_ok(&c, &rows, &public));
         // Forged producer outputs are retained; only descendants are rehinted.
-        let producer = c.trace.ops.iter().position(|o| o.outputs == maps[0].wires()).unwrap();
+        let producer = c.trace().ops.iter().position(|o| o.outputs == maps[0].wires()).unwrap();
         let p = integer(&BASE_MODULUS);
         let r0 = integer(&maps[0].c0.0.limbs.iter().map(|&i| w[i]).collect::<Vec<_>>());
         for (name, forged) in [("wrong", (&r0 + 1u32) % &p), ("alias", &r0 + &p)] {
@@ -4730,7 +5653,7 @@ mod tests {
             for (&wire, limb) in maps[0].c0.0.limbs.iter().zip(crate::trace::limbs(forged)) {
                 bad[wire] = limb;
             }
-            for op in &c.trace.ops[producer + 1..] {
+            for op in &c.trace().ops[producer + 1..] {
                 if op.kind == OpKind::Fp2Nonresidue {
                     let v = op.inputs.iter().map(|&i| bad[i]).collect::<Vec<_>>();
                     for (&wire, value) in op.outputs.iter().zip(Fp2NonresidueTable::evaluate(&v)) {
@@ -4744,8 +5667,8 @@ mod tests {
             assert!(!c.check(&bad), "{name}");
             let bad = c.expanded_witness(&bad);
             let t = &c.templates[ty];
-            assert!(!t.table.satisfies(&t.row(&c.trace, &bad, 0)), "{name} producer row");
-            let valid_rows = (1..c.counts[ty]).filter(|&r| t.table.satisfies(&t.row(&c.trace, &bad, r))).count();
+            assert!(!t.table.satisfies(&t.row(c.trace(), &bad, 0)), "{name} producer row");
+            let valid_rows = (1..c.counts[ty]).filter(|&r| t.table.satisfies(&t.row(c.trace(), &bad, r))).count();
             assert_eq!(valid_rows, c.counts[ty] - 1, "{name}: only the producer row fails");
         }
         let proof = c.prove(&w);
@@ -4880,24 +5803,24 @@ mod tests {
         let (xv, yv) = (Fq6::new(q(1, 2), q(3, 4), q(5, 6)), Fq6::new(q(7, 8), q(9, 10), q(11, 12)));
         let w = c.populate_witness(|w| { x.populate(w, xv); y.populate(w, yv); expected.populate(w, xv * yv * factor(7)); });
         assert!(c.check(&w));
-        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let public = c.trace().public.iter().map(|&i| w[i]).collect::<Vec<_>>();
         let expanded = c.expanded_witness(&w);
         let mut rows = c.templates.iter().map(|t| (0..t.operations.len().div_ceil(t.pack))
-            .map(|r| t.row(&c.trace, &expanded, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+            .map(|r| t.row(c.trace(), &expanded, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
         assert!(wiring_ok(&c, &rows, &public));
         // Copy binding: a locally valid row from another witness.
         let changed = c.populate_witness(|w| { x.populate(w, xv + xv); y.populate(w, yv); expected.populate(w, (xv + xv) * yv * factor(7)); });
         for t in [ty, te] {
             let original = rows[t][0].clone();
-            rows[t][0] = c.templates[t].row(&c.trace, &c.expanded_witness(&changed), 0);
+            rows[t][0] = c.templates[t].row(c.trace(), &c.expanded_witness(&changed), 0);
             assert!(c.templates[t].table.satisfies(&rows[t][0]));
             assert!(!wiring_ok(&c, &rows, &public));
             rows[t][0] = original;
             assert!(wiring_ok(&c, &rows, &public));
         }
         // Forged producer outputs are retained; only descendants are rehinted.
-        let producer = c.trace.ops.iter().position(|o| o.outputs == first.wires()).unwrap();
-        assert_eq!(c.trace.ops[producer].kind, OpKind::Fp6Interpolate);
+        let producer = c.trace().ops.iter().position(|o| o.outputs == first.wires()).unwrap();
+        assert_eq!(c.trace().ops[producer].kind, OpKind::Fp6Interpolate);
         let p = integer(&BASE_MODULUS);
         let r0 = integer(&first.c0.c0.0.limbs.iter().map(|&i| w[i]).collect::<Vec<_>>());
         for (name, forged) in [("wrong", (&r0 + 1u32) % &p), ("alias", &r0 + &p)] {
@@ -4906,21 +5829,21 @@ mod tests {
                 bad[wire] = limb;
             }
             let retained = bad[first.c0.c0.0.limbs[0]];
-            let suffix = Trace { values: vec![], public: vec![], ops: c.trace.ops[producer + 1..].to_vec() };
+            let suffix = Trace { values: vec![], public: vec![], ops: c.trace().ops[producer + 1..].to_vec() };
             suffix.populate_wire_witness(&mut bad);
             assert_eq!(bad[first.c0.c0.0.limbs[0]], retained, "{name}: forgery retained");
             for (&wire, &value) in expected.wires().iter().zip(&out.wires()) { bad[wire] = bad[value]; }
             assert!(!c.check(&bad), "{name}");
             let bad = c.expanded_witness(&bad);
             let t = &c.templates[ty];
-            assert!(!t.table.satisfies(&t.row(&c.trace, &bad, 0)), "{name} producer row");
-            assert!(t.table.satisfies(&t.row(&c.trace, &bad, 1)), "{name} rehinted product row");
+            assert!(!t.table.satisfies(&t.row(c.trace(), &bad, 0)), "{name} producer row");
+            assert!(t.table.satisfies(&t.row(c.trace(), &bad, 1)), "{name} rehinted product row");
             // The evaluation consuming the forgery accepts a canonical value and rejects the alias.
             let e = &c.templates[te];
-            let consumer = e.operations.iter().position(|&i| c.trace.ops[i].inputs[..4] == first.c0.c0.0.limbs[..]).unwrap();
-            let valid = (0..c.counts[te]).filter(|&r| e.table.satisfies(&e.row(&c.trace, &bad, r))).count();
+            let consumer = e.operations.iter().position(|&i| c.trace().ops[i].inputs[..4] == first.c0.c0.0.limbs[..]).unwrap();
+            let valid = (0..c.counts[te]).filter(|&r| e.table.satisfies(&e.row(c.trace(), &bad, r))).count();
             assert_eq!(valid, c.counts[te] - usize::from(name == "alias"), "{name} evaluation rows");
-            assert_eq!(e.table.satisfies(&e.row(&c.trace, &bad, consumer / e.pack)), name == "wrong");
+            assert_eq!(e.table.satisfies(&e.row(c.trace(), &bad, consumer / e.pack)), name == "wrong");
         }
         let proof = c.prove(&w);
         assert!(c.verify(&proof, &public));
@@ -5045,16 +5968,16 @@ mod tests {
         let w = c.populate_witness(|w| { x.populate(w, xv); expected.populate(w, xv.square().square()); });
         assert!(c.check(&w));
         assert_eq!(values[1].read(&w), xv.square());
-        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let public = c.trace().public.iter().map(|&i| w[i]).collect::<Vec<_>>();
         let expanded = c.expanded_witness(&w);
         let mut rows = c.templates.iter().map(|t| (0..t.operations.len().div_ceil(t.pack))
-            .map(|r| t.row(&c.trace, &expanded, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+            .map(|r| t.row(c.trace(), &expanded, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
         assert!(wiring_ok(&c, &rows, &public));
         // Copy binding: a locally valid row from another witness.
         let changed = c.populate_witness(|w| { x.populate(w, xv.square()); expected.populate(w, xv.square().square().square()); });
         for t in kinds.map(at) {
             let original = rows[t][0].clone();
-            rows[t][0] = c.templates[t].row(&c.trace, &c.expanded_witness(&changed), 0);
+            rows[t][0] = c.templates[t].row(c.trace(), &c.expanded_witness(&changed), 0);
             assert!(c.templates[t].table.satisfies(&rows[t][0]));
             assert!(!wiring_ok(&c, &rows, &public));
             rows[t][0] = original;
@@ -5062,8 +5985,8 @@ mod tests {
         }
         // Forged producer outputs are retained; only descendants are rehinted.
         let first = &values[1].c0.c0.c0.0.limbs;
-        let producer = c.trace.ops.iter().position(|o| o.outputs.starts_with(first)).unwrap();
-        assert_eq!(c.trace.ops[producer].kind, OpKind::CyclotomicOutputs);
+        let producer = c.trace().ops.iter().position(|o| o.outputs.starts_with(first)).unwrap();
+        assert_eq!(c.trace().ops[producer].kind, OpKind::CyclotomicOutputs);
         let p = integer(&BASE_MODULUS);
         let r0 = integer(&first.iter().map(|&i| w[i]).collect::<Vec<_>>());
         let (to, ts) = (at(OpKind::CyclotomicOutputs), at(OpKind::CyclotomicSums));
@@ -5073,25 +5996,25 @@ mod tests {
                 bad[wire] = limb;
             }
             let retained = bad[first[0]];
-            let suffix = Trace { values: vec![], public: vec![], ops: c.trace.ops[producer + 1..].to_vec() };
+            let suffix = Trace { values: vec![], public: vec![], ops: c.trace().ops[producer + 1..].to_vec() };
             suffix.populate_wire_witness(&mut bad);
             assert_eq!(bad[first[0]], retained, "{name}: forgery retained");
             for (&wire, &value) in expected.wires().iter().zip(&values[2].wires()) { bad[wire] = bad[value]; }
             assert!(!c.check(&bad), "{name}");
             let bad = c.expanded_witness(&bad);
             let t = &c.templates[to];
-            assert!(!t.table.satisfies(&t.row(&c.trace, &bad, 0)), "{name} producer row");
+            assert!(!t.table.satisfies(&t.row(c.trace(), &bad, 0)), "{name} producer row");
             for r in 1..c.counts[to] {
                 // Rehinted rows hold; a direct consumer still rejects the non-canonical alias.
-                let consumes = c.trace.ops[t.operations[r]].inputs.contains(&first[0]);
-                assert_eq!(t.table.satisfies(&t.row(&c.trace, &bad, r)), !(consumes && name == "alias"), "{name} output row {r}");
+                let consumes = c.trace().ops[t.operations[r]].inputs.contains(&first[0]);
+                assert_eq!(t.table.satisfies(&t.row(c.trace(), &bad, r)), !(consumes && name == "alias"), "{name} output row {r}");
             }
             // The sum row consuming the forgery accepts a canonical value and rejects the alias.
             let s = &c.templates[ts];
-            let consumer = s.operations.iter().position(|&i| c.trace.ops[i].inputs[..4] == first[..]).unwrap();
-            let valid = (0..c.counts[ts]).filter(|&r| s.table.satisfies(&s.row(&c.trace, &bad, r))).count();
+            let consumer = s.operations.iter().position(|&i| c.trace().ops[i].inputs[..4] == first[..]).unwrap();
+            let valid = (0..c.counts[ts]).filter(|&r| s.table.satisfies(&s.row(c.trace(), &bad, r))).count();
             assert_eq!(valid, c.counts[ts] - usize::from(name == "alias"), "{name} sum rows");
-            assert_eq!(s.table.satisfies(&s.row(&c.trace, &bad, consumer / s.pack)), name == "wrong");
+            assert_eq!(s.table.satisfies(&s.row(c.trace(), &bad, consumer / s.pack)), name == "wrong");
         }
         let proof = c.prove(&w);
         assert!(c.verify(&proof, &public));
@@ -5190,32 +6113,32 @@ mod tests {
             input.populate_limbs(w, &[7, 0, 0, 0]);
             expected.populate_limbs(w, &[0, 0, 0, 0, 7, 0, 0, 0]);
         });
-        let public = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let public = c.trace().public.iter().map(|&i| w[i]).collect::<Vec<_>>();
         let expanded = c.expanded_witness(&w);
         let index = c.templates.iter().position(|t| t.kind == OpKind::Word(WordKind::ScalarSplit)).unwrap();
         let t = &c.templates[index];
         assert_eq!(t.ports.len(), 12);
-        compare_fill(t, &c.trace, &expanded, c.registry.nu());
+        compare_fill(t, c.trace(), &expanded, c.registry.nu());
         let rows_for = |w: &WitnessFiller| c.templates.iter().map(|t| (0..t.operations.len().div_ceil(t.pack))
-            .map(|r| t.row(&c.trace, w, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
+            .map(|r| t.row(c.trace(), w, r)).collect::<Vec<_>>()).collect::<Vec<_>>();
         let rows = rows_for(&expanded);
         assert!(wiring_ok(&c, &rows, &public));
         for &wire in q.limbs.iter().chain(&rem.limbs) {
             let mut bad = expanded.clone(); bad[wire] ^= 1;
-            assert!(!t.table.satisfies(&t.row(&c.trace, &bad, 0)));
-            compare_fill(t, &c.trace, &bad, c.registry.nu());
+            assert!(!t.table.satisfies(&t.row(c.trace(), &bad, 0)));
+            compare_fill(t, c.trace(), &bad, c.registry.nu());
         }
         for bit in [64, 4*128+64, 8*128+64, t.table.one, t.table.r1cs.useful_bits] {
             let mut bad = rows[index][0].clone(); bad[bit] ^= true;
             assert!(!t.table.satisfies(&bad));
         }
         let mut changed = expanded.clone(); changed[input.limbs[0]] = 8;
-        c.trace.populate_wire_witness(&mut changed);
-        let mut transplanted = rows.clone(); transplanted[index][0] = t.row(&c.trace, &changed, 0);
+        c.trace().populate_wire_witness(&mut changed);
+        let mut transplanted = rows.clone(); transplanted[index][0] = t.row(c.trace(), &changed, 0);
         assert!(t.table.satisfies(&transplanted[index][0]));
         assert!(!wiring_ok(&c, &transplanted, &public));
         changed = expanded.clone(); changed[fixed.limbs[0]] = 8;
-        c.trace.populate_wire_witness(&mut changed);
+        c.trace().populate_wire_witness(&mut changed);
         assert!(!wiring_ok(&c, &rows_for(&changed), &public));
         let mut wrong_public = public.clone(); wrong_public[0] ^= 1;
         assert!(!wiring_ok(&c, &rows, &wrong_public));
@@ -5299,7 +6222,7 @@ mod tests {
             .iter()
             .zip(union.slot_dests(&mut z_with, &mut a_with, &mut b_with, true, true))
         {
-            stripes.push(t.fill(&c.trace, &expanded, nu, dst));
+            stripes.push(t.fill(c.trace(), &expanded, nu, dst));
         }
 
         let mut z_no = vec![poison; union.packed_len()];
@@ -5310,7 +6233,7 @@ mod tests {
             .iter()
             .zip(union.slot_dests(&mut z_no, &mut a_no, &mut b_no, true, true))
         {
-            t.fill_without_stripe(&c.trace, &expanded, nu, dst);
+            t.fill_without_stripe(Some(c.trace()), &expanded, nu, dst);
         }
         assert_eq!(z_no, z_with, "z buffer must be bit-identical without stripe");
         assert_eq!(a_no, a_with, "a buffer must be bit-identical without stripe");
@@ -5500,14 +6423,14 @@ mod tests {
         };
         let w = fill_case(6, 11, 1);
         assert!(c.check(&w));
-        let public: Vec<u64> = c.trace.public.iter().map(|&i| w[i]).collect();
+        let public: Vec<u64> = c.trace().public.iter().map(|&i| w[i]).collect();
         let expanded = c.expanded_witness(&w);
         let mut rows: Vec<Vec<Vec<bool>>> = c
             .templates
             .iter()
             .map(|t| {
                 (0..t.operations.len().div_ceil(t.pack))
-                    .map(|r| t.row(&c.trace, &expanded, r))
+                    .map(|r| t.row(c.trace(), &expanded, r))
                     .collect()
             })
             .collect();
@@ -5515,7 +6438,7 @@ mod tests {
         // Copy binding: locally valid Select16 row from another witness fails wiring.
         let other = fill_case(3, 11, 2);
         let orig = rows[ts][0].clone();
-        rows[ts][0] = c.templates[ts].row(&c.trace, &c.expanded_witness(&other), 0);
+        rows[ts][0] = c.templates[ts].row(c.trace(), &c.expanded_witness(&other), 0);
         assert!(c.templates[ts].table.satisfies(&rows[ts][0]));
         assert!(!wiring_ok(&c, &rows, &public));
         rows[ts][0] = orig;
@@ -5523,19 +6446,19 @@ mod tests {
         // Forged stage-1 output retained while stage-2 descendant and Fp2Mul are rehinted.
         let stage0_c0 = &outputs[0].c0.0.limbs;
         let producer = c
-            .trace
+            .trace()
             .ops
             .iter()
             .position(|o| o.outputs == *stage0_c0)
             .unwrap();
-        assert_eq!(c.trace.ops[producer].kind, OpKind::Select16);
+        assert_eq!(c.trace().ops[producer].kind, OpKind::Select16);
         let mut bad = w.clone();
         bad[stage0_c0[0]] ^= 1;
         let retained = bad[stage0_c0[0]];
         let suffix = Trace {
             values: vec![],
             public: vec![],
-            ops: c.trace.ops[producer + 1..].to_vec(),
+            ops: c.trace().ops[producer + 1..].to_vec(),
         };
         suffix.populate_wire_witness(&mut bad);
         assert_eq!(bad[stage0_c0[0]], retained, "forged stage-1 output must stay retained");
@@ -5544,9 +6467,9 @@ mod tests {
         }
         assert!(!c.check(&bad));
         let bad_exp = c.expanded_witness(&bad);
-        assert!(!c.templates[ts].table.satisfies(&c.templates[ts].row(&c.trace, &bad_exp, 0)));
+        assert!(!c.templates[ts].table.satisfies(&c.templates[ts].row(c.trace(), &bad_exp, 0)));
         for r in 1..c.counts[ts] {
-            assert!(c.templates[ts].table.satisfies(&c.templates[ts].row(&c.trace, &bad_exp, r)));
+            assert!(c.templates[ts].table.satisfies(&c.templates[ts].row(c.trace(), &bad_exp, r)));
         }
         // Registered proof save, reload on rebuilt root, public/proof/shape mutations.
         let proof = c.prove(&w);
@@ -5580,4 +6503,160 @@ mod tests {
         );
     }
 
+    #[test]
+    fn streaming_prove_matches_non_streaming_byte_identical() {
+        use crate::extension::{Context, Element, Fp2};
+        use ark_bn254::{Fq, Fq2};
+
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let fq = PrimeField::new(&b, BASE_MODULUS);
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        // > 256 Fp2Muls so nu >= 8 (and exercises both full & partial tiles + Blake3 hash!).
+        let x0 = Fp2::input(&ctx);
+        let y0 = Fp2::input(&ctx);
+        let mut acc = x0.mul(&ctx, &y0);
+        xs.push(x0);
+        ys.push(y0);
+        for _ in 0..260 {
+            let xi = Fp2::input(&ctx);
+            acc = acc.mul(&ctx, &xi);
+            xs.push(xi);
+        }
+        let inv = fq.inverse(&b, &acc.c0.0);
+        let _ = transcript::xof(&b, &inv.limbs[..2], 2);
+        let trace_compact = b.build();
+        let geometry = Geometry::for_trace(&trace_compact);
+
+        let b2 = CircuitBuilder::new();
+        let ctx2 = Context::new(&b2);
+        let fq2 = PrimeField::new(&b2, BASE_MODULUS);
+        let mut xs2 = Vec::new();
+        let x0_2 = Fp2::input(&ctx2);
+        let y0_2 = Fp2::input(&ctx2);
+        let mut acc2 = x0_2.mul(&ctx2, &y0_2);
+        xs2.push(x0_2);
+        for _ in 0..260 {
+            let xi = Fp2::input(&ctx2);
+            acc2 = acc2.mul(&ctx2, &xi);
+            xs2.push(xi);
+        }
+        let inv2 = fq2.inverse(&b2, &acc2.c0.0);
+        let _ = transcript::xof(&b2, &inv2.limbs[..2], 2);
+        let c = CompiledTrace::new(b2.build());
+        assert!(c.registry.nu() >= 8, "expected nu >= 8, got {}", c.registry.nu());
+
+        let w = c.populate_witness(|w| {
+            xs[0].populate(w, Fq2::new(Fq::from(3u64), Fq::from(5u64)));
+            ys[0].populate(w, Fq2::new(Fq::from(7u64), Fq::from(11u64)));
+            for (i, xi) in xs.iter().enumerate().skip(1) {
+                xi.populate(w, Fq2::new(Fq::from((i * 2 + 1) as u64), Fq::from((i * 3 + 2) as u64)));
+            }
+        });
+
+        let variable = c.trace().public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let public = c.public(&variable);
+        let expanded = c.expanded_witness(&w);
+        let union = UnionInstance::new(&c.registry, c.counts.clone());
+        let nu = c.registry.nu();
+
+        // Non-streaming oracle
+        let trace_ref = c.trace();
+        let inputs = c
+            .templates
+            .iter()
+            .map(|t| {
+                let expanded = &expanded;
+                UnionSlotProverInput::in_place(
+                    move |dst| {
+                        t.fill_without_stripe(Some(trace_ref), expanded, nu, dst);
+                        Vec::new()
+                    },
+                    t.table.r1cs.csc_lincheck_circuit(),
+                )
+            })
+            .collect();
+        let (proof_ref, commit_ref, _) = prove_fast_ligerito_union_circuit(
+            &union,
+            &c.circuit,
+            &public,
+            &c.params,
+            inputs,
+            vec![],
+            &mut FsChallenger::new(DOMAIN),
+        );
+        let bytes_ref = bincode::serialize(&(proof_ref, commit_ref)).unwrap();
+
+        // Streaming (production prove path) via both CompiledTrace::new and new_with_geometry.
+        let bytes_got = c.prove(&w);
+        assert_eq!(bytes_got, bytes_ref, "streaming prove must be byte-identical to non-streaming");
+        assert!(c.verify(&bytes_got, &variable));
+
+        let c_compact = CompiledTrace::new_with_geometry(trace_compact, &geometry);
+        let bytes_compact = c_compact.prove(&w);
+        assert_eq!(
+            bytes_compact, bytes_ref,
+            "new_with_geometry streaming prove at nu >= 8 must be byte-identical to non-streaming"
+        );
+        assert!(c_compact.verify(&bytes_compact, &variable));
+    }
+
+    #[test]
+    fn compiled_trace_new_with_geometry_drops_bloat_and_proves_byte_identical() {
+        use crate::extension::{Context, Element, Fp2};
+        use ark_bn254::{Fq, Fq2};
+
+        let make = || {
+            let b = CircuitBuilder::new();
+            let ctx = Context::new(&b);
+            let fq = PrimeField::new(&b, BASE_MODULUS);
+            let mut xs = Vec::new();
+            for _ in 0..10 {
+                xs.push(Fp2::input(&ctx));
+            }
+            let y0 = Fp2::input(&ctx);
+            let mut acc = xs[0].mul(&ctx, &y0);
+            for x in &xs[1..] {
+                acc = acc.mul(&ctx, x);
+            }
+            let inv = fq.inverse(&b, &acc.c0.0);
+            let _ = transcript::xof(&b, &inv.limbs[..2], 2);
+            (b.build(), xs, y0)
+        };
+
+        let (trace_full, xs, y0) = make();
+        let c_full = CompiledTrace::new(trace_full);
+        let w = c_full.populate_witness(|w| {
+            xs[0].populate(w, Fq2::new(Fq::from(3u64), Fq::from(5u64)));
+            y0.populate(w, Fq2::new(Fq::from(7u64), Fq::from(11u64)));
+            for (i, xi) in xs.iter().enumerate().skip(1) {
+                xi.populate(
+                    w,
+                    Fq2::new(Fq::from((i * 2 + 1) as u64), Fq::from((i * 3 + 2) as u64)),
+                );
+            }
+        });
+        let variable = c_full
+            .trace()
+            .public
+            .iter()
+            .map(|&i| w[i])
+            .collect::<Vec<_>>();
+        let bytes_full = c_full.prove(&w);
+
+        let (trace_compact, _, _) = make();
+        let geometry = Geometry::for_trace(&trace_compact);
+        let c_compact = CompiledTrace::new_with_geometry(trace_compact, &geometry);
+        assert!(c_compact.check_data.is_none());
+        assert!(
+            c_compact
+                .templates
+                .iter()
+                .all(|t| t.operations.is_empty() && t.table.gates.is_empty())
+        );
+        let bytes_compact = c_compact.prove(&w);
+        assert_eq!(bytes_compact, bytes_full);
+        assert!(c_compact.verify(&bytes_compact, &variable));
+    }
 }

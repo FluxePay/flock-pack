@@ -54,6 +54,20 @@ use crate::{
 /// see the config-floor note there.
 pub const MIN_DENSE_M: usize = 22;
 
+/// Layout descriptor for one boolean slot inside both the padded `2^m`-bit
+/// witness domain and the compacted dense stack `q`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BooleanDenseSlot {
+    /// Starting `F128` word index in the padded `M_bool` domain (`slot.offset >> 7`).
+    pub padded_word_start: usize,
+    /// Starting `F128` word index in dense `q`.
+    pub dense_word_start: usize,
+    /// Number of used 128-bit chunk-columns (`ceil(useful_bits / 128)`).
+    pub used_cols: usize,
+    /// Declared live row count `n_t` (`<= 2^nu`).
+    pub n_t: usize,
+}
+
 /// A registry instance viewed as ONE union address space of `2^M` points —
 /// the object the union prove/verify paths consume. Thin layer over
 /// [`Instance`]: the counts live there; this type adds the derived
@@ -344,6 +358,49 @@ impl<'r> UnionInstance<'r> {
             cursor += used_cols * n_t;
         }
         None
+    }
+
+    /// Layout descriptors for every boolean slot in registry order, mapping
+    /// padded `(col, row)` positions to compacted dense `q` offsets.
+    pub fn boolean_dense_slots(&self) -> Vec<BooleanDenseSlot> {
+        let nb = self.num_boolean();
+        let mut cursor = 0usize;
+        let mut out = Vec::with_capacity(nb);
+        for ((ty, slot), &n_t) in self.registry().types()[..nb]
+            .iter()
+            .zip(&self.registry().slots()[..nb])
+            .zip(&self.counts()[..nb])
+        {
+            let used_cols = self.used_cols(ty);
+            out.push(BooleanDenseSlot {
+                padded_word_start: slot.offset >> 7,
+                dense_word_start: cursor,
+                used_cols,
+                n_t,
+            });
+            cursor += used_cols * n_t;
+        }
+        out
+    }
+
+    /// Split the dense stack `q` into disjoint per-boolean-slot mutable slices
+    /// of length `used_cols * n_t`, ready for parallel in-place `z -> q`
+    /// witness generation.
+    pub fn boolean_dense_slot_slices<'a>(&self, q: &'a mut [F128]) -> Vec<&'a mut [F128]> {
+        assert_eq!(q.len(), self.committed_words(), "dense stack length");
+        let nb = self.num_boolean();
+        let mut rest = q;
+        let mut out = Vec::with_capacity(nb);
+        for (ty, &n_t) in self.registry().types()[..nb]
+            .iter()
+            .zip(&self.counts()[..nb])
+        {
+            let len = self.used_cols(ty) * n_t;
+            let (head, tail) = rest.split_at_mut(len);
+            rest = tail;
+            out.push(head);
+        }
+        out
     }
 
     /// Whether both boolean zerochecks read no declared-dead bit. The AG
