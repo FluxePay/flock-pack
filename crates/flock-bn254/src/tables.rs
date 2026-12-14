@@ -2456,31 +2456,18 @@ impl FrobFpId {
     }
 }
 
-/// Fixed Fp2 constants occurring in BN254 tower Frobenius maps (odd powers p ∈ {1, 3}).
+/// Fixed Fp2 constants occurring in BN254 tower Frobenius maps (odd power p = 1; p = 3 composes p = 1 and p = 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrobFp2Id {
     Fp6C1_1,
     Fp6C2_1,
     Fp12C1_1,
-    Fp6C1_3,
-    Fp6C2_3,
-    Fp12C1_3,
 }
 impl FrobFp2Id {
-    pub const ALL: [Self; 6] = [
-        Self::Fp6C1_1,
-        Self::Fp6C2_1,
-        Self::Fp12C1_1,
-        Self::Fp6C1_3,
-        Self::Fp6C2_3,
-        Self::Fp12C1_3,
-    ];
+    pub const ALL: [Self; 3] = [Self::Fp6C1_1, Self::Fp6C2_1, Self::Fp12C1_1];
     #[inline]
     pub const fn conjugate_input(self) -> bool {
-        matches!(
-            self,
-            Self::Fp6C1_1 | Self::Fp6C2_1 | Self::Fp6C1_3 | Self::Fp6C2_3
-        )
+        matches!(self, Self::Fp6C1_1 | Self::Fp6C2_1)
     }
     #[inline]
     pub fn constant_fq2(self) -> Fq2 {
@@ -2488,9 +2475,6 @@ impl FrobFp2Id {
             Self::Fp6C1_1 => Fq6Config::FROBENIUS_COEFF_FP6_C1[1],
             Self::Fp6C2_1 => Fq6Config::FROBENIUS_COEFF_FP6_C2[1],
             Self::Fp12C1_1 => Fq12Config::FROBENIUS_COEFF_FP12_C1[1],
-            Self::Fp6C1_3 => Fq6Config::FROBENIUS_COEFF_FP6_C1[3],
-            Self::Fp6C2_3 => Fq6Config::FROBENIUS_COEFF_FP6_C2[3],
-            Self::Fp12C1_3 => Fq12Config::FROBENIUS_COEFF_FP12_C1[3],
         }
     }
     #[inline]
@@ -2662,66 +2646,352 @@ impl Fp2FrobeniusTable {
         let (k0_limbs, k1_limbs) = id.constant_limbs();
         let k0 = crate::trace::integer(&k0_limbs);
         let k1 = crate::trace::integer(&k1_limbs);
-        let a_mults = odd_multiples_5(&mut b, &a[..254]);
-        let b_mults = odd_multiples_5(&mut b, &bb[..254]);
-        let q0_mults = odd_multiples_5(&mut b, &q0[..255]);
-        let q1_mults = odd_multiples_5(&mut b, &q1[..255]);
-
-        const WIDTH: usize = 512;
-        let modulus = BigUint::from(1u32) << WIDTH;
         let p_sq = &p * &p;
         let one = b.one();
 
-        let (mut fixed0, mut fixed1) = if id.conjugate_input() {
-            // Eq 0: q0*p + r0 - a*k0 - b*k1 = 0 (mod 2^512)
-            // Eq 1: b*k0 + q1*p + r1 - a*k1 - p^2 = 0 (mod 2^512)
-            (BigUint::ZERO, &modulus - &p_sq)
-        } else {
-            // Eq 0: b*k1 + q0*p + r0 - a*k0 - p^2 = 0 (mod 2^512)
-            // Eq 1: q1*p + r1 - a*k1 - b*k0 = 0 (mod 2^512)
-            (&modulus - &p_sq, BigUint::ZERO)
+        // Exact CRT basis: M_0 = 2^64 times paired Mersenne/Fermat moduli (2^d - 1, 2^d + 1)
+        // for prime d ∈ {29, 31, 37, 41, 43, 47} (lcm > 2^512 > 32 * 3p^2), fitting <= 65,536 gates.
+        let odd_multiples_4 = |b: &mut BooleanBuilder, x: &[Expr]| -> [Vec<Expr>; 4] {
+            let width = x.len() + 3;
+            let mut x1 = x.to_vec();
+            x1.resize(width, vec![]);
+            let mut two_x = vec![vec![]];
+            two_x.extend_from_slice(&x1[..width - 1]);
+            let x3 = b.add(&x1, &two_x);
+            let x5 = b.add(&x3, &two_x);
+            let x7 = b.add(&x5, &two_x);
+            [x1, x3, x5, x7]
         };
-        let mut cols0 = vec![Vec::new(); WIDTH];
-        let mut cols1 = vec![Vec::new(); WIDTH];
 
-        if id.conjugate_input() {
-            add_const_mul_wnaf_signed(&mut b, &k0, &a_mults, &mut cols0, &mut fixed0, true);
-            add_const_mul_wnaf_signed(&mut b, &k1, &b_mults, &mut cols0, &mut fixed0, true);
-            add_const_mul_wnaf_signed(&mut b, &p, &q0_mults, &mut cols0, &mut fixed0, false);
+        const W0: usize = 64;
+        let mod0 = BigUint::from(1u32) << W0;
+        let p_mod0 = &p % &mod0;
+        let k0_mod0 = &k0 % &mod0;
+        let k1_mod0 = &k1 % &mod0;
+        let p_sq_mod0 = &p_sq % &mod0;
 
-            add_const_mul_wnaf_signed(&mut b, &k0, &b_mults, &mut cols1, &mut fixed1, false);
-            add_const_mul_wnaf_signed(&mut b, &k1, &a_mults, &mut cols1, &mut fixed1, true);
-            add_const_mul_wnaf_signed(&mut b, &p, &q1_mults, &mut cols1, &mut fixed1, false);
+        let a0_mults = odd_multiples_4(&mut b, &a[..W0]);
+        let b0_mults = odd_multiples_4(&mut b, &bb[..W0]);
+        let q0_0_mults = odd_multiples_4(&mut b, &q0[..W0]);
+        let q1_0_mults = odd_multiples_4(&mut b, &q1[..W0]);
+
+        let add_wnaf4_mod0 = |b: &mut BooleanBuilder,
+                              c: &BigUint,
+                              mults: &[Vec<Expr>; 4],
+                              cols: &mut [Vec<Expr>],
+                              fixed: &mut BigUint,
+                              negate: bool| {
+            let width = cols.len();
+            for (shift, digit) in wnaf_digits(c, 4) {
+                let idx = (digit.unsigned_abs() as usize - 1) / 2;
+                let mv = &mults[idx];
+                let pos = (digit > 0) ^ negate;
+                if pos {
+                    for (k, e) in mv.iter().enumerate() {
+                        if shift + k < width && !e.is_empty() {
+                            cols[shift + k].push(e.clone());
+                        }
+                    }
+                } else {
+                    for k in 0..mv.len().min(width.saturating_sub(shift)) {
+                        cols[shift + k].push(b.xor(&mv[k], &one));
+                        *fixed += &mod0 - (BigUint::from(1u32) << (shift + k));
+                    }
+                }
+            }
+        };
+
+        let (mut fixed0_0, mut fixed1_0) = if id.conjugate_input() {
+            (BigUint::ZERO, &mod0 - &p_sq_mod0)
         } else {
-            add_const_mul_wnaf_signed(&mut b, &k1, &b_mults, &mut cols0, &mut fixed0, false);
-            add_const_mul_wnaf_signed(&mut b, &k0, &a_mults, &mut cols0, &mut fixed0, true);
-            add_const_mul_wnaf_signed(&mut b, &p, &q0_mults, &mut cols0, &mut fixed0, false);
+            (&mod0 - &p_sq_mod0, BigUint::ZERO)
+        };
+        let mut cols0_0 = vec![Vec::new(); W0];
+        let mut cols1_0 = vec![Vec::new(); W0];
+        if id.conjugate_input() {
+            add_wnaf4_mod0(&mut b, &k0_mod0, &a0_mults, &mut cols0_0, &mut fixed0_0, true);
+            add_wnaf4_mod0(&mut b, &k1_mod0, &b0_mults, &mut cols0_0, &mut fixed0_0, true);
+            add_wnaf4_mod0(&mut b, &p_mod0, &q0_0_mults, &mut cols0_0, &mut fixed0_0, false);
 
-            add_const_mul_wnaf_signed(&mut b, &k1, &a_mults, &mut cols1, &mut fixed1, true);
-            add_const_mul_wnaf_signed(&mut b, &k0, &b_mults, &mut cols1, &mut fixed1, true);
-            add_const_mul_wnaf_signed(&mut b, &p, &q1_mults, &mut cols1, &mut fixed1, false);
+            add_wnaf4_mod0(&mut b, &k0_mod0, &b0_mults, &mut cols1_0, &mut fixed1_0, false);
+            add_wnaf4_mod0(&mut b, &k1_mod0, &a0_mults, &mut cols1_0, &mut fixed1_0, true);
+            add_wnaf4_mod0(&mut b, &p_mod0, &q1_0_mults, &mut cols1_0, &mut fixed1_0, false);
+        } else {
+            add_wnaf4_mod0(&mut b, &k1_mod0, &b0_mults, &mut cols0_0, &mut fixed0_0, false);
+            add_wnaf4_mod0(&mut b, &k0_mod0, &a0_mults, &mut cols0_0, &mut fixed0_0, true);
+            add_wnaf4_mod0(&mut b, &p_mod0, &q0_0_mults, &mut cols0_0, &mut fixed0_0, false);
+
+            add_wnaf4_mod0(&mut b, &k1_mod0, &a0_mults, &mut cols1_0, &mut fixed1_0, true);
+            add_wnaf4_mod0(&mut b, &k0_mod0, &b0_mults, &mut cols1_0, &mut fixed1_0, true);
+            add_wnaf4_mod0(&mut b, &p_mod0, &q1_0_mults, &mut cols1_0, &mut fixed1_0, false);
         }
-
-        for k in 0..254 {
+        for k in 0..W0 {
             if !r0[k].is_empty() {
-                cols0[k].push(r0[k].clone());
+                cols0_0[k].push(r0[k].clone());
             }
             if !r1[k].is_empty() {
-                cols1[k].push(r1[k].clone());
+                cols1_0[k].push(r1[k].clone());
+            }
+            if fixed0_0.bit(k as u64) {
+                cols0_0[k].push(one.clone());
+            }
+            if fixed1_0.bit(k as u64) {
+                cols1_0[k].push(one.clone());
             }
         }
-        for (t, col) in cols0.iter_mut().enumerate() {
-            if fixed0.bit(t as u64) {
-                col.push(one.clone());
+        b.zero_sum(cols0_0);
+        b.zero_sum(cols1_0);
+
+        // Helper: CSA-reduce `cols[0..width]` to 2 rows and ripple-add (zero carry-out guaranteed).
+        let csa_and_add = |b: &mut BooleanBuilder, mut cols: Vec<Vec<Expr>>| -> Vec<Expr> {
+            let width = cols.len();
+            for i in 0..width {
+                while cols[i].len() > 2 {
+                    let x = cols[i].pop().unwrap();
+                    let y = cols[i].pop().unwrap();
+                    let z = cols[i].pop().unwrap();
+                    let xy = b.xor(&x, &y);
+                    cols[i].push(b.xor(&xy, &z));
+                    if i + 1 < width {
+                        let carry = b.majority(&x, &y, &z);
+                        cols[i + 1].push(carry);
+                    }
+                }
+            }
+            let r0_bits: Vec<Expr> = cols.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
+            let r1_bits: Vec<Expr> = cols.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
+            b.add(&r0_bits, &r1_bits)
+        };
+
+        // Helper: compute x mod (2^d - 1) and x mod (2^d + 1) simultaneously via even/odd blocks (E +- O).
+        let fold_pair = |b: &mut BooleanBuilder, x: &[Expr], d: usize| -> (Vec<Expr>, Vec<Expr>) {
+            let m_plus: u128 = (1u128 << d) + 1;
+            let mut ce = vec![Vec::new(); d + 3];
+            let mut co = vec![Vec::new(); d + 3];
+            for (bit, e) in x.iter().enumerate() {
+                if e.is_empty() {
+                    continue;
+                }
+                let blk = bit / d;
+                let r = bit % d;
+                if blk & 1 == 0 {
+                    ce[r].push(e.clone());
+                } else {
+                    co[r].push(e.clone());
+                }
+            }
+            for cols in [&mut ce, &mut co] {
+                for i in 0..d + 3 {
+                    while cols[i].len() > 2 {
+                        let xx = cols[i].pop().unwrap();
+                        let yy = cols[i].pop().unwrap();
+                        let zz = cols[i].pop().unwrap();
+                        let xy = b.xor(&xx, &yy);
+                        cols[i].push(b.xor(&xy, &zz));
+                        if i + 1 < d + 3 {
+                            let carry = b.majority(&xx, &yy, &zz);
+                            cols[i + 1].push(carry);
+                        }
+                    }
+                }
+            }
+            let mut cm = vec![Vec::new(); d + 3];
+            let mut cp = vec![Vec::new(); d + 3];
+            for i in 0..d {
+                for e in &ce[i] {
+                    cm[i].push(e.clone());
+                    cp[i].push(e.clone());
+                }
+                for e in &co[i] {
+                    cm[i].push(e.clone());
+                    cp[i].push(b.xor(e, &one));
+                }
+            }
+            for r in 0..3 {
+                for e in &ce[d + r] {
+                    cm[r].push(e.clone());
+                    cp[r].push(b.xor(e, &one));
+                }
+                for e in &co[d + r] {
+                    cm[r].push(e.clone());
+                    cp[r].push(e.clone());
+                }
+            }
+            let mut const_neg = 0u128;
+            for i in 0..d {
+                const_neg = (const_neg + (co[i].len() as u128) * (1u128 << i)) % m_plus;
+            }
+            for r in 0..3 {
+                const_neg = (const_neg + (ce[d + r].len() as u128) * (1u128 << r)) % m_plus;
+            }
+            let c_off = (m_plus - const_neg) % m_plus;
+            for t in 0..=d {
+                if (c_off >> t) & 1 == 1 {
+                    cp[t].push(one.clone());
+                }
+            }
+            let mat = |b: &mut BooleanBuilder, v: Vec<Expr>| -> Vec<Expr> {
+                v.into_iter()
+                    .map(|e| if e.len() > 4 { b.push(Gate::Linear(e)) } else { e })
+                    .collect()
+            };
+            let raw_minus = csa_and_add(b, cm);
+            let xm_minus = mat(b, raw_minus);
+            let raw_plus = csa_and_add(b, cp);
+            let xm_plus = mat(b, raw_plus);
+            (xm_minus, xm_plus)
+        };
+
+        // Helper: accumulate `±c_m * x_m` modulo `m = 2^d + s` using `w = 4` wNAF into `cols[0..d]`.
+        let add_mod_wnaf4 = |b: &mut BooleanBuilder,
+                             c_m: u128,
+                             mults: &[Vec<Expr>; 4],
+                             d: usize,
+                             s: i8,
+                             cols: &mut [Vec<Expr>],
+                             fixed: &mut u128,
+                             negate: bool| {
+            let m: u128 = if s < 0 { (1u128 << d) - 1 } else { (1u128 << d) + 1 };
+            let c_big = BigUint::from(c_m);
+            for (shift, digit) in wnaf_digits(&c_big, 4) {
+                let idx = (digit.unsigned_abs() as usize - 1) / 2;
+                let mv = &mults[idx];
+                let pos_digit = (digit > 0) ^ negate;
+                for (k, e) in mv.iter().enumerate() {
+                    let j = shift + k;
+                    let blk = j / d;
+                    let r = j % d;
+                    let flip = s > 0 && (blk & 1) == 1;
+                    let pos = pos_digit ^ flip;
+                    if pos {
+                        if !e.is_empty() {
+                            cols[r].push(e.clone());
+                        }
+                    } else {
+                        cols[r].push(b.xor(e, &one));
+                        *fixed = (*fixed + m - ((1u128 << r) % m)) % m;
+                    }
+                }
+            }
+        };
+
+        const CRT_D: [usize; 6] = [29, 31, 37, 41, 43, 47];
+        for d in CRT_D {
+            let (am_m, am_p) = fold_pair(&mut b, &a[..254], d);
+            let (bm_m, bm_p) = fold_pair(&mut b, &bb[..254], d);
+            let (q0m_m, q0m_p) = fold_pair(&mut b, &q0[..255], d);
+            let (q1m_m, q1m_p) = fold_pair(&mut b, &q1[..255], d);
+
+            for (s, (a_m, b_m, q0_m, q1_m)) in [
+                (-1i8, (&am_m, &bm_m, &q0m_m, &q1m_m)),
+                (1i8, (&am_p, &bm_p, &q0m_p, &q1m_p)),
+            ] {
+                let m: u128 = if s < 0 { (1u128 << d) - 1 } else { (1u128 << d) + 1 };
+                let m_big = BigUint::from(m);
+                let p_m: u128 = (&p % &m_big).try_into().unwrap();
+                let k0_m: u128 = (&k0 % &m_big).try_into().unwrap();
+                let k1_m: u128 = (&k1 % &m_big).try_into().unwrap();
+                let p_sq_m: u128 = (p_m * p_m) % m;
+
+                let am = odd_multiples_4(&mut b, a_m);
+                let bm = odd_multiples_4(&mut b, b_m);
+                let q0m = odd_multiples_4(&mut b, q0_m);
+                let q1m = odd_multiples_4(&mut b, q1_m);
+
+                let mut cols0 = vec![Vec::new(); d];
+                let mut cols1 = vec![Vec::new(); d];
+                let (mut f0, mut f1) = if id.conjugate_input() {
+                    (0u128, (m - p_sq_m) % m)
+                } else {
+                    ((m - p_sq_m) % m, 0u128)
+                };
+
+                if id.conjugate_input() {
+                    add_mod_wnaf4(&mut b, k0_m, &am, d, s, &mut cols0, &mut f0, true);
+                    add_mod_wnaf4(&mut b, k1_m, &bm, d, s, &mut cols0, &mut f0, true);
+                    add_mod_wnaf4(&mut b, p_m, &q0m, d, s, &mut cols0, &mut f0, false);
+
+                    add_mod_wnaf4(&mut b, k0_m, &bm, d, s, &mut cols1, &mut f1, false);
+                    add_mod_wnaf4(&mut b, k1_m, &am, d, s, &mut cols1, &mut f1, true);
+                    add_mod_wnaf4(&mut b, p_m, &q1m, d, s, &mut cols1, &mut f1, false);
+                } else {
+                    add_mod_wnaf4(&mut b, k1_m, &bm, d, s, &mut cols0, &mut f0, false);
+                    add_mod_wnaf4(&mut b, k0_m, &am, d, s, &mut cols0, &mut f0, true);
+                    add_mod_wnaf4(&mut b, p_m, &q0m, d, s, &mut cols0, &mut f0, false);
+
+                    add_mod_wnaf4(&mut b, k1_m, &am, d, s, &mut cols1, &mut f1, true);
+                    add_mod_wnaf4(&mut b, k0_m, &bm, d, s, &mut cols1, &mut f1, true);
+                    add_mod_wnaf4(&mut b, p_m, &q1m, d, s, &mut cols1, &mut f1, false);
+                }
+
+                for (r_bits, cols, f) in [
+                    (&r0[..254], &mut cols0, &mut f0),
+                    (&r1[..254], &mut cols1, &mut f1),
+                ] {
+                    let mut c_neg = 0u128;
+                    for (bit, e) in r_bits.iter().enumerate() {
+                        if e.is_empty() {
+                            continue;
+                        }
+                        let blk = bit / d;
+                        let r = bit % d;
+                        if s > 0 && (blk & 1) == 1 {
+                            cols[r].push(b.xor(e, &one));
+                            c_neg = (c_neg + (1u128 << r)) % m;
+                        } else {
+                            cols[r].push(e.clone());
+                        }
+                    }
+                    if c_neg != 0 {
+                        *f = (*f + m - c_neg) % m;
+                    }
+                    for t in 0..d {
+                        if (*f >> t) & 1 == 1 {
+                            cols[t].push(one.clone());
+                        }
+                    }
+                }
+                for (mut cols, f) in [(cols0, f0), (cols1, f1)] {
+                    let extra_d = usize::from((f >> d) & 1 == 1);
+                    let max_sum: u128 = cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| (c.len() as u128) << i)
+                        .sum::<u128>()
+                        + ((extra_d as u128) << d);
+                    let div = max_sum >> d;
+                    let guard = ((div + 1).next_power_of_two().trailing_zeros() as usize).max(2);
+                    cols.resize(d + guard, Vec::new());
+                    if extra_d == 1 {
+                        cols[d].push(one.clone());
+                    }
+                    let s_val = csa_and_add(&mut b, cols);
+                    let s_lo = &s_val[..d];
+                    let s_hi = &s_val[d..];
+                    if s < 0 {
+                        let mut a_in = s_lo.to_vec();
+                        a_in.resize(d + 1, vec![]);
+                        let mut b_in = s_hi.to_vec();
+                        b_in.resize(d + 1, vec![]);
+                        let val = b.add(&a_in, &b_in);
+                        b.zero(val[d].clone());
+                        for bit in &val[1..d] {
+                            let diff = b.xor(bit, &val[0]);
+                            b.zero(diff);
+                        }
+                    } else {
+                        // 0 <= s_lo < 2^d and 0 <= s_hi < 2^guard << 2^d, so s_lo - s_hi ≡ 0 mod (2^d + 1) iff s_lo == s_hi.
+                        for i in 0..s_hi.len() {
+                            let diff = b.xor(&s_lo[i], &s_hi[i]);
+                            b.zero(diff);
+                        }
+                        for bit in &s_lo[s_hi.len()..] {
+                            b.zero(bit.clone());
+                        }
+                    }
+                }
             }
         }
-        for (t, col) in cols1.iter_mut().enumerate() {
-            if fixed1.bit(t as u64) {
-                col.push(one.clone());
-            }
-        }
-        b.zero_sum(cols0);
-        b.zero_sum(cols1);
         b
     }
     pub fn new(id: FrobFp2Id) -> Self {
@@ -2821,6 +3091,11 @@ mod frobenius_table_tests {
                 "{id:?} gates={} exceeded 32768",
                 table.table.gates.len()
             );
+            println!(
+                "FP_MUL_CONST_TABLE {id:?} useful={} width={}",
+                table.table.gates.len(),
+                table.table.r1cs.k()
+            );
             let c_int = integer(&id.constant_limbs());
             let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ (id as u64);
             let mut cases = vec![BigUint::ZERO, BigUint::from(1u32), max.clone()];
@@ -2865,6 +3140,16 @@ mod frobenius_table_tests {
         for id in FrobFp2Id::ALL {
             let table = Fp2FrobeniusTable::new(id);
             assert_eq!(table.table.one, Fp2FrobeniusTable::INITIAL_BITS);
+            assert!(
+                table.table.gates.len() <= 65_536,
+                "{id:?} gates={} exceeded 65536",
+                table.table.gates.len()
+            );
+            println!(
+                "FP2_FROBENIUS_TABLE {id:?} useful={} width={}",
+                table.table.gates.len(),
+                table.table.r1cs.k()
+            );
             let c_fq2 = id.constant_fq2();
             let mut seed = 0x517c_c1b7_2722_0a95u64 ^ (id as u64);
             let mut rand_fq = || {

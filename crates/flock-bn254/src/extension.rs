@@ -334,11 +334,7 @@ impl Fp6 {
                 c1: self.c1.scale_frob_const(c, FrobFpId::Fp6C1_2),
                 c2: self.c2.scale_frob_const(c, FrobFpId::Fp6C1_4),
             },
-            3 => Self {
-                c0: self.c0.frobenius(c, 3),
-                c1: self.c1.frobenius_mul(c, FrobFp2Id::Fp6C1_3),
-                c2: self.c2.frobenius_mul(c, FrobFp2Id::Fp6C2_3),
-            },
+            3 => self.frobenius(c, 1).frobenius(c, 2),
             4 => Self {
                 c0: self.c0.clone(),
                 c1: self.c1.scale_frob_const(c, FrobFpId::Fp6C1_4),
@@ -434,17 +430,7 @@ impl Fp12 {
                     c2: self.c1.c2.scale_frob_const(c, FrobFpId::Fp6C1_2).neg(c),
                 },
             },
-            3 => Self {
-                c0: self.c0.frobenius(c, 3),
-                c1: {
-                    let f = self.c1.frobenius(c, 3);
-                    Fp6 {
-                        c0: f.c0.frobenius_mul(c, FrobFp2Id::Fp12C1_3),
-                        c1: f.c1.frobenius_mul(c, FrobFp2Id::Fp12C1_3),
-                        c2: f.c2.frobenius_mul(c, FrobFp2Id::Fp12C1_3),
-                    }
-                },
-            },
+            3 => self.frobenius(c, 1).frobenius(c, 2),
             4 => Self {
                 c0: self.c0.frobenius(c, 4),
                 c1: Fp6 {

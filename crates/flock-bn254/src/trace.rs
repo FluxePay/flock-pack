@@ -1042,9 +1042,6 @@ const POP_FP_MUL_CONST_6_1_4: u8 = 26;
 const POP_FP2_FROB_6_1_1: u8 = 27;
 const POP_FP2_FROB_6_2_1: u8 = 28;
 const POP_FP2_FROB_12_1_1: u8 = 29;
-const POP_FP2_FROB_6_1_3: u8 = 30;
-const POP_FP2_FROB_6_2_3: u8 = 31;
-const POP_FP2_FROB_12_1_3: u8 = 32;
 
 impl FlatPopulate {
     pub(crate) fn new(trace: &Trace) -> Self {
@@ -1099,9 +1096,6 @@ impl FlatPopulate {
                 OpKind::Fp2Frobenius(FrobFp2Id::Fp6C1_1) => (POP_FP2_FROB_6_1_1, 8, 8),
                 OpKind::Fp2Frobenius(FrobFp2Id::Fp6C2_1) => (POP_FP2_FROB_6_2_1, 8, 8),
                 OpKind::Fp2Frobenius(FrobFp2Id::Fp12C1_1) => (POP_FP2_FROB_12_1_1, 8, 8),
-                OpKind::Fp2Frobenius(FrobFp2Id::Fp6C1_3) => (POP_FP2_FROB_6_1_3, 8, 8),
-                OpKind::Fp2Frobenius(FrobFp2Id::Fp6C2_3) => (POP_FP2_FROB_6_2_3, 8, 8),
-                OpKind::Fp2Frobenius(FrobFp2Id::Fp12C1_3) => (POP_FP2_FROB_12_1_3, 8, 8),
             };
             assert_eq!(op.inputs.len(), exp_in);
             assert_eq!(op.outputs.len(), exp_out);
@@ -1281,19 +1275,11 @@ impl FlatPopulate {
                         }
                         cur = cur.add(8);
                     }
-                    POP_FP2_FROB_6_1_1
-                    | POP_FP2_FROB_6_2_1
-                    | POP_FP2_FROB_12_1_1
-                    | POP_FP2_FROB_6_1_3
-                    | POP_FP2_FROB_6_2_3
-                    | POP_FP2_FROB_12_1_3 => {
+                    POP_FP2_FROB_6_1_1 | POP_FP2_FROB_6_2_1 | POP_FP2_FROB_12_1_1 => {
                         let id = match tag {
                             POP_FP2_FROB_6_1_1 => FrobFp2Id::Fp6C1_1,
                             POP_FP2_FROB_6_2_1 => FrobFp2Id::Fp6C2_1,
-                            POP_FP2_FROB_12_1_1 => FrobFp2Id::Fp12C1_1,
-                            POP_FP2_FROB_6_1_3 => FrobFp2Id::Fp6C1_3,
-                            POP_FP2_FROB_6_2_3 => FrobFp2Id::Fp6C2_3,
-                            _ => FrobFp2Id::Fp12C1_3,
+                            _ => FrobFp2Id::Fp12C1_1,
                         };
                         let v: [u64; 8] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
                         let out = Fp2FrobeniusTable::evaluate_fixed(id, &v);
