@@ -374,6 +374,7 @@ impl F128Pool {
         Some(self.entries.swap_remove(i))
     }
 
+    #[cfg(test)]
     fn give_tagged(&mut self, v: Vec<F128>, tag: u64) {
         let _ = self.give_tagged_collect_evicted(v, tag, false);
     }
@@ -756,6 +757,7 @@ impl U8Pool {
         best.map(|i| self.entries.swap_remove(i))
     }
 
+    #[cfg(test)]
     fn give(&mut self, v: Vec<u8>) {
         let _ = self.give_collect_evicted(v);
     }

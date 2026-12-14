@@ -23,8 +23,8 @@ use std::{env::var, sync::atomic::AtomicU8, time::Instant};
 
 pub use commit::{
     Commitment, PcsParams, ProverData, commit, commit_encode, commit_encode_into, commit_into,
-    commit_lane_major, commit_leaf_pipeline_shape, commit_merkle, dense_lanes,
-    prefault_codeword_during,
+    commit_lane_major, commit_lane_major_streaming, commit_leaf_pipeline_shape, commit_merkle,
+    dense_lanes, prefault_codeword_during,
 };
 pub use jagged::rectangular_prefix_columns;
 use jagged::{

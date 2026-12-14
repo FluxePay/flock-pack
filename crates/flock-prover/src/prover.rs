@@ -59,7 +59,8 @@ use lincheck::{
 };
 use pcs::{
     BatchOpeningProofLigerito, DirectEqInd, LOG_PACKING, MergedOpenProof, OpeningGrinding,
-    PackedDirectClaim, ProverData, commit, commit_into, commit_lane_major, ligerito::ProverConfig,
+    PackedDirectClaim, ProverData, commit, commit_into, commit_lane_major,
+    commit_lane_major_streaming, ligerito::ProverConfig,
     open_batch_merged, open_batch_mixed_ligerito_with_precomputed_s_hat_v_and_grinding,
     ring_switch::s_hat_v_from_z_vec,
 };
@@ -667,7 +668,9 @@ pub fn prove_fast_ligerito_union_circuit_streaming<Ch: Challenger, S: zerocheck:
         .ligerito_prover_config()
         .expect("Ligerito default config; bump m for tiny instances");
 
-    let (commitment, prover_data) = if pcs_params.num_lanes.is_some() {
+    let (commitment, prover_data) = if pcs_params.profile.affine_fold() {
+        commit_lane_major_streaming(&q, pcs_params)
+    } else if pcs_params.num_lanes.is_some() {
         commit_lane_major(&q, pcs_params)
     } else {
         commit(&q, pcs_params)
@@ -1216,7 +1219,9 @@ fn prove_union_with_binding_zerocheck<Ch: Challenger>(
     // 128, so t = 61 of 64 lanes at M = 30). Both arms therefore dispatch on
     // `num_lanes` alone.
     let t = Instant::now();
-    let (commitment, prover_data) = if pcs_params.num_lanes.is_some() {
+    let (commitment, prover_data) = if pcs_params.profile.affine_fold() {
+        commit_lane_major_streaming(q, pcs_params)
+    } else if pcs_params.num_lanes.is_some() {
         commit_lane_major(q, pcs_params)
     } else {
         commit(q, pcs_params)

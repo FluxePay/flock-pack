@@ -227,6 +227,180 @@ pub fn hash_leaf(data: &[u8], kind: HashKind) -> Hash {
     }
 }
 
+/// Initial BLAKE3 chaining value (`chunk_counter = 0`) as a 32-byte [`Hash`].
+#[inline]
+pub fn blake3_iv_hash() -> Hash {
+    let mut out = [0u8; 32];
+    for (dst, &w) in out.chunks_exact_mut(4).zip(BLAKE3_IV.iter()) {
+        dst.copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+#[inline]
+fn blake3_compress_one_block(cv_bytes: &mut Hash, block: &[u8; 64], blen: u32, flags: u8) {
+    const MSG_SCHEDULE: [[usize; 16]; 7] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+        [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+        [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+        [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+        [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+        [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+    ];
+    let mut cv = [0u32; 8];
+    for (i, chunk) in cv_bytes.chunks_exact(4).enumerate() {
+        cv[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    let mut m = [0u32; 16];
+    for (i, chunk) in block.chunks_exact(4).enumerate() {
+        m[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    let mut v = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        BLAKE3_IV[0],
+        BLAKE3_IV[1],
+        BLAKE3_IV[2],
+        BLAKE3_IV[3],
+        0,
+        0,
+        blen,
+        flags as u32,
+    ];
+    macro_rules! g {
+        ($a:expr, $b:expr, $c:expr, $d:expr, $x:expr, $y:expr) => {{
+            let (a, b, c, d, x, y) = ($a, $b, $c, $d, $x, $y);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(m[x]);
+            v[d] = (v[d] ^ v[a]).rotate_right(16);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(12);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(m[y]);
+            v[d] = (v[d] ^ v[a]).rotate_right(8);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(7);
+        }};
+    }
+    for s in &MSG_SCHEDULE {
+        g!(0, 4, 8, 12, s[0], s[1]);
+        g!(1, 5, 9, 13, s[2], s[3]);
+        g!(2, 6, 10, 14, s[4], s[5]);
+        g!(3, 7, 11, 15, s[6], s[7]);
+        g!(0, 5, 10, 15, s[8], s[9]);
+        g!(1, 6, 11, 12, s[10], s[11]);
+        g!(2, 7, 8, 13, s[12], s[13]);
+        g!(3, 4, 9, 14, s[14], s[15]);
+    }
+    for (i, dst) in cv_bytes.chunks_exact_mut(4).enumerate() {
+        let word = v[i] ^ v[i + 8];
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+fn blake3_absorb_leaf_blocks_serial(data: &[u8], valid_bytes: usize, flags: u8, cvs: &mut [Hash]) {
+    #[cfg(target_arch = "x86_64")]
+    let (data, cvs) = {
+        let has_avx2 = cfg!(target_feature = "avx2") || std::is_x86_feature_detected!("avx2");
+        if has_avx2 {
+            let full = (cvs.len() / 8) * 8;
+            for i in (0..full).step_by(8) {
+                // SAFETY: AVX2 is verified; `data` has `cvs.len() * valid_bytes` bytes;
+                // `cvs[i..i+8]` is 256 writable bytes.
+                unsafe {
+                    blake3_avx2::absorb8_blocks(
+                        data.as_ptr().add(i * valid_bytes),
+                        valid_bytes,
+                        valid_bytes,
+                        flags,
+                        cvs.as_mut_ptr().add(i) as *mut u8,
+                    );
+                }
+            }
+            (&data[full * valid_bytes..], &mut cvs[full..])
+        } else {
+            (data, cvs)
+        }
+    };
+    let mut block = [0u8; 64];
+    for (cv, leaf_slice) in cvs.iter_mut().zip(data.chunks_exact(valid_bytes)) {
+        block[..valid_bytes].copy_from_slice(leaf_slice);
+        blake3_compress_one_block(cv, &block, valid_bytes as u32, flags);
+    }
+}
+
+/// Absorb one streaming block (`1 <= valid_bytes <= 64`) per leaf into
+/// pre-initialized BLAKE3 leaf chaining values (`chunk_counter = 0`, never
+/// setting `BLAKE3_ROOT`).
+///
+/// `data` contains `cvs.len()` contiguous `valid_bytes`-byte slices (one per
+/// leaf). Callers processing single-chunk leaves (`<= 1024` bytes) in
+/// `<= 64`-byte steps initialize `cvs` to [`blake3_iv_hash()`], pass
+/// `is_first = true` on step 0 (`BLAKE3_CHUNK_START`), and `is_last = true`
+/// on the final step (`BLAKE3_CHUNK_END`), yielding CVs bit-identical to
+/// `Hasher::new().update(leaf).finalize_non_root()`.
+pub fn blake3_absorb_leaf_blocks(
+    data: &[u8],
+    valid_bytes: usize,
+    is_first: bool,
+    is_last: bool,
+    cvs: &mut [Hash],
+) {
+    assert!((1..=64).contains(&valid_bytes));
+    assert_eq!(data.len(), cvs.len() * valid_bytes);
+    let mut flags = 0u8;
+    if is_first {
+        flags |= BLAKE3_CHUNK_START;
+    }
+    if is_last {
+        flags |= BLAKE3_CHUNK_END;
+    }
+    if cvs.len() <= BLAKE3_GROUP {
+        blake3_absorb_leaf_blocks_serial(data, valid_bytes, flags, cvs);
+    } else {
+        cvs.par_chunks_mut(BLAKE3_GROUP)
+            .zip(data.par_chunks(BLAKE3_GROUP * valid_bytes))
+            .for_each(|(cv_chunk, data_chunk)| {
+                blake3_absorb_leaf_blocks_serial(data_chunk, valid_bytes, flags, cv_chunk);
+            });
+    }
+}
+
+/// Absorb an all-zero `valid_bytes`-byte block (`1 <= valid_bytes <= 64`) into
+/// every leaf chaining value in `cvs` (`chunk_counter = 0`, never setting
+/// `BLAKE3_ROOT`), avoiding reading a zeroed leaf buffer.
+pub fn blake3_absorb_zero_leaf_blocks(
+    valid_bytes: usize,
+    is_first: bool,
+    is_last: bool,
+    cvs: &mut [Hash],
+) {
+    assert!((1..=64).contains(&valid_bytes));
+    let mut flags = 0u8;
+    if is_first {
+        flags |= BLAKE3_CHUNK_START;
+    }
+    if is_last {
+        flags |= BLAKE3_CHUNK_END;
+    }
+    let zero_block = [0u8; 64];
+    let step = |cv_chunk: &mut [Hash]| {
+        for cv in cv_chunk.iter_mut() {
+            blake3_compress_one_block(cv, &zero_block, valid_bytes as u32, flags);
+        }
+    };
+    if cvs.len() <= BLAKE3_GROUP {
+        step(cvs);
+    } else {
+        cvs.par_chunks_mut(BLAKE3_GROUP).for_each(step);
+    }
+}
+
 /// Hash a pair of children into a parent node (64 B → 32 B).
 #[inline]
 pub fn hash_pair(left: &Hash, right: &Hash, kind: HashKind) -> Hash {
@@ -823,6 +997,67 @@ mod tests {
                         got[i], expected,
                         "mismatch at leaf_size={leaf_size} count={count} leaf={i}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blake3_streaming_4lane_absorb_matches_full_tree_and_single_leaf() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u8
+        };
+        for t in [1usize, 2, 3, 4, 7, 8, 16, 37, 58, 64] {
+            let leaf_bytes = t * 16;
+            for &n_leaves in &[1usize, 4, 8, 9, 17, 1024, 1033] {
+                let live = (t / 2).max(1);
+                let mut full_data = vec![0u8; n_leaves * leaf_bytes];
+                for leaf in full_data.chunks_exact_mut(leaf_bytes) {
+                    for b in &mut leaf[..live * 16] {
+                        *b = next();
+                    }
+                }
+                let mut cvs = vec![blake3_iv_hash(); n_leaves];
+                let n_batches = t.div_ceil(4);
+                for b in 0..n_batches {
+                    let l0 = b * 4;
+                    let l1 = (l0 + 4).min(t);
+                    let rem_lanes = l1 - l0;
+                    let valid_bytes = rem_lanes * 16;
+                    let is_first = b == 0;
+                    let is_last = b + 1 == n_batches;
+                    if l0 >= live {
+                        blake3_absorb_zero_leaf_blocks(valid_bytes, is_first, is_last, &mut cvs);
+                    } else {
+                        let mut batch = vec![0u8; n_leaves * valid_bytes];
+                        for (i, dst) in batch.chunks_exact_mut(valid_bytes).enumerate() {
+                            let src = &full_data[i * leaf_bytes + l0 * 16..i * leaf_bytes + l1 * 16];
+                            dst.copy_from_slice(src);
+                        }
+                        blake3_absorb_leaf_blocks(&batch, valid_bytes, is_first, is_last, &mut cvs);
+                    }
+                }
+                for (i, &cv) in cvs.iter().enumerate() {
+                    let expected = blake3_leaf_chaining_value(
+                        &full_data[i * leaf_bytes..(i + 1) * leaf_bytes],
+                    );
+                    assert_eq!(cv, expected, "CV mismatch t={t} n_leaves={n_leaves} leaf={i}");
+                }
+                if n_leaves.is_power_of_two() {
+                    let mut tree = vec![[0u8; 32]; 2 * n_leaves - 1];
+                    tree[..n_leaves].copy_from_slice(&cvs);
+                    let streamed = merkle_tree_from_prehashed_level(
+                        tree,
+                        n_leaves,
+                        HashKind::Blake3,
+                        0,
+                    );
+                    let direct = crate::merkle_tree(&full_data, n_leaves, HashKind::Blake3);
+                    assert_eq!(streamed, direct, "Tree mismatch t={t} n_leaves={n_leaves}");
                 }
             }
         }

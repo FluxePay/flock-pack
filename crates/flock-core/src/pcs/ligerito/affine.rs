@@ -125,6 +125,58 @@ mod avx2 {
         }
     }
 
+    /// Four deferred-reduction inner products `Σ x[i] * b_k[i]` sharing one pass over `x`.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn dot4_f128(
+        x: &[F128],
+        b0: &[F128],
+        b1: &[F128],
+        b2: &[F128],
+        b3: &[F128],
+    ) -> [F128; 4] {
+        let n = x.len();
+        debug_assert_eq!(b0.len(), n);
+        debug_assert_eq!(b1.len(), n);
+        debug_assert_eq!(b2.len(), n);
+        debug_assert_eq!(b3.len(), n);
+        let xp = x.as_ptr();
+        let p0 = b0.as_ptr();
+        let p1 = b1.as_ptr();
+        let p2 = b2.as_ptr();
+        let p3 = b3.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i + 2 <= n` bounds all five slices.
+        unsafe {
+            let mut a0 = WideGhashX2::zero();
+            let mut a1 = WideGhashX2::zero();
+            let mut a2 = WideGhashX2::zero();
+            let mut a3 = WideGhashX2::zero();
+            while i + 2 <= n {
+                let xv = f128x2_loadu(xp.add(i));
+                a0.mul_acc(xv, f128x2_loadu(p0.add(i)));
+                a1.mul_acc(xv, f128x2_loadu(p1.add(i)));
+                a2.mul_acc(xv, f128x2_loadu(p2.add(i)));
+                a3.mul_acc(xv, f128x2_loadu(p3.add(i)));
+                i += 2;
+            }
+            let mut out = [
+                a0.fold().reduce(),
+                a1.fold().reduce(),
+                a2.fold().reduce(),
+                a3.fold().reduce(),
+            ];
+            while i < n {
+                let xv = *x.get_unchecked(i);
+                out[0] += xv * *b0.get_unchecked(i);
+                out[1] += xv * *b1.get_unchecked(i);
+                out[2] += xv * *b2.get_unchecked(i);
+                out[3] += xv * *b3.get_unchecked(i);
+                i += 1;
+            }
+            out
+        }
+    }
+
     /// Interior loop of `fold_lane_pair` for indices `1..n` (pairs `(odd j, even e = j+1)`).
     /// Replaces 4 scalar F128 muls per pair with 2 `ghash_mul_x2` calls and 256-bit loads/stores.
     #[target_feature(enable = "avx2,vpclmulqdq")]
@@ -841,17 +893,190 @@ fn subspace_evals(x: F128, count: usize) -> Vec<F128> {
     w
 }
 
+/// Novel-basis evaluations over a precomputed slice of normalized subspace
+/// evaluations `w = [Ŵ_0(x), …, Ŵ_{b-1}(x)]`.
+fn novel_basis_evals_from_w(w: &[F128]) -> Vec<F128> {
+    let mut tab = Vec::with_capacity(1usize << w.len());
+    tab.push(F128::ONE);
+    for &wb in w {
+        let len = tab.len();
+        for i in 0..len {
+            let v = tab[i] * wb;
+            tab.push(v);
+        }
+    }
+    tab
+}
+
 /// Novel-basis evaluations `X_0(x), …, X_{len-1}(x)`, `X_j = Π_{b: j_b} Ŵ_b`.
 fn novel_basis_evals(x: F128, len: usize) -> Vec<F128> {
     let bits = ceil_log2(len.max(1));
     let w = subspace_evals(x, bits);
-    let mut tab = vec![F128::ONE];
-    for &wb in &w {
-        let ext: Vec<F128> = tab.iter().map(|&t| t * wb).collect();
-        tab.extend(ext);
-    }
+    let mut tab = novel_basis_evals_from_w(&w);
     tab.truncate(len);
     tab
+}
+
+#[inline]
+fn dot_f128_slice(a: &[F128], b: &[F128]) -> F128 {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        avx2::dot_f128(a, b)
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    {
+        a.iter().zip(b).fold(F128::ZERO, |acc, (&x, &y)| acc + x * y)
+    }
+}
+
+#[inline]
+fn dot4_f128_slice(x: &[F128], b0: &[F128], b1: &[F128], b2: &[F128], b3: &[F128]) -> [F128; 4] {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    ))]
+    // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq.
+    unsafe {
+        avx2::dot4_f128(x, b0, b1, b2, b3)
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq"
+    )))]
+    {
+        let mut out = [F128::ZERO; 4];
+        for i in 0..x.len() {
+            let xv = x[i];
+            out[0] += xv * b0[i];
+            out[1] += xv * b1[i];
+            out[2] += xv * b2[i];
+            out[3] += xv * b3[i];
+        }
+        out
+    }
+}
+
+/// Recompute the L0 queried codeword rows on demand from the lane-major
+/// witness `q` (`q[lane * d .. (lane + 1) * d]`, `d = 2^c0`) at query indices
+/// `queries`, using chunked L1-resident novel-basis evaluation (`< 16 MiB`
+/// scratch across all ~148 queries).
+fn recompute_l0_query_rows(
+    q: &[F128],
+    (k0, c0): (usize, usize),
+    num_lanes: usize,
+    queries: &[usize],
+) -> Vec<Vec<F128>> {
+    let d = 1usize << c0;
+    debug_assert_eq!(q.len(), (1usize << k0) * d);
+    debug_assert!(num_lanes <= (1usize << k0));
+    if queries.is_empty() || num_lanes == 0 {
+        return vec![vec![F128::ZERO; num_lanes]; queries.len()];
+    }
+
+    let mut live = num_lanes;
+    if std::env::var_os("FLOCK_NTT_NO_SKIP").is_none() {
+        while live > 0 && q[(live - 1) * d..live * d].iter().all(|w| w.is_zero()) {
+            live -= 1;
+        }
+    }
+    if live == 0 {
+        return vec![vec![F128::ZERO; num_lanes]; queries.len()];
+    }
+
+    let c_lo = 11.min(c0);
+    let chunk = 1usize << c_lo;
+    let c_rem = c0 - c_lo;
+    let c_mid = 8.min(c_rem);
+    let c_top = c_rem - c_mid;
+    let mid_mask = (1usize << c_mid) - 1;
+    let num_chunks = 1usize << c_rem;
+    let _ = c_top;
+
+    let n_q = queries.len();
+    let per_q_tabs: Vec<(Vec<F128>, Vec<F128>, Vec<F128>)> = queries
+        .par_iter()
+        .map(|&pos| {
+            let x = query_point(pos);
+            let w = subspace_evals(x, c0);
+            (
+                novel_basis_evals_from_w(&w[..c_lo]),
+                novel_basis_evals_from_w(&w[c_lo..c_lo + c_mid]),
+                novel_basis_evals_from_w(&w[c_lo + c_mid..]),
+            )
+        })
+        .collect();
+    let tab0: Vec<&[F128]> = per_q_tabs.iter().map(|t| t.0.as_slice()).collect();
+    let tab1: Vec<&[F128]> = per_q_tabs.iter().map(|t| t.1.as_slice()).collect();
+    let tab2: Vec<&[F128]> = per_q_tabs.iter().map(|t| t.2.as_slice()).collect();
+
+    let threads = rayon::current_num_threads().max(1);
+    let target_tasks = (8 * threads).max(live);
+    let splits_per_lane = target_tasks.div_ceil(live).min(num_chunks).max(1);
+    let chunks_per_task = num_chunks.div_ceil(splits_per_lane);
+    let tasks_per_lane = num_chunks.div_ceil(chunks_per_task);
+    let total_tasks = live * tasks_per_lane;
+
+    let partials: Vec<Vec<F128>> = (0..total_tasks)
+        .into_par_iter()
+        .map(|task_id| {
+            let lane = task_id / tasks_per_lane;
+            let block = task_id % tasks_per_lane;
+            let chunk_start = block * chunks_per_task;
+            let chunk_end = (chunk_start + chunks_per_task).min(num_chunks);
+            let mut acc = vec![F128::ZERO; n_q];
+            let lane_base = lane * d;
+            for chunk_idx in chunk_start..chunk_end {
+                let q_chunk = &q[lane_base + chunk_idx * chunk..lane_base + (chunk_idx + 1) * chunk];
+                let hi1 = chunk_idx & mid_mask;
+                let hi2 = chunk_idx >> c_mid;
+                let mut qi = 0usize;
+                while qi + 4 <= n_q {
+                    let dots = dot4_f128_slice(
+                        q_chunk,
+                        tab0[qi],
+                        tab0[qi + 1],
+                        tab0[qi + 2],
+                        tab0[qi + 3],
+                    );
+                    for u in 0..4 {
+                        let qj = qi + u;
+                        let hi_w = tab1[qj][hi1] * tab2[qj][hi2];
+                        acc[qj] += dots[u] * hi_w;
+                    }
+                    qi += 4;
+                }
+                while qi < n_q {
+                    let dot = dot_f128_slice(q_chunk, tab0[qi]);
+                    let hi_w = tab1[qi][hi1] * tab2[qi][hi2];
+                    acc[qi] += dot * hi_w;
+                    qi += 1;
+                }
+            }
+            acc
+        })
+        .collect();
+
+    let mut rows = vec![vec![F128::ZERO; num_lanes]; n_q];
+    for lane in 0..live {
+        for block in 0..tasks_per_lane {
+            let p = &partials[lane * tasks_per_lane + block];
+            for (row, &val) in rows.iter_mut().zip(p.iter()) {
+                row[lane] += val;
+            }
+        }
+    }
+    rows
 }
 
 /// The fold weights `ω_i(x) = Π_j (α_j + β_j x)^{i_j}` of one level's
@@ -1311,7 +1536,20 @@ pub fn prove_affine_l0<Ch: Challenger>(
         AffineL0::Dense { .. } => 1usize << shapes[0].0,
         AffineL0::Lanes { num_lanes, .. } => *num_lanes,
     };
-    assert_eq!(l0_codeword.len(), block_len_0 * lanes_0);
+    let streamed_l0 = match &l0 {
+        AffineL0::Dense { .. } => {
+            assert_eq!(l0_codeword.len(), block_len_0 * lanes_0);
+            false
+        }
+        AffineL0::Lanes { .. } => {
+            if l0_codeword.is_empty() {
+                true
+            } else {
+                assert_eq!(l0_codeword.len(), block_len_0 * lanes_0);
+                false
+            }
+        }
+    };
     let initial_cap = cap_layer(l0_tree, block_len_0, strat(0).cap_depth()).to_vec();
     challenger.observe_bytes(initial_cap.as_flattened());
 
@@ -1331,6 +1569,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
     };
 
     let t = Instant::now();
+    let mut deferred_l0_witness: Option<Vec<F128>> = None;
     let (mut level, mut l0_gammas) = match l0 {
         AffineL0::Dense { witness, basis } => {
             let mut level = Level::new(witness, basis, shapes[0].0, target);
@@ -1366,7 +1605,11 @@ pub fn prove_affine_l0<Ch: Challenger>(
                 challenger,
                 trace,
             );
-            crate::scratch::give_f128(witness);
+            if streamed_l0 {
+                deferred_l0_witness = Some(witness);
+            } else {
+                crate::scratch::give_f128(witness);
+            }
             t_folds += t.elapsed();
             (level, Some(gammas))
         }
@@ -1424,8 +1667,18 @@ pub fn prove_affine_l0<Ch: Challenger>(
             proof.grinding_nonces.push(nonce);
             t_grind += t.elapsed();
             let t = Instant::now();
+            let opened_rows = if li == 0 && streamed_l0 {
+                let w = deferred_l0_witness
+                    .take()
+                    .expect("deferred L0 witness missing for streamed L0 query opening");
+                let rows = recompute_l0_query_rows(&w, shapes[0], lanes_0, &queries);
+                crate::scratch::drop_and_purge_f128(w);
+                rows
+            } else {
+                queries.iter().map(|&q| prev.row(q).to_vec()).collect()
+            };
             proof.openings.push(RecursiveProof {
-                opened_rows: queries.iter().map(|&q| prev.row(q).to_vec()).collect(),
+                opened_rows,
                 merkle_proof: merkle_paths_for(prev.tree, prev.block_len, &queries, strat(li)),
             });
             t_opens += t.elapsed();
@@ -1475,7 +1728,16 @@ pub fn prove_affine_l0<Ch: Challenger>(
         proof.consistency_batch_grinding_nonces.push(nonce);
         t_grind += t.elapsed();
         let t = Instant::now();
-        let opened_rows: Vec<Vec<F128>> = queries.iter().map(|&q| prev.row(q).to_vec()).collect();
+        let opened_rows: Vec<Vec<F128>> = if li == 0 && streamed_l0 {
+            let w = deferred_l0_witness
+                .take()
+                .expect("deferred L0 witness missing for streamed L0 query opening");
+            let rows = recompute_l0_query_rows(&w, shapes[0], lanes_0, &queries);
+            crate::scratch::drop_and_purge_f128(w);
+            rows
+        } else {
+            queries.iter().map(|&q| prev.row(q).to_vec()).collect()
+        };
         proof.openings.push(RecursiveProof {
             merkle_proof: merkle_paths_for(prev.tree, prev.block_len, &queries, strat(li)),
             opened_rows,
@@ -3202,5 +3464,127 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn streamed_l0_recompute_and_proof_match_codeword_bit_identical() {
+        use super::recompute_l0_query_rows;
+        use crate::{
+            challenger::FsChallenger,
+            pcs::{
+                DirectEqInd, OpeningGrinding, PackedDirectClaim, PaddingSpec,
+                commit::{PcsParams, commit_lane_major, commit_lane_major_streaming},
+                ligerito::LigeritoProfile,
+                open_batch_merged,
+            },
+        };
+        for &(m, log_inv_rate, log_batch_size, lane_opt) in &[
+            (15usize, 1usize, 3usize, None),
+            (16, 2, 4, Some(11)),
+            (24, 1, 6, Some(58)), // Slim/FastAffine regime (r > 0)
+            (24, 1, 6, None),     // full 64 lanes (r > 0)
+        ] {
+            let params = PcsParams {
+                m,
+                log_inv_rate,
+                log_batch_size,
+                profile: LigeritoProfile::FastAffine,
+                num_lanes: lane_opt,
+                merkle_hash: crate::merkle::HashKind::Blake3,
+            };
+            let q_len = 1usize << params.log_msg_len();
+            let d = 1usize << params.log_dim();
+            let t = params.num_ntts();
+            let mut q = vec![F128::ZERO; q_len];
+            let live = if t > 4 { t - 2 } else { t };
+            for lane in 0..live {
+                for p in 0..d {
+                    let x = ((lane as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                        ^ ((p as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                        ^ 3;
+                    q[lane * d + p] = F128::new(x, x.rotate_left(13) ^ 0x1357);
+                }
+            }
+            let (c_ref, pd_ref) = commit_lane_major(&q, &params);
+            let (c_stream, pd_stream) = commit_lane_major_streaming(&q, &params);
+            assert_eq!(c_ref.cap, c_stream.cap);
+            assert_eq!(pd_ref.merkle_tree, pd_stream.merkle_tree);
+            assert!(pd_stream.codeword.is_empty());
+
+            // Check direct query recomputation against `pd_ref.codeword`.
+            let queries: Vec<usize> = (0..17)
+                .map(|i| (i * 7919 + 17) % params.n_positions())
+                .collect();
+            let recomputed =
+                recompute_l0_query_rows(&q, (log_batch_size, params.log_dim()), t, &queries);
+            for (&pos, row) in queries.iter().zip(&recomputed) {
+                assert_eq!(
+                    row.as_slice(),
+                    &pd_ref.codeword[pos * t..(pos + 1) * t],
+                    "L0 query row mismatch m={m} t={t} pos={pos}"
+                );
+            }
+
+            if m >= 24 {
+                let log_n = params.log_msg_len();
+                let n_log = 12usize;
+                let k_cols = 1usize << (log_n - n_log);
+                let live_cols = (t * d) / (1usize << n_log);
+                let mut heights = vec![1u64 << n_log; live_cols];
+                heights.resize(k_cols, 0);
+                let full_pt: Vec<F128> = (0..log_n)
+                    .map(|i| F128::new(0x1111_0000 + i as u64, 0x2222_0000 + i as u64))
+                    .collect();
+                let eq = build_eq_table(&full_pt);
+                let val = q
+                    .iter()
+                    .zip(&eq)
+                    .fold(F128::ZERO, |acc, (&a, &b)| acc + a * b);
+                let pd_claim = PackedDirectClaim {
+                    point: full_pt.clone(),
+                    value: val,
+                    eq_ind: DirectEqInd::EqPoint(full_pt),
+                };
+                let lig_c = params.ligerito_prover_config().unwrap();
+                let mut ch_ref = FsChallenger::new(b"streamed-l0-test");
+                let mut ch_stream = FsChallenger::new(b"streamed-l0-test");
+                let pf_ref = open_batch_merged(
+                    q.clone(),
+                    None,
+                    &pd_ref,
+                    &c_ref,
+                    &[],
+                    &[],
+                    &[],
+                    &[pd_claim.clone()],
+                    &PaddingSpec::dense(m),
+                    &heights,
+                    n_log,
+                    &lig_c,
+                    OpeningGrinding::disabled(),
+                    &mut ch_ref,
+                );
+                let pf_stream = open_batch_merged(
+                    q,
+                    None,
+                    &pd_stream,
+                    &c_stream,
+                    &[],
+                    &[],
+                    &[],
+                    &[pd_claim],
+                    &PaddingSpec::dense(m),
+                    &heights,
+                    n_log,
+                    &lig_c,
+                    OpeningGrinding::disabled(),
+                    &mut ch_stream,
+                );
+                assert_eq!(
+                    pf_ref.inner.ligerito, pf_stream.inner.ligerito,
+                    "affine proof diverged for streamed L0 (m={m} t={t})"
+                );
+            }
+        }
     }
 }

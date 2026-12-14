@@ -378,6 +378,8 @@ pub fn commit_into(
     commit_merkle(codeword, params)
 }
 
+/// [`commit_lane_major`] helper above; keep `commit_into_pipelined` next.
+
 /// Stage 1 of the staged commit: replicate-fill + NTT, returning the encoded
 /// codeword (Merkle via [`commit_merkle`]).
 pub fn commit_encode_into(
@@ -836,6 +838,121 @@ pub fn commit_lane_major(q: &[F128], params: &PcsParams) -> (Commitment, ProverD
     commit_merkle(codeword, params)
 }
 
+/// Streaming variant of [`commit_lane_major`] for BLAKE3 lane counts `t <= 64`:
+/// encodes and hashes only 4 lanes at a time into the L0 Merkle leaf CVs,
+/// returning `ProverData { codeword: Vec::new(), merkle_tree }` (`cap` and
+/// `merkle_tree` are bit-identical to [`commit_lane_major`]).
+///
+/// Callers paired with [`crate::pcs::ligerito::affine::prove_affine_l0`] pass
+/// `&[]` as `l0_codeword`, triggering on-demand L0 query row recomputation
+/// directly from `q` (which avoids retaining the ~29–32 GiB `l0_codeword`).
+/// Falls back to [`commit_lane_major`] when `params.merkle_hash != HashKind::Blake3`
+/// or `t > 64`.
+pub fn commit_lane_major_streaming(q: &[F128], params: &PcsParams) -> (Commitment, ProverData) {
+    params.validate();
+    let t = params.num_ntts();
+    if params.merkle_hash != HashKind::Blake3 || t > 64 || t == 0 {
+        return commit_lane_major(q, params);
+    }
+    assert_eq!(
+        q.len(),
+        1usize << params.log_msg_len(),
+        "lane-major message must be the full padded stack"
+    );
+    let d = q.len() >> params.log_batch_size;
+    debug_assert!(
+        q[t * d..].iter().all(|w| w.is_zero()),
+        "lanes >= num_lanes must be identically zero"
+    );
+    let mut live = t;
+    if var_os("FLOCK_NTT_NO_SKIP").is_none() {
+        while live > 0 && q[(live - 1) * d..live * d].iter().all(|w| w.is_zero()) {
+            live -= 1;
+        }
+    }
+
+    let timing = std::env::var_os("FLOCK_COMMIT_TIMING").is_some();
+    let t_start = std::time::Instant::now();
+
+    let n_leaves = params.n_leaves();
+    debug_assert_eq!(n_leaves, params.n_positions());
+    let mut tree: Vec<Hash> = alloc_zeroed_vec(2 * n_leaves - 1);
+    let iv = merkle::blake3_iv_hash();
+    tree[..n_leaves].par_chunks_mut(4096).for_each(|c| c.fill(iv));
+
+    let ntt = AdditiveNttF128::standard(params.k_code());
+    let first_batch_lanes = t.min(4);
+    let mut batch_buf = if live > 0 {
+        take_f128(first_batch_lanes * n_leaves)
+    } else {
+        Vec::new()
+    };
+
+    let n_batches = t.div_ceil(4);
+    for b in 0..n_batches {
+        let l0 = b * 4;
+        let l1 = (l0 + 4).min(t);
+        let rem_lanes = l1 - l0;
+        let batch_live = live.saturating_sub(l0).min(rem_lanes);
+        let valid_bytes = rem_lanes * size_of::<F128>();
+        let is_first = b == 0;
+        let is_last = b + 1 == n_batches;
+        if batch_live == 0 {
+            merkle::blake3_absorb_zero_leaf_blocks(
+                valid_bytes,
+                is_first,
+                is_last,
+                &mut tree[..n_leaves],
+            );
+        } else {
+            let batch_elems = rem_lanes * n_leaves;
+            let batch_slice = &mut batch_buf[..batch_elems];
+            ntt.forward_transform_interleaved_from_lane_major_with(
+                batch_slice,
+                &q[l0 * d..l1 * d],
+                rem_lanes,
+                batch_live,
+                d,
+                None,
+            );
+            // SAFETY: `batch_slice` holds `batch_elems` initialized `F128`s (`16` bytes each).
+            let bytes = unsafe {
+                from_raw_parts(batch_slice.as_ptr() as *const u8, batch_elems * size_of::<F128>())
+            };
+            merkle::blake3_absorb_leaf_blocks(
+                bytes,
+                valid_bytes,
+                is_first,
+                is_last,
+                &mut tree[..n_leaves],
+            );
+        }
+    }
+    if batch_buf.capacity() > 0 {
+        give_f128(batch_buf);
+    }
+
+    let merkle_tree =
+        merkle::merkle_tree_from_prehashed_level(tree, n_leaves, HashKind::Blake3, 0);
+    let cap = cap_layer(&merkle_tree, n_leaves, params.level_zero_cap_depth()).to_vec();
+    if timing {
+        eprintln!(
+            "[commit-timing] streaming 4-lane commit_lane_major {:.2} ms (t={t}, live={live})",
+            t_start.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    (
+        Commitment {
+            cap,
+            params: params.clone(),
+        },
+        ProverData {
+            codeword: Vec::new(),
+            merkle_tree,
+        },
+    )
+}
+
 /// [`replicate_message_fill`] for a lane-major message: fill `codeword` with
 /// `2^r` replicas of the transposed `t`-lane extract, `msg[p·t + l] =
 /// q[l·D + p]`. Uses L1-tiled inner sub-blocks to keep writes cache-resident.
@@ -1038,8 +1155,9 @@ mod tests {
             commit::{
                 BatchedGrinding, F128, FoldGrinding, Grinding, HashKind, LOG_PACKING,
                 LincheckGrinding, OpeningGrinding, PcsParams, ZerocheckGrinding, commit,
-                commit_encode, commit_into_pipelined, commit_lane_major, commit_merkle,
-                dense_lanes, finalize_commit, lane_grid_from_lane_major, replicate_lane_major_fill,
+                commit_encode, commit_into_pipelined, commit_lane_major,
+                commit_lane_major_streaming, commit_merkle, dense_lanes, finalize_commit,
+                lane_grid_from_lane_major, replicate_lane_major_fill,
             },
             ligerito::LigeritoProfile,
             pack::pack_witness,
@@ -1623,6 +1741,57 @@ mod tests {
                 fill_ms[mid] + ntt_ms[mid] + merkle_ms[mid],
                 cap0[0], cap0[1], cap0[2], cap0[3],
             );
+        }
+    }
+
+    #[test]
+    fn commit_lane_major_streaming_matches_non_streaming_bit_identical() {
+        for &(m, log_inv_rate, log_batch_size, lane_opt) in &[
+            (11usize, 1usize, 0usize, None),      // t = 1, n_leaves = 32
+            (12, 1, 1, None),                     // t = 2
+            (12, 1, 2, Some(3)),                  // t = 3 (rem = 3)
+            (12, 1, 2, None),                     // t = 4
+            (13, 1, 3, Some(7)),                  // t = 7 (n_leaves = 16)
+            (14, 2, 3, None),                     // t = 8
+            (16, 1, 4, None),                     // t = 16, n_leaves = 1024
+            (16, 2, 5, Some(29)),                 // t = 29, n_leaves = 1024
+            (16, 2, 6, Some(37)),                 // t = 37
+            (16, 2, 6, Some(58)),                 // t = 58 (t % 4 == 2, production shape)
+            (16, 2, 6, None),                     // t = 64 (full 64 lanes)
+        ] {
+            let params = PcsParams {
+                m,
+                log_inv_rate,
+                log_batch_size,
+                profile: LigeritoProfile::FastAffine,
+                num_lanes: lane_opt,
+                merkle_hash: HashKind::Blake3,
+            };
+            let t = params.num_ntts();
+            let q_len = 1usize << params.log_msg_len();
+            let d = q_len >> log_batch_size;
+            for &live_lanes in &[0usize, (t / 2).max(1), t] {
+                let mut q = vec![F128::ZERO; q_len];
+                for lane in 0..live_lanes {
+                    for p in 0..d {
+                        let x = ((lane as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            ^ ((p as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                            ^ 1;
+                        q[lane * d + p] = F128::new(x, x.rotate_left(17) ^ 0x5A5A);
+                    }
+                }
+                let (c_ref, pd_ref) = commit_lane_major(&q, &params);
+                let (c_stream, pd_stream) = commit_lane_major_streaming(&q, &params);
+                assert!(pd_stream.codeword.is_empty());
+                assert_eq!(
+                    c_stream.cap, c_ref.cap,
+                    "cap diverged m={m} t={t} live={live_lanes}"
+                );
+                assert_eq!(
+                    pd_stream.merkle_tree, pd_ref.merkle_tree,
+                    "merkle_tree diverged m={m} t={t} live={live_lanes}"
+                );
+            }
         }
     }
 }
