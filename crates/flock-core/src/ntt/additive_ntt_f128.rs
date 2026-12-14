@@ -141,6 +141,57 @@ pub struct AdditiveNttF128 {
     evals: Vec<Vec<F128>>,
 }
 
+struct PrunedNode<'a> {
+    sub: &'a mut [F128],
+    base_pos: usize,
+    global_block: usize,
+    qs: &'a [usize],
+    out: &'a mut [F128],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_pruned_node<'a>(
+    sub: &'a mut [F128],
+    base_pos: usize,
+    global_block: usize,
+    block_size: usize,
+    batch_cap: usize,
+    step: usize,
+    qs: &'a [usize],
+    out: &'a mut [F128],
+    num_lanes: usize,
+    dst: &mut Vec<PrunedNode<'a>>,
+) {
+    let child_count = 1usize << step;
+    let child_block = block_size >> step;
+    let child_len = child_block * batch_cap;
+    let mut rem_qs = qs;
+    let mut rem_out = out;
+    for (c, child_sub) in sub.chunks_exact_mut(child_len).enumerate().take(child_count) {
+        if rem_qs.is_empty() {
+            break;
+        }
+        let child_base = base_pos + c * child_block;
+        let child_end = child_base + child_block;
+        let count = rem_qs.partition_point(|&p| p < child_end);
+        if count == 0 {
+            continue;
+        }
+        let (c_qs, rest_qs) = rem_qs.split_at(count);
+        let (c_out, rest_out) = rem_out.split_at_mut(count * num_lanes);
+        rem_qs = rest_qs;
+        rem_out = rest_out;
+        dst.push(PrunedNode {
+            sub: child_sub,
+            base_pos: child_base,
+            global_block: (global_block << step) + c,
+            qs: c_qs,
+            out: c_out,
+        });
+    }
+    debug_assert!(rem_qs.is_empty());
+}
+
 impl AdditiveNttF128 {
     /// Construct an NTT from an explicit F_2-basis.
     pub fn new(basis: &[F128]) -> Self {
@@ -953,6 +1004,125 @@ impl AdditiveNttF128 {
         let u = unique_qs.len();
         let mut unique_rows = vec![F128::ZERO; u * num_lanes];
 
+        // When `fused4_lane_major_ok` holds and `4 * n_positions <= 4 GiB`, fuse all
+        // `reps` top blocks into a single `4 * n_positions` buffer (`== batch_buf`
+        // in `POOL` from `commit_lane_major_streaming`), reading & transposing `q`
+        // only ONCE per lane instead of `reps` times.
+        let fused4_ok = cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "vpclmulqdq",
+            any(target_feature = "avx512f", target_feature = "avx2")
+        ));
+        let fused4_lane_major_ok = cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        )) && c0 >= 4;
+
+        let fuse_reps = fused4_lane_major_ok
+            && reps >= 2
+            && reps <= 8
+            && 4usize.saturating_mul(n_positions) <= (1usize << 28);
+
+        if fuse_reps {
+            let batch_cap = live.min(4);
+            let mut buf = crate::scratch::take_f128(batch_cap * n_positions);
+            let twiddles: Vec<[F128; 15]> = (0..reps)
+                .map(|b| self.twiddles_4layer(start_layer, b))
+                .collect();
+            let sixteenth = d >> 4;
+            let l2_rows = ((256 << 10) / (16 * batch_cap * 16)).clamp(4, 32);
+            let tile_rows = (l2_rows & !3).max(4);
+            let num_tiles = sixteenth.div_ceil(tile_rows);
+
+            // Pre-partition `unique_qs` by top-level replica `b0 in 0..reps`.
+            let mut b0_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(reps);
+            let mut cursor = 0usize;
+            for b0 in 0..reps {
+                if cursor == unique_qs.len() {
+                    break;
+                }
+                let block_start_pos = b0 * d;
+                let block_end_pos = block_start_pos + d;
+                let rel_end = unique_qs[cursor..].partition_point(|&p| p < block_end_pos);
+                if rel_end > 0 {
+                    b0_ranges.push((b0, cursor, cursor + rel_end));
+                    cursor += rel_end;
+                }
+            }
+
+            let mut l0 = 0usize;
+            while l0 < live {
+                let batch_live = (live - l0).min(batch_cap);
+                let q_batch = &q[l0 * d..(l0 + batch_live) * d];
+                let q_addr = q_batch.as_ptr() as usize;
+                let cw_addr = buf.as_mut_ptr() as usize;
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq",
+                    not(target_feature = "avx512f")
+                ))]
+                {
+                    if num_tiles <= 1 || sixteenth < 64 {
+                        unsafe {
+                            kernels::butterfly_fused_4layer_from_lane_major_tile(
+                                q_addr as *const F128,
+                                cw_addr as *mut F128,
+                                d,
+                                batch_cap,
+                                batch_live,
+                                0,
+                                sixteenth,
+                                &twiddles,
+                            );
+                        }
+                    } else {
+                        (0..num_tiles).into_par_iter().for_each(|tile| {
+                            let row_start = tile * tile_rows;
+                            let row_end = (row_start + tile_rows).min(sixteenth);
+                            unsafe {
+                                kernels::butterfly_fused_4layer_from_lane_major_tile(
+                                    q_addr as *const F128,
+                                    cw_addr as *mut F128,
+                                    d,
+                                    batch_cap,
+                                    batch_live,
+                                    row_start,
+                                    row_end,
+                                    &twiddles,
+                                );
+                            }
+                        });
+                    }
+                }
+                let _ = (q_addr, cw_addr, num_tiles, tile_rows, &twiddles);
+
+                self.pruned_subtree_eval_multi_b0(
+                    &mut buf,
+                    d,
+                    start_layer + 4,
+                    log_d,
+                    batch_cap,
+                    batch_live,
+                    &b0_ranges,
+                    &unique_qs,
+                    &mut unique_rows,
+                    num_lanes,
+                    l0,
+                    fused4_ok,
+                );
+                l0 += batch_cap;
+            }
+
+            crate::scratch::give_f128(buf);
+            return q_to_unique
+                .into_iter()
+                .map(|ui| unique_rows[ui * num_lanes..(ui + 1) * num_lanes].to_vec())
+                .collect();
+        }
+
         // Choose a lane batch stride whose `batch_cap * d` working buffer stays
         // <= 2 GiB and aligns with `commit_lane_major_streaming`'s `4 * n_leaves`
         // warm POOL buffer (`4 * reps * d`) when `d` is large.
@@ -966,18 +1136,6 @@ impl AdditiveNttF128 {
         };
 
         let mut buf = crate::scratch::take_f128(batch_cap * d);
-
-        let fused4_ok = cfg!(all(
-            target_arch = "x86_64",
-            target_feature = "vpclmulqdq",
-            any(target_feature = "avx512f", target_feature = "avx2")
-        ));
-        let fused4_lane_major_ok = cfg!(all(
-            target_arch = "x86_64",
-            target_feature = "avx2",
-            target_feature = "vpclmulqdq",
-            not(target_feature = "avx512f")
-        )) && c0 >= 4;
 
         let mut l0 = 0usize;
         while l0 < live {
@@ -1112,6 +1270,63 @@ impl AdditiveNttF128 {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn pruned_subtree_eval_multi_b0(
+        &self,
+        buf: &mut [F128],
+        d: usize,
+        root_layer: usize,
+        log_d: usize,
+        batch_cap: usize,
+        batch_live: usize,
+        b0_ranges: &[(usize, usize, usize)],
+        unique_qs: &[usize],
+        unique_rows: &mut [F128],
+        num_lanes: usize,
+        l0: usize,
+        fused4_ok: bool,
+    ) {
+        let block_elems = d * batch_cap;
+        let mut init_nodes = Vec::with_capacity(b0_ranges.len() * 16);
+        let mut rem_rows = unique_rows;
+        let mut prev_u = 0usize;
+        let mut block_slices = buf.chunks_exact_mut(block_elems);
+        let mut prev_b0 = 0usize;
+        for &(b0, u_lo, u_hi) in b0_ranges {
+            for _ in prev_b0..b0 {
+                let _ = block_slices.next();
+            }
+            prev_b0 = b0 + 1;
+            let blk_sub = block_slices.next().expect("b0 block in bounds");
+            let (_, after_gap) = rem_rows.split_at_mut((u_lo - prev_u) * num_lanes);
+            let (out_b0, rest_rows) = after_gap.split_at_mut((u_hi - u_lo) * num_lanes);
+            rem_rows = rest_rows;
+            prev_u = u_hi;
+            split_pruned_node(
+                blk_sub,
+                b0 * d,
+                b0,
+                d,
+                batch_cap,
+                4,
+                &unique_qs[u_lo..u_hi],
+                out_b0,
+                num_lanes,
+                &mut init_nodes,
+            );
+        }
+        self.run_pruned_nodes(
+            root_layer,
+            log_d,
+            batch_cap,
+            batch_live,
+            num_lanes,
+            l0,
+            fused4_ok,
+            init_nodes,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn pruned_subtree_eval(
         &self,
         root_buf: &mut [F128],
@@ -1128,64 +1343,12 @@ impl AdditiveNttF128 {
         fused4_ok: bool,
         already_split_step: Option<usize>,
     ) {
-        const FRONTIER_MAX_BLOCK: usize = 4096;
-
-        struct PrunedNode<'a> {
-            sub: &'a mut [F128],
-            base_pos: usize,
-            global_block: usize,
-            qs: &'a [usize],
-            out: &'a mut [F128],
-        }
-
-        fn split_node<'a>(
-            sub: &'a mut [F128],
-            base_pos: usize,
-            global_block: usize,
-            block_size: usize,
-            batch_cap: usize,
-            step: usize,
-            qs: &'a [usize],
-            out: &'a mut [F128],
-            num_lanes: usize,
-            dst: &mut Vec<PrunedNode<'a>>,
-        ) {
-            let child_count = 1usize << step;
-            let child_block = block_size >> step;
-            let child_len = child_block * batch_cap;
-            let mut rem_qs = qs;
-            let mut rem_out = out;
-            for (c, child_sub) in sub.chunks_exact_mut(child_len).enumerate().take(child_count) {
-                if rem_qs.is_empty() {
-                    break;
-                }
-                let child_base = base_pos + c * child_block;
-                let child_end = child_base + child_block;
-                let count = rem_qs.partition_point(|&p| p < child_end);
-                if count == 0 {
-                    continue;
-                }
-                let (c_qs, rest_qs) = rem_qs.split_at(count);
-                let (c_out, rest_out) = rem_out.split_at_mut(count * num_lanes);
-                rem_qs = rest_qs;
-                rem_out = rest_out;
-                dst.push(PrunedNode {
-                    sub: child_sub,
-                    base_pos: child_base,
-                    global_block: (global_block << step) + c,
-                    qs: c_qs,
-                    out: c_out,
-                });
-            }
-            debug_assert!(rem_qs.is_empty());
-        }
-
-        let (mut layer, mut nodes) = if let Some(pre_step) = already_split_step {
+        let nodes = if let Some(pre_step) = already_split_step {
             let parent_layer = root_layer - pre_step;
             let parent_gb = root_global_block >> pre_step;
             let parent_block_size = 1usize << (log_d - parent_layer);
             let mut init = Vec::new();
-            split_node(
+            split_pruned_node(
                 root_buf,
                 root_base_pos,
                 parent_gb,
@@ -1197,19 +1360,41 @@ impl AdditiveNttF128 {
                 num_lanes,
                 &mut init,
             );
-            (root_layer, init)
+            init
         } else {
-            (
-                root_layer,
-                vec![PrunedNode {
-                    sub: root_buf,
-                    base_pos: root_base_pos,
-                    global_block: root_global_block,
-                    qs: qs_root,
-                    out: out_root,
-                }],
-            )
+            vec![PrunedNode {
+                sub: root_buf,
+                base_pos: root_base_pos,
+                global_block: root_global_block,
+                qs: qs_root,
+                out: out_root,
+            }]
         };
+        self.run_pruned_nodes(
+            root_layer,
+            log_d,
+            batch_cap,
+            batch_live,
+            num_lanes,
+            l0,
+            fused4_ok,
+            nodes,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pruned_nodes<'a>(
+        &self,
+        mut layer: usize,
+        log_d: usize,
+        batch_cap: usize,
+        batch_live: usize,
+        num_lanes: usize,
+        l0: usize,
+        fused4_ok: bool,
+        mut nodes: Vec<PrunedNode<'a>>,
+    ) {
+        const FRONTIER_MAX_BLOCK: usize = 4096;
 
         while !nodes.is_empty() {
             let remaining = log_d - layer;
@@ -1346,7 +1531,7 @@ impl AdditiveNttF128 {
 
             let mut next_nodes = Vec::with_capacity(nodes.len() * (1usize << step).min(16));
             for node in nodes {
-                split_node(
+                split_pruned_node(
                     node.sub,
                     node.base_pos,
                     node.global_block,

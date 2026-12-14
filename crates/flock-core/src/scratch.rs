@@ -38,26 +38,25 @@ use crate::{
 /// and never get hijacked by sub-threshold (`< 16 MiB`) requests.
 const LARGE_F128_THRESHOLD: usize = 1 << 20;
 
-/// Element-count threshold (`3 << 30` `F128`s = 48 GiB) above which
+/// Element-count threshold (`1 << 28` `F128`s = 4 GiB) above which
 /// [`give_f128`] and [`release_zeroed_f128`] automatically discard physical
-/// backing pages via `MADV_DONTNEED` (outside any pool lock). Keeping the
-/// active multi-GiB prover working set (`q`, `a1_buf`, `s2`, `batch_buf`)
-/// pre-faulted in `POOL` avoids multi-second Linux kernel `MADV_DONTNEED` and
-/// soft page-fault storms across samples while explicit [`release_f128`] /
-/// [`drop_and_purge_f128`] callers still shed unneeded transient buffers.
-const PURGE_F128_THRESHOLD: usize = 3 << 30;
+/// backing pages via `MADV_DONTNEED` (outside any pool lock). Keeping `< 4 GiB`
+/// buffers pre-faulted avoids kernel page-fault/TLB storms while multi-GiB
+/// allocations (`>= 4 GiB`, or explicit [`release_f128`]/[`drop_and_purge_f128`])
+/// return physical RSS immediately.
+const PURGE_F128_THRESHOLD: usize = 1 << 28;
 
 /// Maximum un-purged large (`>= LARGE_F128_THRESHOLD`) element capacity kept
-/// warm and pre-faulted inside `POOL` (`3 << 30` `F128`s = 48 GiB).
-const MAX_UNPURGED_LARGE_ELEMS: usize = 3 << 30;
+/// warm and pre-faulted inside `POOL` (`1 << 29` `F128`s = 8 GiB, matching `PREWARM_BUDGET_BYTES`).
+const MAX_UNPURGED_LARGE_ELEMS: usize = 1 << 29;
 
 /// Maximum number of large (`>= LARGE_F128_THRESHOLD`) buffers retained in `POOL`.
 const MAX_POOLED_LARGE: usize = 32;
 
-/// Maximum cumulative virtual capacity (in `F128` elements: `4 << 30` = 64 GiB)
+/// Maximum cumulative virtual capacity (in `F128` elements: `2 << 30` = 32 GiB)
 /// of large buffers retained in `POOL`. Excess large entries are evicted and
 /// dropped outside `POOL.lock()`.
-const MAX_POOLED_LARGE_ELEMS: usize = 4 << 30;
+const MAX_POOLED_LARGE_ELEMS: usize = 2 << 30;
 
 /// Element-count floor (`1 << 16` `F128`s = 1 MiB) below which untagged buffers
 /// are treated as tiny: they are not pooled once large buffers are present and

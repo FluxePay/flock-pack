@@ -1032,6 +1032,29 @@ fn recompute_l0_query_rows(
     num_lanes: usize,
     queries: &[usize],
 ) -> Vec<Vec<F128>> {
+    if c0 >= 10 && queries.len() > 8 {
+        let d = 1usize << c0;
+        let mut live = num_lanes;
+        if std::env::var_os("FLOCK_NTT_NO_SKIP").is_none() {
+            while live > 0 && q[(live - 1) * d..live * d].iter().all(|w| w.is_zero()) {
+                live -= 1;
+            }
+        }
+        if live == 0 {
+            return vec![vec![F128::ZERO; num_lanes]; queries.len()];
+        }
+        let ntt = AdditiveNttF128::standard(c0 + log_inv_rate);
+        return ntt.eval_positions_from_lane_major(q, num_lanes, live, d, log_inv_rate, queries);
+    }
+    recompute_l0_query_rows_direct(q, (k0, c0), num_lanes, queries)
+}
+
+fn recompute_l0_query_rows_direct(
+    q: &[F128],
+    (k0, c0): (usize, usize),
+    num_lanes: usize,
+    queries: &[usize],
+) -> Vec<Vec<F128>> {
     let d = 1usize << c0;
     debug_assert_eq!(q.len(), (1usize << k0) * d);
     debug_assert!(num_lanes <= (1usize << k0));
@@ -1047,11 +1070,6 @@ fn recompute_l0_query_rows(
     }
     if live == 0 {
         return vec![vec![F128::ZERO; num_lanes]; queries.len()];
-    }
-
-    if c0 >= 10 && queries.len() > 8 {
-        let ntt = AdditiveNttF128::standard(c0 + log_inv_rate);
-        return ntt.eval_positions_from_lane_major(q, num_lanes, live, d, log_inv_rate, queries);
     }
 
     // `c_lo = 8` (`chunk = 256` words = 4 KiB): per 4-query group `packed_tab0`
@@ -1825,7 +1843,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
                     lanes_0,
                     &queries,
                 );
-                crate::scratch::give_f128(w);
+                crate::scratch::drop_and_purge_f128(w);
                 rows
             } else {
                 queries.iter().map(|&q| prev.row(q).to_vec()).collect()
@@ -1892,7 +1910,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
                 lanes_0,
                 &queries,
             );
-            crate::scratch::give_f128(w);
+            crate::scratch::drop_and_purge_f128(w);
             rows
         } else {
             queries.iter().map(|&q| prev.row(q).to_vec()).collect()

@@ -3459,10 +3459,17 @@ impl AbTileStream for CompiledTraceAbStream<'_> {
                 slot.padded_word_start,
                 |idx| {
                     let op = t.op_at(None, idx).expect("hash op in bounds");
-                    let inputs = (0..op.inputs_len())
-                        .map(|j| op.input(self.w, j))
-                        .collect::<Vec<_>>();
-                    transcript::compression(&inputs)
+                    let n_in = op.inputs_len();
+                    if n_in <= 32 {
+                        let mut stack_in = [0u64; 32];
+                        for (j, slot) in stack_in[..n_in].iter_mut().enumerate() {
+                            *slot = op.input(self.w, j);
+                        }
+                        transcript::compression(&stack_in[..n_in])
+                    } else {
+                        let inputs = (0..n_in).map(|j| op.input(self.w, j)).collect::<Vec<_>>();
+                        transcript::compression(&inputs)
+                    }
                 },
                 &init_state,
                 &on_tile,
@@ -3750,6 +3757,7 @@ impl CompiledTrace {
         self.params
             .ligerito_prover_config()
             .expect("strict registered Fast geometry");
+        purge_mimalloc();
         let prepare = Instant::now();
         let _ = self.trace_values_len;
         let variable = self.public_wires.iter().map(|&i| w[i]).collect::<Vec<_>>();
