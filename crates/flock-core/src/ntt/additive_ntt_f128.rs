@@ -72,7 +72,7 @@ use {
     all(target_arch = "aarch64", target_feature = "aes"),
     all(target_arch = "x86_64", target_feature = "pclmulqdq")
 ))]
-use crate::all_core_pool;
+use crate::{all_core_install, all_core_num_threads};
 use crate::{
     field::F128,
     ntt::additive_ntt_f128::kernels::{
@@ -2022,12 +2022,11 @@ impl AdditiveNttF128 {
         };
         let n_subs = data.len() / sub_bytes;
         let use_all_cores = std::mem::size_of_val(data) >= (64 << 20) && {
-            let pool = all_core_pool();
-            pool.current_num_threads() > current_num_threads()
-                && n_subs >= 4 * pool.current_num_threads()
+            let n_all_core = all_core_num_threads();
+            n_all_core > current_num_threads() && n_subs >= 4 * n_all_core
         };
         if use_all_cores {
-            all_core_pool().install(|| deep(data));
+            all_core_install(|| deep(data));
         } else {
             deep(data);
         }
