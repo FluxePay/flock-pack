@@ -1825,7 +1825,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
                     lanes_0,
                     &queries,
                 );
-                crate::scratch::drop_and_purge_f128(w);
+                crate::scratch::give_f128(w);
                 rows
             } else {
                 queries.iter().map(|&q| prev.row(q).to_vec()).collect()
@@ -1892,7 +1892,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
                 lanes_0,
                 &queries,
             );
-            crate::scratch::drop_and_purge_f128(w);
+            crate::scratch::give_f128(w);
             rows
         } else {
             queries.iter().map(|&q| prev.row(q).to_vec()).collect()

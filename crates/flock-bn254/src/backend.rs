@@ -3233,7 +3233,7 @@ impl AbTileStream for CompiledTraceAbStream<'_> {
             }
         }
 
-        const MAX_BATCH_BLOCKS: usize = 8;
+        const MAX_BATCH_BLOCKS: usize = 16;
         let has_avx2 = cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2");
         let max_batch_regs = max_regs * MAX_BATCH_BLOCKS;
         let mut acc = if tasks.is_empty() {
@@ -3257,7 +3257,7 @@ impl AbTileStream for CompiledTraceAbStream<'_> {
                         let real_used_words = slot.used_cols;
                         let gates = t.gates_len;
                         let num_regs = t.program.num_regs;
-                        let batch_blocks = (8192 / num_regs.max(1)).clamp(1, MAX_BATCH_BLOCKS);
+                        let batch_blocks = (16384 / num_regs.max(1)).clamp(1, MAX_BATCH_BLOCKS);
                         let batch_stride = batch_blocks * ROWS;
                         for batch_start in (0..count).step_by(batch_stride) {
                             let batch_live = (count - batch_start).min(batch_stride);
@@ -3750,7 +3750,6 @@ impl CompiledTrace {
         self.params
             .ligerito_prover_config()
             .expect("strict registered Fast geometry");
-        purge_mimalloc();
         let prepare = Instant::now();
         let _ = self.trace_values_len;
         let variable = self.public_wires.iter().map(|&i| w[i]).collect::<Vec<_>>();

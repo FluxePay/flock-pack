@@ -2174,8 +2174,8 @@ fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
     } else {
         (a1_buf[0], a1_buf[mid2], seeded_stats)
     };
-    crate::scratch::release_f128(s2);
-    crate::scratch::release_f128(a1_buf);
+    crate::scratch::give_f128(s2);
+    crate::scratch::give_f128(a1_buf);
     out
 }
 
