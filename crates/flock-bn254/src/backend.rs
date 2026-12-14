@@ -3233,162 +3233,219 @@ impl AbTileStream for CompiledTraceAbStream<'_> {
             }
         }
 
+        const MAX_BATCH_BLOCKS: usize = 8;
+        let has_avx2 = cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2");
+        let max_batch_regs = max_regs * MAX_BATCH_BLOCKS;
         let mut acc = if tasks.is_empty() {
             init_state()
         } else {
             tasks
                 .into_par_iter()
                 .fold(
-                    || (init_state(), vec![Plane::ZERO; max_regs]),
-                    |(mut state, mut regs), (t_idx, first, count)| {
+                    || {
+                        (
+                            init_state(),
+                            vec![Plane::ZERO; max_batch_regs],
+                            vec![F128::ZERO; MAX_BATCH_BLOCKS * ROWS],
+                            vec![F128::ZERO; MAX_BATCH_BLOCKS * ROWS],
+                        )
+                    },
+                    |(mut state, mut regs_batch, mut a_tile, mut b_tile),
+                     (t_idx, first, count)| {
                         let t = &self.templates[t_idx];
                         let slot = &self.dense_slots[t_idx];
                         let real_used_words = slot.used_cols;
                         let gates = t.gates_len;
-                        let mut a_tile = [F128::ZERO; ROWS];
-                        let mut b_tile = [F128::ZERO; ROWS];
-                        for start in (0..count).step_by(ROWS) {
-                            let live = (count - start).min(ROWS);
-                            let tile_words = live.next_multiple_of(64);
-                            let full_mask = live == ROWS;
-                            let mask = Plane(std::array::from_fn(|k| {
-                                match live.saturating_sub(64 * k).min(64) {
-                                    0 => 0,
-                                    rows => u64::MAX >> (64 - rows),
-                                }
-                            }));
-                            let changed = t.stage_and_transpose_regs(
-                                None,
-                                self.w,
-                                first + start,
-                                live,
-                                &mut regs,
-                            );
-                            let row_global = first + start;
-                            debug_assert!(row_global.is_multiple_of(64));
-                            if !changed {
-                                let mut src_cursor = 0usize;
+                        let num_regs = t.program.num_regs;
+                        let batch_blocks = (8192 / num_regs.max(1)).clamp(1, MAX_BATCH_BLOCKS);
+                        let batch_stride = batch_blocks * ROWS;
+                        for batch_start in (0..count).step_by(batch_stride) {
+                            let batch_live = (count - batch_start).min(batch_stride);
+                            let n_blocks = batch_live.div_ceil(ROWS);
+                            let batch_tile_words = batch_live.next_multiple_of(64);
+                            let batch_row_global = first + batch_start;
+                            debug_assert!(batch_row_global.is_multiple_of(64));
+
+                            let mut lives = [0usize; MAX_BATCH_BLOCKS];
+                            let mut masks = [Plane::ZERO; MAX_BATCH_BLOCKS];
+                            let mut changed_any = false;
+                            for blk in 0..n_blocks {
+                                let live = (batch_live - blk * ROWS).min(ROWS);
+                                lives[blk] = live;
+                                masks[blk] = Plane(std::array::from_fn(|k| {
+                                    match live.saturating_sub(64 * k).min(64) {
+                                        0 => 0,
+                                        rows => u64::MAX >> (64 - rows),
+                                    }
+                                }));
+                                let regs = &mut regs_batch[blk * num_regs..(blk + 1) * num_regs];
+                                changed_any |= t.stage_and_transpose_regs(
+                                    None,
+                                    self.w,
+                                    batch_row_global + blk * ROWS,
+                                    live,
+                                    regs,
+                                );
+                            }
+
+                            if !changed_any {
+                                let mut src_cursors = [0usize; MAX_BATCH_BLOCKS];
                                 let mut z_word = [Plane::ZERO; 128];
                                 let mut a = [Plane::ZERO; 128];
                                 let mut b = [Plane::ZERO; 128];
                                 for word in 0..real_used_words {
                                     let range =
                                         (word * 128).min(gates)..((word + 1) * 128).min(gates);
-                                    if range.len() < 128 {
-                                        a.fill(Plane::ZERO);
-                                        b.fill(Plane::ZERO);
+                                    let partial_word = range.len() < 128;
+                                    for blk in 0..n_blocks {
+                                        if partial_word {
+                                            a.fill(Plane::ZERO);
+                                            b.fill(Plane::ZERO);
+                                        }
+                                        let live = lives[blk];
+                                        let regs =
+                                            &mut regs_batch[blk * num_regs..(blk + 1) * num_regs];
+                                        t.program.run(
+                                            range.clone(),
+                                            &mut src_cursors[blk],
+                                            masks[blk],
+                                            live == ROWS,
+                                            regs,
+                                            &mut z_word,
+                                            &mut a,
+                                            &mut b,
+                                        );
+                                        let dst_off = blk * ROWS;
+                                        for (planes, tile) in
+                                            [(&mut a, &mut a_tile), (&mut b, &mut b_tile)]
+                                        {
+                                            let (low_s, high_s) = planes.split_at_mut(64);
+                                            let low: &mut [Plane; 64] = low_s.try_into().unwrap();
+                                            let high: &mut [Plane; 64] = high_s.try_into().unwrap();
+                                            transpose(low);
+                                            transpose(high);
+                                            #[cfg(target_arch = "x86_64")]
+                                            if live == ROWS && has_avx2 {
+                                                // SAFETY: `has_avx2` verified, `tile[dst_off..dst_off + ROWS]` in bounds.
+                                                unsafe {
+                                                    store_f128_full_avx2::<false>(
+                                                        low,
+                                                        high,
+                                                        &mut tile[dst_off..dst_off + ROWS],
+                                                    );
+                                                }
+                                                continue;
+                                            }
+                                            for (row, dst) in tile[dst_off..dst_off + live]
+                                                .iter_mut()
+                                                .enumerate()
+                                            {
+                                                *dst = F128::new(
+                                                    low[row % 64][row / 64],
+                                                    high[row % 64][row / 64],
+                                                );
+                                            }
+                                        }
                                     }
-                                    t.program.run(
-                                        range,
-                                        &mut src_cursor,
-                                        mask,
-                                        full_mask,
-                                        &mut regs,
-                                        &mut z_word,
-                                        &mut a,
-                                        &mut b,
-                                    );
-                                    for (planes, tile) in [(&mut a, &mut a_tile), (&mut b, &mut b_tile)]
-                                    {
-                                        let (low_s, high_s) = planes.split_at_mut(64);
-                                        let low: &mut [Plane; 64] = low_s.try_into().unwrap();
-                                        let high: &mut [Plane; 64] = high_s.try_into().unwrap();
-                                        transpose(low);
-                                        transpose(high);
-                                        for (row, dst) in tile[..live].iter_mut().enumerate() {
-                                            *dst = F128::new(
-                                                low[row % 64][row / 64],
-                                                high[row % 64][row / 64],
-                                            );
-                                        }
-                                        if live < tile_words {
-                                            tile[live..tile_words].fill(F128::ZERO);
-                                        }
+                                    if batch_live < batch_tile_words {
+                                        a_tile[batch_live..batch_tile_words].fill(F128::ZERO);
+                                        b_tile[batch_live..batch_tile_words].fill(F128::ZERO);
                                     }
                                     let (a_bytes, b_bytes) = unsafe {
                                         (
                                             std::slice::from_raw_parts(
                                                 a_tile.as_ptr().cast::<u8>(),
-                                                tile_words * 16,
+                                                batch_tile_words * 16,
                                             ),
                                             std::slice::from_raw_parts(
                                                 b_tile.as_ptr().cast::<u8>(),
-                                                tile_words * 16,
+                                                batch_tile_words * 16,
                                             ),
                                         )
                                     };
                                     on_tile(
                                         &mut state,
-                                        slot.padded_word_start + (word << self.nu) + row_global,
-                                        live,
-                                        tile_words,
+                                        slot.padded_word_start
+                                            + (word << self.nu)
+                                            + batch_row_global,
+                                        batch_live,
+                                        batch_tile_words,
                                         a_bytes,
                                         b_bytes,
                                     );
                                 }
                             } else {
-                                let (_, full_a, full_b) = t.eval_changed_full_planes(
-                                    None,
-                                    self.w,
-                                    row_global,
-                                    live,
-                                    real_used_words,
-                                    mask,
-                                    full_mask,
-                                    &mut regs,
-                                    true,
-                                );
-                                for word in 0..real_used_words {
-                                    for (src_planes, tile) in
-                                        [(&full_a, &mut a_tile), (&full_b, &mut b_tile)]
-                                    {
-                                        let mut low: [Plane; 64] = src_planes
-                                            [word * 128..word * 128 + 64]
-                                            .try_into()
-                                            .unwrap();
-                                        let mut high: [Plane; 64] = src_planes
-                                            [word * 128 + 64..(word + 1) * 128]
-                                            .try_into()
-                                            .unwrap();
-                                        transpose(&mut low);
-                                        transpose(&mut high);
-                                        for (row, dst) in tile[..live].iter_mut().enumerate() {
-                                            *dst = F128::new(
-                                                low[row % 64][row / 64],
-                                                high[row % 64][row / 64],
-                                            );
-                                        }
-                                        if live < tile_words {
-                                            tile[live..tile_words].fill(F128::ZERO);
-                                        }
-                                    }
-                                    let (a_bytes, b_bytes) = unsafe {
-                                        (
-                                            std::slice::from_raw_parts(
-                                                a_tile.as_ptr().cast::<u8>(),
-                                                tile_words * 16,
-                                            ),
-                                            std::slice::from_raw_parts(
-                                                b_tile.as_ptr().cast::<u8>(),
-                                                tile_words * 16,
-                                            ),
-                                        )
-                                    };
-                                    on_tile(
-                                        &mut state,
-                                        slot.padded_word_start + (word << self.nu) + row_global,
+                                let mut a_blk = [F128::ZERO; ROWS];
+                                let mut b_blk = [F128::ZERO; ROWS];
+                                for blk in 0..n_blocks {
+                                    let live = lives[blk];
+                                    let tile_words = live.next_multiple_of(64);
+                                    let row_global = batch_row_global + blk * ROWS;
+                                    let regs =
+                                        &mut regs_batch[blk * num_regs..(blk + 1) * num_regs];
+                                    let (_, full_a, full_b) = t.eval_changed_full_planes(
+                                        None,
+                                        self.w,
+                                        row_global,
                                         live,
-                                        tile_words,
-                                        a_bytes,
-                                        b_bytes,
+                                        real_used_words,
+                                        masks[blk],
+                                        live == ROWS,
+                                        regs,
+                                        true,
                                     );
+                                    for word in 0..real_used_words {
+                                        for (src_planes, tile) in
+                                            [(&full_a, &mut a_blk), (&full_b, &mut b_blk)]
+                                        {
+                                            let mut low: [Plane; 64] = src_planes
+                                                [word * 128..word * 128 + 64]
+                                                .try_into()
+                                                .unwrap();
+                                            let mut high: [Plane; 64] = src_planes
+                                                [word * 128 + 64..(word + 1) * 128]
+                                                .try_into()
+                                                .unwrap();
+                                            transpose(&mut low);
+                                            transpose(&mut high);
+                                            for (row, dst) in tile[..live].iter_mut().enumerate() {
+                                                *dst = F128::new(
+                                                    low[row % 64][row / 64],
+                                                    high[row % 64][row / 64],
+                                                );
+                                            }
+                                            if live < tile_words {
+                                                tile[live..tile_words].fill(F128::ZERO);
+                                            }
+                                        }
+                                        let (a_bytes, b_bytes) = unsafe {
+                                            (
+                                                std::slice::from_raw_parts(
+                                                    a_blk.as_ptr().cast::<u8>(),
+                                                    tile_words * 16,
+                                                ),
+                                                std::slice::from_raw_parts(
+                                                    b_blk.as_ptr().cast::<u8>(),
+                                                    tile_words * 16,
+                                                ),
+                                            )
+                                        };
+                                        on_tile(
+                                            &mut state,
+                                            slot.padded_word_start + (word << self.nu) + row_global,
+                                            live,
+                                            tile_words,
+                                            a_bytes,
+                                            b_bytes,
+                                        );
+                                    }
                                 }
                             }
                         }
-                        (state, regs)
+                        (state, regs_batch, a_tile, b_tile)
                     },
                 )
-                .map(|(s, _)| s)
+                .map(|(s, _, _, _)| s)
                 .reduce(&init_state, &merge)
         };
 
@@ -6569,5 +6626,4 @@ mod tests {
         assert_eq!(bytes_compact, bytes_full);
         assert!(c_compact.verify(&bytes_compact, &variable));
     }
-
 }

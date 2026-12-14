@@ -11,8 +11,8 @@ use rayon::current_num_threads;
 pub use crate::hashing::hash_count;
 pub use crate::hashing::{
     Blake3MerkleHash, Hash, HashKind, MerkleHash, Sha256MerkleHash, blake3_absorb_leaf_blocks,
-    blake3_absorb_zero_leaf_blocks, blake3_iv_hash, hash_leaf, hash_leaves_serial, hash_pair,
-    hash_parents_serial, merkle_tree_from_prehashed_level,
+    blake3_absorb_leaf_blocks_inline, blake3_absorb_zero_leaf_blocks, blake3_iv_hash, hash_leaf,
+    hash_leaves_serial, hash_pair, hash_parents_serial, merkle_tree_from_prehashed_level,
 };
 #[cfg(test)]
 use crate::hashing::{

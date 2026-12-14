@@ -177,6 +177,60 @@ mod avx2 {
         }
     }
 
+    /// Evaluate 4 queries across a block of `num_chunks` contiguous `chunk`-element
+    /// `q` chunks using a single L1-resident packed `tab0` buffer:
+    /// `packed_tab0[(pair * 4 + u) * 2 .. +2] = tab0[q_u][2 * pair .. 2 * pair + 2]`,
+    /// `packed_hi[c_rel * 4 + u] = tab1[q_u][hi1] * tab2[q_u][hi2]`.
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub(super) unsafe fn recompute_l0_group4_block(
+        q_lane: &[F128],
+        chunk: usize,
+        chunk_start: usize,
+        chunk_end: usize,
+        packed_tab0: &[F128],
+        tab1_4: [&[F128]; 4],
+        tab2_4: [&[F128]; 4],
+        c_mid: usize,
+        mid_mask: usize,
+        acc: &mut [F128; 4],
+    ) {
+        debug_assert!(chunk >= 4 && chunk.is_multiple_of(4));
+        debug_assert_eq!(packed_tab0.len(), 4 * chunk);
+        let pairs = chunk >> 1;
+        let tp = packed_tab0.as_ptr();
+        let qp_base = q_lane.as_ptr();
+        for chunk_idx in chunk_start..chunk_end {
+            // SAFETY: `chunk_idx < num_chunks` so `chunk_idx * chunk + chunk <= q_lane.len()`,
+            // `pair < pairs` bounds `2 * pair + 1 < chunk` and `pair * 8 + 7 < 4 * chunk`,
+            // and `hi1`, `hi2` are in bounds of `tab1_4`, `tab2_4`.
+            unsafe {
+                let qp = qp_base.add(chunk_idx * chunk);
+                let mut a0 = WideGhashX2::zero();
+                let mut a1 = WideGhashX2::zero();
+                let mut a2 = WideGhashX2::zero();
+                let mut a3 = WideGhashX2::zero();
+                for pair in 0..pairs {
+                    let xv = f128x2_loadu(qp.add(2 * pair));
+                    let t_base = tp.add(pair * 8);
+                    a0.mul_acc(xv, f128x2_loadu(t_base));
+                    a1.mul_acc(xv, f128x2_loadu(t_base.add(2)));
+                    a2.mul_acc(xv, f128x2_loadu(t_base.add(4)));
+                    a3.mul_acc(xv, f128x2_loadu(t_base.add(6)));
+                }
+                let hi1 = chunk_idx & mid_mask;
+                let hi2 = chunk_idx >> c_mid;
+                let d0 = a0.fold().reduce();
+                let d1 = a1.fold().reduce();
+                let d2 = a2.fold().reduce();
+                let d3 = a3.fold().reduce();
+                acc[0] += d0 * (*tab1_4[0].get_unchecked(hi1) * *tab2_4[0].get_unchecked(hi2));
+                acc[1] += d1 * (*tab1_4[1].get_unchecked(hi1) * *tab2_4[1].get_unchecked(hi2));
+                acc[2] += d2 * (*tab1_4[2].get_unchecked(hi1) * *tab2_4[2].get_unchecked(hi2));
+                acc[3] += d3 * (*tab1_4[3].get_unchecked(hi1) * *tab2_4[3].get_unchecked(hi2));
+            }
+        }
+    }
+
     /// Interior loop of `fold_lane_pair` for indices `1..n` (pairs `(odd j, even e = j+1)`).
     /// Replaces 4 scalar F128 muls per pair with 2 `ghash_mul_x2` calls and 256-bit loads/stores.
     #[target_feature(enable = "avx2,vpclmulqdq")]
@@ -969,11 +1023,12 @@ fn dot4_f128_slice(x: &[F128], b0: &[F128], b1: &[F128], b2: &[F128], b3: &[F128
 
 /// Recompute the L0 queried codeword rows on demand from the lane-major
 /// witness `q` (`q[lane * d .. (lane + 1) * d]`, `d = 2^c0`) at query indices
-/// `queries`, using chunked L1-resident novel-basis evaluation (`< 16 MiB`
+/// `queries`, using chunked L1-resident novel-basis evaluation (`< 8 MiB`
 /// scratch across all ~148 queries).
 fn recompute_l0_query_rows(
     q: &[F128],
     (k0, c0): (usize, usize),
+    log_inv_rate: usize,
     num_lanes: usize,
     queries: &[usize],
 ) -> Vec<Vec<F128>> {
@@ -994,14 +1049,20 @@ fn recompute_l0_query_rows(
         return vec![vec![F128::ZERO; num_lanes]; queries.len()];
     }
 
-    let c_lo = 11.min(c0);
+    if c0 >= 10 && queries.len() > 8 {
+        let ntt = AdditiveNttF128::standard(c0 + log_inv_rate);
+        return ntt.eval_positions_from_lane_major(q, num_lanes, live, d, log_inv_rate, queries);
+    }
+
+    // `c_lo = 8` (`chunk = 256` words = 4 KiB): per 4-query group `packed_tab0`
+    // is `16 KiB` (fits in 32 KiB L1d) and `32` chunks of `q` = `128 KiB`
+    // (fits in private L2 across all query groups).
+    let c_lo = 8.min(c0);
     let chunk = 1usize << c_lo;
     let c_rem = c0 - c_lo;
     let c_mid = 8.min(c_rem);
-    let c_top = c_rem - c_mid;
     let mid_mask = (1usize << c_mid) - 1;
     let num_chunks = 1usize << c_rem;
-    let _ = c_top;
 
     let n_q = queries.len();
     let per_q_tabs: Vec<(Vec<F128>, Vec<F128>, Vec<F128>)> = queries
@@ -1020,10 +1081,44 @@ fn recompute_l0_query_rows(
     let tab1: Vec<&[F128]> = per_q_tabs.iter().map(|t| t.1.as_slice()).collect();
     let tab2: Vec<&[F128]> = per_q_tabs.iter().map(|t| t.2.as_slice()).collect();
 
+    let n_groups = n_q / 4;
+    let pairs = chunk >> 1;
+    let packed_groups: Vec<Vec<F128>> = if pairs > 0 {
+        (0..n_groups)
+            .map(|g| {
+                let qi = g * 4;
+                let mut packed = vec![F128::ZERO; 4 * chunk];
+                for pair in 0..pairs {
+                    for u in 0..4 {
+                        let dst = (pair * 4 + u) * 2;
+                        packed[dst] = tab0[qi + u][2 * pair];
+                        packed[dst + 1] = tab0[qi + u][2 * pair + 1];
+                    }
+                }
+                packed
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Trim trailing zero words on the last live lane so partial lanes skip dead chunks.
+    let last_lane_nz_chunks = {
+        let last = &q[(live - 1) * d..live * d];
+        let mut nz = d;
+        while nz > 0 && last[nz - 1].is_zero() {
+            nz -= 1;
+        }
+        nz.div_ceil(chunk)
+    };
+
+    const CHUNKS_PER_BLOCK: usize = 32;
     let threads = rayon::current_num_threads().max(1);
     let target_tasks = (8 * threads).max(live);
     let splits_per_lane = target_tasks.div_ceil(live).min(num_chunks).max(1);
-    let chunks_per_task = num_chunks.div_ceil(splits_per_lane);
+    let chunks_per_task = num_chunks
+        .div_ceil(splits_per_lane)
+        .next_multiple_of(CHUNKS_PER_BLOCK.min(num_chunks));
     let tasks_per_lane = num_chunks.div_ceil(chunks_per_task);
     let total_tasks = live * tasks_per_lane;
 
@@ -1032,36 +1127,88 @@ fn recompute_l0_query_rows(
         .map(|task_id| {
             let lane = task_id / tasks_per_lane;
             let block = task_id % tasks_per_lane;
+            let lane_chunks = if lane + 1 == live {
+                last_lane_nz_chunks
+            } else {
+                num_chunks
+            };
             let chunk_start = block * chunks_per_task;
-            let chunk_end = (chunk_start + chunks_per_task).min(num_chunks);
+            let chunk_end = (chunk_start + chunks_per_task).min(lane_chunks);
             let mut acc = vec![F128::ZERO; n_q];
-            let lane_base = lane * d;
-            for chunk_idx in chunk_start..chunk_end {
-                let q_chunk = &q[lane_base + chunk_idx * chunk..lane_base + (chunk_idx + 1) * chunk];
-                let hi1 = chunk_idx & mid_mask;
-                let hi2 = chunk_idx >> c_mid;
-                let mut qi = 0usize;
-                while qi + 4 <= n_q {
-                    let dots = dot4_f128_slice(
-                        q_chunk,
-                        tab0[qi],
-                        tab0[qi + 1],
-                        tab0[qi + 2],
-                        tab0[qi + 3],
-                    );
-                    for u in 0..4 {
-                        let qj = qi + u;
-                        let hi_w = tab1[qj][hi1] * tab2[qj][hi2];
-                        acc[qj] += dots[u] * hi_w;
+            if chunk_start >= chunk_end {
+                return acc;
+            }
+            let q_lane = &q[lane * d..(lane + 1) * d];
+
+            let mut blk_start = chunk_start;
+            while blk_start < chunk_end {
+                let blk_end = (blk_start + CHUNKS_PER_BLOCK).min(chunk_end);
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx2",
+                    target_feature = "vpclmulqdq"
+                ))]
+                if chunk >= 4 {
+                    for g in 0..n_groups {
+                        let qi = g * 4;
+                        let mut g_acc = [F128::ZERO; 4];
+                        // SAFETY: target_feature cfg guarantees avx2+vpclmulqdq; bounds hold by construction.
+                        unsafe {
+                            avx2::recompute_l0_group4_block(
+                                q_lane,
+                                chunk,
+                                blk_start,
+                                blk_end,
+                                &packed_groups[g],
+                                [tab1[qi], tab1[qi + 1], tab1[qi + 2], tab1[qi + 3]],
+                                [tab2[qi], tab2[qi + 1], tab2[qi + 2], tab2[qi + 3]],
+                                c_mid,
+                                mid_mask,
+                                &mut g_acc,
+                            );
+                        }
+                        for u in 0..4 {
+                            acc[qi + u] += g_acc[u];
+                        }
                     }
-                    qi += 4;
+                    for chunk_idx in blk_start..blk_end {
+                        let q_chunk = &q_lane[chunk_idx * chunk..(chunk_idx + 1) * chunk];
+                        let hi1 = chunk_idx & mid_mask;
+                        let hi2 = chunk_idx >> c_mid;
+                        for qi in (n_groups * 4)..n_q {
+                            let dot = dot_f128_slice(q_chunk, tab0[qi]);
+                            acc[qi] += dot * (tab1[qi][hi1] * tab2[qi][hi2]);
+                        }
+                    }
+                    blk_start = blk_end;
+                    continue;
                 }
-                while qi < n_q {
-                    let dot = dot_f128_slice(q_chunk, tab0[qi]);
-                    let hi_w = tab1[qi][hi1] * tab2[qi][hi2];
-                    acc[qi] += dot * hi_w;
-                    qi += 1;
+                for chunk_idx in blk_start..blk_end {
+                    let q_chunk = &q_lane[chunk_idx * chunk..(chunk_idx + 1) * chunk];
+                    let hi1 = chunk_idx & mid_mask;
+                    let hi2 = chunk_idx >> c_mid;
+                    let mut qi = 0usize;
+                    while qi + 4 <= n_q {
+                        let dots = dot4_f128_slice(
+                            q_chunk,
+                            tab0[qi],
+                            tab0[qi + 1],
+                            tab0[qi + 2],
+                            tab0[qi + 3],
+                        );
+                        for u in 0..4 {
+                            let qj = qi + u;
+                            acc[qj] += dots[u] * (tab1[qj][hi1] * tab2[qj][hi2]);
+                        }
+                        qi += 4;
+                    }
+                    while qi < n_q {
+                        let dot = dot_f128_slice(q_chunk, tab0[qi]);
+                        acc[qi] += dot * (tab1[qi][hi1] * tab2[qi][hi2]);
+                        qi += 1;
+                    }
                 }
+                blk_start = blk_end;
             }
             acc
         })
@@ -1671,7 +1818,13 @@ pub fn prove_affine_l0<Ch: Challenger>(
                 let w = deferred_l0_witness
                     .take()
                     .expect("deferred L0 witness missing for streamed L0 query opening");
-                let rows = recompute_l0_query_rows(&w, shapes[0], lanes_0, &queries);
+                let rows = recompute_l0_query_rows(
+                    &w,
+                    shapes[0],
+                    config.log_inv_rates[0],
+                    lanes_0,
+                    &queries,
+                );
                 crate::scratch::drop_and_purge_f128(w);
                 rows
             } else {
@@ -1732,7 +1885,13 @@ pub fn prove_affine_l0<Ch: Challenger>(
             let w = deferred_l0_witness
                 .take()
                 .expect("deferred L0 witness missing for streamed L0 query opening");
-            let rows = recompute_l0_query_rows(&w, shapes[0], lanes_0, &queries);
+            let rows = recompute_l0_query_rows(
+                &w,
+                shapes[0],
+                config.log_inv_rates[0],
+                lanes_0,
+                &queries,
+            );
             crate::scratch::drop_and_purge_f128(w);
             rows
         } else {
@@ -3515,8 +3674,13 @@ mod tests {
             let queries: Vec<usize> = (0..17)
                 .map(|i| (i * 7919 + 17) % params.n_positions())
                 .collect();
-            let recomputed =
-                recompute_l0_query_rows(&q, (log_batch_size, params.log_dim()), t, &queries);
+            let recomputed = recompute_l0_query_rows(
+                &q,
+                (log_batch_size, params.log_dim()),
+                log_inv_rate,
+                t,
+                &queries,
+            );
             for (&pos, row) in queries.iter().zip(&recomputed) {
                 assert_eq!(
                     row.as_slice(),

@@ -878,7 +878,10 @@ pub fn commit_lane_major_streaming(q: &[F128], params: &PcsParams) -> (Commitmen
     debug_assert_eq!(n_leaves, params.n_positions());
     let mut tree: Vec<Hash> = alloc_zeroed_vec(2 * n_leaves - 1);
     let iv = merkle::blake3_iv_hash();
-    tree[..n_leaves].par_chunks_mut(4096).for_each(|c| c.fill(iv));
+    let inline_fuse = live > 0 && n_leaves >= 256;
+    if !inline_fuse {
+        tree[..n_leaves].par_chunks_mut(4096).for_each(|c| c.fill(iv));
+    }
 
     let ntt = AdditiveNttF128::standard(params.k_code());
     let first_batch_lanes = t.min(4);
@@ -889,6 +892,7 @@ pub fn commit_lane_major_streaming(q: &[F128], params: &PcsParams) -> (Commitmen
     };
 
     let n_batches = t.div_ceil(4);
+    let mut prehashed_levels = 0usize;
     for b in 0..n_batches {
         let l0 = b * 4;
         let l1 = (l0 + 4).min(t);
@@ -904,6 +908,79 @@ pub fn commit_lane_major_streaming(q: &[F128], params: &PcsParams) -> (Commitmen
                 is_last,
                 &mut tree[..n_leaves],
             );
+        } else if inline_fuse {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let min_local_levels = AtomicUsize::new(usize::MAX);
+            let tree_ptr = tree.as_mut_ptr() as usize;
+            let on_sub = |start_elem: usize, sub: &[F128]| {
+                let leaf_start = start_elem / rem_lanes;
+                let leaf_len = sub.len() / rem_lanes;
+                assert!(
+                    leaf_len.is_power_of_two() && leaf_start.is_multiple_of(leaf_len),
+                    "leaf job ({leaf_start}, {leaf_len}) is not an aligned power of two"
+                );
+                // SAFETY: `on_sub` calls cover pairwise-disjoint aligned power-of-two leaf
+                // ranges across the entire codeword, owning `leaf_start..leaf_start + leaf_len`
+                // and its strict subtree internal nodes in `tree`.
+                unsafe {
+                    let bytes = from_raw_parts(sub.as_ptr() as *const u8, leaf_len * valid_bytes);
+                    let outs = core::slice::from_raw_parts_mut(
+                        (tree_ptr as *mut Hash).add(leaf_start),
+                        leaf_len,
+                    );
+                    if is_first {
+                        outs.fill(iv);
+                    }
+                    merkle::blake3_absorb_leaf_blocks_inline(
+                        bytes,
+                        valid_bytes,
+                        is_first,
+                        is_last,
+                        outs,
+                    );
+                    if is_last {
+                        let local_parent_levels = leaf_len.trailing_zeros() as usize;
+                        min_local_levels.fetch_min(local_parent_levels, Ordering::Relaxed);
+                        let mut read_level_start = 0usize;
+                        let mut read_level_len = n_leaves;
+                        let mut local_start = leaf_start;
+                        let mut local_len = leaf_len;
+                        for _ in 0..local_parent_levels {
+                            let write_level_start = read_level_start + read_level_len;
+                            let read = from_raw_parts(
+                                (tree_ptr as *const Hash).add(read_level_start + local_start),
+                                local_len,
+                            );
+                            let write = core::slice::from_raw_parts_mut(
+                                (tree_ptr as *mut Hash)
+                                    .add(write_level_start + (local_start >> 1)),
+                                local_len >> 1,
+                            );
+                            merkle::hash_parents_serial(read, write);
+                            read_level_start = write_level_start;
+                            read_level_len >>= 1;
+                            local_start >>= 1;
+                            local_len >>= 1;
+                        }
+                    }
+                }
+            };
+            let batch_elems = rem_lanes * n_leaves;
+            let batch_slice = &mut batch_buf[..batch_elems];
+            ntt.forward_transform_interleaved_from_lane_major_with(
+                batch_slice,
+                &q[l0 * d..l1 * d],
+                rem_lanes,
+                batch_live,
+                d,
+                Some(&on_sub),
+            );
+            if is_last {
+                let min_lv = min_local_levels.load(Ordering::Relaxed);
+                if min_lv != usize::MAX {
+                    prehashed_levels = min_lv;
+                }
+            }
         } else {
             let batch_elems = rem_lanes * n_leaves;
             let batch_slice = &mut batch_buf[..batch_elems];
@@ -932,8 +1009,12 @@ pub fn commit_lane_major_streaming(q: &[F128], params: &PcsParams) -> (Commitmen
         give_f128(batch_buf);
     }
 
-    let merkle_tree =
-        merkle::merkle_tree_from_prehashed_level(tree, n_leaves, HashKind::Blake3, 0);
+    let merkle_tree = merkle::merkle_tree_from_prehashed_level(
+        tree,
+        n_leaves,
+        HashKind::Blake3,
+        prehashed_levels,
+    );
     let cap = cap_layer(&merkle_tree, n_leaves, params.level_zero_cap_depth()).to_vec();
     if timing {
         eprintln!(

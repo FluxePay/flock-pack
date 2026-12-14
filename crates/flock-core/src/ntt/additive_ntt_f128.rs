@@ -55,7 +55,8 @@ use std::env::var_os;
 ))]
 use rayon::current_num_threads;
 use rayon::prelude::{
-    IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSliceMut,
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator,
+    ParallelSliceMut,
 };
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 use rayon::prelude::{IntoParallelRefIterator, ParallelSlice};
@@ -891,6 +892,627 @@ impl AdditiveNttF128 {
                 cb(0, data);
             }
         }
+    }
+
+    /// Evaluate `live` lane-major novel-basis polynomials
+    /// (`q[lane * d + pos]` for `lane ∈ 0..num_lanes`, `pos ∈ 0..d`) at the
+    /// interleaved RS positions `queries` (`pos < d << log_inv_rate`).
+    ///
+    /// Returns `rows[qi][lane]` (`queries.len()` rows, each of length
+    /// `num_lanes`, with dead lanes `live..num_lanes` zero) **bit-identical**
+    /// to taking row `pos` from
+    /// [`Self::forward_transform_interleaved_from_lane_major_with`].
+    ///
+    /// Instead of computing the full `(d << log_inv_rate)` codeword or doing
+    /// `O(queries.len() * d * live)` direct inner products, runs a pruned LCH
+    /// NTT per top-level replica block `b0 ∈ 0..(1 << log_inv_rate)` inside a
+    /// reusable `<= 2 GiB` working buffer and skips every child subtree with
+    /// zero queries.
+    pub fn eval_positions_from_lane_major(
+        &self,
+        q: &[F128],
+        num_lanes: usize,
+        live: usize,
+        d: usize,
+        log_inv_rate: usize,
+        queries: &[usize],
+    ) -> Vec<Vec<F128>> {
+        assert!(num_lanes > 0);
+        assert!(live <= num_lanes, "live lanes are a prefix of the stride");
+        assert!(d.is_power_of_two() && d > 0);
+        assert!(q.len() >= live * d);
+        let reps = 1usize << log_inv_rate;
+        let c0 = log2_pow2(d);
+        let start_layer = log_inv_rate;
+        let log_d = c0 + log_inv_rate;
+        assert!(log_d <= self.log_domain_size());
+        let n_positions = d << log_inv_rate;
+
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        for &pos in queries {
+            assert!(pos < n_positions, "query position {pos} >= {n_positions}");
+        }
+        if live == 0 {
+            return vec![vec![F128::ZERO; num_lanes]; queries.len()];
+        }
+
+        // Deduplicate & sort query positions while preserving original mapping.
+        let mut order: Vec<(usize, usize)> =
+            queries.iter().copied().enumerate().map(|(i, p)| (p, i)).collect();
+        order.sort_unstable_by_key(|&(p, _)| p);
+        let mut unique_qs: Vec<usize> = Vec::with_capacity(order.len());
+        let mut q_to_unique = vec![0usize; queries.len()];
+        for &(pos, orig_i) in &order {
+            if unique_qs.last().copied() != Some(pos) {
+                unique_qs.push(pos);
+            }
+            q_to_unique[orig_i] = unique_qs.len() - 1;
+        }
+        let u = unique_qs.len();
+        let mut unique_rows = vec![F128::ZERO; u * num_lanes];
+
+        // Choose a lane batch stride whose `batch_cap * d` working buffer stays
+        // <= 2 GiB and aligns with `commit_lane_major_streaming`'s `4 * n_leaves`
+        // warm POOL buffer (`4 * reps * d`) when `d` is large.
+        let max_elems = 1usize << 27;
+        let max_lanes_for_mem = (max_elems / d.max(1)).max(1);
+        let pool_match_lanes = (4 * reps).max(4);
+        let batch_cap = if live <= pool_match_lanes && live * d <= max_elems {
+            live
+        } else {
+            live.min(pool_match_lanes.min(max_lanes_for_mem)).max(1)
+        };
+
+        let mut buf = crate::scratch::take_f128(batch_cap * d);
+
+        let fused4_ok = cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "vpclmulqdq",
+            any(target_feature = "avx512f", target_feature = "avx2")
+        ));
+        let fused4_lane_major_ok = cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq",
+            not(target_feature = "avx512f")
+        )) && c0 >= 4;
+
+        let mut l0 = 0usize;
+        while l0 < live {
+            let batch_live = (live - l0).min(batch_cap);
+            let q_batch = &q[l0 * d..(l0 + batch_live) * d];
+
+            // Partition `unique_qs` across replica blocks `b0 in 0..reps`
+            // (each block owns `[b0 * d, (b0 + 1) * d)`).
+            let mut cursor = 0usize;
+            for b0 in 0..reps {
+                if cursor == unique_qs.len() {
+                    break;
+                }
+                let block_start_pos = b0 * d;
+                let block_end_pos = block_start_pos + d;
+                debug_assert!(unique_qs[cursor] >= block_start_pos);
+                let rel_end = unique_qs[cursor..].partition_point(|&p| p < block_end_pos);
+                if rel_end == 0 {
+                    continue;
+                }
+                let u_lo = cursor;
+                let u_hi = cursor + rel_end;
+                cursor = u_hi;
+
+                let qs_b0 = &unique_qs[u_lo..u_hi];
+                let out_b0 = &mut unique_rows[u_lo * num_lanes..u_hi * num_lanes];
+
+                if fused4_lane_major_ok {
+                    let tw = [self.twiddles_4layer(start_layer, b0)];
+                    let sixteenth = d >> 4;
+                    let l2_rows = ((256 << 10) / (16 * batch_cap * 16)).clamp(4, 32);
+                    let tile_rows = (l2_rows & !3).max(4);
+                    let num_tiles = sixteenth.div_ceil(tile_rows);
+                    let q_addr = q_batch.as_ptr() as usize;
+                    let cw_addr = buf.as_mut_ptr() as usize;
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx2",
+                        target_feature = "vpclmulqdq",
+                        not(target_feature = "avx512f")
+                    ))]
+                    {
+                        if num_tiles <= 1 || sixteenth < 64 {
+                            // SAFETY: single tile owns all `0..sixteenth` rows of `buf` (`d * batch_cap`),
+                            // `q_batch` has length `batch_live * d`, and `tw` has length 1.
+                            unsafe {
+                                kernels::butterfly_fused_4layer_from_lane_major_tile(
+                                    q_addr as *const F128,
+                                    cw_addr as *mut F128,
+                                    d,
+                                    batch_cap,
+                                    batch_live,
+                                    0,
+                                    sixteenth,
+                                    &tw,
+                                );
+                            }
+                        } else {
+                            (0..num_tiles).into_par_iter().for_each(|tile| {
+                                let row_start = tile * tile_rows;
+                                let row_end = (row_start + tile_rows).min(sixteenth);
+                                // SAFETY: disjoint `row_start..row_end` tiles inside `buf`.
+                                unsafe {
+                                    kernels::butterfly_fused_4layer_from_lane_major_tile(
+                                        q_addr as *const F128,
+                                        cw_addr as *mut F128,
+                                        d,
+                                        batch_cap,
+                                        batch_live,
+                                        row_start,
+                                        row_end,
+                                        &tw,
+                                    );
+                                }
+                            });
+                        }
+                    }
+                    let _ = (q_addr, cw_addr, num_tiles, tile_rows, &tw);
+                    self.pruned_subtree_eval(
+                        &mut buf[..d * batch_cap],
+                        block_start_pos,
+                        start_layer + 4,
+                        log_d,
+                        b0 << 4,
+                        batch_cap,
+                        batch_live,
+                        qs_b0,
+                        out_b0,
+                        num_lanes,
+                        l0,
+                        fused4_ok,
+                        Some(4),
+                    );
+                } else {
+                    // Transpose `q_batch` into `buf[..d * batch_cap]`.
+                    for p in 0..d {
+                        let row = &mut buf[p * batch_cap..(p + 1) * batch_cap];
+                        for lane in 0..batch_live {
+                            row[lane] = q_batch[lane * d + p];
+                        }
+                        if batch_live < batch_cap {
+                            row[batch_live..].fill(F128::ZERO);
+                        }
+                    }
+                    self.pruned_subtree_eval(
+                        &mut buf[..d * batch_cap],
+                        block_start_pos,
+                        start_layer,
+                        log_d,
+                        b0,
+                        batch_cap,
+                        batch_live,
+                        qs_b0,
+                        out_b0,
+                        num_lanes,
+                        l0,
+                        fused4_ok,
+                        None,
+                    );
+                }
+            }
+
+            l0 += batch_cap;
+        }
+
+        crate::scratch::give_f128(buf);
+
+        q_to_unique
+            .into_iter()
+            .map(|ui| unique_rows[ui * num_lanes..(ui + 1) * num_lanes].to_vec())
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pruned_subtree_eval(
+        &self,
+        root_buf: &mut [F128],
+        root_base_pos: usize,
+        root_layer: usize,
+        log_d: usize,
+        root_global_block: usize,
+        batch_cap: usize,
+        batch_live: usize,
+        qs_root: &[usize],
+        out_root: &mut [F128],
+        num_lanes: usize,
+        l0: usize,
+        fused4_ok: bool,
+        already_split_step: Option<usize>,
+    ) {
+        const FRONTIER_MAX_BLOCK: usize = 4096;
+
+        struct PrunedNode<'a> {
+            sub: &'a mut [F128],
+            base_pos: usize,
+            global_block: usize,
+            qs: &'a [usize],
+            out: &'a mut [F128],
+        }
+
+        fn split_node<'a>(
+            sub: &'a mut [F128],
+            base_pos: usize,
+            global_block: usize,
+            block_size: usize,
+            batch_cap: usize,
+            step: usize,
+            qs: &'a [usize],
+            out: &'a mut [F128],
+            num_lanes: usize,
+            dst: &mut Vec<PrunedNode<'a>>,
+        ) {
+            let child_count = 1usize << step;
+            let child_block = block_size >> step;
+            let child_len = child_block * batch_cap;
+            let mut rem_qs = qs;
+            let mut rem_out = out;
+            for (c, child_sub) in sub.chunks_exact_mut(child_len).enumerate().take(child_count) {
+                if rem_qs.is_empty() {
+                    break;
+                }
+                let child_base = base_pos + c * child_block;
+                let child_end = child_base + child_block;
+                let count = rem_qs.partition_point(|&p| p < child_end);
+                if count == 0 {
+                    continue;
+                }
+                let (c_qs, rest_qs) = rem_qs.split_at(count);
+                let (c_out, rest_out) = rem_out.split_at_mut(count * num_lanes);
+                rem_qs = rest_qs;
+                rem_out = rest_out;
+                dst.push(PrunedNode {
+                    sub: child_sub,
+                    base_pos: child_base,
+                    global_block: (global_block << step) + c,
+                    qs: c_qs,
+                    out: c_out,
+                });
+            }
+            debug_assert!(rem_qs.is_empty());
+        }
+
+        let (mut layer, mut nodes) = if let Some(pre_step) = already_split_step {
+            let parent_layer = root_layer - pre_step;
+            let parent_gb = root_global_block >> pre_step;
+            let parent_block_size = 1usize << (log_d - parent_layer);
+            let mut init = Vec::new();
+            split_node(
+                root_buf,
+                root_base_pos,
+                parent_gb,
+                parent_block_size,
+                batch_cap,
+                pre_step,
+                qs_root,
+                out_root,
+                num_lanes,
+                &mut init,
+            );
+            (root_layer, init)
+        } else {
+            (
+                root_layer,
+                vec![PrunedNode {
+                    sub: root_buf,
+                    base_pos: root_base_pos,
+                    global_block: root_global_block,
+                    qs: qs_root,
+                    out: out_root,
+                }],
+            )
+        };
+
+        while !nodes.is_empty() {
+            let remaining = log_d - layer;
+            if remaining == 0 {
+                for node in nodes {
+                    debug_assert_eq!(node.qs.len(), 1);
+                    node.out[l0..l0 + batch_live].copy_from_slice(&node.sub[..batch_live]);
+                }
+                return;
+            }
+
+            let block_size = 1usize << remaining;
+            if block_size <= FRONTIER_MAX_BLOCK {
+                nodes.into_par_iter().for_each(|node| {
+                    self.deep_pruned_subtree_serial(
+                        node.sub,
+                        node.base_pos,
+                        layer,
+                        log_d,
+                        node.global_block,
+                        batch_cap,
+                        batch_live,
+                        node.qs,
+                        node.out,
+                        num_lanes,
+                        l0,
+                        fused4_ok,
+                    );
+                });
+                return;
+            }
+
+            let step = if fused4_ok && block_size >= 16 {
+                match remaining {
+                    1 => 1,
+                    2 => 2,
+                    3 => 3,
+                    4 => 4,
+                    5 | 6 | 9 => 3,
+                    _ => 4,
+                }
+            } else {
+                let halfwidth_start = log_d.saturating_sub(3);
+                if layer + 2 <= halfwidth_start && block_size >= 4 {
+                    2
+                } else {
+                    1
+                }
+            };
+
+            match step {
+                4 => {
+                    let sixteenth = block_size >> 4;
+                    let twiddles: Vec<[F128; 15]> =
+                        nodes.iter().map(|n| self.twiddles_4layer(layer, n.global_block)).collect();
+                    let total_rows = nodes.len() * sixteenth;
+                    let threads = rayon::current_num_threads().max(1);
+                    let tile_rows = (total_rows / (4 * threads)).clamp(1, 64);
+                    let tiles_per_node = sixteenth.div_ceil(tile_rows);
+                    let total_jobs = nodes.len() * tiles_per_node;
+                    let node_ptrs: Vec<usize> =
+                        nodes.iter_mut().map(|n| n.sub.as_mut_ptr() as usize).collect();
+
+                    if total_rows < 256 || total_jobs <= 1 {
+                        for (ni, tw) in twiddles.iter().enumerate() {
+                            // SAFETY: `node_ptrs[ni]` points to `16 * sixteenth * batch_cap` elems.
+                            unsafe {
+                                butterfly_fused_4layer_rows(
+                                    node_ptrs[ni] as *mut F128,
+                                    sixteenth,
+                                    batch_cap,
+                                    batch_live,
+                                    0,
+                                    sixteenth,
+                                    tw,
+                                );
+                            }
+                        }
+                    } else {
+                        (0..total_jobs).into_par_iter().for_each(|job| {
+                            let ni = job / tiles_per_node;
+                            let tile = job % tiles_per_node;
+                            let row_start = tile * tile_rows;
+                            let row_end = (row_start + tile_rows).min(sixteenth);
+                            let tw = &twiddles[ni];
+                            // SAFETY: distinct `(ni, tile)` own pairwise-disjoint row ranges across
+                            // disjoint node slices.
+                            unsafe {
+                                butterfly_fused_4layer_rows(
+                                    node_ptrs[ni] as *mut F128,
+                                    sixteenth,
+                                    batch_cap,
+                                    batch_live,
+                                    row_start,
+                                    row_end,
+                                    tw,
+                                );
+                            }
+                        });
+                    }
+                }
+                2 => {
+                    let quarter = block_size >> 2;
+                    let layer_val = layer;
+                    nodes.par_iter_mut().for_each(|node| {
+                        let (t_outer, t_inner_a, t_inner_b) =
+                            self.twiddles_2layer(layer_val, node.global_block);
+                        butterfly_interleaved_fused_2layer_serial(
+                            node.sub,
+                            t_outer,
+                            t_inner_a,
+                            t_inner_b,
+                            quarter,
+                            batch_cap,
+                            batch_live,
+                        );
+                    });
+                }
+                _ => {
+                    let half = block_size >> 1;
+                    let layer_val = layer;
+                    nodes.par_iter_mut().for_each(|node| {
+                        let tw = self.twiddle(layer_val, node.global_block);
+                        butterfly_interleaved_block(
+                            node.sub,
+                            tw,
+                            half,
+                            batch_cap,
+                            batch_live,
+                        );
+                    });
+                }
+            }
+
+            let mut next_nodes = Vec::with_capacity(nodes.len() * (1usize << step).min(16));
+            for node in nodes {
+                split_node(
+                    node.sub,
+                    node.base_pos,
+                    node.global_block,
+                    block_size,
+                    batch_cap,
+                    step,
+                    node.qs,
+                    node.out,
+                    num_lanes,
+                    &mut next_nodes,
+                );
+            }
+            nodes = next_nodes;
+            layer += step;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deep_pruned_subtree_serial(
+        &self,
+        sub: &mut [F128],
+        base_pos: usize,
+        layer: usize,
+        log_d: usize,
+        global_block: usize,
+        batch_cap: usize,
+        batch_live: usize,
+        qs: &[usize],
+        out: &mut [F128],
+        num_lanes: usize,
+        l0: usize,
+        fused4_ok: bool,
+    ) {
+        let remaining = log_d - layer;
+        if remaining == 0 {
+            debug_assert_eq!(qs.len(), 1);
+            out[l0..l0 + batch_live].copy_from_slice(&sub[..batch_live]);
+            return;
+        }
+
+        let block_size = 1usize << remaining;
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        ))]
+        let step = if fused4_ok {
+            match remaining {
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                5 | 6 | 9 => 3,
+                _ => 4,
+            }
+        } else {
+            let halfwidth_start = log_d.saturating_sub(3);
+            if layer + 2 <= halfwidth_start && block_size >= 4 {
+                2
+            } else {
+                1
+            }
+        };
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "aes"),
+            all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        )))]
+        let step = {
+            let _ = fused4_ok;
+            1usize
+        };
+
+        match step {
+            4 => {
+                let sixteenth = block_size >> 4;
+                let tw = self.twiddles_4layer(layer, global_block);
+                // SAFETY: `sub` has length `16 * sixteenth * batch_cap`, `batch_live <= batch_cap`.
+                unsafe {
+                    butterfly_fused_4layer_rows(
+                        sub.as_mut_ptr(),
+                        sixteenth,
+                        batch_cap,
+                        batch_live,
+                        0,
+                        sixteenth,
+                        &tw,
+                    );
+                }
+            }
+            #[cfg(any(
+                all(target_arch = "aarch64", target_feature = "aes"),
+                all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+            ))]
+            3 => {
+                let eighth = block_size >> 3;
+                let (t0, t1, t2) = self.twiddles_3layer(layer, global_block);
+                // SAFETY: `sub` has length `8 * eighth * batch_cap`, `batch_live <= batch_cap`.
+                unsafe {
+                    butterfly_fused_3layer_tile(
+                        sub.as_mut_ptr(),
+                        eighth,
+                        batch_cap,
+                        batch_live,
+                        0,
+                        eighth,
+                        t0,
+                        &t1,
+                        &t2,
+                    );
+                }
+            }
+            2 => {
+                let quarter = block_size >> 2;
+                let (t_outer, t_inner_a, t_inner_b) = self.twiddles_2layer(layer, global_block);
+                butterfly_interleaved_fused_2layer_serial(
+                    sub,
+                    t_outer,
+                    t_inner_a,
+                    t_inner_b,
+                    quarter,
+                    batch_cap,
+                    batch_live,
+                );
+            }
+            _ => {
+                let half = block_size >> 1;
+                let twiddle = self.twiddle(layer, global_block);
+                butterfly_interleaved_block(sub, twiddle, half, batch_cap, batch_live);
+            }
+        }
+
+        let next_layer = layer + step;
+        let child_count = 1usize << step;
+        let child_block = block_size >> step;
+        let child_len = child_block * batch_cap;
+        let mut rem_qs = qs;
+        let mut rem_out = out;
+        for (c, child_sub) in sub.chunks_exact_mut(child_len).enumerate().take(child_count) {
+            if rem_qs.is_empty() {
+                break;
+            }
+            let child_base = base_pos + c * child_block;
+            let child_end = child_base + child_block;
+            let count = rem_qs.partition_point(|&p| p < child_end);
+            if count == 0 {
+                continue;
+            }
+            let (c_qs, rest_qs) = rem_qs.split_at(count);
+            let (c_out, rest_out) = rem_out.split_at_mut(count * num_lanes);
+            rem_qs = rest_qs;
+            rem_out = rest_out;
+            self.deep_pruned_subtree_serial(
+                child_sub,
+                child_base,
+                next_layer,
+                log_d,
+                (global_block << step) + c,
+                batch_cap,
+                batch_live,
+                c_qs,
+                c_out,
+                num_lanes,
+                l0,
+                fused4_ok,
+            );
+        }
+        debug_assert!(rem_qs.is_empty());
     }
 
     /// Parallel interleaved forward NTT over the first `live` lanes (dead
@@ -2468,6 +3090,58 @@ mod tests {
                 got, expect,
                 "from_lane_major mismatch (log_dim={log_dim}, t={t}, live={live}, reps={reps})"
             );
+        }
+    }
+
+    #[test]
+    fn eval_positions_from_lane_major_matches_full_ntt() {
+        let mut rng = Rng::new(0xE7A1_9051);
+        for (log_dim, t, live, log_inv_rate) in [
+            (2usize, 5usize, 3usize, 1usize),
+            (3, 8, 7, 2),
+            (4, 16, 11, 1),
+            (5, 13, 13, 2),
+            (6, 58, 58, 1),
+            (9, 64, 58, 2),
+            (13, 64, 58, 1),
+            (14, 64, 58, 2),
+        ] {
+            let d = 1usize << log_dim;
+            let reps = 1usize << log_inv_rate;
+            let n_pos = d * reps;
+            let log_d = log_dim + log_inv_rate;
+            let ntt = AdditiveNttF128::standard(log_d);
+            let mut q = vec![F128::ZERO; t * d];
+            for lane in 0..live {
+                for p in 0..d {
+                    q[lane * d + p] = rng.f128();
+                }
+            }
+
+            let mut full = vec![F128::ZERO; n_pos * t];
+            ntt.forward_transform_interleaved_from_lane_major_with(&mut full, &q, t, live, d, None);
+
+            // Unsorted queries with duplicates, boundary positions, and random samples.
+            let mut queries = vec![n_pos - 1, 0, n_pos / 2, 0, n_pos - 1];
+            for _ in 0..148 {
+                queries.push((rng.next_u64() as usize) % n_pos);
+            }
+            let got = ntt.eval_positions_from_lane_major(
+                &q,
+                t,
+                live,
+                d,
+                log_inv_rate,
+                &queries,
+            );
+            assert_eq!(got.len(), queries.len());
+            for (qi, &pos) in queries.iter().enumerate() {
+                assert_eq!(
+                    got[qi].as_slice(),
+                    &full[pos * t..(pos + 1) * t],
+                    "eval_positions mismatch (log_dim={log_dim}, t={t}, live={live}, r={log_inv_rate}, pos={pos})"
+                );
+            }
         }
     }
 }

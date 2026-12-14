@@ -38,14 +38,21 @@ use crate::{
 /// and never get hijacked by sub-threshold (`< 16 MiB`) requests.
 const LARGE_F128_THRESHOLD: usize = 1 << 20;
 
-/// Element-count threshold (`1 << 20` `F128`s = 16 MiB) above which
-/// [`give_f128`], [`release_f128`], and [`release_zeroed_f128`] immediately
-/// discard physical backing pages via `MADV_DONTNEED` (outside any pool lock)
-/// so sequential prover phases reuse virtual slots without stacking physical RSS.
-const PURGE_F128_THRESHOLD: usize = LARGE_F128_THRESHOLD;
+/// Element-count threshold (`1 << 28` `F128`s = 4 GiB) above which
+/// [`give_f128`] and [`release_zeroed_f128`] automatically discard physical
+/// backing pages via `MADV_DONTNEED` (outside any pool lock), and maximum
+/// cumulative un-purged large elements retained in `POOL`. Keeping `< 4 GiB`
+/// buffers pre-faulted avoids kernel page-fault/TLB storms while multi-GiB
+/// allocations (`>= 4 GiB`, or explicit [`release_f128`]/[`drop_and_purge_f128`])
+/// return physical RSS immediately.
+const PURGE_F128_THRESHOLD: usize = 1 << 28;
+
+/// Maximum un-purged large (`>= LARGE_F128_THRESHOLD`) element capacity kept
+/// warm and pre-faulted inside `POOL` (`1 << 29` `F128`s = 8 GiB, matching `PREWARM_BUDGET_BYTES`).
+const MAX_UNPURGED_LARGE_ELEMS: usize = 1 << 29;
 
 /// Maximum number of large (`>= LARGE_F128_THRESHOLD`) buffers retained in `POOL`.
-const MAX_POOLED_LARGE: usize = 12;
+const MAX_POOLED_LARGE: usize = 32;
 
 /// Maximum cumulative virtual capacity (in `F128` elements: `2 << 30` = 32 GiB)
 /// of large buffers retained in `POOL`. Excess large entries are evicted and
@@ -61,6 +68,10 @@ const TINY_F128_THRESHOLD: usize = 1 << 16;
 /// capacity window so smaller stripes never hijack multi-GiB zerocheck delta
 /// buffers.
 const LARGE_U8_THRESHOLD: usize = 16 << 20;
+
+/// Byte threshold (512 MiB) above which `give_u8` discards backing pages via
+/// `MADV_DONTNEED`.
+const PURGE_U8_THRESHOLD: usize = 512 << 20;
 
 /// Minimum byte span (2 MiB) for `MADV_NOHUGEPAGE` advice; smaller buffers
 /// cannot occupy a 2 MiB transparent hugepage.
@@ -200,7 +211,7 @@ fn purge_u8_pages(v: &mut Vec<u8>, min_bytes: usize) -> Option<(usize, usize)> {
 /// (`MADV_DONTNEED` on Linux, outside `POOL.lock()`) for large buffers
 /// (`>= 16 MiB`) so peak RSS drops immediately between sequential phases.
 pub fn release_f128(v: Vec<F128>) {
-    give_f128_inner(v, 0, true);
+    give_f128_inner(v, 0, true, LARGE_F128_THRESHOLD);
 }
 
 /// Discard the physical backing pages of a large `F128` buffer (`>= 16 MiB`)
@@ -379,6 +390,14 @@ impl F128Pool {
         let _ = self.give_tagged_collect_evicted(v, tag, false);
     }
 
+    fn unpurged_large_elems(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| !e.purged && e.capacity() >= LARGE_F128_THRESHOLD)
+            .map(|e| e.capacity())
+            .sum()
+    }
+
     fn give_tagged_collect_evicted(
         &mut self,
         v: Vec<F128>,
@@ -525,18 +544,28 @@ pub(crate) fn try_take_f128(n: usize) -> Option<Vec<F128>> {
 /// (`MADV_DONTNEED` on Linux, outside `POOL.lock()`) for buffers
 /// `>= LARGE_F128_THRESHOLD`.
 pub fn give_f128(v: Vec<F128>) {
-    give_f128_inner(v, 0, true);
+    give_f128_inner(v, 0, true, PURGE_F128_THRESHOLD);
 }
 
-fn give_f128_inner(mut v: Vec<F128>, tag: u64, allow_purge: bool) {
+fn give_f128_inner(mut v: Vec<F128>, tag: u64, allow_purge: bool, min_purge_elems: usize) {
     if v.capacity() == 0 {
         return;
     }
     let mut purged = false;
     if allow_purge {
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-        if purge_f128_pages(&mut v, PURGE_F128_THRESHOLD).is_some() {
-            purged = true;
+        let should_purge = if v.capacity() >= min_purge_elems {
+            true
+        } else if v.capacity() >= LARGE_F128_THRESHOLD {
+            let cur_unpurged = POOL.lock().unwrap().unpurged_large_elems();
+            cur_unpurged.saturating_add(v.capacity()) > MAX_UNPURGED_LARGE_ELEMS
+        } else {
+            false
+        };
+        if should_purge {
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            if purge_f128_pages(&mut v, LARGE_F128_THRESHOLD).is_some() {
+                purged = true;
+            }
         }
     }
     let evicted = POOL
@@ -566,7 +595,7 @@ pub fn take_f128_tagged(n: usize, tag: u64) -> (Vec<F128>, bool) {
 /// [`give_f128`]-with-provenance: the caller vouches that `v`'s bytes are a
 /// complete output of the layout named by `tag` (see [`take_f128_tagged`]).
 pub fn give_f128_tagged(v: Vec<F128>, tag: u64) {
-    give_f128_inner(v, tag, tag == 0);
+    give_f128_inner(v, tag, tag == 0, PURGE_F128_THRESHOLD);
 }
 
 /// [`take_f128`] for `F256` buffers, SHARING the F128 pool: an F256 array is
@@ -807,7 +836,7 @@ pub fn give_u8(mut v: Vec<u8>) {
         return;
     }
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = purge_u8_pages(&mut v, LARGE_U8_THRESHOLD);
+    let _ = purge_u8_pages(&mut v, PURGE_U8_THRESHOLD);
     let evicted = U8_POOL.lock().unwrap().give_collect_evicted(v);
     drop(evicted);
 }
@@ -888,7 +917,7 @@ fn prewarm_sets(sets: &[(usize, usize, usize)]) {
     for b in bufs {
         // SAFETY: every element in `0..b.len()` was zero-initialized above.
         // Prewarmed buffers intentionally remain resident (not purged).
-        give_f128_inner(unsafe { assume_init_vec(b) }, 0, false);
+        give_f128_inner(unsafe { assume_init_vec(b) }, 0, false, PURGE_F128_THRESHOLD);
     }
 }
 
@@ -908,7 +937,7 @@ mod tests {
         field::F256,
         scratch::{
             F128, F128Pool, LARGE_F128_THRESHOLD, LARGE_U8_THRESHOLD, MAX_POOLED,
-            PURGE_F128_THRESHOLD, TINY_F128_THRESHOLD, U8Pool, advise_nohugepage,
+            TINY_F128_THRESHOLD, U8Pool, advise_nohugepage,
             drop_and_purge_f128, give_zeroed_f128, prewarm_sets, release_f128, release_zeroed_f128,
             take_f128, take_f128_nohuge, take_zeroed_f128, take_zeroed_f128_nohuge,
         },
@@ -1295,7 +1324,7 @@ mod tests {
         big[2 * LARGE_F128_THRESHOLD] = F128 { lo: 3, hi: 4 };
         let big_ptr = big.as_ptr();
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let purged = crate::scratch::purge_f128_pages(&mut big, PURGE_F128_THRESHOLD).is_some();
+        let purged = crate::scratch::purge_f128_pages(&mut big, LARGE_F128_THRESHOLD).is_some();
         #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         let purged = false;
 

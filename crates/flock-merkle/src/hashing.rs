@@ -371,6 +371,27 @@ pub fn blake3_absorb_leaf_blocks(
     }
 }
 
+/// Serial (no-rayon) sibling of [`blake3_absorb_leaf_blocks`] for L2-fused NTT
+/// leaf tasks (`on_sub`), avoiding nested Rayon parallelism.
+pub fn blake3_absorb_leaf_blocks_inline(
+    data: &[u8],
+    valid_bytes: usize,
+    is_first: bool,
+    is_last: bool,
+    cvs: &mut [Hash],
+) {
+    assert!((1..=64).contains(&valid_bytes));
+    assert_eq!(data.len(), cvs.len() * valid_bytes);
+    let mut flags = 0u8;
+    if is_first {
+        flags |= BLAKE3_CHUNK_START;
+    }
+    if is_last {
+        flags |= BLAKE3_CHUNK_END;
+    }
+    blake3_absorb_leaf_blocks_serial(data, valid_bytes, flags, cvs);
+}
+
 /// Absorb an all-zero `valid_bytes`-byte block (`1 <= valid_bytes <= 64`) into
 /// every leaf chaining value in `cvs` (`chunk_counter = 0`, never setting
 /// `BLAKE3_ROOT`), avoiding reading a zeroed leaf buffer.
