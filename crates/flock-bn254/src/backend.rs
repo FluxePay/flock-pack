@@ -16,11 +16,15 @@ use flock_core::{
     schedule::{IoWord, Registry, TableType},
     union::{SlotWitnessDest, UnionInstance},
     verifier::verify_ligerito_union_circuit,
+    zerocheck::AbTileStream,
 };
 use flock_prover::r1cs_hashes::blake3 as hash;
 use flock_prover::{
     challenger::FsChallenger,
-    prover::{UnionSlotProverInput, prove_fast_ligerito_union_circuit},
+    prover::{
+        UnionSlotProverInput, prove_fast_ligerito_union_circuit,
+        prove_fast_ligerito_union_circuit_streaming,
+    },
 };
 use rayon::prelude::*;
 use std::{collections::HashMap, sync::Mutex, time::Instant};
@@ -1948,6 +1952,478 @@ impl Template {
     }
 
     #[inline(never)]
+    fn stage_and_transpose_regs(
+        &self,
+        trace: &Trace,
+        w: &WitnessFiller,
+        row_base: usize,
+        live: usize,
+        regs: &mut [Plane],
+    ) -> bool {
+        let one_reg = self.program.input_reg(self.table.one);
+        regs[..self.program.num_input_regs].fill(Plane::ZERO);
+        let mask = Plane(std::array::from_fn(|t| match live.saturating_sub(64 * t).min(64) {
+            0 => 0,
+            rows => u64::MAX >> (64 - rows),
+        }));
+        regs[one_reg] = mask;
+        let mut changed = false;
+        for row in 0..live {
+            for lane in 0..self.pack {
+                let offset = lane * self.base_k;
+                let op = self
+                    .operations
+                    .get((row_base + row) * self.pack + lane)
+                    .map(|&i| &trace.ops[i]);
+                match self.source {
+                    Source::Fp2Mul => {
+                        let (inputs, out): ([u64; 16], [u64; 8]) = if let Some(op) = op {
+                            assert_eq!((op.inputs.len(), op.outputs.len()), (16, 8));
+                            (
+                                std::array::from_fn(|j| w[op.inputs[j]]),
+                                std::array::from_fn(|j| w[op.outputs[j]]),
+                            )
+                        } else {
+                            ([0; 16], [0; 8])
+                        };
+                        let (q, r) = Fp2MulTable::advice(&inputs);
+                        changed |= out != r;
+                        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                        for (j, &word) in q.iter().enumerate() {
+                            let reg = self
+                                .program
+                                .input_word_reg(offset + Fp2MulTable::QUOTIENT_BIT + j * 64);
+                            stage_word(regs, reg, row, word);
+                        }
+                    }
+                    Source::Fp2Nonresidue => {
+                        let (inputs, out): ([u64; 8], [u64; 8]) = if let Some(op) = op {
+                            assert_eq!((op.inputs.len(), op.outputs.len()), (8, 8));
+                            (
+                                std::array::from_fn(|j| w[op.inputs[j]]),
+                                std::array::from_fn(|j| w[op.outputs[j]]),
+                            )
+                        } else {
+                            ([0; 8], [0; 8])
+                        };
+                        let (q, r) = Fp2NonresidueTable::advice(&inputs);
+                        changed |= out != r;
+                        for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                        for (j, &value) in q.iter().enumerate() {
+                            for bit in 0..4 {
+                                let reg = self.program.input_reg(
+                                    offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit,
+                                );
+                                regs[reg][row / 64] |= ((value >> bit) & 1) << (row % 64);
+                            }
+                        }
+                    }
+                    Source::Linear {
+                        inputs: n_el,
+                        outputs: combs,
+                    } => {
+                        let n_in = 4 * n_el;
+                        let n_out = 4 * combs.len();
+                        let mut inputs = [0u64; 64];
+                        let mut out = [0u64; 64];
+                        if let Some(op) = op {
+                            for (j, &wire) in op.inputs.iter().enumerate() {
+                                inputs[j] = w[wire];
+                            }
+                            for (j, &wire) in op.outputs.iter().enumerate() {
+                                out[j] = w[wire];
+                            }
+                        }
+                        let mut q = [0u64; 16];
+                        let mut r = [0u64; 64];
+                        LinearTable::advice_into(
+                            n_el,
+                            combs,
+                            &inputs[..n_in],
+                            &mut q[..combs.len()],
+                            &mut r[..n_out],
+                        );
+                        changed |= out[..n_out] != r[..n_out];
+                        for (j, &word) in inputs[..n_in].iter().chain(&r[..n_out]).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                        let mut at = offset + 512 * (n_el + combs.len());
+                        for (combination, &value) in combs.iter().zip(&q) {
+                            for bit in 0..combination.quotient_bits() {
+                                let reg = self.program.input_reg(at + bit);
+                                regs[reg][row / 64] |= ((value >> bit) & 1) << (row % 64);
+                            }
+                            at += combination.quotient_bits();
+                        }
+                    }
+                    Source::Select16 => {
+                        if let Some(op) = op {
+                            for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
+                                let reg = self.program.input_word_reg(offset + j * 128);
+                                stage_word(regs, reg, row, w[wire]);
+                            }
+                        }
+                    }
+                    Source::Hash => unreachable!(),
+                    Source::Scalar => {
+                        let (inputs, out) = if let Some(op) = op {
+                            (
+                                op.inputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
+                                op.outputs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
+                            )
+                        } else {
+                            let mut inputs = vec![0; 12];
+                            inputs[0] = 1;
+                            (inputs, vec![0; 4])
+                        };
+                        let (q, r) = ScalarTable::advice(&inputs);
+                        let mut q = q.to_u64_digits();
+                        q.resize(4, 0);
+                        let mut r = r.to_u64_digits();
+                        r.resize(4, 0);
+                        changed |= out != r;
+                        for (j, &word) in inputs.iter().chain(&q).chain(&r).enumerate() {
+                            let reg = self.program.input_word_reg(offset + j * 128);
+                            stage_word(regs, reg, row, word);
+                        }
+                    }
+                    Source::Bridge => {
+                        if let Some(op) = op {
+                            for (j, &wire) in op.inputs.iter().enumerate() {
+                                let reg = self.program.input_word_reg(offset + j * 128);
+                                stage_word(regs, reg, row, w[wire]);
+                            }
+                        }
+                    }
+                    Source::Arithmetic { kind, modulus } => {
+                        let (left, right, result): ([u64; 4], [u64; 4], [u64; 4]) =
+                            if let Some(op) = op {
+                                if op.kind == OpKind::InverseFq {
+                                    (
+                                        std::array::from_fn(|j| w[op.inputs[j]]),
+                                        std::array::from_fn(|j| w[op.outputs[j]]),
+                                        [1, 0, 0, 0],
+                                    )
+                                } else {
+                                    (
+                                        std::array::from_fn(|j| w[op.inputs[j]]),
+                                        std::array::from_fn(|j| w[op.inputs[4 + j]]),
+                                        std::array::from_fn(|j| w[op.outputs[j]]),
+                                    )
+                                }
+                            } else {
+                                ([0; 4], [0; 4], [0; 4])
+                            };
+                        let (q, r) = ArithmeticTable::advice_limbs_for(kind, modulus, left, right);
+                        changed |= result != r;
+                        for (j, value) in [left, right, q, r].iter().enumerate() {
+                            for (limb, &word) in value.iter().enumerate() {
+                                let reg = self
+                                    .program
+                                    .input_word_reg(offset + (j * 4 + limb) * 128);
+                                stage_word(regs, reg, row, word);
+                            }
+                        }
+                    }
+                    Source::Word { inputs: n_in, .. } => {
+                        if let Some(op) = op {
+                            for (j, &wire) in op.inputs.iter().chain(&op.outputs).enumerate() {
+                                let reg = self.program.input_word_reg(offset + j * 128);
+                                stage_word(regs, reg, row, w[wire]);
+                            }
+                        } else if matches!(
+                            self.kind,
+                            OpKind::Word(WordKind::Not | WordKind::Eq)
+                        ) {
+                            let reg = self.program.input_word_reg(offset + n_in * 128);
+                            stage_word(regs, reg, row, u64::MAX);
+                        }
+                    }
+                }
+            }
+        }
+        // Transpose staged 64-bit input words into bit planes in place inside `regs`.
+        for lane in 0..self.pack {
+            let offset = lane * self.base_k;
+            match self.source {
+                Source::Fp2Mul => {
+                    for j in 0..24 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                    for j in 0..8 {
+                        transpose_word(
+                            regs,
+                            self.program
+                                .input_word_reg(offset + Fp2MulTable::QUOTIENT_BIT + j * 64),
+                        );
+                    }
+                }
+                Source::Fp2Nonresidue => {
+                    for j in 0..16 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Linear { inputs, outputs } => {
+                    let total = 4 * (inputs + outputs.len());
+                    for j in 0..total {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Select16 => {
+                    for j in 0..Select16Table::PORTS {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Hash => unreachable!(),
+                Source::Scalar => {
+                    for j in 0..20 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Bridge => {
+                    for j in 0..2 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Arithmetic { .. } => {
+                    for j in 0..16 {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+                Source::Word { inputs, outputs } => {
+                    for j in 0..inputs + outputs {
+                        transpose_word(regs, self.program.input_word_reg(offset + j * 128));
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    #[inline(never)]
+    fn eval_changed_full_planes(
+        &self,
+        trace: &Trace,
+        w: &WitnessFiller,
+        row_base: usize,
+        live: usize,
+        used_words: usize,
+        mask: Plane,
+        full_mask: bool,
+        regs: &mut [Plane],
+        compute_ab: bool,
+    ) -> (Vec<Plane>, Vec<Plane>, Vec<Plane>) {
+        let gates = self.table.gates.len();
+        let clear_planes = used_words * 128;
+        let mut full_z = vec![Plane::ZERO; clear_planes];
+        let mut src_cursor = 0usize;
+        let mut z_word = [Plane::ZERO; 128];
+        let mut a = [Plane::ZERO; 128];
+        let mut b = [Plane::ZERO; 128];
+        for word in 0..used_words {
+            let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
+            if range.len() < 128 {
+                z_word.fill(Plane::ZERO);
+            }
+            self.program.run(
+                range,
+                &mut src_cursor,
+                mask,
+                full_mask,
+                regs,
+                &mut z_word,
+                &mut a,
+                &mut b,
+            );
+            full_z[word * 128..(word + 1) * 128].copy_from_slice(&z_word);
+        }
+        let out_words = self.output_bits() / 64;
+        for lane in 0..self.pack {
+            for limb in 0..out_words {
+                let base_idx = self.output_index(lane, limb * 64);
+                full_z[base_idx..base_idx + 64].fill(Plane::ZERO);
+            }
+        }
+        for row in 0..live {
+            for lane in 0..self.pack {
+                let op = self
+                    .operations
+                    .get((row_base + row) * self.pack + lane)
+                    .map(|&i| &trace.ops[i]);
+                for limb in 0..out_words {
+                    let val = if let Some(op) = op {
+                        if op.kind == OpKind::InverseFq {
+                            if limb == 0 { 1 } else { 0 }
+                        } else {
+                            w[op.outputs[limb]]
+                        }
+                    } else {
+                        0
+                    };
+                    stage_word(&mut full_z, self.output_index(lane, limb * 64), row, val);
+                }
+            }
+        }
+        for lane in 0..self.pack {
+            for limb in 0..out_words {
+                transpose_word(&mut full_z, self.output_index(lane, limb * 64));
+            }
+        }
+        if !compute_ab {
+            return (full_z, Vec::new(), Vec::new());
+        }
+        let mut full_a = vec![Plane::ZERO; clear_planes];
+        let mut full_b = vec![Plane::ZERO; clear_planes];
+        for i in 0..gates {
+            full_a[i] = eval_planes(&self.table.r1cs.a_0.rows[i], &full_z);
+            full_b[i] = eval_planes(&self.table.r1cs.b_0.rows[i], &full_z);
+        }
+        (full_z, full_a, full_b)
+    }
+
+    /// Generate ONLY `z` directly into compacted dense `q_slot` (length
+    /// `real_used_words * n_t`, column stride `n_t`).
+    fn fill_z_dense_into(&self, trace: &Trace, w: &WitnessFiller, n_t: usize, q_slot: &mut [F128]) {
+        if n_t == 0 {
+            return;
+        }
+        if matches!(self.source, Source::Hash) {
+            hash::generate_z_dense_into_indexed(n_t, q_slot, |idx| {
+                let op = &trace.ops[self.operations[idx]];
+                transcript::compression(&op.inputs.iter().map(|&wire| w[wire]).collect::<Vec<_>>())
+            });
+            return;
+        }
+        let real_used_words = self.table.r1cs.useful_bits.div_ceil(128);
+        assert_eq!(q_slot.len(), real_used_words * n_t, "dense q_slot length");
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = if threads == 1 {
+            n_t
+        } else if n_t >= threads * ROWS {
+            (n_t / (threads * 4) / ROWS * ROWS).max(ROWS)
+        } else {
+            n_t.div_ceil(threads).next_multiple_of(8).min(ROWS)
+        };
+        let mut ranges = Vec::with_capacity(n_t.div_ceil(chunk));
+        let mut first = 0;
+        while first < n_t {
+            let task_live = (n_t - first).min(chunk);
+            ranges.push((first, task_live, first + task_live));
+            first += task_live;
+        }
+        let gates = self.table.gates.len();
+        let use_stream = real_used_words * n_t >= 65_536;
+        partition_columns_ranges(q_slot, n_t, real_used_words, &ranges)
+            .into_par_iter()
+            .zip(ranges.into_par_iter())
+            .for_each_init(
+                || vec![Plane::ZERO; self.program.num_regs],
+                |regs, (mut z_cols, (first, count, _))| {
+                    for start in (0..count).step_by(ROWS) {
+                        let live = (count - start).min(ROWS);
+                        let full_mask = live == ROWS;
+                        let mask = Plane(std::array::from_fn(|t| {
+                            match live.saturating_sub(64 * t).min(64) {
+                                0 => 0,
+                                rows => u64::MAX >> (64 - rows),
+                            }
+                        }));
+                        let changed =
+                            self.stage_and_transpose_regs(trace, w, first + start, live, regs);
+                        if !changed {
+                            let mut src_cursor = 0usize;
+                            let mut z_word = [Plane::ZERO; 128];
+                            let mut a = [Plane::ZERO; 128];
+                            let mut b = [Plane::ZERO; 128];
+                            for word in 0..real_used_words {
+                                let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
+                                if range.len() < 128 {
+                                    z_word.fill(Plane::ZERO);
+                                }
+                                self.program.run(
+                                    range,
+                                    &mut src_cursor,
+                                    mask,
+                                    full_mask,
+                                    regs,
+                                    &mut z_word,
+                                    &mut a,
+                                    &mut b,
+                                );
+                                let (low_s, high_s) = z_word.split_at_mut(64);
+                                let low: &mut [Plane; 64] = low_s.try_into().unwrap();
+                                let high: &mut [Plane; 64] = high_s.try_into().unwrap();
+                                transpose(low);
+                                transpose(high);
+                                let dst = &mut z_cols[word][start..start + live];
+                                #[cfg(target_arch = "x86_64")]
+                                if live == ROWS && std::is_x86_feature_detected!("avx2") {
+                                    unsafe {
+                                        if use_stream {
+                                            store_f128_full_avx2::<true>(low, high, dst);
+                                        } else {
+                                            store_f128_full_avx2::<false>(low, high, dst);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                for (row, value) in dst.iter_mut().enumerate() {
+                                    *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
+                                }
+                            }
+                        } else {
+                            let (full_z, _, _) = self.eval_changed_full_planes(
+                                trace,
+                                w,
+                                first + start,
+                                live,
+                                real_used_words,
+                                mask,
+                                full_mask,
+                                regs,
+                                false,
+                            );
+                            for word in 0..real_used_words {
+                                let mut low: [Plane; 64] =
+                                    full_z[word * 128..word * 128 + 64].try_into().unwrap();
+                                let mut high: [Plane; 64] =
+                                    full_z[word * 128 + 64..(word + 1) * 128].try_into().unwrap();
+                                transpose(&mut low);
+                                transpose(&mut high);
+                                let dst = &mut z_cols[word][start..start + live];
+                                #[cfg(target_arch = "x86_64")]
+                                if live == ROWS && std::is_x86_feature_detected!("avx2") {
+                                    unsafe {
+                                        if use_stream {
+                                            store_f128_full_avx2::<true>(&low, &high, dst);
+                                        } else {
+                                            store_f128_full_avx2::<false>(&low, &high, dst);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                for (row, value) in dst.iter_mut().enumerate() {
+                                    *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+        #[cfg(target_arch = "x86_64")]
+        if use_stream && std::is_x86_feature_detected!("avx2") {
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        }
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn fill_rows(
         &self,
@@ -2652,6 +3128,236 @@ pub struct CompiledTrace {
     pub params: PcsParams,
     fixed: Vec<u64>,
 }
+struct CompiledTraceAbStream<'a> {
+    templates: &'a [Template],
+    trace: &'a Trace,
+    w: &'a WitnessFiller,
+    dense_slots: &'a [flock_core::union::BooleanDenseSlot],
+    nu: usize,
+}
+
+impl AbTileStream for CompiledTraceAbStream<'_> {
+    fn stream_ab_tiles<S, Init, OnTile, Merge>(
+        &self,
+        init_state: Init,
+        on_tile: OnTile,
+        merge: Merge,
+    ) -> S
+    where
+        S: Send,
+        Init: Fn() -> S + Sync + Send,
+        OnTile: Fn(&mut S, usize, usize, usize, &[u8], &[u8]) + Sync + Send,
+        Merge: Fn(S, S) -> S + Sync + Send,
+    {
+        let threads = rayon::current_num_threads().max(1);
+        let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut max_regs = 0usize;
+        for (idx, (t, slot)) in self.templates.iter().zip(self.dense_slots).enumerate() {
+            if matches!(t.source, Source::Hash) || slot.n_t == 0 {
+                continue;
+            }
+            max_regs = max_regs.max(t.program.num_regs);
+            let live_rows = slot.n_t;
+            // Every task's `first` MUST be a multiple of 64 (hence `word_start % 64 == 0`),
+            // and when `live_rows >= threads * ROWS`, chunks are multiples of `ROWS = 256`.
+            let chunk = if threads == 1 {
+                live_rows
+            } else if live_rows >= threads * ROWS {
+                (live_rows / (threads * 4) / ROWS * ROWS).max(ROWS)
+            } else {
+                live_rows.div_ceil(threads).next_multiple_of(64).min(ROWS)
+            };
+            let mut first = 0usize;
+            while first < live_rows {
+                let task_live = (live_rows - first).min(chunk);
+                tasks.push((idx, first, task_live));
+                first += task_live;
+            }
+        }
+
+        let mut acc = if tasks.is_empty() {
+            init_state()
+        } else {
+            tasks
+                .into_par_iter()
+                .fold(
+                    || (init_state(), vec![Plane::ZERO; max_regs]),
+                    |(mut state, mut regs), (t_idx, first, count)| {
+                        let t = &self.templates[t_idx];
+                        let slot = &self.dense_slots[t_idx];
+                        let real_used_words = slot.used_cols;
+                        let gates = t.table.gates.len();
+                        let mut a_tile = [F128::ZERO; ROWS];
+                        let mut b_tile = [F128::ZERO; ROWS];
+                        for start in (0..count).step_by(ROWS) {
+                            let live = (count - start).min(ROWS);
+                            let tile_words = live.next_multiple_of(64);
+                            let full_mask = live == ROWS;
+                            let mask = Plane(std::array::from_fn(|k| {
+                                match live.saturating_sub(64 * k).min(64) {
+                                    0 => 0,
+                                    rows => u64::MAX >> (64 - rows),
+                                }
+                            }));
+                            let changed = t.stage_and_transpose_regs(
+                                self.trace,
+                                self.w,
+                                first + start,
+                                live,
+                                &mut regs,
+                            );
+                            let row_global = first + start;
+                            debug_assert!(row_global.is_multiple_of(64));
+                            if !changed {
+                                let mut src_cursor = 0usize;
+                                let mut z_word = [Plane::ZERO; 128];
+                                let mut a = [Plane::ZERO; 128];
+                                let mut b = [Plane::ZERO; 128];
+                                for word in 0..real_used_words {
+                                    let range =
+                                        (word * 128).min(gates)..((word + 1) * 128).min(gates);
+                                    if range.len() < 128 {
+                                        a.fill(Plane::ZERO);
+                                        b.fill(Plane::ZERO);
+                                    }
+                                    t.program.run(
+                                        range,
+                                        &mut src_cursor,
+                                        mask,
+                                        full_mask,
+                                        &mut regs,
+                                        &mut z_word,
+                                        &mut a,
+                                        &mut b,
+                                    );
+                                    for (planes, tile) in [(&mut a, &mut a_tile), (&mut b, &mut b_tile)]
+                                    {
+                                        let (low_s, high_s) = planes.split_at_mut(64);
+                                        let low: &mut [Plane; 64] = low_s.try_into().unwrap();
+                                        let high: &mut [Plane; 64] = high_s.try_into().unwrap();
+                                        transpose(low);
+                                        transpose(high);
+                                        for (row, dst) in tile[..live].iter_mut().enumerate() {
+                                            *dst = F128::new(
+                                                low[row % 64][row / 64],
+                                                high[row % 64][row / 64],
+                                            );
+                                        }
+                                        if live < tile_words {
+                                            tile[live..tile_words].fill(F128::ZERO);
+                                        }
+                                    }
+                                    let (a_bytes, b_bytes) = unsafe {
+                                        (
+                                            std::slice::from_raw_parts(
+                                                a_tile.as_ptr().cast::<u8>(),
+                                                tile_words * 16,
+                                            ),
+                                            std::slice::from_raw_parts(
+                                                b_tile.as_ptr().cast::<u8>(),
+                                                tile_words * 16,
+                                            ),
+                                        )
+                                    };
+                                    on_tile(
+                                        &mut state,
+                                        slot.padded_word_start + (word << self.nu) + row_global,
+                                        live,
+                                        tile_words,
+                                        a_bytes,
+                                        b_bytes,
+                                    );
+                                }
+                            } else {
+                                let (_, full_a, full_b) = t.eval_changed_full_planes(
+                                    self.trace,
+                                    self.w,
+                                    row_global,
+                                    live,
+                                    real_used_words,
+                                    mask,
+                                    full_mask,
+                                    &mut regs,
+                                    true,
+                                );
+                                for word in 0..real_used_words {
+                                    for (src_planes, tile) in
+                                        [(&full_a, &mut a_tile), (&full_b, &mut b_tile)]
+                                    {
+                                        let mut low: [Plane; 64] = src_planes
+                                            [word * 128..word * 128 + 64]
+                                            .try_into()
+                                            .unwrap();
+                                        let mut high: [Plane; 64] = src_planes
+                                            [word * 128 + 64..(word + 1) * 128]
+                                            .try_into()
+                                            .unwrap();
+                                        transpose(&mut low);
+                                        transpose(&mut high);
+                                        for (row, dst) in tile[..live].iter_mut().enumerate() {
+                                            *dst = F128::new(
+                                                low[row % 64][row / 64],
+                                                high[row % 64][row / 64],
+                                            );
+                                        }
+                                        if live < tile_words {
+                                            tile[live..tile_words].fill(F128::ZERO);
+                                        }
+                                    }
+                                    let (a_bytes, b_bytes) = unsafe {
+                                        (
+                                            std::slice::from_raw_parts(
+                                                a_tile.as_ptr().cast::<u8>(),
+                                                tile_words * 16,
+                                            ),
+                                            std::slice::from_raw_parts(
+                                                b_tile.as_ptr().cast::<u8>(),
+                                                tile_words * 16,
+                                            ),
+                                        )
+                                    };
+                                    on_tile(
+                                        &mut state,
+                                        slot.padded_word_start + (word << self.nu) + row_global,
+                                        live,
+                                        tile_words,
+                                        a_bytes,
+                                        b_bytes,
+                                    );
+                                }
+                            }
+                        }
+                        (state, regs)
+                    },
+                )
+                .map(|(s, _)| s)
+                .reduce(&init_state, &merge)
+        };
+
+        for (t, slot) in self.templates.iter().zip(self.dense_slots) {
+            if !matches!(t.source, Source::Hash) || slot.n_t == 0 {
+                continue;
+            }
+            let s_hash = hash::stream_ab_tiles_indexed(
+                slot.n_t,
+                self.nu,
+                slot.padded_word_start,
+                |idx| {
+                    let op = &self.trace.ops[t.operations[idx]];
+                    transcript::compression(
+                        &op.inputs.iter().map(|&wire| self.w[wire]).collect::<Vec<_>>(),
+                    )
+                },
+                &init_state,
+                &on_tile,
+                &merge,
+            );
+            acc = merge(acc, s_hash);
+        }
+        acc
+    }
+}
+
 impl CompiledTrace {
     pub fn new(trace: Trace) -> Self {
         let geometry = Geometry::for_trace(&trace);
@@ -2902,6 +3608,67 @@ impl CompiledTrace {
         let w = self.expanded_witness(w);
         let union = UnionInstance::new(&self.registry, self.counts.clone());
         let nu = self.registry.nu();
+        let m_bool = union.m_bool();
+        let use_streaming = nu >= 8
+            && union.num_boolean() > 0
+            && !union.has_element()
+            && m_bool >= 13
+            && m_bool - nu >= flock_core::pcs::LOG_PACKING
+            && self.circuit.dense_gate_bases(&union).is_some();
+        if use_streaming {
+            let prepare = prepare.elapsed();
+            let start = Instant::now();
+            let pack_start = Instant::now();
+            let mut q = flock_core::scratch::take_f128(union.committed_words());
+            let dense_words = union.dense_words();
+            q[dense_words..]
+                .par_chunks_mut(1 << 16)
+                .for_each(|c| c.fill(F128::ZERO));
+            {
+                let q_slots = union.boolean_dense_slot_slices(&mut q);
+                self.templates
+                    .par_iter()
+                    .zip(q_slots)
+                    .zip(&self.counts)
+                    .for_each(|((t, q_slot), &n_t)| {
+                        t.fill_z_dense_into(&self.trace, &w, n_t, q_slot);
+                    });
+            }
+            let pack = pack_start.elapsed();
+            let bool_circuits = self
+                .templates
+                .iter()
+                .map(|t| t.table.r1cs.csc_lincheck_circuit() as &dyn flock_core::lincheck::LincheckCircuit)
+                .collect::<Vec<_>>();
+            let dense_slots = union.boolean_dense_slots();
+            let ab_stream = CompiledTraceAbStream {
+                templates: &self.templates,
+                trace: &self.trace,
+                w: &w,
+                dense_slots: &dense_slots,
+                nu,
+            };
+            let (proof, commitment, _) = prove_fast_ligerito_union_circuit_streaming(
+                &union,
+                &self.circuit,
+                &public,
+                &self.params,
+                q,
+                &bool_circuits,
+                &ab_stream,
+                &mut FsChallenger::new(DOMAIN),
+            );
+            let bytes = bincode::serialize(&(proof, commitment)).unwrap();
+            let total = start.elapsed();
+            return (
+                bytes,
+                ProductionTiming {
+                    prepare_ns: prepare.as_nanos(),
+                    pack_ns: pack.as_nanos(),
+                    prove_ns: total.saturating_sub(pack).as_nanos(),
+                },
+            );
+        }
         let witness_span: Mutex<(Option<Instant>, Option<Instant>)> = Mutex::new((None, None));
         let inputs = self
             .templates
@@ -5578,6 +6345,79 @@ mod tests {
             public.len(),
             c.params.m
         );
+    }
+
+    #[test]
+    fn streaming_prove_matches_non_streaming_byte_identical() {
+        use crate::extension::{Context, Element, Fp2};
+        use ark_bn254::{Fq, Fq2};
+
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let fq = PrimeField::new(&b, BASE_MODULUS);
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        // > 256 Fp2Muls so nu >= 8 (and exercises both full & partial tiles + Blake3 hash!).
+        let x0 = Fp2::input(&ctx);
+        let y0 = Fp2::input(&ctx);
+        let mut acc = x0.mul(&ctx, &y0);
+        xs.push(x0);
+        ys.push(y0);
+        for _ in 0..260 {
+            let xi = Fp2::input(&ctx);
+            acc = acc.mul(&ctx, &xi);
+            xs.push(xi);
+        }
+        let inv = fq.inverse(&b, &acc.c0.0);
+        let _ = transcript::xof(&b, &inv.limbs[..2], 2);
+        let c = CompiledTrace::new(b.build());
+        assert!(c.registry.nu() >= 8, "expected nu >= 8, got {}", c.registry.nu());
+
+        let w = c.populate_witness(|w| {
+            xs[0].populate(w, Fq2::new(Fq::from(3u64), Fq::from(5u64)));
+            ys[0].populate(w, Fq2::new(Fq::from(7u64), Fq::from(11u64)));
+            for (i, xi) in xs.iter().enumerate().skip(1) {
+                xi.populate(w, Fq2::new(Fq::from((i * 2 + 1) as u64), Fq::from((i * 3 + 2) as u64)));
+            }
+        });
+
+        let variable = c.trace.public.iter().map(|&i| w[i]).collect::<Vec<_>>();
+        let public = c.public(&variable);
+        let expanded = c.expanded_witness(&w);
+        let union = UnionInstance::new(&c.registry, c.counts.clone());
+        let nu = c.registry.nu();
+
+        // Non-streaming oracle
+        let trace_ref = &c.trace;
+        let inputs = c
+            .templates
+            .iter()
+            .map(|t| {
+                let expanded = &expanded;
+                UnionSlotProverInput::in_place(
+                    move |dst| {
+                        t.fill_without_stripe(trace_ref, expanded, nu, dst);
+                        Vec::new()
+                    },
+                    t.table.r1cs.csc_lincheck_circuit(),
+                )
+            })
+            .collect();
+        let (proof_ref, commit_ref, _) = prove_fast_ligerito_union_circuit(
+            &union,
+            &c.circuit,
+            &public,
+            &c.params,
+            inputs,
+            vec![],
+            &mut FsChallenger::new(DOMAIN),
+        );
+        let bytes_ref = bincode::serialize(&(proof_ref, commit_ref)).unwrap();
+
+        // Streaming (production prove path)
+        let bytes_got = c.prove(&w);
+        assert_eq!(bytes_got, bytes_ref, "streaming prove must be byte-identical to non-streaming");
+        assert!(c.verify(&bytes_got, &variable));
     }
 
 }

@@ -1636,6 +1636,28 @@ pub(crate) unsafe fn accumulate_ab_and_c_packed_wide_x86_avx2(
     }
 }
 
+/// x86 AVX2+VPCLMULQDQ direct-`c_packed` two-bank C-only fold using
+/// pre-scaled `psi[k] = eq_lo * φ_8(2^k)` bit-slicing.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub(crate) unsafe fn accumulate_c_packed_only_wide_x86_avx2(
+    c_rows: &[[u8; ELL]; 1 << N_MEDIUM],
+    eq_lo_val: F128,
+    partial_c_0: &mut [WideAccX2; ELL / 2],
+    partial_c_1: &mut [WideAccX2; ELL / 2],
+) {
+    // SAFETY: cfg guarantees avx2+vpclmulqdq; fixed-size arrays match `ELL`/`N_MEDIUM`.
+    unsafe {
+        let psi = precompute_psi_x2(eq_lo_val);
+        accumulate_c_packed_with_psi_wide_avx2(c_rows, &psi, partial_c_0, partial_c_1);
+    }
+}
+
 /// x86 AVX2+VPCLMULQDQ convert-table fold for the two-bank C path.
 #[cfg(all(
     target_arch = "x86_64",
