@@ -868,3 +868,69 @@ fn identical_operations_on_identical_wires_are_emitted_once() {
         assert_eq!(curve, 4 * (2 * k + 7) + 8 * 5, "n={n}");
     }
 }
+
+#[test]
+fn small_n_geometry_and_prove_roundtrip() {
+    use snarkpack::circuit::{EnforcedAttempt, proof_preflight};
+    let attempt = EnforcedAttempt::current().expect("run under EnforcedAttempt");
+    let (vk, original, u) = fixture(include_str!("../testdata/ordinary-1.json"));
+    let r16 = include_bytes!("../testdata/snarkpack/aggregate-srs-r16.bin");
+    let pin: [u8; 32] = oracle::hash(b"srs", &[r16.to_vec()], 32)
+        .try_into()
+        .unwrap();
+    let srs = trust::decode_srs(r16, 16, pin).unwrap();
+    for n in [2usize, 4, 8, 16] {
+        let t = TrustedBundle::new(&vk, &srs, 16, n, pin).unwrap();
+        let c = Circuit::emit(&t).unwrap();
+        let g = Geometry::for_trace(&c.trace);
+        println!(
+            "GEOMETRY n={n} ops={} dense_words={} committed_words={} padded_bits={} capacity={} width_sum={}",
+            c.trace.ops.len(),
+            g.dense_words,
+            g.committed_words,
+            g.padded_bits,
+            g.capacity,
+            g.width_sum
+        );
+        if n <= 4 {
+            let originals = (0..n)
+                .map(|i| {
+                    let scale = Fr::from(i as u64 + 1);
+                    groth16::Proof {
+                        a: (original.a * scale).into_affine(),
+                        b: (original.b * scale.inverse().unwrap()).into_affine(),
+                        c: original.c,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let publics = vec![u.into_bigint().0; n].concat();
+            let p = native::aggregate(&t, &publics, &originals).unwrap();
+            let admission = proof_preflight(&g, &attempt).unwrap();
+            let compile_t0 = std::time::Instant::now();
+            let compiled = c.compile(admission).unwrap();
+            let compile_ms = compile_t0.elapsed().as_secs_f64() * 1000.0;
+            let out = compiled.prove(&t, &publics, &p).unwrap();
+            let prove_ms = (out.population_ns + out.backend_timing.prepare_ns + out.backend_timing.pack_ns + out.backend_timing.prove_ns) as f64 / 1e6;
+            let verify_t0 = std::time::Instant::now();
+            assert!(
+                compiled
+                    .verify(&t, &publics, &out.bytes, out.bytes.len() as u64)
+                    .unwrap()
+            );
+            let verify_ms = verify_t0.elapsed().as_secs_f64() * 1000.0;
+            let mut tampered = out.bytes.clone();
+            let mid = tampered.len() / 2;
+            tampered[mid] ^= 1;
+            assert!(
+                !compiled
+                    .verify(&t, &publics, &tampered, out.bytes.len() as u64)
+                    .unwrap_or(false)
+            );
+            println!(
+                "SMALL_N_PROVE n={n} compile_ms={compile_ms:.1} prove_ms={prove_ms:.1} outer_ms={:.1} verify_ms={verify_ms:.1} bytes={}",
+                out.backend_timing.prove_ns as f64 / 1e6,
+                out.bytes.len()
+            );
+        }
+    }
+}
