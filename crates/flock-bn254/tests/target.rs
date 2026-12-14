@@ -473,3 +473,62 @@ fn multi_pow_native_boundaries_and_aliases() {
         }
     }
 }
+
+#[test]
+fn multi_pow_n65536_chunk_width_32_bases() {
+    let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+    let d = Fr::from(flock_bn254::trace::SCALAR_SPLIT_D);
+    let scalars_pool = [
+        Fr::ZERO,
+        Fr::ONE,
+        -Fr::ONE,
+        Fr::from(2u64).pow([253]),
+        d - Fr::ONE,
+        d,
+        d + Fr::ONE,
+        Fr::from(0x1234_5678_9abc_def0u64),
+    ];
+    let bases_pool = [
+        Fq12::ONE,
+        prime,
+        prime.inverse().unwrap(),
+        prime.pow([7]),
+        prime.pow([19]),
+    ];
+
+    const COUNT: usize = 32; // N=65,536 => k=16 => 2*k=32 Gt terms => 4*k=64 split bases (16x4)
+    let b = CircuitBuilder::new();
+    let c = Context::new(&b);
+    let raw_bases: Vec<Fp12> = (0..COUNT).map(|_| Fp12::witness(&c)).collect();
+    let checked: Vec<Gt> = raw_bases.iter().map(|r| Gt::checked(&c, r)).collect();
+    let scalars: Vec<BigUint> = (0..COUNT).map(|_| BigUint::new_inout(&b, 4)).collect();
+    let terms: Vec<(&Gt, &BigUint)> = checked.iter().zip(&scalars).collect();
+    let out = Gt::multi_pow(&c, &terms);
+    let expected = Fp12::witness(&c);
+    out.value().assert_equal(&c, &expected);
+    let trace = b.build();
+
+    let mut w = trace.new_witness_filler();
+    let mut oracle = Fq12::ONE;
+    for i in 0..COUNT {
+        let bv = bases_pool[i % bases_pool.len()];
+        let sv = scalars_pool[(i * 3 + 1) % scalars_pool.len()];
+        raw_bases[i].populate(&mut w, bv);
+        scalars[i].populate_limbs(&mut w, &sv.into_bigint().0);
+        oracle *= bv.pow(sv.into_bigint());
+    }
+    expected.populate(&mut w, oracle);
+    trace.populate_wire_witness(&mut w);
+    assert_eq!(out.value().read(&w), oracle);
+    assert!(trace.satisfies(&w), "honest count=32");
+
+    let mut bad = w.clone();
+    expected.populate(&mut bad, oracle * prime);
+    trace.populate_wire_witness(&mut bad);
+    assert!(!trace.satisfies(&bad), "wrong output count=32");
+
+    let mut bad_alias = w.clone();
+    scalars[COUNT - 1].populate_limbs(&mut bad_alias, &flock_bn254::SCALAR_MODULUS);
+    trace.populate_wire_witness(&mut bad_alias);
+    assert!(!trace.satisfies(&bad_alias), "noncanonical alias count=32");
+}

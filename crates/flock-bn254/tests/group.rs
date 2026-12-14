@@ -537,3 +537,125 @@ fn multi_scalar_mul_boundaries_aliases_and_cost() {
     println!("G1_MSM_8 seq_inverses={seq_inv} multi_inverses={multi_inv}");
     assert!(multi_inv * 2 < seq_inv);
 }
+
+#[test]
+fn multi_scalar_mul_32_bases_and_double_2torsion_infinity() {
+    let g = G1Affine::generator();
+    let bases_pool = [
+        G1Affine::identity(),
+        g,
+        -g,
+        (g * Fr::from(7u64)).into_affine(),
+        (g * Fr::from(13u64)).into_affine(),
+        (g * Fr::from(29u64)).into_affine(),
+    ];
+    let scalars_pool = [
+        Fr::ZERO,
+        Fr::ONE,
+        -Fr::ONE,
+        Fr::from(2u64).pow([253]),
+        Fr::from(0x1234_5678_9abc_def0u64),
+        Fr::from(99u64),
+    ];
+
+    // 1. N=65,536 (k=16 => 2*k=32 G1 bases, 8x4 Select16 chunking width).
+    const COUNT: usize = 32;
+    {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let bases: Vec<Point<Fp>> = (0..COUNT)
+            .map(|_| {
+                let p = Point::<Fp>::input(&c);
+                p.assert_g1(&c);
+                p
+            })
+            .collect();
+        let scalars: Vec<BigUint> = (0..COUNT).map(|_| BigUint::new_inout(&b, 4)).collect();
+        let out = Point::multi_scalar_mul(&c, &bases, &scalars);
+        let expected = Point::<Fp>::input(&c);
+        out.x.assert_equal(&c, &expected.x);
+        out.y.assert_equal(&c, &expected.y);
+        let trace = b.build();
+
+        let mut w = trace.new_witness_filler();
+        let mut acc = ark_bn254::G1Projective::ZERO;
+        for i in 0..COUNT {
+            let p = bases_pool[i % bases_pool.len()];
+            let s = scalars_pool[(i * 3 + 1) % scalars_pool.len()];
+            bases[i].populate(
+                &mut w,
+                if p.infinity { Fq::ZERO } else { p.x },
+                if p.infinity { Fq::ZERO } else { p.y },
+            );
+            scalars[i].populate_limbs(&mut w, &s.into_bigint().0);
+            acc += p * s;
+        }
+        let acc = acc.into_affine();
+        let (ex, ey) = if acc.infinity {
+            (Fq::ZERO, Fq::ZERO)
+        } else {
+            (acc.x, acc.y)
+        };
+        expected.populate(&mut w, ex, ey);
+        trace.populate_wire_witness(&mut w);
+        assert_eq!(out.read(&w), (ex, ey));
+        assert!(trace.satisfies(&w), "honest count=32");
+
+        let mut bad = w.clone();
+        let wrong = (acc + g).into_affine();
+        expected.populate(
+            &mut bad,
+            if wrong.infinity { Fq::ZERO } else { wrong.x },
+            if wrong.infinity { Fq::ZERO } else { wrong.y },
+        );
+        trace.populate_wire_witness(&mut bad);
+        assert!(!trace.satisfies(&bad), "wrong output count=32");
+
+        let mut bad_alias = w.clone();
+        scalars[COUNT - 1].populate_limbs(&mut bad_alias, &flock_bn254::SCALAR_MODULUS);
+        trace.populate_wire_witness(&mut bad_alias);
+        assert!(!trace.satisfies(&bad_alias), "noncanonical alias count=32");
+    }
+
+    // 2. Explicit Point::double test on O = (0, 0), y == 0 2-torsion, and finite points.
+    {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let p1 = Point::<Fp>::input(&c);
+        let d1 = p1.double(&c);
+        let p2 = Point::<Fp2>::input(&c);
+        let d2 = p2.double(&c);
+        let trace = b.build();
+
+        let g2_doubled = (g.into_group() + g).into_affine();
+        for ((x, y), (ex, ey)) in [
+            ((Fq::ZERO, Fq::ZERO), (Fq::ZERO, Fq::ZERO)),
+            ((Fq::ONE, Fq::ZERO), (Fq::ZERO, Fq::ZERO)),
+            ((Fq::from(7u64), Fq::ZERO), (Fq::ZERO, Fq::ZERO)),
+            ((g.x, g.y), (g2_doubled.x, g2_doubled.y)),
+        ] {
+            let mut w = trace.new_witness_filler();
+            p1.populate(&mut w, x, y);
+            p2.populate(&mut w, Fq2::ZERO, Fq2::ZERO);
+            trace.populate_wire_witness(&mut w);
+            assert_eq!(d1.read(&w), (ex, ey), "Fp double ({x}, {y})");
+            assert_eq!(d2.read(&w), (Fq2::ZERO, Fq2::ZERO), "Fp2 double O");
+            assert!(trace.satisfies(&w));
+        }
+
+        let h = G2Affine::generator();
+        let h2_doubled = (h.into_group() + h).into_affine();
+        for ((x, y), (ex, ey)) in [
+            ((Fq2::ZERO, Fq2::ZERO), (Fq2::ZERO, Fq2::ZERO)),
+            ((Fq2::ONE, Fq2::ZERO), (Fq2::ZERO, Fq2::ZERO)),
+            ((h.x, h.y), (h2_doubled.x, h2_doubled.y)),
+        ] {
+            let mut w = trace.new_witness_filler();
+            p1.populate(&mut w, Fq::ZERO, Fq::ZERO);
+            p2.populate(&mut w, x, y);
+            trace.populate_wire_witness(&mut w);
+            assert_eq!(d2.read(&w), (ex, ey), "Fp2 double ({x}, {y})");
+            assert!(trace.satisfies(&w));
+        }
+    }
+}
