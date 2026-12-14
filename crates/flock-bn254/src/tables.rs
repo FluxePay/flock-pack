@@ -458,6 +458,100 @@ fn div2_std_fq(x: Fq) -> Fq {
     Fq::new_unchecked(BigInt::new(limbs))
 }
 
+/// Signed wNAF representation of a positive integer `p` with window `w >= 2`:
+/// returns `(shift, digit)` pairs with odd `digit` in `(-(1<<(w-1))..1<<(w-1))`
+/// such that `Σ digit * 2^shift == p`.
+fn wnaf_digits(p: &BigUint, w: usize) -> Vec<(usize, i64)> {
+    let mut n = p.clone();
+    let mut out = Vec::new();
+    let half = 1i64 << (w - 1);
+    let modulus = 1i64 << w;
+    let mask = (modulus - 1) as u64;
+    let mut shift = 0usize;
+    while n > BigUint::ZERO {
+        if n.bit(0) {
+            let low = (n.to_u64_digits().first().copied().unwrap_or(0) & mask) as i64;
+            let digit = if low >= half { low - modulus } else { low };
+            if digit >= 0 {
+                n -= digit as u64;
+            } else {
+                n += (-digit) as u64;
+            }
+            out.push((shift, digit));
+        }
+        n >>= 1;
+        shift += 1;
+    }
+    out
+}
+
+/// Precompute odd multiples `{1, 3, 5, 7, 9, 11, 13, 15} * q` for `w = 5` wNAF.
+fn odd_multiples_5(b: &mut BooleanBuilder, q: &[Expr]) -> [Vec<Expr>; 8] {
+    let n = q.len();
+    let shl_to = |shift: usize, len: usize| {
+        let mut out = vec![vec![]; len];
+        for (i, x) in q.iter().enumerate() {
+            if i + shift < len && !x.is_empty() {
+                out[i + shift] = x.clone();
+            }
+        }
+        out
+    };
+    let q1 = q.to_vec();
+    let q3 = b.add(&shl_to(0, n + 2), &shl_to(1, n + 2));
+    let q5 = b.add(&shl_to(0, n + 3), &shl_to(2, n + 3));
+    let q7 = b.sub(&shl_to(3, n + 3), &shl_to(0, n + 3));
+    let q8 = shl_to(3, n + 4);
+    let q9 = b.add(&q8, &shl_to(0, n + 4));
+    let q11 = {
+        let mut t = q3.clone();
+        t.resize(n + 4, vec![]);
+        b.add(&q8, &t)
+    };
+    let q13 = {
+        let mut t = q5.clone();
+        t.resize(n + 4, vec![]);
+        b.add(&q8, &t)
+    };
+    let q15 = b.sub(&shl_to(4, n + 4), &shl_to(0, n + 4));
+    [q1, q3, q5, q7, q9, q11, q13, q15]
+}
+
+/// Accumulate `+p * q` into `columns` (modulo `2^width`) using `w = 5` wNAF of `p`,
+/// updating `fixed` for negative digits.
+fn add_const_mul_wnaf(
+    b: &mut BooleanBuilder,
+    p: &BigUint,
+    multiples: &[Vec<Expr>; 8],
+    columns: &mut [Vec<Expr>],
+    fixed: &mut BigUint,
+) {
+    let width = columns.len();
+    let modulus = BigUint::from(1u32) << width;
+    let one = b.one();
+    for (shift, digit) in wnaf_digits(p, 5) {
+        let idx = (digit.unsigned_abs() as usize - 1) / 2;
+        let m = &multiples[idx];
+        let max_bits = m.len().min(width - shift);
+        for x in &m[max_bits..] {
+            b.zero(x.clone());
+        }
+        if digit > 0 {
+            for k in 0..max_bits {
+                if !m[k].is_empty() {
+                    columns[shift + k].push(m[k].clone());
+                }
+            }
+        } else {
+            for k in 0..max_bits {
+                columns[shift + k].push(b.xor(&m[k], &one));
+            }
+            let term_max = ((BigUint::from(1u32) << max_bits) - 1u32) << shift;
+            *fixed = (&*fixed + &modulus - (&term_max % &modulus)) % &modulus;
+        }
+    }
+}
+
 /// Fq-only exact joint reduction for (a+bu)(c+du), u²=-1.
 /// External 128-bit words: a,b,c,d in 0..16; r0,r1 in 16..24.
 /// Internal q0,q1 occupy raw Boolean bits 3072..3328 and 3328..3584.
@@ -490,10 +584,6 @@ impl Fp2MulTable {
             let bits = if i == 4 || i == 5 { 255 } else { 254 };
             for bit in &mut x[bits..] { b.zero(bit.clone()); bit.clear(); }
         }
-        let constant = |x: &BigUint, n: usize, one: usize| (0..n)
-            .map(|i| if x.bit(i as u64) { vec![one] } else { vec![] }).collect::<Vec<_>>();
-        let pp = constant(&p, 256, b.one);
-        let p2 = constant(&(&p * &p), 512, b.one);
         let mut s = b.add(&v[0], &v[1]);
         let mut t = b.add(&v[2], &v[3]);
         b.zero(s[255].clone()); b.zero(t[255].clone());
@@ -503,20 +593,51 @@ impl Fp2MulTable {
         let bb = b.mul(&v[1], &v[3]);
         let c = b.mul(&s, &t);
         for x in a[508..].iter().chain(&bb[508..]).chain(&c[510..]) { b.zero(x.clone()); }
-        let wide = |x: &[Expr]| { let mut x = x.to_vec(); x.resize(512, vec![]); x };
-        let q0p = b.mul(&v[4], &pp);
-        let q1p = b.mul(&v[5], &pp);
-        let lhs0 = b.add(&a, &p2);
-        let rhs0 = b.add(&bb, &q0p);
-        let rhs0 = b.add(&rhs0, &wide(&v[6]));
-        let rhs1 = b.add(&a, &bb);
-        let rhs1 = b.add(&rhs1, &q1p);
-        let rhs1 = b.add(&rhs1, &wide(&v[7]));
-        // add() constrains every final carry; equality covers all 512 bits.
-        for x in lhs0[510..].iter().chain(&rhs0[510..]).chain(&rhs1[510..]) { b.zero(x.clone()); }
-        for (x,y) in lhs0.iter().zip(&rhs0).chain(c.iter().zip(&rhs1)) {
-            let diff = b.xor(x,y); b.zero(diff);
+        let one = b.one();
+        // Eq 0: bb + q0*p + r0 - a - p^2 = 0 modulo 2^509.
+        // Since |bb + q0*p + r0 - a - p^2| < 2p^2 < 2^509, summing with ~a (508 bits)
+        // and fixed0 = 2^509 - (2^508 - 1 + p^2) lies strictly in (0, 2^510).
+        const WIDTH0: usize = 509;
+        let modulus0 = BigUint::from(1u32) << WIDTH0;
+        let max_a = (BigUint::from(1u32) << 508usize) - 1u32;
+        let mut fixed0 = &modulus0 - (&max_a + &p * &p);
+        let mut cols0 = vec![Vec::new(); WIDTH0];
+        for k in 0..508 {
+            if !bb[k].is_empty() { cols0[k].push(bb[k].clone()); }
+            cols0[k].push(b.xor(&a[k], &one));
         }
+        for k in 0..254 {
+            if !v[6][k].is_empty() { cols0[k].push(v[6][k].clone()); }
+        }
+        let q0_mults = odd_multiples_5(&mut b, &v[4][..255]);
+        add_const_mul_wnaf(&mut b, &p, &q0_mults, &mut cols0, &mut fixed0);
+        for (t, col) in cols0.iter_mut().enumerate() {
+            if fixed0.bit(t as u64) { col.push(one.clone()); }
+        }
+        b.zero_sum(cols0);
+
+        // Eq 1: a + bb + q1*p + r1 - c = 0 modulo 2^510.
+        // Since |a + bb + q1*p + r1 - c| < 4p^2 < 2^510, summing with ~c (510 bits)
+        // and fixed1 = 2^510 - (2^510 - 1) = 1 lies strictly in (0, 2^511).
+        const WIDTH1: usize = 510;
+        let mut fixed1 = BigUint::from(1u32);
+        let mut cols1 = vec![Vec::new(); WIDTH1];
+        for k in 0..508 {
+            if !a[k].is_empty() { cols1[k].push(a[k].clone()); }
+            if !bb[k].is_empty() { cols1[k].push(bb[k].clone()); }
+        }
+        for k in 0..254 {
+            if !v[7][k].is_empty() { cols1[k].push(v[7][k].clone()); }
+        }
+        let q1_mults = odd_multiples_5(&mut b, &v[5][..255]);
+        add_const_mul_wnaf(&mut b, &p, &q1_mults, &mut cols1, &mut fixed1);
+        for k in 0..510 {
+            cols1[k].push(b.xor(&c[k], &one));
+        }
+        for (t, col) in cols1.iter_mut().enumerate() {
+            if fixed1.bit(t as u64) { col.push(one.clone()); }
+        }
+        b.zero_sum(cols1);
         b
     }
     pub fn new() -> Self { Self { table: Self::builder().finish() } }
@@ -1730,32 +1851,61 @@ impl ArithmeticTable {
         assert!(p == crate::BASE_MODULUS || p == crate::SCALAR_MODULUS);
         let mut b = BooleanBuilder::new(1024);
         let value = |start| (start..start + 256).map(|i| vec![i]).collect::<Vec<_>>();
-        let a = value(0);
-        let c = value(256);
-        let q = value(512);
-        let r = value(768);
+        let mut a = value(0);
+        let mut c = value(256);
+        let mut q = value(512);
+        let mut r = value(768);
         for v in [&a, &c, &r] {
             b.canonical(v, &p);
         }
-        let pp = (0..256)
-            .map(|i| {
-                if (p[i / 64] >> (i % 64)) & 1 == 1 {
-                    b.one()
-                } else {
-                    vec![]
-                }
-            })
-            .collect::<Vec<_>>();
         let (lhs, rhs) = match kind {
             Kind::Mul => {
                 b.canonical(&q, &p);
+                for v in [&mut a, &mut c, &mut q, &mut r] {
+                    for bit in &mut v[254..] {
+                        b.zero(bit.clone());
+                        bit.clear();
+                    }
+                }
                 let lhs = b.mul(&a, &c);
-                let qp = b.mul(&q, &pp);
-                let mut rr = r;
-                rr.resize(512, vec![]);
-                (lhs, b.add(&qp, &rr))
+                for x in &lhs[508..] {
+                    b.zero(x.clone());
+                }
+                let one = b.one();
+                // q*p + r - a*c = 0 modulo 2^508; |q*p + r - a*c| < p^2 < 2^508,
+                // so adding ~lhs (508 bits) and fixed = 1 lies strictly in (0, 2^509).
+                const WIDTH: usize = 508;
+                let p_int = crate::trace::integer(&p);
+                let mut fixed = BigUint::from(1u32);
+                let mut columns = vec![Vec::new(); WIDTH];
+                let q_mults = odd_multiples_5(&mut b, &q[..254]);
+                add_const_mul_wnaf(&mut b, &p_int, &q_mults, &mut columns, &mut fixed);
+                for k in 0..254 {
+                    if !r[k].is_empty() {
+                        columns[k].push(r[k].clone());
+                    }
+                }
+                for k in 0..WIDTH {
+                    columns[k].push(b.xor(&lhs[k], &one));
+                }
+                for (t, col) in columns.iter_mut().enumerate() {
+                    if fixed.bit(t as u64) {
+                        col.push(one.clone());
+                    }
+                }
+                b.zero_sum(columns);
+                return b;
             }
             Kind::Add | Kind::Sub => {
+                let pp = (0..256)
+                    .map(|i| {
+                        if (p[i / 64] >> (i % 64)) & 1 == 1 {
+                            b.one()
+                        } else {
+                            vec![]
+                        }
+                    })
+                    .collect::<Vec<_>>();
                 for bit in &q[1..] {
                     b.zero(bit.clone());
                 }
@@ -2178,11 +2328,11 @@ mod attacks {
         let p = crate::BASE_MODULUS;
         let r = crate::SCALAR_MODULUS;
         let tables: [(&str, BooleanBuilder, [usize; 4]); 8] = [
-            ("fp2_mul", Fp2MulTable::builder(), [233_393, 208_806, 19_380, 1_622]),
-            ("base_mul", ArithmeticTable::builder(Kind::Mul, p), [85_020, 75_859, 7_396, 740]),
+            ("fp2_mul", Fp2MulTable::builder(), [216_923, 196_139, 15_794, 1_405]),
+            ("base_mul", ArithmeticTable::builder(Kind::Mul, p), [76_695, 69_590, 5_438, 642]),
             ("base_add", ArithmeticTable::builder(Kind::Add, p), [2_817, 1_277, 0, 515]),
             ("base_sub", ArithmeticTable::builder(Kind::Sub, p), [2_817, 1_277, 0, 515]),
-            ("scalar_mul", ArithmeticTable::builder(Kind::Mul, r), [84_587, 75_565, 7_262, 735]),
+            ("scalar_mul", ArithmeticTable::builder(Kind::Mul, r), [75_245, 68_284, 5_294, 642]),
             ("fp2_nonresidue", Fp2NonresidueTable::builder(), [6_036, 3_448, 0, 531]),
             ("fp6_evaluation", LinearTable::builder(6, &FP6_EVALUATION), [18_260, 10_527, 0, 1_576]),
             ("fp6_interpolation", LinearTable::builder(10, &FP6_INTERPOLATION), [33_443, 23_423, 187, 1_608]),
@@ -2217,6 +2367,57 @@ mod attacks {
             }
             table.table.fill(&mut z);
             assert!(!table.satisfies(&z));
+        }
+    }
+    #[test]
+    fn wnaf_decomposition_and_mul_boundary_soundness() {
+        use num_bigint::BigInt;
+        for modulus in [crate::BASE_MODULUS, crate::SCALAR_MODULUS] {
+            let p = crate::trace::integer(&modulus);
+            let digits = wnaf_digits(&p, 5);
+            let mut sum = BigInt::from(0);
+            let mut prev_shift: Option<usize> = None;
+            for &(shift, digit) in &digits {
+                assert!(digit.abs() <= 15 && digit % 2 != 0);
+                if let Some(prev) = prev_shift {
+                    assert!(shift >= prev + 5);
+                }
+                prev_shift = Some(shift);
+                sum += BigInt::from(digit) << shift;
+            }
+            assert_eq!(sum, BigInt::from(p.clone()));
+
+            let table = ArithmeticTable::new(Kind::Mul, modulus);
+            let one = BigUint::from(1u32);
+            let max = &p - 1u32;
+            for (a, b) in [
+                (BigUint::ZERO, BigUint::ZERO),
+                (one.clone(), max.clone()),
+                (max.clone(), max.clone()),
+                ((&one << 253usize) - 1u32, max.clone()),
+            ] {
+                let z = table.witness(&a, &b);
+                assert!(table.satisfies(&z));
+                // Faulty internal producer gate (rehinting downstream) must reject.
+                for bit in (1025..table.table.gates.len()).step_by(2999) {
+                    if !matches!(table.table.gates[bit], Gate::Product(_, _) | Gate::Linear(_)) {
+                        continue;
+                    }
+                    let mut bad = z.clone();
+                    bad[bit] ^= true;
+                    for i in bit + 1..table.table.gates.len() {
+                        bad[i] = match &table.table.gates[i] {
+                            Gate::Product(x, y) => {
+                                BooleanTable::eval(x, &bad) & BooleanTable::eval(y, &bad)
+                            }
+                            Gate::Linear(x) => BooleanTable::eval(x, &bad),
+                            Gate::Zero(_) => false,
+                            Gate::Input => bad[i],
+                        };
+                    }
+                    assert!(!table.satisfies(&bad), "faulty gate {bit}");
+                }
+            }
         }
     }
 }
