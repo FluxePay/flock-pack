@@ -3769,4 +3769,233 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn streamed_l0_r0_open_batch_merged_and_verify_bit_identical() {
+        use super::{AffineL0, ProverConfig, VerifierConfig, prove_affine_l0};
+        use crate::{
+            challenger::FsChallenger,
+            pcs::{
+                DirectEqInd, OpeningGrinding, PackedDirectClaim, PackedDirectClaimRef,
+                PaddingSpec,
+                commit::{PcsParams, commit_lane_major, commit_lane_major_streaming},
+                ligerito::LigeritoProfile,
+                open_batch_merged, verify_batch_merged,
+            },
+        };
+        let (m, log_inv_rate, log_batch_size, t, live) = (16usize, 2usize, 4usize, 11usize, 9usize);
+        let params = PcsParams {
+            m,
+            log_inv_rate,
+            log_batch_size,
+            profile: LigeritoProfile::FastAffine,
+            num_lanes: Some(t),
+            merkle_hash: crate::merkle::HashKind::Blake3,
+        };
+        let log_n = params.log_msg_len(); // 9
+        let c0 = params.log_dim(); // 5
+        let d = 1usize << c0;
+        let mut q = vec![F128::ZERO; 1usize << log_n];
+        for lane in 0..live {
+            for p in 0..d {
+                let x = ((lane as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ ((p as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    ^ 7;
+                q[lane * d + p] = F128::new(x, x.rotate_left(17) ^ 0x2468);
+            }
+        }
+
+        let (c_ref, pd_ref) = commit_lane_major(&q, &params);
+        let (c_stream, pd_stream) = commit_lane_major_streaming(&q, &params);
+        assert_eq!(c_ref.cap, c_stream.cap);
+        assert_eq!(pd_ref.merkle_tree, pd_stream.merkle_tree);
+        assert!(pd_stream.codeword.is_empty());
+
+        let q0 = crate::pcs::ligerito::udr_queries(log_inv_rate);
+
+        // 1. Direct `prove_affine_l0` with `r == 0`: covers `li == r == 0` streamed L0 opening.
+        let r0_cfg = ProverConfig {
+            log_inv_rates: vec![log_inv_rate],
+            recursive_steps: 0,
+            initial_log_msg_cols: c0,
+            initial_log_num_interleaved: log_batch_size,
+            initial_k: log_batch_size,
+            recursive_log_msg_cols: vec![],
+            recursive_ks: vec![],
+            queries: vec![q0],
+            grinding_bits: vec![0],
+            fold_grinding_bits: vec![0],
+            claim_batch_grinding_bits: vec![0],
+            consistency_batch_grinding_bits: vec![0],
+            ood_samples: vec![1],
+            merkle_hash: params.merkle_hash,
+            stratified: vec![],
+        }
+        .with_default_stratified();
+        let point: Vec<F128> = (0..log_n)
+            .map(|i| F128::new(0x1111_0000 + i as u64, 0x2222_0000 + i as u64))
+            .collect();
+        let gamma = F128::new(0xDEAD_BEEF, 0xCAFE_BABE);
+        let eq_r0 = build_eq_table(&point);
+        let target_r0 = gamma
+            * q.iter()
+                .zip(&eq_r0)
+                .fold(F128::ZERO, |acc, (&a, &b)| acc + a * b);
+        let mut ch_r0_ref = FsChallenger::new(b"streamed-l0-r0-direct");
+        let mut ch_r0_stream = FsChallenger::new(b"streamed-l0-r0-direct");
+        let apf_ref = prove_affine_l0(
+            &r0_cfg,
+            AffineL0::Lanes {
+                witness: q.clone(),
+                point: point.clone(),
+                gamma,
+                seeded_stats: None,
+                num_lanes: t,
+            },
+            target_r0,
+            &pd_ref.codeword,
+            &pd_ref.merkle_tree,
+            &mut ch_r0_ref,
+        );
+        let apf_stream = prove_affine_l0(
+            &r0_cfg,
+            AffineL0::Lanes {
+                witness: q.clone(),
+                point,
+                gamma,
+                seeded_stats: None,
+                num_lanes: t,
+            },
+            target_r0,
+            &pd_stream.codeword,
+            &pd_stream.merkle_tree,
+            &mut ch_r0_stream,
+        );
+        assert_eq!(apf_ref.yr, apf_stream.yr);
+        assert_eq!(apf_ref.openings.len(), 1);
+        assert_eq!(apf_stream.openings.len(), 1);
+        assert_eq!(
+            apf_ref.openings[0].opened_rows, apf_stream.openings[0].opened_rows,
+            "r == 0 streamed L0 opened rows diverged"
+        );
+        assert_eq!(
+            apf_ref.openings[0].merkle_proof, apf_stream.openings[0].merkle_proof,
+            "r == 0 streamed L0 merkle proof diverged"
+        );
+
+        // 2. Full `open_batch_merged` + `verify_batch_merged` at `m = 16` (`r == 1`, minimal merged affine).
+        let lig_p = ProverConfig {
+            log_inv_rates: vec![log_inv_rate, log_inv_rate + 2],
+            recursive_steps: 1,
+            initial_log_msg_cols: c0,
+            initial_log_num_interleaved: log_batch_size,
+            initial_k: log_batch_size,
+            recursive_log_msg_cols: vec![c0 - 2],
+            recursive_ks: vec![2],
+            queries: vec![q0, crate::pcs::ligerito::udr_queries(log_inv_rate + 2)],
+            grinding_bits: vec![0, 0],
+            fold_grinding_bits: vec![0, 0],
+            claim_batch_grinding_bits: vec![0, 0],
+            consistency_batch_grinding_bits: vec![0, 0],
+            ood_samples: vec![1, 1],
+            merkle_hash: params.merkle_hash,
+            stratified: vec![],
+        }
+        .with_default_stratified();
+        let lig_v = VerifierConfig {
+            log_inv_rates: lig_p.log_inv_rates.clone(),
+            recursive_steps: lig_p.recursive_steps,
+            initial_log_msg_cols: lig_p.initial_log_msg_cols,
+            initial_log_num_interleaved: lig_p.initial_log_num_interleaved,
+            initial_k: lig_p.initial_k,
+            recursive_log_msg_cols: lig_p.recursive_log_msg_cols.clone(),
+            recursive_ks: lig_p.recursive_ks.clone(),
+            queries: lig_p.queries.clone(),
+            grinding_bits: lig_p.grinding_bits.clone(),
+            fold_grinding_bits: lig_p.fold_grinding_bits.clone(),
+            claim_batch_grinding_bits: lig_p.claim_batch_grinding_bits.clone(),
+            consistency_batch_grinding_bits: lig_p.consistency_batch_grinding_bits.clone(),
+            ood_samples: lig_p.ood_samples.clone(),
+            merkle_hash: lig_p.merkle_hash,
+            stratified: lig_p.stratified.clone(),
+        };
+
+        let n_log = 5usize;
+        let k_cols = 1usize << (log_n - n_log);
+        let live_cols = (t * d) / (1usize << n_log);
+        let mut heights = vec![1u64 << n_log; live_cols];
+        heights.resize(k_cols, 0);
+        let full_pt: Vec<F128> = (0..log_n)
+            .map(|i| F128::new(0x1111_0000 + i as u64, 0x2222_0000 + i as u64))
+            .collect();
+        let eq = build_eq_table(&full_pt);
+        let val = q
+            .iter()
+            .zip(&eq)
+            .fold(F128::ZERO, |acc, (&a, &b)| acc + a * b);
+        let pd_claim = PackedDirectClaim {
+            point: full_pt.clone(),
+            value: val,
+            eq_ind: DirectEqInd::EqPoint(full_pt.clone()),
+        };
+        let pd_claim_ref = PackedDirectClaimRef {
+            point: &full_pt,
+            value: val,
+        };
+
+        let mut ch_ref = FsChallenger::new(b"streamed-l0-m16-test");
+        let mut ch_stream = FsChallenger::new(b"streamed-l0-m16-test");
+        let pf_ref = open_batch_merged(
+            q.clone(),
+            None,
+            &pd_ref,
+            &c_ref,
+            &[],
+            &[],
+            &[],
+            &[pd_claim.clone()],
+            &PaddingSpec::dense(m),
+            &heights,
+            n_log,
+            &lig_p,
+            OpeningGrinding::disabled(),
+            &mut ch_ref,
+        );
+        let pf_stream = open_batch_merged(
+            q,
+            None,
+            &pd_stream,
+            &c_stream,
+            &[],
+            &[],
+            &[],
+            &[pd_claim],
+            &PaddingSpec::dense(m),
+            &heights,
+            n_log,
+            &lig_p,
+            OpeningGrinding::disabled(),
+            &mut ch_stream,
+        );
+        assert_eq!(
+            pf_ref.inner.ligerito, pf_stream.inner.ligerito,
+            "m=16 streamed L0 affine proof diverged from materialized codeword"
+        );
+
+        let mut ch_v = FsChallenger::new(b"streamed-l0-m16-test");
+        verify_batch_merged(
+            &c_stream,
+            &[],
+            &[] as &[crate::pcs::SkipPoint],
+            &[],
+            &[pd_claim_ref],
+            &heights,
+            n_log,
+            &pf_stream,
+            &lig_v,
+            OpeningGrinding::disabled(),
+            &mut ch_v,
+        )
+        .expect("m=16 streamed L0 affine proof must verify");
+    }
 }

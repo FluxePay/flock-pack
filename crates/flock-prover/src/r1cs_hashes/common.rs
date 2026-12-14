@@ -1228,9 +1228,9 @@ where
                     let rz = &mut rz_all[i * u64_per_block..(i + 1) * u64_per_block];
                     let ra = &mut ra_all[i * u64_per_block..(i + 1) * u64_per_block];
                     let rb = &mut rb_all[i * u64_per_block..(i + 1) * u64_per_block];
-                    rz[..useful_words].fill([0u64; BM_V]);
-                    ra[..useful_words].fill([0u64; BM_V]);
-                    rb[..useful_words].fill([0u64; BM_V]);
+                    rz[..useful_chunks * 2].fill([0u64; BM_V]);
+                    ra[..useful_chunks * 2].fill([0u64; BM_V]);
+                    rb[..useful_chunks * 2].fill([0u64; BM_V]);
                     let o0 = g * BM_V;
                     let live = n_declared.saturating_sub(o0).min(BM_V);
                     let items: [S; BM_V] = from_fn(|j| get_input((o0 + j).min(n_declared - 1)));

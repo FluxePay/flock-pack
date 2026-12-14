@@ -6526,7 +6526,25 @@ mod tests {
         }
         let inv = fq.inverse(&b, &acc.c0.0);
         let _ = transcript::xof(&b, &inv.limbs[..2], 2);
-        let c = CompiledTrace::new(b.build());
+        let trace_compact = b.build();
+        let geometry = Geometry::for_trace(&trace_compact);
+
+        let b2 = CircuitBuilder::new();
+        let ctx2 = Context::new(&b2);
+        let fq2 = PrimeField::new(&b2, BASE_MODULUS);
+        let mut xs2 = Vec::new();
+        let x0_2 = Fp2::input(&ctx2);
+        let y0_2 = Fp2::input(&ctx2);
+        let mut acc2 = x0_2.mul(&ctx2, &y0_2);
+        xs2.push(x0_2);
+        for _ in 0..260 {
+            let xi = Fp2::input(&ctx2);
+            acc2 = acc2.mul(&ctx2, &xi);
+            xs2.push(xi);
+        }
+        let inv2 = fq2.inverse(&b2, &acc2.c0.0);
+        let _ = transcript::xof(&b2, &inv2.limbs[..2], 2);
+        let c = CompiledTrace::new(b2.build());
         assert!(c.registry.nu() >= 8, "expected nu >= 8, got {}", c.registry.nu());
 
         let w = c.populate_witness(|w| {
@@ -6570,10 +6588,18 @@ mod tests {
         );
         let bytes_ref = bincode::serialize(&(proof_ref, commit_ref)).unwrap();
 
-        // Streaming (production prove path)
+        // Streaming (production prove path) via both CompiledTrace::new and new_with_geometry.
         let bytes_got = c.prove(&w);
         assert_eq!(bytes_got, bytes_ref, "streaming prove must be byte-identical to non-streaming");
         assert!(c.verify(&bytes_got, &variable));
+
+        let c_compact = CompiledTrace::new_with_geometry(trace_compact, &geometry);
+        let bytes_compact = c_compact.prove(&w);
+        assert_eq!(
+            bytes_compact, bytes_ref,
+            "new_with_geometry streaming prove at nu >= 8 must be byte-identical to non-streaming"
+        );
+        assert!(c_compact.verify(&bytes_compact, &variable));
     }
 
     #[test]
