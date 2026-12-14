@@ -11,8 +11,10 @@ use rayon::{
     },
 };
 
+#[cfg(target_os = "macos")]
+use crate::all_core_pool;
 use crate::{
-    all_core_pool,
+    all_core_install,
     lincheck::{F128, build_sum_table},
     perf_core_count_cached,
 };
@@ -421,7 +423,7 @@ pub fn partial_fold_packed_z_neon_oblock_padded(
 }
 
 /// All-core (P+E) sibling of [`partial_fold_packed_z_neon_oblock_padded`] —
-/// bit-identical result, run on [`crate::all_core_pool`] with **dynamic** tile
+/// bit-identical result, run via [`crate::all_core_install`] with **dynamic** tile
 /// assignment. oblock's static one-band-per-worker split assumes homogeneous
 /// workers; on a mixed P+E pool an E-core's band would straggle the join and
 /// erase the extra-core win. Here every worker pulls the next tile off a
@@ -466,9 +468,8 @@ pub fn partial_fold_packed_z_neon_allcore_padded(
         return vec![F128::ZERO; k];
     }
 
-    let pool = all_core_pool();
     let next_tile = AtomicUsize::new(0);
-    let partials: Vec<Vec<F128>> = pool.broadcast(|_| {
+    let worker = || {
         let mut partial = vec![F128::ZERO; k];
         // TILE_T × 256 F128 = 32 KB tables, L1-resident, built once per tile.
         let mut tables = vec![F128::ZERO; TILE_T * 256];
@@ -502,14 +503,18 @@ pub fn partial_fold_packed_z_neon_allcore_padded(
             }
         }
         partial
-    });
+    };
+    #[cfg(target_os = "macos")]
+    let partials: Vec<Vec<F128>> = all_core_pool().broadcast(|_| worker());
+    #[cfg(not(target_os = "macos"))]
+    let partials: Vec<Vec<F128>> = rayon::broadcast(|_| worker());
 
     // XOR-reduce the per-worker partials: parallel over columns, sequential over
     // workers so each partial is streamed once (cache-friendly, ≤ p·256 KB).
     let mut iter = partials.into_iter();
     let mut out = iter.next().expect("pool has ≥ 1 worker");
     for chunk in iter {
-        pool.install(|| {
+        all_core_install(|| {
             out.par_iter_mut()
                 .zip(chunk.par_iter())
                 .for_each(|(o, s)| *o += *s);

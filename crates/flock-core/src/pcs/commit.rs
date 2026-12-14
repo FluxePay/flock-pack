@@ -25,7 +25,7 @@ use rayon::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    alloc_maybe_uninit_vec, alloc_zeroed_vec, assume_init_vec,
+    alloc_maybe_uninit_vec, assume_init_vec,
     element_r1cs::Grinding,
     field::F128,
     lincheck::LincheckGrinding,
@@ -42,7 +42,7 @@ use crate::{
         stratified::LevelSchedule,
     },
     product_gkr::BatchedGrinding,
-    scratch::{give_f128, take_f128, try_take_f128},
+    scratch::{SlabBuf, give_f128, give_hash, slab_take_f128, take_f128, take_hash, try_take_f128},
     zerocheck::ZerocheckGrinding,
 };
 
@@ -310,6 +310,7 @@ pub struct ProverData {
 impl Drop for ProverData {
     fn drop(&mut self) {
         give_f128(take(&mut self.codeword));
+        give_hash(take(&mut self.merkle_tree));
     }
 }
 
@@ -461,7 +462,7 @@ fn commit_into_pipelined(
     // hashes exactly `log2(len)` local parent levels, and the tree is
     // finished from the shallowest level any job reached.
     let job_leaves = (1usize << 10).min(n_leaves);
-    let mut tree: Vec<Hash> = alloc_zeroed_vec(2 * n_leaves - 1);
+    let mut tree: Vec<Hash> = take_hash(2 * n_leaves - 1);
     let min_local_levels = AtomicUsize::new(usize::MAX);
 
     let t_ntt = std::time::Instant::now();
@@ -696,12 +697,13 @@ pub fn commit_lane_major(q: &[F128], params: &PcsParams) -> (Commitment, ProverD
     params.validate();
     let lanes = 1usize << params.log_batch_size;
     let t = params.num_ntts();
-    assert_eq!(
-        q.len(),
-        1usize << params.log_msg_len(),
-        "lane-major message must be the full padded stack"
+    let d = 1usize << params.log_dim();
+    assert!(t <= lanes, "num_ntts {t} exceeds 2^log_batch_size={lanes}");
+    assert!(
+        q.len() >= t * d && q.len() <= (1usize << params.log_msg_len()) && q.len().is_multiple_of(d),
+        "lane-major message length {} invalid for t={t}, d={d}",
+        q.len()
     );
-    let d = q.len() >> params.log_batch_size;
     debug_assert!(
         q[t * d..].iter().all(|w| w.is_zero()),
         "lanes >= num_lanes must be identically zero"
@@ -742,7 +744,7 @@ pub fn commit_lane_major(q: &[F128], params: &PcsParams) -> (Commitment, ProverD
         use std::sync::atomic::{AtomicUsize, Ordering};
         let n_leaves = params.n_leaves();
         let leaf_size = params.leaf_size_bytes();
-        let mut tree: Vec<Hash> = alloc_zeroed_vec(2 * n_leaves - 1);
+        let mut tree: Vec<Hash> = take_hash(2 * n_leaves - 1);
         let min_local_levels = AtomicUsize::new(usize::MAX);
         let tree_ptr = tree.as_mut_ptr() as usize;
 
@@ -854,12 +856,14 @@ pub fn commit_lane_major_streaming(q: &[F128], params: &PcsParams) -> (Commitmen
     if params.merkle_hash != HashKind::Blake3 || t > 64 || t == 0 {
         return commit_lane_major(q, params);
     }
-    assert_eq!(
-        q.len(),
-        1usize << params.log_msg_len(),
-        "lane-major message must be the full padded stack"
+    let lanes = 1usize << params.log_batch_size;
+    let d = 1usize << params.log_dim();
+    assert!(t <= lanes, "num_ntts {t} exceeds 2^log_batch_size={lanes}");
+    assert!(
+        q.len() >= t * d && q.len() <= (1usize << params.log_msg_len()) && q.len().is_multiple_of(d),
+        "lane-major message length {} invalid for t={t}, d={d}",
+        q.len()
     );
-    let d = q.len() >> params.log_batch_size;
     debug_assert!(
         q[t * d..].iter().all(|w| w.is_zero()),
         "lanes >= num_lanes must be identically zero"
@@ -876,7 +880,7 @@ pub fn commit_lane_major_streaming(q: &[F128], params: &PcsParams) -> (Commitmen
 
     let n_leaves = params.n_leaves();
     debug_assert_eq!(n_leaves, params.n_positions());
-    let mut tree: Vec<Hash> = alloc_zeroed_vec(2 * n_leaves - 1);
+    let mut tree: Vec<Hash> = take_hash(2 * n_leaves - 1);
     let iv = merkle::blake3_iv_hash();
     let inline_fuse = live > 0 && n_leaves >= 256;
     if !inline_fuse {
@@ -886,9 +890,9 @@ pub fn commit_lane_major_streaming(q: &[F128], params: &PcsParams) -> (Commitmen
     let ntt = AdditiveNttF128::standard(params.k_code());
     let first_batch_lanes = t.min(4);
     let mut batch_buf = if live > 0 {
-        take_f128(first_batch_lanes * n_leaves)
+        slab_take_f128(first_batch_lanes * n_leaves)
     } else {
-        Vec::new()
+        SlabBuf::empty()
     };
 
     let n_batches = t.div_ceil(4);
@@ -1005,9 +1009,7 @@ pub fn commit_lane_major_streaming(q: &[F128], params: &PcsParams) -> (Commitmen
             );
         }
     }
-    if batch_buf.capacity() > 0 {
-        give_f128(batch_buf);
-    }
+    drop(batch_buf);
 
     let merkle_tree = merkle::merkle_tree_from_prehashed_level(
         tree,
@@ -1872,6 +1874,25 @@ mod tests {
                     pd_stream.merkle_tree, pd_ref.merkle_tree,
                     "merkle_tree diverged m={m} t={t} live={live_lanes}"
                 );
+                if lane_opt.is_some() {
+                    let q_live = &q[..t * d];
+                    let (c_live, pd_live) = commit_lane_major(q_live, &params);
+                    let (c_live_stream, pd_live_stream) =
+                        commit_lane_major_streaming(q_live, &params);
+                    assert_eq!(c_live.cap, c_ref.cap, "live-lane cap diverged");
+                    assert_eq!(
+                        pd_live.merkle_tree, pd_ref.merkle_tree,
+                        "live-lane tree diverged"
+                    );
+                    assert_eq!(
+                        c_live_stream.cap, c_ref.cap,
+                        "live-lane streaming cap diverged"
+                    );
+                    assert_eq!(
+                        pd_live_stream.merkle_tree, pd_ref.merkle_tree,
+                        "live-lane streaming tree diverged"
+                    );
+                }
             }
         }
     }

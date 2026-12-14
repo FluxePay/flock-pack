@@ -1,22 +1,30 @@
 //! Shared parallel execution resources.
 
-use std::{
-    env::var,
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
-    thread::{available_parallelism, scope},
+#[cfg(target_os = "macos")]
+use std::env::var;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
 };
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
+use std::thread::scope;
+#[cfg(target_os = "macos")]
+use std::thread::available_parallelism;
 
-use rayon::{ThreadPool, ThreadPoolBuilder, current_num_threads, scope as rayon_scope};
+use rayon::{current_num_threads, scope as rayon_scope};
+#[cfg(target_os = "macos")]
+use rayon::{ThreadPool, ThreadPoolBuilder};
 
+#[cfg(target_os = "macos")]
 static ALL_CORE_POOL: OnceLock<ThreadPool> = OnceLock::new();
 
 /// Size the all-core pool explicitly, before its first use. For embedders
 /// (an iOS app, say) that cannot set `RAYON_NUM_THREADS` and want to measure
-/// pool sizes on the device. Returns `false` if the pool was already built,
+/// pool sizes on the device. Returns `false` if the pool was already built
+/// (or on non-macOS targets where no separate all-core pool is constructed),
 /// in which case the existing size stands.
+#[cfg(target_os = "macos")]
 pub fn init_all_core_pool(threads: usize) -> bool {
     assert!(threads > 0, "the all-core pool needs at least one thread");
     ALL_CORE_POOL
@@ -28,6 +36,13 @@ pub fn init_all_core_pool(threads: usize) -> bool {
                 .expect("failed to build the all-core rayon pool"),
         )
         .is_ok()
+}
+
+/// Non-macOS no-op: no duplicate `ALL_CORE_POOL` is constructed, so Linux runs
+/// stay on Rayon's global pool without doubling thread counts.
+#[cfg(not(target_os = "macos"))]
+pub fn init_all_core_pool(_threads: usize) -> bool {
+    false
 }
 
 /// Dedicated all-core (P+E) rayon pool for flat, fine-grained parallel-for
@@ -44,6 +59,7 @@ pub fn init_all_core_pool(threads: usize) -> bool {
 /// parity tests and ST bench conventions stay single-threaded). Exactly one
 /// such pool may exist per process — a second copy oversubscribes the cores
 /// it shares with the first, which is why this crate owns it.
+#[cfg(target_os = "macos")]
 pub fn all_core_pool() -> &'static ThreadPool {
     ALL_CORE_POOL.get_or_init(|| {
         let threads = var("RAYON_NUM_THREADS")
@@ -61,6 +77,32 @@ pub fn all_core_pool() -> &'static ThreadPool {
             .build()
             .expect("failed to build the all-core rayon pool")
     })
+}
+
+/// Run `f` on the all-core pool (on macOS) or directly via Rayon's global
+/// pool (inline if already inside a Rayon worker) on other platforms.
+pub fn all_core_install<F: FnOnce() -> R + Send, R: Send>(f: F) -> R {
+    #[cfg(target_os = "macos")]
+    {
+        all_core_pool().install(f)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        f()
+    }
+}
+
+/// Thread count of the all-core pool (on macOS) or Rayon's global pool (on
+/// other platforms).
+pub fn all_core_num_threads() -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        all_core_pool().current_num_threads()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        current_num_threads()
+    }
 }
 
 /// Tag the current thread as utility QoS (`QOS_CLASS_UTILITY = 0x11`). On

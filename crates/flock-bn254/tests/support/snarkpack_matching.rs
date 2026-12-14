@@ -29,7 +29,7 @@ fn fixture(text: &str) -> (VerificationKey, Proof, Fr) {
             beta: g2(&v["beta"]),
             gamma: g2(&v["gamma"]),
             delta: g2(&v["delta"]),
-            k: [g1(&v["K"][0]), g1(&v["K"][1])],
+            k: vec![g1(&v["K"][0]), g1(&v["K"][1])],
         },
         Proof {
             a: g1(&v["A"]),
@@ -87,12 +87,15 @@ fn distinct(p: &Proof, n: usize) -> Vec<Proof> {
 }
 fn native_recording(t: &TrustedBundle, p: &Aggregate, publics: &[u64]) -> NativeTranscript {
     let mut transcript = NativeTranscript::new(t, publics).unwrap();
-    let input = t
-        .publics(publics)
-        .unwrap()
-        .into_iter()
-        .map(|v| vec![native::scalar(v)])
-        .collect::<Vec<_>>();
+    let flat = t.publics(publics).unwrap();
+    let l = t.l();
+    let input = if l == 0 {
+        vec![Vec::new(); t.n()]
+    } else {
+        flat.chunks_exact(l)
+            .map(|row| row.iter().copied().map(native::scalar).collect())
+            .collect()
+    };
     snarkpack_native::verify_aggregate_proof(
         &t.verifier,
         &ark04_groth16::prepare_verifying_key(&t.vk),
@@ -526,4 +529,110 @@ fn complete_old_firstcross_adaptive_attack_and_new_rejection() {
     let mut o = oracle::Oracle::new(oracle::statement(&vk, &s, 2, &publics));
     let after = oracle::schedule(&mut o, &bad)[2];
     assert_ne!(before, after);
+}
+
+#[test]
+fn multi_pi_transcript_and_native_parity_zero_two_four() {
+    let s = srs();
+    let g1 = G1Affine::generator();
+    let g2 = G2Affine::generator();
+    let alpha_s = Fr::from(7u64);
+    let beta_s = Fr::from(11u64);
+    let gamma_s = Fr::from(13u64);
+    let delta_s = Fr::from(17u64);
+    let delta_inv = delta_s.inverse().unwrap();
+
+    // Empty vk.k must be rejected cleanly.
+    let bad_vk = VerificationKey {
+        alpha: (g1 * alpha_s).into_affine(),
+        beta: (g2 * beta_s).into_affine(),
+        gamma: (g2 * gamma_s).into_affine(),
+        delta: (g2 * delta_s).into_affine(),
+        k: vec![],
+    };
+    let pin = trust::srs_digest(&s, 16).unwrap();
+    assert!(TrustedBundle::new(&bad_vk, &s, 16, 2, pin).is_err());
+    assert!(native::vk(&bad_vk).is_err());
+
+    for l in [0usize, 2, 4] {
+        let ic_s: Vec<Fr> = (0..=l).map(|j| Fr::from((19 + 5 * j) as u64)).collect();
+        let vk = VerificationKey {
+            alpha: (g1 * alpha_s).into_affine(),
+            beta: (g2 * beta_s).into_affine(),
+            gamma: (g2 * gamma_s).into_affine(),
+            delta: (g2 * delta_s).into_affine(),
+            k: ic_s.iter().map(|&x| (g1 * x).into_affine()).collect(),
+        };
+        let n = 4;
+        let t = bundle(&vk, &s, n);
+        assert_eq!(t.l(), l);
+        let mut proofs = Vec::with_capacity(n);
+        let mut publics = Vec::with_capacity(4 * n * l);
+        for i in 0..n {
+            let a_s = Fr::from((23 + 7 * i) as u64);
+            let b_s = Fr::from((29 + 11 * i) as u64);
+            let mut l_s = ic_s[0];
+            for j in 0..l {
+                let u = Fr::from(((i + 1) * (j + 3) + 100) as u64);
+                publics.extend(u.into_bigint().0);
+                l_s += ic_s[j + 1] * u;
+            }
+            let c_s = (a_s * b_s - alpha_s * beta_s - l_s * gamma_s) * delta_inv;
+            proofs.push(Proof {
+                a: (g1 * a_s).into_affine(),
+                b: (g2 * b_s).into_affine(),
+                c: (g1 * c_s).into_affine(),
+            });
+        }
+        let statement = oracle::statement(&vk, &s, n, &publics);
+        assert_eq!(statement, wire::bytes(&t.statement(&publics).unwrap()));
+        assert_eq!(statement.len(), 1584 + 88 * (l + 1) + 48 * n * l);
+
+        let agg = native::aggregate(&t, &publics, &proofs).unwrap();
+        native::verify(&t, &publics, &agg).unwrap();
+        let mut o = oracle::Oracle::new(statement.clone());
+        let coins = oracle::schedule(&mut o, &agg);
+        oracle::exact(&vk, &s, &agg, &publics, &coins);
+        let actual = native_recording(&t, &agg, &publics);
+        assert_eq!(actual.challenges().len(), o.vectors.len());
+
+        // ConstrainedTranscript matches NativeTranscript and Oracle for L >= 0.
+        let b = CircuitBuilder::new();
+        let mut c = ConstrainedTranscript::new(&b, &t);
+        let initial = c.state();
+        let challenge = c.challenge_scalar(b"r-random-fiatshamir");
+        let public_wires = c.publics.clone();
+        drop(c);
+        let trace = b.build();
+        assert_eq!(public_wires.limbs.len(), 4 * n * l);
+        let mut w = trace.new_witness_filler();
+        public_wires.populate_limbs(&mut w, &publics);
+        trace.populate_wire_witness(&mut w);
+        assert!(trace.satisfies(&w));
+        assert_eq!(
+            oracle::le(&initial.iter().map(|&i| w[i]).collect::<Vec<_>>()),
+            oracle::hash(b"hcom", &[statement], 32)
+        );
+        let mut o2 = oracle::Oracle::new(wire::bytes(&t.statement(&publics).unwrap()));
+        let exp_rho = o2.challenge(b"r-random-fiatshamir");
+        assert_eq!(
+            challenge.limbs.iter().map(|&i| w[i]).collect::<Vec<_>>(),
+            exp_rho.into_bigint().0
+        );
+
+        // Wrong publics rejected.
+        if l == 0 {
+            assert!(t.publics(&[0; 4]).is_err());
+            assert!(native::verify(&t, &[0; 4], &agg).is_err());
+        } else {
+            let mut bad = publics.clone();
+            bad[4 * l] ^= 1;
+            assert!(native::verify(&t, &bad, &agg).is_err());
+            let mut swapped = publics.clone();
+            for word in 0..4 {
+                swapped.swap(word, 4 + word);
+            }
+            assert!(native::verify(&t, &swapped, &agg).is_err());
+        }
+    }
 }

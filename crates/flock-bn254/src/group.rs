@@ -296,6 +296,71 @@ impl Point<Fp> {
         }
         acc
     }
+    /// Fixed bases are constants; every scalar bit remains a circuit wire.
+    /// Computes `\sum_j [scalars[j]] bases[j]` with zero in-circuit `Point::double`s.
+    pub fn fixed_multi_msm(c: &Context<'_>, bases: &[G1Affine], scalars: &[BigUint]) -> Self {
+        assert_eq!(bases.len(), scalars.len());
+        let f = PrimeField::new(c.b, SCALAR_MODULUS);
+        for s in scalars {
+            assert_eq!(s.limbs.len(), 4);
+            f.assert_canonical(c.b, s);
+        }
+        let active: Vec<(G1Affine, &BigUint)> = bases
+            .iter()
+            .copied()
+            .zip(scalars.iter())
+            .filter(|(b, _)| !b.infinity)
+            .collect();
+        if active.is_empty() {
+            return Self::infinity(c);
+        }
+        if active.len() == 1 {
+            return Self::fixed_msm(c, active[0].1, G1Affine::identity(), active[0].0);
+        }
+        let mut acc: Option<Self> = None;
+        let mut pair_bases = active.chunks_exact(2);
+        for pair in &mut pair_bases {
+            let (b0_init, s0) = pair[0];
+            let (b1_init, s1) = pair[1];
+            let mut b0 = b0_init.into_group();
+            let mut b1 = b1_init.into_group();
+            for start in (0..254).step_by(2) {
+                let b0_2 = b0 + b0;
+                let b0_m = [ark_bn254::G1Projective::ZERO, b0, b0_2, b0_2 + b0];
+                let b1_2 = b1 + b1;
+                let b1_m = [ark_bn254::G1Projective::ZERO, b1, b1_2, b1_2 + b1];
+                let mut proj = Vec::with_capacity(16);
+                for d1 in 0..4 {
+                    for d0 in 0..4 {
+                        proj.push(b0_m[d0] + b1_m[d1]);
+                    }
+                }
+                let affine = ark_bn254::G1Projective::normalize_batch(&proj);
+                let entries: [Self; 16] = std::array::from_fn(|i| Self::from_native(c, affine[i]));
+                let selectors = [
+                    c.b.shl(s0.limbs[start / 64], (63 - start % 64) as u32),
+                    c.b.shl(s0.limbs[(start + 1) / 64], (63 - (start + 1) % 64) as u32),
+                    c.b.shl(s1.limbs[start / 64], (63 - start % 64) as u32),
+                    c.b.shl(s1.limbs[(start + 1) / 64], (63 - (start + 1) % 64) as u32),
+                ];
+                let picked = Self::select16(c, selectors, &entries);
+                acc = Some(match acc {
+                    None => picked,
+                    Some(prev) => prev.add(c, &picked),
+                });
+                b0 = b0_2.double();
+                b1 = b1_2.double();
+            }
+        }
+        if let Some(rem) = pair_bases.remainder().first() {
+            let single = Self::fixed_msm(c, rem.1, G1Affine::identity(), rem.0);
+            acc = Some(match acc {
+                None => single,
+                Some(prev) => prev.add(c, &single),
+            });
+        }
+        acc.unwrap()
+    }
     pub fn assert_g1(&self, c: &Context<'_>) {
         self.assert_curve(c, Fq::from(3u64));
     }
@@ -380,5 +445,96 @@ impl Point<Fp2> {
         } else {
             Self::constant(c, p.x, p.y)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::{CircuitBuilder, OpKind};
+    use ark_bn254::Fr;
+    use ark_ff::{Field, PrimeField as _};
+
+    #[test]
+    fn fixed_multi_msm_matches_native_across_lengths_and_infinities() {
+        let g = G1Affine::generator();
+        let pool = [
+            g,
+            -g,
+            (g * Fr::from(7u64)).into_affine(),
+            G1Affine::identity(),
+            (g * Fr::from(19u64)).into_affine(),
+            (g * Fr::from(37u64)).into_affine(),
+        ];
+        let scalar_pool = [
+            Fr::ZERO,
+            Fr::ONE,
+            -Fr::ONE,
+            Fr::from(0x1234_5678_9abc_def0u64),
+            Fr::from(1u64 << 63),
+            Fr::from(19u64),
+        ];
+
+        for len in [0usize, 1, 2, 3, 4, 5] {
+            let b = CircuitBuilder::new();
+            let c = Context::new(&b);
+            let bases: Vec<G1Affine> = (0..len).map(|i| pool[i % pool.len()]).collect();
+            let scalars: Vec<BigUint> = (0..len).map(|_| BigUint::new_inout(&b, 4)).collect();
+            let out = Point::fixed_multi_msm(&c, &bases, &scalars);
+            let trace = b.build();
+
+            let mut w = trace.new_witness_filler();
+            let mut expected = ark_bn254::G1Projective::ZERO;
+            for i in 0..len {
+                let s = scalar_pool[(i + len) % scalar_pool.len()];
+                scalars[i].populate_limbs(&mut w, &s.into_bigint().0);
+                expected += &(bases[i] * s);
+            }
+            trace.populate_wire_witness(&mut w);
+            let expected = expected.into_affine();
+            let encoded = if expected.infinity {
+                (Fq::ZERO, Fq::ZERO)
+            } else {
+                (expected.x, expected.y)
+            };
+            assert_eq!(out.read(&w), encoded, "len={len}");
+            assert!(trace.satisfies(&w), "len={len}");
+
+            let inverses = trace
+                .ops
+                .iter()
+                .filter(|op| op.kind == OpKind::InverseFq)
+                .count();
+            assert!(
+                inverses <= 64 * len,
+                "len={len} inverses={inverses} > {}",
+                64 * len
+            );
+
+            if len > 0 {
+                let mut bad = w.clone();
+                scalars[len - 1].populate_limbs(&mut bad, &SCALAR_MODULUS);
+                trace.populate_wire_witness(&mut bad);
+                assert!(!trace.satisfies(&bad), "len={len} alias accepted");
+            }
+        }
+
+        // All-infinity bases still enforce canonical scalars.
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let bases = vec![G1Affine::identity(); 3];
+        let scalars: Vec<BigUint> = (0..3).map(|_| BigUint::new_inout(&b, 4)).collect();
+        let out = Point::fixed_multi_msm(&c, &bases, &scalars);
+        let trace = b.build();
+        let mut w = trace.new_witness_filler();
+        for s in &scalars {
+            s.populate_limbs(&mut w, &Fr::from(5u64).into_bigint().0);
+        }
+        trace.populate_wire_witness(&mut w);
+        assert_eq!(out.read(&w), (Fq::ZERO, Fq::ZERO));
+        assert!(trace.satisfies(&w));
+        scalars[1].populate_limbs(&mut w, &SCALAR_MODULUS);
+        trace.populate_wire_witness(&mut w);
+        assert!(!trace.satisfies(&w));
     }
 }

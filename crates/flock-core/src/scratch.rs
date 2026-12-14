@@ -19,16 +19,26 @@
 //! e.g. after the last prove of a batch.
 
 use core::{
-    mem::{MaybeUninit, size_of},
-    ops::Range,
+    mem::{MaybeUninit, align_of, size_of},
+    ops::{Deref, DerefMut, Range},
+    ptr::NonNull,
 };
-use std::{env::var_os, mem::ManuallyDrop, ptr::write_bytes, sync::Mutex};
+use std::{
+    env::var_os,
+    mem::ManuallyDrop,
+    ptr::write_bytes,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use rayon::prelude::{IntoParallelRefMutIterator, ParallelIterator, ParallelSliceMut};
 
 use crate::{
     Zeroable, alloc_maybe_uninit_vec, alloc_zeroed_vec, assume_init_vec,
     field::{F128, F256},
+    merkle::Hash,
     vec_into_maybe_uninit,
 };
 
@@ -47,8 +57,8 @@ const LARGE_F128_THRESHOLD: usize = 1 << 20;
 const PURGE_F128_THRESHOLD: usize = 1 << 28;
 
 /// Maximum un-purged large (`>= LARGE_F128_THRESHOLD`) element capacity kept
-/// warm and pre-faulted inside `POOL` (`1 << 29` `F128`s = 8 GiB, matching `PREWARM_BUDGET_BYTES`).
-const MAX_UNPURGED_LARGE_ELEMS: usize = 1 << 29;
+/// warm and pre-faulted inside `POOL` (`1 << 28` `F128`s = 4 GiB).
+const MAX_UNPURGED_LARGE_ELEMS: usize = 1 << 28;
 
 /// Maximum number of large (`>= LARGE_F128_THRESHOLD`) buffers retained in `POOL`.
 const MAX_POOLED_LARGE: usize = 32;
@@ -539,9 +549,102 @@ pub(crate) fn try_take_f128(n: usize) -> Option<Vec<F128>> {
     None
 }
 
-/// Return a buffer to the pool for reuse, discarding physical backing pages
-/// (`MADV_DONTNEED` on Linux, outside `POOL.lock()`) for buffers
-/// `>= LARGE_F128_THRESHOLD`.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod slab_os {
+    use core::ffi::{c_int, c_long, c_void};
+    use std::sync::OnceLock;
+
+    const PROT_NONE: c_int = 0;
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const MAP_PRIVATE: c_int = 2;
+    #[cfg(target_os = "linux")]
+    const MAP_ANONYMOUS: c_int = 0x20;
+    #[cfg(target_os = "linux")]
+    const MAP_NORESERVE: c_int = 0x4000;
+    #[cfg(target_os = "macos")]
+    const MAP_ANONYMOUS: c_int = 0x1000;
+    #[cfg(target_os = "macos")]
+    const MAP_NORESERVE: c_int = 0;
+    const MAP_FAILED: *mut c_void = (!0usize) as *mut c_void;
+
+    #[cfg(target_os = "linux")]
+    const SC_PAGESIZE: c_int = 30;
+    #[cfg(target_os = "macos")]
+    const SC_PAGESIZE: c_int = 29;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: isize,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn sysconf(name: c_int) -> c_long;
+    }
+
+    pub(super) fn page_size() -> usize {
+        static PAGE: OnceLock<usize> = OnceLock::new();
+        *PAGE.get_or_init(|| {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` has no memory preconditions.
+            let p = unsafe { sysconf(SC_PAGESIZE) };
+            if p > 0 && (p as usize).is_power_of_two() {
+                p as usize
+            } else {
+                4096
+            }
+        })
+    }
+
+    /// Reserve a contiguous virtual address span with `PROT_NONE` (zero physical
+    /// commit charge until `commit_range` enables `PROT_READ | PROT_WRITE`).
+    pub(super) unsafe fn reserve_virtual(bytes: usize) -> Option<*mut u8> {
+        // SAFETY: anonymous `PROT_NONE` mapping reserves virtual address space only.
+        let ptr = unsafe {
+            mmap(
+                core::ptr::null_mut(),
+                bytes,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if ptr == MAP_FAILED || ptr.is_null() {
+            None
+        } else {
+            Some(ptr.cast::<u8>())
+        }
+    }
+
+    /// Enable read/write access on a page-aligned subrange of a `reserve_virtual` span.
+    pub(super) unsafe fn commit_range(base: *mut u8, offset: usize, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        // SAFETY: `[base + offset, base + offset + len)` lies inside the reserved mapping.
+        let rc = unsafe { mprotect(base.add(offset).cast::<c_void>(), len, PROT_READ | PROT_WRITE) };
+        rc == 0
+    }
+
+    pub(super) unsafe fn unmap_virtual(base: *mut u8, bytes: usize) {
+        if !base.is_null() && bytes > 0 {
+            // SAFETY: `base..base + bytes` was created by `reserve_virtual`.
+            let _ = unsafe { munmap(base.cast::<c_void>(), bytes) };
+        }
+    }
+}
+
+/// Return a buffer to the pool for reuse. Buffers above [`PURGE_F128_THRESHOLD`]
+/// (or exceeding [`MAX_UNPURGED_LARGE_ELEMS`]) purge physical backing pages via
+/// `MADV_DONTNEED` outside any pool lock.
 pub fn give_f128(v: Vec<F128>) {
     give_f128_inner(v, 0, true, PURGE_F128_THRESHOLD);
 }
@@ -594,7 +697,59 @@ pub fn take_f128_tagged(n: usize, tag: u64) -> (Vec<F128>, bool) {
 /// [`give_f128`]-with-provenance: the caller vouches that `v`'s bytes are a
 /// complete output of the layout named by `tag` (see [`take_f128_tagged`]).
 pub fn give_f128_tagged(v: Vec<F128>, tag: u64) {
-    give_f128_inner(v, tag, tag == 0, PURGE_F128_THRESHOLD);
+    give_f128_inner(v, tag, true, PURGE_F128_THRESHOLD);
+}
+
+static PERSISTENT_Q: Mutex<Vec<PooledBuf<F128>>> = Mutex::new(Vec::new());
+const MAX_PERSISTENT_Q: usize = 2;
+
+/// Take a length-`n` `F128` buffer from the dedicated persistent `q` slot
+/// (never purged via `MADV_DONTNEED` and never hijacked by transient `POOL`
+/// allocations), falling back to a fresh zeroed allocation on the first prove.
+pub fn take_f128_persistent(n: usize) -> Vec<F128> {
+    if n >= LARGE_F128_THRESHOLD {
+        let picked = {
+            let mut q_pool = PERSISTENT_Q.lock().unwrap();
+            let mut best: Option<usize> = None;
+            for (i, entry) in q_pool.iter().enumerate() {
+                let cap = entry.capacity();
+                if cap >= n
+                    && cap <= n.saturating_add(n / 2)
+                    && best.is_none_or(|b| cap < q_pool[b].capacity())
+                {
+                    best = Some(i);
+                }
+            }
+            best.map(|i| q_pool.swap_remove(i))
+        };
+        if let Some(entry) = picked {
+            return entry.into_initialized_vec(n, 1 << 16);
+        }
+    }
+    alloc_zeroed_vec(n)
+}
+
+/// Return the persistent `q` witness buffer without `MADV_DONTNEED` purging,
+/// keeping its backing pages warm across samples without occupying `POOL`.
+pub fn give_f128_persistent(v: Vec<F128>) {
+    if v.capacity() < LARGE_F128_THRESHOLD {
+        give_f128(v);
+        return;
+    }
+    let evicted = {
+        let mut q_pool = PERSISTENT_Q.lock().unwrap();
+        q_pool.push(PooledBuf::from_vec(v, 0, false));
+        let mut evicted = Vec::new();
+        while q_pool.len() > MAX_PERSISTENT_Q {
+            if let Some((victim, _)) = q_pool.iter().enumerate().min_by_key(|(_, e)| e.capacity()) {
+                evicted.push(q_pool.swap_remove(victim));
+            } else {
+                break;
+            }
+        }
+        evicted
+    };
+    drop(evicted);
 }
 
 /// [`take_f128`] for `F256` buffers, SHARING the F128 pool: an F256 array is
@@ -920,11 +1075,647 @@ fn prewarm_sets(sets: &[(usize, usize, usize)]) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Persistent Merkle hash pool (non-purged) for long-lived `ProverData.merkle_tree`.
+// ---------------------------------------------------------------------------
+
+/// Element-count threshold (`1 << 19` `Hash`es = 16 MiB) above which `HASH_POOL`
+/// enforces a tight 1.5× capacity window and refuses sub-threshold hijacks.
+const LARGE_HASH_THRESHOLD: usize = 1 << 19;
+
+/// Maximum number of `Vec<Hash>` buffers retained in `HASH_POOL`.
+const MAX_POOLED_HASH: usize = 16;
+
+/// Maximum cumulative capacity (in `Hash` elements: `1 << 29` = 16 GiB) retained
+/// in `HASH_POOL`.
+const MAX_POOLED_HASH_ELEMS: usize = 1 << 29;
+
+struct HashPool {
+    entries: Vec<PooledBuf<Hash>>,
+}
+
+impl HashPool {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn try_take_entry(&mut self, n: usize) -> Option<PooledBuf<Hash>> {
+        let better = |cand: &PooledBuf<Hash>, cur: &PooledBuf<Hash>| -> bool {
+            let cand_ready = cand.init_len >= n;
+            let cur_ready = cur.init_len >= n;
+            (cand_ready && !cur_ready)
+                || (cand_ready == cur_ready && cand.capacity() < cur.capacity())
+        };
+        let mut best: Option<usize> = None;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let cap = entry.capacity();
+            if cap < n {
+                continue;
+            }
+            if cap >= LARGE_HASH_THRESHOLD {
+                if n < LARGE_HASH_THRESHOLD || cap > n.saturating_add(n / 2) {
+                    continue;
+                }
+            } else if cap >= 4 * n.max(1) {
+                continue;
+            }
+            if best.is_none_or(|b| better(entry, &self.entries[b])) {
+                best = Some(i);
+            }
+        }
+        best.map(|i| self.entries.swap_remove(i))
+    }
+
+    fn give_collect_evicted(&mut self, v: Vec<Hash>) -> Vec<PooledBuf<Hash>> {
+        let mut evicted = Vec::new();
+        if v.capacity() == 0 {
+            return evicted;
+        }
+        self.entries.push(PooledBuf::from_vec(v, 0, false));
+        loop {
+            let total_elems: usize = self.entries.iter().map(|e| e.capacity()).sum();
+            if self.entries.len() <= MAX_POOLED_HASH && total_elems <= MAX_POOLED_HASH_ELEMS {
+                break;
+            }
+            if let Some((victim, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.capacity())
+            {
+                evicted.push(self.entries.swap_remove(victim));
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+}
+
+static HASH_POOL: Mutex<HashPool> = Mutex::new(HashPool::new());
+
+/// Take a length-`n` `Hash` vector from the persistent non-purged `HASH_POOL`,
+/// falling back to a fresh OS lazy-zeroed allocation. Recycled buffers may hold
+/// stale bytes; callers must overwrite every element they read.
+pub fn take_hash(n: usize) -> Vec<Hash> {
+    if let Some(entry) = HASH_POOL.lock().unwrap().try_take_entry(n) {
+        return entry.into_initialized_vec(n, 1 << 15);
+    }
+    alloc_zeroed_vec(n)
+}
+
+/// Return a `Hash` vector to the persistent non-purged `HASH_POOL`.
+pub fn give_hash(v: Vec<Hash>) {
+    if v.capacity() == 0 {
+        return;
+    }
+    let evicted = HASH_POOL.lock().unwrap().give_collect_evicted(v);
+    drop(evicted);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent contiguous virtual `ScratchSlab` for transient phase buffers.
+// ---------------------------------------------------------------------------
+
+const SLAB_ALIGN_BYTES: usize = 64;
+const SLAB_COMMIT_CHUNK_BYTES: usize = 2 << 20;
+
+struct ScratchSlab {
+    base: *mut u8,
+    reserve_bytes: usize,
+    committed_bytes: usize,
+    used_top: usize,
+    ever_used_top: usize,
+    active_allocs: usize,
+    free_ranges: Vec<(usize, usize)>,
+}
+
+// SAFETY: `ScratchSlab` owns its disjoint virtual address reservation and is
+// synchronized by `SCRATCH_SLAB: Mutex<ScratchSlab>`.
+unsafe impl Send for ScratchSlab {}
+
+impl ScratchSlab {
+    const fn new() -> Self {
+        Self {
+            base: core::ptr::null_mut(),
+            reserve_bytes: 0,
+            committed_bytes: 0,
+            used_top: 0,
+            ever_used_top: 0,
+            active_allocs: 0,
+            free_ranges: Vec::new(),
+        }
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn ensure_reserved(&mut self) -> bool {
+        if !self.base.is_null() {
+            return true;
+        }
+        #[cfg(target_pointer_width = "64")]
+        let candidates: &[usize] = &[128 << 30, 64 << 30, 32 << 30, 16 << 30, 4 << 30];
+        #[cfg(not(target_pointer_width = "64"))]
+        let candidates: &[usize] = &[];
+
+        for &bytes in candidates {
+            // SAFETY: reserving `PROT_NONE` anonymous virtual space.
+            if let Some(ptr) = unsafe { slab_os::reserve_virtual(bytes) } {
+                self.base = ptr;
+                self.reserve_bytes = bytes;
+                self.committed_bytes = 0;
+                self.used_top = 0;
+                self.ever_used_top = 0;
+                self.free_ranges.clear();
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    fn ensure_reserved(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn ensure_committed(&mut self, needed_top: usize) -> bool {
+        if needed_top <= self.committed_bytes {
+            return true;
+        }
+        if needed_top > self.reserve_bytes {
+            return false;
+        }
+        let page = slab_os::page_size();
+        let gran = if needed_top >= SLAB_COMMIT_CHUNK_BYTES {
+            SLAB_COMMIT_CHUNK_BYTES.max(page)
+        } else {
+            page
+        };
+        let target = needed_top.next_multiple_of(gran).min(self.reserve_bytes);
+        // SAFETY: `self.base` is reserved up to `self.reserve_bytes >= target`.
+        if !unsafe { slab_os::commit_range(self.base, self.committed_bytes, target - self.committed_bytes) } {
+            return false;
+        }
+        self.committed_bytes = target;
+        true
+    }
+
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    fn ensure_committed(&mut self, _needed_top: usize) -> bool {
+        false
+    }
+
+    fn alloc<T>(&mut self, n: usize) -> Option<(NonNull<T>, usize, usize, bool)> {
+        if n == 0 {
+            return None;
+        }
+        debug_assert!(align_of::<T>() <= SLAB_ALIGN_BYTES);
+        let byte_len = n.checked_mul(size_of::<T>())?;
+        let size = byte_len.max(SLAB_ALIGN_BYTES).next_multiple_of(SLAB_ALIGN_BYTES);
+
+        if !self.ensure_reserved() {
+            return None;
+        }
+
+        // Lowest-address first-fit over coalesced free ranges.
+        if let Some(idx) = self.free_ranges.iter().position(|&(s, e)| e - s >= size) {
+            let (start, end) = self.free_ranges[idx];
+            if end - start == size {
+                self.free_ranges.remove(idx);
+            } else {
+                self.free_ranges[idx].0 = start + size;
+            }
+            self.active_allocs += 1;
+            // SAFETY: `start + size <= used_top <= committed_bytes`, and `start` is
+            // 64-byte aligned (`>= align_of::<T>()`).
+            let ptr = unsafe { NonNull::new_unchecked(self.base.add(start).cast::<T>()) };
+            return Some((ptr, start, size, false));
+        }
+
+        let start = self.used_top;
+        let new_top = start.checked_add(size)?;
+        if !self.ensure_committed(new_top) {
+            return None;
+        }
+        let is_fresh_zero = start >= self.ever_used_top;
+        self.used_top = new_top;
+        self.ever_used_top = self.ever_used_top.max(new_top);
+        self.active_allocs += 1;
+        // SAFETY: `new_top <= committed_bytes`, `start` is 64-byte aligned.
+        let ptr = unsafe { NonNull::new_unchecked(self.base.add(start).cast::<T>()) };
+        Some((ptr, start, size, is_fresh_zero))
+    }
+
+    fn free(&mut self, start: usize, size: usize) {
+        let end = start + size;
+        self.active_allocs -= 1;
+        if end == self.used_top {
+            self.used_top = start;
+            while let Some(&(_, last_end)) = self.free_ranges.last() {
+                if last_end == self.used_top {
+                    let (last_start, _) = self.free_ranges.pop().unwrap();
+                    self.used_top = last_start;
+                } else {
+                    break;
+                }
+            }
+            return;
+        }
+        let pos = self.free_ranges.partition_point(|&(s, _)| s < start);
+        let merge_prev = pos > 0 && self.free_ranges[pos - 1].1 == start;
+        let merge_next = pos < self.free_ranges.len() && end == self.free_ranges[pos].0;
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                self.free_ranges[pos - 1].1 = self.free_ranges[pos].1;
+                self.free_ranges.remove(pos);
+            }
+            (true, false) => {
+                self.free_ranges[pos - 1].1 = end;
+            }
+            (false, true) => {
+                self.free_ranges[pos].0 = start;
+            }
+            (false, false) => {
+                self.free_ranges.insert(pos, (start, end));
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.active_allocs == 0 && !self.base.is_null() {
+            #[cfg(all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            // SAFETY: `active_allocs == 0`, so no live `SlabBuf` aliases `self.base`.
+            unsafe {
+                slab_os::unmap_virtual(self.base, self.reserve_bytes);
+            }
+            self.base = core::ptr::null_mut();
+            self.reserve_bytes = 0;
+            self.committed_bytes = 0;
+            self.used_top = 0;
+            self.ever_used_top = 0;
+            self.free_ranges.clear();
+        }
+    }
+}
+
+static SCRATCH_SLAB: Mutex<ScratchSlab> = Mutex::new(ScratchSlab::new());
+static SLAB_SCOPE_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII scope activating persistent [`ScratchSlab`] sub-allocations even for
+/// sub-threshold transient phase buffers.
+pub struct SlabScope {
+    _private: (),
+}
+
+impl Drop for SlabScope {
+    fn drop(&mut self) {
+        SLAB_SCOPE_DEPTH.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Activate a [`ScratchSlab`] scope for the lifetime of the returned guard.
+pub fn enter_slab_scope() -> SlabScope {
+    SLAB_SCOPE_DEPTH.fetch_add(1, Ordering::AcqRel);
+    SlabScope { _private: () }
+}
+
+/// Whether a [`SlabScope`] is currently active.
+pub fn slab_active() -> bool {
+    SLAB_SCOPE_DEPTH.load(Ordering::Acquire) > 0
+}
+
+/// Total physical/virtual bytes committed in the persistent [`ScratchSlab`].
+pub fn slab_committed_bytes() -> usize {
+    SCRATCH_SLAB.lock().unwrap().committed_bytes
+}
+
+/// Currently active high-water byte cursor inside [`ScratchSlab`].
+pub fn slab_used_bytes() -> usize {
+    SCRATCH_SLAB.lock().unwrap().used_top
+}
+
+/// Element types supported by [`SlabBuf`], with fallback pooling when running
+/// outside an active [`SlabScope`] or if virtual slab reservation is unavailable.
+pub trait SlabElement: Zeroable + Send + Sync + 'static {
+    fn slab_min_elems() -> usize;
+    fn take_fallback(n: usize, zeroed: bool) -> Vec<Self>;
+    fn give_fallback(v: Vec<Self>);
+}
+
+impl SlabElement for F128 {
+    fn slab_min_elems() -> usize {
+        LARGE_F128_THRESHOLD
+    }
+    fn take_fallback(n: usize, zeroed: bool) -> Vec<Self> {
+        let mut v = take_f128(n);
+        if zeroed {
+            if n >= 1 << 16 {
+                v.par_chunks_mut(1 << 16).for_each(|c| c.fill(F128::ZERO));
+            } else {
+                v.fill(F128::ZERO);
+            }
+        }
+        v
+    }
+    fn give_fallback(v: Vec<Self>) {
+        give_f128(v);
+    }
+}
+
+impl SlabElement for F256 {
+    fn slab_min_elems() -> usize {
+        LARGE_F128_THRESHOLD / 2
+    }
+    fn take_fallback(n: usize, zeroed: bool) -> Vec<Self> {
+        let mut v = take_f256(n);
+        if zeroed {
+            if n >= 1 << 15 {
+                v.par_chunks_mut(1 << 15).for_each(|c| c.fill(F256::ZERO));
+            } else {
+                v.fill(F256::ZERO);
+            }
+        }
+        v
+    }
+    fn give_fallback(v: Vec<Self>) {
+        give_f256(v);
+    }
+}
+
+impl SlabElement for u8 {
+    fn slab_min_elems() -> usize {
+        LARGE_U8_THRESHOLD
+    }
+    fn take_fallback(n: usize, zeroed: bool) -> Vec<Self> {
+        let mut v = take_u8(n);
+        if zeroed {
+            if n >= 1 << 20 {
+                v.par_chunks_mut(1 << 20).for_each(|c| c.fill(0));
+            } else {
+                v.fill(0);
+            }
+        }
+        v
+    }
+    fn give_fallback(v: Vec<Self>) {
+        give_u8(v);
+    }
+}
+
+/// Scoped buffer sliced from the persistent non-purged [`ScratchSlab`] (or
+/// falling back to the global scratch pool outside an active [`SlabScope`] for
+/// small test allocations). Automatically returns its range on drop without
+/// `MADV_DONTNEED`.
+pub struct SlabBuf<T: SlabElement> {
+    inner: SlabBufInner<T>,
+}
+
+enum SlabBufInner<T: SlabElement> {
+    Empty,
+    Vec(Vec<T>),
+    Slab {
+        ptr: NonNull<T>,
+        len: usize,
+        offset: usize,
+        size: usize,
+    },
+}
+
+// SAFETY: `SlabBuf` exclusively owns either a `Vec<T>` or a disjoint range of
+// the `ScratchSlab` mapping, and `T: Send + Sync`.
+unsafe impl<T: SlabElement> Send for SlabBuf<T> {}
+unsafe impl<T: SlabElement> Sync for SlabBuf<T> {}
+
+impl<T: SlabElement> SlabBuf<T> {
+    /// Construct a zero-length buffer without touching the slab or pool.
+    pub const fn empty() -> Self {
+        Self {
+            inner: SlabBufInner::Empty,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.inner {
+            SlabBufInner::Empty => 0,
+            SlabBufInner::Vec(v) => v.len(),
+            SlabBufInner::Slab { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Wrap an existing `Vec<T>` as a `SlabBuf<T>` (returning it via
+    /// `T::give_fallback` on drop).
+    pub fn from_vec(v: Vec<T>) -> Self {
+        if v.capacity() == 0 {
+            Self::empty()
+        } else {
+            Self {
+                inner: SlabBufInner::Vec(v),
+            }
+        }
+    }
+
+    /// Shorten the logical view of the buffer to `min(self.len(), new_len)`.
+    /// For slab-backed buffers the full underlying slab slice is still returned
+    /// on drop.
+    pub fn truncate(&mut self, new_len: usize) {
+        match &mut self.inner {
+            SlabBufInner::Empty => {}
+            SlabBufInner::Vec(v) => v.truncate(new_len),
+            SlabBufInner::Slab { len, .. } => {
+                *len = (*len).min(new_len);
+            }
+        }
+    }
+
+    /// Release the underlying slab slice or fallback vector immediately, leaving
+    /// an empty buffer that can be reassigned later.
+    pub fn release(&mut self) {
+        *self = Self::empty();
+    }
+}
+
+impl<T: SlabElement> From<Vec<T>> for SlabBuf<T> {
+    fn from(v: Vec<T>) -> Self {
+        Self::from_vec(v)
+    }
+}
+
+impl<T: SlabElement + core::fmt::Debug> core::fmt::Debug for SlabBuf<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T: SlabElement + PartialEq> PartialEq for SlabBuf<T> {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: SlabElement + PartialEq> PartialEq<[T]> for SlabBuf<T> {
+    fn eq(&self, other: &[T]) -> bool {
+        &**self == other
+    }
+}
+
+impl<T: SlabElement + PartialEq> PartialEq<Vec<T>> for SlabBuf<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+impl<T: SlabElement + PartialEq> PartialEq<SlabBuf<T>> for Vec<T> {
+    fn eq(&self, other: &SlabBuf<T>) -> bool {
+        self.as_slice() == &**other
+    }
+}
+
+impl<'a, T: SlabElement> IntoIterator for &'a SlabBuf<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T: SlabElement> IntoIterator for &'a mut SlabBuf<T> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl<T: SlabElement> Deref for SlabBuf<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match &self.inner {
+            SlabBufInner::Empty => &[],
+            SlabBufInner::Vec(v) => v.as_slice(),
+            SlabBufInner::Slab { ptr, len, .. } => unsafe {
+                // SAFETY: `[ptr, ptr + len)` is exclusively owned and initialized.
+                core::slice::from_raw_parts(ptr.as_ptr(), *len)
+            },
+        }
+    }
+}
+
+impl<T: SlabElement> DerefMut for SlabBuf<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match &mut self.inner {
+            SlabBufInner::Empty => &mut [],
+            SlabBufInner::Vec(v) => v.as_mut_slice(),
+            SlabBufInner::Slab { ptr, len, .. } => unsafe {
+                // SAFETY: `[ptr, ptr + len)` is exclusively owned and initialized.
+                core::slice::from_raw_parts_mut(ptr.as_ptr(), *len)
+            },
+        }
+    }
+}
+
+impl<T: SlabElement> Drop for SlabBuf<T> {
+    fn drop(&mut self) {
+        match core::mem::replace(&mut self.inner, SlabBufInner::Empty) {
+            SlabBufInner::Empty => {}
+            SlabBufInner::Vec(v) => T::give_fallback(v),
+            SlabBufInner::Slab { offset, size, .. } => {
+                SCRATCH_SLAB.lock().unwrap().free(offset, size);
+            }
+        }
+    }
+}
+
+/// Allocate a transient `SlabBuf<T>` of length `n` from the persistent
+/// `ScratchSlab` (when `slab_active()` or `n >= T::slab_min_elems()`), falling
+/// back to the pool otherwise. Contents may be stale; callers must write every
+/// element they depend on.
+pub fn slab_take<T: SlabElement>(n: usize) -> SlabBuf<T> {
+    slab_take_inner::<T>(n, false)
+}
+
+/// Zero-initialized counterpart to [`slab_take`]; fresh OS slab pages skip
+/// redundant zeroing while reused slab slices are zeroed in parallel.
+pub fn slab_take_zeroed<T: SlabElement>(n: usize) -> SlabBuf<T> {
+    slab_take_inner::<T>(n, true)
+}
+
+fn slab_take_inner<T: SlabElement>(n: usize, zeroed: bool) -> SlabBuf<T> {
+    if n == 0 {
+        return SlabBuf::empty();
+    }
+    if (slab_active() || n >= T::slab_min_elems())
+        && let Some((ptr, offset, size, is_fresh_zero)) = SCRATCH_SLAB.lock().unwrap().alloc::<T>(n)
+    {
+        let mut buf = SlabBuf {
+            inner: SlabBufInner::Slab {
+                ptr,
+                len: n,
+                offset,
+                size,
+            },
+        };
+        if zeroed && !is_fresh_zero {
+            let par_chunk = (1usize << 20) / size_of::<T>().max(1);
+            if n >= par_chunk {
+                buf.par_chunks_mut(par_chunk).for_each(|c| {
+                    // SAFETY: `T: Zeroable`, zero bytes initialize all elements.
+                    unsafe { write_bytes(c.as_mut_ptr(), 0u8, c.len()) };
+                });
+            } else {
+                // SAFETY: `T: Zeroable`, zero bytes initialize all elements.
+                unsafe { write_bytes(buf.as_mut_ptr(), 0u8, n) };
+            }
+        }
+        return buf;
+    }
+    SlabBuf {
+        inner: SlabBufInner::Vec(T::take_fallback(n, zeroed)),
+    }
+}
+
+/// Shorthand for [`slab_take::<F128>`].
+pub fn slab_take_f128(n: usize) -> SlabBuf<F128> {
+    slab_take::<F128>(n)
+}
+
+/// Shorthand for [`slab_take_zeroed::<F128>`].
+pub fn slab_take_zeroed_f128(n: usize) -> SlabBuf<F128> {
+    slab_take_zeroed::<F128>(n)
+}
+
 /// Release every pooled buffer back to the OS.
 pub fn clear() {
     POOL.lock().unwrap().clear();
+    PERSISTENT_Q.lock().unwrap().clear();
     U8_POOL.lock().unwrap().clear();
     ZERO_POOL.lock().unwrap().clear();
+    HASH_POOL.lock().unwrap().clear();
+    SCRATCH_SLAB.lock().unwrap().clear();
 }
 
 #[cfg(test)]
@@ -935,10 +1726,12 @@ mod tests {
         alloc_zeroed_vec, assume_init_vec,
         field::F256,
         scratch::{
-            F128, F128Pool, LARGE_F128_THRESHOLD, LARGE_U8_THRESHOLD, MAX_POOLED,
-            TINY_F128_THRESHOLD, U8Pool, advise_nohugepage,
-            drop_and_purge_f128, give_zeroed_f128, prewarm_sets, release_f128, release_zeroed_f128,
-            take_f128, take_f128_nohuge, take_zeroed_f128, take_zeroed_f128_nohuge,
+            F128, F128Pool, HashPool, LARGE_F128_THRESHOLD, LARGE_HASH_THRESHOLD,
+            LARGE_U8_THRESHOLD, MAX_POOLED, ScratchSlab, TINY_F128_THRESHOLD, U8Pool,
+            advise_nohugepage, drop_and_purge_f128, enter_slab_scope, give_zeroed_f128,
+            prewarm_sets, release_f128, release_zeroed_f128, slab_take_f128,
+            slab_take_zeroed_f128, take_f128, take_f128_nohuge, take_zeroed_f128,
+            take_zeroed_f128_nohuge,
         },
     };
 
@@ -1344,5 +2137,110 @@ mod tests {
             let quarter = pool_take_f128(&mut pool, LARGE_F128_THRESHOLD);
             assert_eq!(quarter.as_ptr(), big_ptr);
         }
+    }
+
+    #[test]
+    fn hash_pool_reuses_and_resists_small_hijack() {
+        use crate::merkle::Hash;
+        let mut pool = HashPool::new();
+        let n = 3 * LARGE_HASH_THRESHOLD;
+        let mut h: Vec<Hash> = alloc_zeroed_vec(n);
+        h[0] = [0xAB; 32];
+        let ptr = h.as_ptr();
+        let evicted = pool.give_collect_evicted(h);
+        assert!(evicted.is_empty());
+
+        // Small (< 16 MiB) and 2x smaller requests must not hijack.
+        assert!(pool.try_take_entry(1024).is_none());
+        assert!(
+            pool.try_take_entry(LARGE_HASH_THRESHOLD + LARGE_HASH_THRESHOLD / 2)
+                .is_none()
+        );
+
+        // Within 1.5x reuses the same buffer and preserves initialized prefix.
+        let reused = pool
+            .try_take_entry(2 * LARGE_HASH_THRESHOLD)
+            .expect("within 1.5x window")
+            .into_initialized_vec(2 * LARGE_HASH_THRESHOLD, 1 << 15);
+        assert_eq!(reused.as_ptr(), ptr);
+        assert_eq!(reused[0], [0xAB; 32]);
+    }
+
+    #[test]
+    fn scratch_slab_coalesces_out_of_order_frees() {
+        let mut slab = ScratchSlab::new();
+        let Some((p0, o0, s0, fresh0)) = slab.alloc::<F128>(1024) else {
+            return; // non-64-bit or unsupported OS fallback
+        };
+        assert!(fresh0);
+        let (_, o1, s1, fresh1) = slab.alloc::<F128>(512).unwrap();
+        assert!(fresh1);
+        let (_, o2, s2, fresh2) = slab.alloc::<F128>(256).unwrap();
+        assert!(fresh2);
+        assert_eq!(o0, 0);
+        assert_eq!(o1, s0);
+        assert_eq!(o2, s0 + s1);
+        assert_eq!(slab.used_top, s0 + s1 + s2);
+
+        // Out-of-order free: free `o0` while `o1` and `o2` remain live.
+        slab.free(o0, s0);
+        assert_eq!(slab.free_ranges, vec![(o0, o0 + s0)]);
+        assert_eq!(slab.used_top, s0 + s1 + s2);
+
+        // Free `o1`: coalesces with `o0`!
+        slab.free(o1, s1);
+        assert_eq!(slab.free_ranges, vec![(o0, o0 + s0 + s1)]);
+
+        // Reallocate `512` inside the coalesced free hole at offset 0.
+        let (p_reuse, o_reuse, s_reuse, fresh_reuse) = slab.alloc::<F128>(512).unwrap();
+        assert!(!fresh_reuse);
+        assert_eq!(o_reuse, 0);
+        assert_eq!(p_reuse, p0);
+
+        // Free `o2` (at top) and `o_reuse`: entire slab collapses back to `used_top == 0`.
+        slab.free(o2, s2);
+        assert_eq!(slab.used_top, s_reuse);
+        slab.free(o_reuse, s_reuse);
+        assert_eq!(slab.used_top, 0);
+        assert!(slab.free_ranges.is_empty());
+
+        slab.clear();
+    }
+
+    #[test]
+    fn slab_scope_and_standalone_fallback_work() {
+        // Without an active scope, small requests work via fallback pool.
+        let mut standalone = slab_take_zeroed_f128(256);
+        assert_eq!(standalone.len(), 256);
+        assert!(standalone.iter().all(|w| w.is_zero()));
+        standalone[7] = F128::new(11, 22);
+        drop(standalone);
+
+        // With an active scope, sub-allocations reuse slab cleanly and zeroed takes are zero.
+        let _scope = enter_slab_scope();
+        let mut a = slab_take_f128(512);
+        a.fill(F128::new(0xDEAD, 0xBEEF));
+        let mut b = slab_take_f128(512);
+        b.fill(F128::new(0xCAFE, 0xBABE));
+        drop(a);
+        drop(b);
+        let mut z = slab_take_zeroed_f128(1024);
+        assert_eq!(z.len(), 1024);
+        assert!(z.iter().all(|w| w.is_zero()));
+        z.truncate(256);
+        assert_eq!(z.len(), 256);
+        drop(z);
+
+        let n = LARGE_F128_THRESHOLD + 777;
+        let q = super::take_f128_persistent(n);
+        let q_ptr = q.as_ptr();
+        super::give_f128_persistent(q);
+        // Transient `take_f128` must not hijack the dedicated persistent `q` slot.
+        let t = take_f128(n);
+        assert_ne!(t.as_ptr(), q_ptr);
+        super::give_f128(t);
+        let q2 = super::take_f128_persistent(n);
+        assert_eq!(q2.as_ptr(), q_ptr);
+        super::give_f128_persistent(q2);
     }
 }

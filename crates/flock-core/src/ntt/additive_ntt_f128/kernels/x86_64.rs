@@ -672,8 +672,9 @@ pub(super) unsafe fn butterfly_fused_3layer_rows_x86(
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline(never)]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
-pub(super) unsafe fn butterfly_fused_4layer_rows(
-    ptr: *mut F128,
+pub(super) unsafe fn butterfly_fused_4layer_rows_io(
+    src_ptr: *const F128,
+    dst_ptr: *mut F128,
     sixteenth: usize,
     num_ntts: usize,
     live: usize,
@@ -688,12 +689,13 @@ pub(super) unsafe fn butterfly_fused_4layer_rows(
         let tw_v: [__m512i; 15] = core::array::from_fn(|i| broadcast(twiddles[i]));
         let lanes = live & !3;
         for r in row_start..row_end {
-            let row = |i: usize| ptr.add((i * sixteenth + r) * num_ntts);
+            let srow = |i: usize| src_ptr.add((i * sixteenth + r) * num_ntts);
+            let drow = |i: usize| dst_ptr.add((i * sixteenth + r) * num_ntts);
             let mut lane = 0;
             while lane < lanes {
                 let mut values = [_mm512_setzero_si512(); 16];
                 for (i, value) in values.iter_mut().enumerate() {
-                    *value = _mm512_loadu_si512(row(i).add(lane) as *const __m512i);
+                    *value = _mm512_loadu_si512(srow(i).add(lane) as *const __m512i);
                 }
 
                 macro_rules! butterfly {
@@ -723,7 +725,7 @@ pub(super) unsafe fn butterfly_fused_4layer_rows(
                 }
 
                 for (i, value) in values.iter().enumerate() {
-                    _mm512_storeu_si512(row(i).add(lane) as *mut __m512i, *value);
+                    _mm512_storeu_si512(drow(i).add(lane) as *mut __m512i, *value);
                 }
                 lane += 4;
             }
@@ -731,15 +733,45 @@ pub(super) unsafe fn butterfly_fused_4layer_rows(
             while lane < live {
                 let mut values = [F128::ZERO; 16];
                 for (i, value) in values.iter_mut().enumerate() {
-                    *value = *row(i).add(lane);
+                    *value = *srow(i).add(lane);
                 }
                 butterfly_fused_4layer(&mut values, twiddles);
                 for (i, value) in values.iter().enumerate() {
-                    *row(i).add(lane) = *value;
+                    *drow(i).add(lane) = *value;
                 }
                 lane += 1;
             }
         }
+    }
+}
+
+/// # Safety
+/// The caller guarantees target features, pointer validity, `live <= num_ntts`,
+/// and disjoint rows across concurrent calls.
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+pub(super) unsafe fn butterfly_fused_4layer_rows(
+    ptr: *mut F128,
+    sixteenth: usize,
+    num_ntts: usize,
+    live: usize,
+    row_start: usize,
+    row_end: usize,
+    twiddles: &[F128; 15],
+) {
+    // SAFETY: caller provides target features and pointer geometry.
+    unsafe {
+        butterfly_fused_4layer_rows_io(
+            ptr as *const F128,
+            ptr,
+            sixteenth,
+            num_ntts,
+            live,
+            row_start,
+            row_end,
+            twiddles,
+        );
     }
 }
 
@@ -1018,23 +1050,23 @@ unsafe fn butterfly_fused_4layer_rows_io_impl<const INNER2_SMALL: bool>(
     }
 }
 
-/// 2-wide AVX2+VPCLMULQDQ fused four-layer (16-point) row-range butterfly.
-///
-/// Marked `#[inline(never)]` so its ~2 KiB L1 staging frame stays isolated from
-/// Rayon work-stealing stack frames under ThinLTO.
+/// Out-of-place (or in-place when `src_ptr == dst_ptr`) 2-wide AVX2+VPCLMULQDQ
+/// fused four-layer (16-point) row-range butterfly.
 ///
 /// # Safety
 /// The caller guarantees target features, pointer validity, `live <= num_ntts`,
-/// and disjoint rows across concurrent calls.
+/// and disjoint destination rows across concurrent calls.
 #[cfg(all(
     target_feature = "avx2",
     target_feature = "vpclmulqdq",
     not(target_feature = "avx512f")
 ))]
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 #[target_feature(enable = "avx2,vpclmulqdq")]
-pub(super) unsafe fn butterfly_fused_4layer_rows(
-    ptr: *mut F128,
+pub(super) unsafe fn butterfly_fused_4layer_rows_io(
+    src_ptr: *const F128,
+    dst_ptr: *mut F128,
     sixteenth: usize,
     num_ntts: usize,
     live: usize,
@@ -1059,12 +1091,141 @@ pub(super) unsafe fn butterfly_fused_4layer_rows(
     unsafe {
         if inner2_small {
             butterfly_fused_4layer_rows_io_impl::<true>(
-                ptr, ptr, sixteenth, num_ntts, live, row_start, row_end, twiddles,
+                src_ptr, dst_ptr, sixteenth, num_ntts, live, row_start, row_end, twiddles,
             );
         } else {
             butterfly_fused_4layer_rows_io_impl::<false>(
-                ptr, ptr, sixteenth, num_ntts, live, row_start, row_end, twiddles,
+                src_ptr, dst_ptr, sixteenth, num_ntts, live, row_start, row_end, twiddles,
             );
+        }
+    }
+}
+
+/// 2-wide AVX2+VPCLMULQDQ fused four-layer (16-point) row-range butterfly.
+///
+/// Marked `#[inline(never)]` so its ~2 KiB L1 staging frame stays isolated from
+/// Rayon work-stealing stack frames under ThinLTO.
+///
+/// # Safety
+/// The caller guarantees target features, pointer validity, `live <= num_ntts`,
+/// and disjoint rows across concurrent calls.
+#[cfg(all(
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[inline]
+#[target_feature(enable = "avx2,vpclmulqdq")]
+pub(super) unsafe fn butterfly_fused_4layer_rows(
+    ptr: *mut F128,
+    sixteenth: usize,
+    num_ntts: usize,
+    live: usize,
+    row_start: usize,
+    row_end: usize,
+    twiddles: &[F128; 15],
+) {
+    // SAFETY: caller guarantees target features and pointer geometry.
+    unsafe {
+        butterfly_fused_4layer_rows_io(
+            ptr as *const F128,
+            ptr,
+            sixteenth,
+            num_ntts,
+            live,
+            row_start,
+            row_end,
+            twiddles,
+        );
+    }
+}
+
+/// AVX2 4×4 in-register transpose of `num_pts` points (spaced by `pt_stride`)
+/// over `nr` consecutive rows starting at `row_off`, across `live` lane-major
+/// lanes (`q[lane * d + ...]`) into interleaved `dst[(idx * nr + dr) * batch_cap + lane]`.
+///
+/// # Safety
+/// Caller guarantees `q` has `live * d` readable `F128`s, `dst` has
+/// `num_pts * nr * batch_cap` writable `F128`s, `live <= batch_cap`, and
+/// `(num_pts - 1) * pt_stride + row_off + nr <= d`.
+#[cfg(all(
+    target_feature = "avx2",
+    target_feature = "vpclmulqdq",
+    not(target_feature = "avx512f")
+))]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn transpose_lane_major_pts_tile(
+    q: *const F128,
+    dst: *mut F128,
+    d: usize,
+    batch_cap: usize,
+    live: usize,
+    pt_stride: usize,
+    row_off: usize,
+    num_pts: usize,
+    nr: usize,
+) {
+    // SAFETY: caller guarantees bounds and target features.
+    unsafe {
+        let nr4 = nr & !3;
+        let live4 = live & !3;
+        for idx in 0..num_pts {
+            let dst_i = dst.add(idx * nr * batch_cap);
+            let q_pt_off = idx * pt_stride + row_off;
+
+            let mut lane_blk = 0;
+            while lane_blk < live4 {
+                let p_q0 = q.add(lane_blk * d + q_pt_off);
+                let p_q1 = p_q0.add(d);
+                let p_q2 = p_q1.add(d);
+                let p_q3 = p_q2.add(d);
+
+                let mut dr = 0;
+                while dr < nr4 {
+                    let l0a = f128x2_loadu(p_q0.add(dr));
+                    let l0b = f128x2_loadu(p_q0.add(dr + 2));
+                    let l1a = f128x2_loadu(p_q1.add(dr));
+                    let l1b = f128x2_loadu(p_q1.add(dr + 2));
+                    let l2a = f128x2_loadu(p_q2.add(dr));
+                    let l2b = f128x2_loadu(p_q2.add(dr + 2));
+                    let l3a = f128x2_loadu(p_q3.add(dr));
+                    let l3b = f128x2_loadu(p_q3.add(dr + 2));
+
+                    let d0 = dst_i.add(dr * batch_cap + lane_blk);
+                    let d1 = d0.add(batch_cap);
+                    let d2 = d1.add(batch_cap);
+                    let d3 = d2.add(batch_cap);
+
+                    f128x2_storeu(d0, _mm256_permute2x128_si256::<0x20>(l0a, l1a));
+                    f128x2_storeu(d0.add(2), _mm256_permute2x128_si256::<0x20>(l2a, l3a));
+                    f128x2_storeu(d1, _mm256_permute2x128_si256::<0x31>(l0a, l1a));
+                    f128x2_storeu(d1.add(2), _mm256_permute2x128_si256::<0x31>(l2a, l3a));
+                    f128x2_storeu(d2, _mm256_permute2x128_si256::<0x20>(l0b, l1b));
+                    f128x2_storeu(d2.add(2), _mm256_permute2x128_si256::<0x20>(l2b, l3b));
+                    f128x2_storeu(d3, _mm256_permute2x128_si256::<0x31>(l0b, l1b));
+                    f128x2_storeu(d3.add(2), _mm256_permute2x128_si256::<0x31>(l2b, l3b));
+                    dr += 4;
+                }
+                while dr < nr {
+                    let row_dst = dst_i.add(dr * batch_cap + lane_blk);
+                    *row_dst = *p_q0.add(dr);
+                    *row_dst.add(1) = *p_q1.add(dr);
+                    *row_dst.add(2) = *p_q2.add(dr);
+                    *row_dst.add(3) = *p_q3.add(dr);
+                    dr += 1;
+                }
+                lane_blk += 4;
+            }
+
+            while lane_blk < live {
+                let p_ql = q.add(lane_blk * d + q_pt_off);
+                for dr in 0..nr {
+                    *dst_i.add(dr * batch_cap + lane_blk) = *p_ql.add(dr);
+                }
+                lane_blk += 1;
+            }
         }
     }
 }

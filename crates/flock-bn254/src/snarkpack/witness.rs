@@ -71,7 +71,7 @@ fn g2(w: &mut WitnessFiller, target: &Point<Fp2>, value: wire::G2) {
 }
 impl AdvicePlan {
     pub(crate) fn validate_trust(&self, trust: &TrustedBundle) -> wire::Result<()> {
-        if trust.statement(&vec![0; 4 * trust.n()])? != self.trust_statement {
+        if trust.statement(&vec![0; 4 * trust.n() * trust.l()])? != self.trust_statement {
             return Err("circuit caller trust mismatch");
         }
         Ok(())

@@ -3198,6 +3198,63 @@ pub struct Geometry {
     pub copy_classes: usize,
     pub wired_cells: usize,
 }
+fn op_base_useful_and_ports(kind: OpKind) -> (usize, usize) {
+    match kind {
+        OpKind::Fp2Mul => (Fp2MulTable::geometry(), 24),
+        OpKind::Fp2Nonresidue => (Fp2NonresidueTable::geometry(), 16),
+        OpKind::FpMulConst(id) => (FpMulConstTable::geometry(id), 8),
+        OpKind::Fp2Frobenius(id) => (Fp2FrobeniusTable::geometry(id), 16),
+        kind if kind.linear().is_some() => {
+            let (inputs, outputs) = kind.linear().unwrap();
+            (LinearTable::geometry(inputs, outputs), 4 * (inputs + outputs.len()))
+        }
+        OpKind::Select16 => (Select16Table::geometry(), Select16Table::PORTS),
+        OpKind::Field(modulus, k) => {
+            (ArithmeticTable::geometry(k, modulus.limbs()) + 1024, 12)
+        }
+        OpKind::Word(k) => {
+            let (b, inputs, outputs) = WordTable::builder(k);
+            (b.gates.len(), inputs + outputs)
+        }
+        OpKind::Blake3 => (hash::USEFUL_BITS, 11),
+        OpKind::Bridge => (385, 3),
+        OpKind::WeightedMac => (ScalarTable::geometry(), 16),
+        _ => unreachable!(),
+    }
+}
+
+fn min_registered_capacity(counts: &[(OpKind, usize)], initial_capacity: usize) -> usize {
+    let min_words = 1usize << (flock_core::union::MIN_DENSE_M - 7);
+    let base_ks: Vec<(usize, usize)> = counts
+        .iter()
+        .map(|&(kind, count)| (count, op_base_useful_and_ports(kind).0.next_power_of_two()))
+        .collect();
+    if base_ks.is_empty() {
+        return initial_capacity;
+    }
+    let mut capacity = initial_capacity;
+    loop {
+        let padded: usize = base_ks
+            .iter()
+            .map(|&(count, base_k)| {
+                base_k
+                    .checked_mul(count.div_ceil(capacity).next_power_of_two())
+                    .unwrap()
+            })
+            .sum();
+        let packed_words = padded
+            .checked_next_power_of_two()
+            .unwrap()
+            .checked_mul(capacity)
+            .unwrap()
+            / 128;
+        if packed_words >= min_words {
+            return capacity;
+        }
+        capacity = capacity.checked_mul(2).unwrap();
+    }
+}
+
 impl Geometry {
     pub fn for_trace(trace: &Trace) -> Self {
         let mut counts = HashMap::new();
@@ -3212,7 +3269,7 @@ impl Geometry {
                 *counts.entry(OpKind::Bridge).or_insert(0) += 11;
             }
         }
-        let capacity = counts
+        let initial_capacity = counts
             .get(&OpKind::Field(FieldModulus::Base, Kind::Mul))
             .copied()
             .unwrap_or(16)
@@ -3221,34 +3278,15 @@ impl Geometry {
             .max(counts.get(&OpKind::Blake3).copied().unwrap_or(0))
             .checked_next_power_of_two()
             .expect("capacity overflow");
+        let count_list: Vec<(OpKind, usize)> = counts.iter().map(|(&k, &c)| (k, c)).collect();
+        let capacity = min_registered_capacity(&count_list, initial_capacity);
         let mut tables = Vec::new();
         let mut padded = 0usize;
         let mut dense_words = 0usize;
         let mut slots = 0usize;
         for (kind, count) in counts {
             let pack = count.div_ceil(capacity).next_power_of_two();
-            let (base_useful, ports) = match kind {
-                OpKind::Fp2Mul => (Fp2MulTable::geometry(), 24),
-                OpKind::Fp2Nonresidue => (Fp2NonresidueTable::geometry(), 16),
-                OpKind::FpMulConst(id) => (FpMulConstTable::geometry(id), 8),
-                OpKind::Fp2Frobenius(id) => (Fp2FrobeniusTable::geometry(id), 16),
-                kind if kind.linear().is_some() => {
-                    let (inputs, outputs) = kind.linear().unwrap();
-                    (LinearTable::geometry(inputs, outputs), 4 * (inputs + outputs.len()))
-                }
-                OpKind::Select16 => (Select16Table::geometry(), Select16Table::PORTS),
-                OpKind::Field(modulus, k) => {
-                    (ArithmeticTable::geometry(k, modulus.limbs()) + 1024, 12)
-                }
-                OpKind::Word(k) => {
-                    let (b, inputs, outputs) = WordTable::builder(k);
-                    (b.gates.len(), inputs + outputs)
-                }
-                OpKind::Blake3 => (hash::USEFUL_BITS, 11),
-                OpKind::Bridge => (385, 3),
-                OpKind::WeightedMac => (ScalarTable::geometry(), 16),
-                _ => unreachable!(),
-            };
+            let (base_useful, ports) = op_base_useful_and_ports(kind);
             let base_k = base_useful.next_power_of_two();
             let useful = (pack - 1)
                 .checked_mul(base_k)
@@ -3714,8 +3752,10 @@ impl CompiledTrace {
                 .find(|(k, _)| *k == OpKind::Blake3)
                 .map_or(0, |(_, v)| v.len().next_power_of_two()),
         );
-        let capacity = capacity.max(groups.iter().find(|(k,_)| *k == OpKind::Fp2Mul)
+        let initial_capacity = capacity.max(groups.iter().find(|(k,_)| *k == OpKind::Fp2Mul)
             .map_or(0, |(_,v)| v.len().next_power_of_two()));
+        let group_counts: Vec<(OpKind, usize)> = groups.iter().map(|(k, v)| (*k, v.len())).collect();
+        let capacity = min_registered_capacity(&group_counts, initial_capacity);
         let nu = capacity.ilog2() as usize;
         let mut templates = groups
             .into_par_iter()
@@ -3850,9 +3890,9 @@ impl CompiledTrace {
             Some(Box::new(CheckData { trace }))
         } else {
             drop(trace);
-            purge_mimalloc();
             None
         };
+        purge_mimalloc();
         Self {
             public_wires,
             trace_values_len,
@@ -3920,7 +3960,6 @@ impl CompiledTrace {
         self.params
             .ligerito_prover_config()
             .expect("strict registered Fast geometry");
-        purge_mimalloc();
         let prepare = Instant::now();
         let _ = self.trace_values_len;
         let variable = self.public_wires.iter().map(|&i| w[i]).collect::<Vec<_>>();
@@ -3936,11 +3975,19 @@ impl CompiledTrace {
             && m_bool - nu >= flock_core::pcs::LOG_PACKING
             && self.circuit.dense_gate_bases(&union).is_some();
         if use_streaming {
+            let _slab_scope = flock_core::scratch::enter_slab_scope();
             let prepare = prepare.elapsed();
             let start = Instant::now();
             let pack_start = Instant::now();
-            let mut q = flock_core::scratch::take_f128(union.committed_words());
             let dense_words = union.dense_words();
+            let q_len = match self.params.num_lanes {
+                Some(num_lanes) => {
+                    let c0 = self.params.log_dim();
+                    dense_words.max(num_lanes * (1usize << c0))
+                }
+                None => union.committed_words(),
+            };
+            let mut q = flock_core::scratch::take_f128_persistent(q_len);
             q[dense_words..]
                 .par_chunks_mut(1 << 16)
                 .for_each(|c| c.fill(F128::ZERO));
@@ -4978,8 +5025,11 @@ mod tests {
             let rows = c.templates.iter().map(|t| {
                 let stripe = check(t, c.trace(), &w, c.registry.nu(), true, true, poison);
                 let k = t.table.r1cs.k();
+                let used_bits = t.table.r1cs.useful_bits.div_ceil(128) * 128;
                 (0..t.operations.len().div_ceil(t.pack)).map(|row| {
-                    (0..k).map(|i| (stripe[row / 8 * k + i] >> (row % 8)) & 1 != 0).collect()
+                    (0..k)
+                        .map(|i| i < used_bits && ((stripe[row / 8 * k + i] >> (row % 8)) & 1 != 0))
+                        .collect()
                 }).collect()
             }).collect::<Vec<_>>();
             assert!(wiring_ok(&c, &rows, &[3, 0, 0, 0]));

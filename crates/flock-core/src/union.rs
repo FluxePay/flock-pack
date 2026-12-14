@@ -387,7 +387,13 @@ impl<'r> UnionInstance<'r> {
     /// of length `used_cols * n_t`, ready for parallel in-place `z -> q`
     /// witness generation.
     pub fn boolean_dense_slot_slices<'a>(&self, q: &'a mut [F128]) -> Vec<&'a mut [F128]> {
-        assert_eq!(q.len(), self.committed_words(), "dense stack length");
+        assert!(
+            q.len() >= self.dense_words() && q.len() <= self.committed_words(),
+            "dense stack length {} outside [dense_words={}, committed_words={}]",
+            q.len(),
+            self.dense_words(),
+            self.committed_words(),
+        );
         let nb = self.num_boolean();
         let mut rest = q;
         let mut out = Vec::with_capacity(nb);
