@@ -3687,9 +3687,9 @@ impl CompiledTrace {
             Some(Box::new(CheckData { trace }))
         } else {
             drop(trace);
-            purge_mimalloc();
             None
         };
+        purge_mimalloc();
         Self {
             public_wires,
             trace_values_len,
@@ -3757,7 +3757,6 @@ impl CompiledTrace {
         self.params
             .ligerito_prover_config()
             .expect("strict registered Fast geometry");
-        purge_mimalloc();
         let prepare = Instant::now();
         let _ = self.trace_values_len;
         let variable = self.public_wires.iter().map(|&i| w[i]).collect::<Vec<_>>();
@@ -3773,11 +3772,19 @@ impl CompiledTrace {
             && m_bool - nu >= flock_core::pcs::LOG_PACKING
             && self.circuit.dense_gate_bases(&union).is_some();
         if use_streaming {
+            let _slab_scope = flock_core::scratch::enter_slab_scope();
             let prepare = prepare.elapsed();
             let start = Instant::now();
             let pack_start = Instant::now();
-            let mut q = flock_core::scratch::take_f128(union.committed_words());
             let dense_words = union.dense_words();
+            let q_len = match self.params.num_lanes {
+                Some(num_lanes) => {
+                    let c0 = self.params.log_dim();
+                    dense_words.max(num_lanes * (1usize << c0))
+                }
+                None => union.committed_words(),
+            };
+            let mut q = flock_core::scratch::take_f128(q_len);
             q[dense_words..]
                 .par_chunks_mut(1 << 16)
                 .for_each(|c| c.fill(F128::ZERO));
