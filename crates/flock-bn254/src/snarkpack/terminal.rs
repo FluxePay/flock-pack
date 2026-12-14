@@ -24,8 +24,11 @@ pub(super) fn emit(
     let vk = &trust.vk;
     let srs = &trust.verifier;
     let alpha = native::from_g1(vk.alpha_g1)?.value();
-    let ic0 = native::from_g1(vk.gamma_abc_g1[0])?.value();
-    let ic1 = native::from_g1(vk.gamma_abc_g1[1])?.value();
+    let ic_bases = vk
+        .gamma_abc_g1
+        .iter()
+        .map(|&p| native::from_g1(p).map(|g| g.value()))
+        .collect::<wire::Result<Vec<_>>>()?;
     let beta = Prepared::constant(c, native::from_g2(vk.beta_g2)?.value());
     let gamma = Prepared::constant(c, native::from_g2(vk.gamma_g2)?.value());
     let delta = Prepared::constant(c, native::from_g2(vk.delta_g2)?.value());
@@ -34,10 +37,11 @@ pub(super) fn emit(
     let gs = [srs.g_alpha, srs.g_beta].map(|v| native::from_g1(v.into_affine()).map(|p| p.value()));
     let hs = [srs.h_alpha, srs.h_beta].map(|v| native::from_g2(v.into_affine()).map(|p| p.value()));
     let scaled_alpha = Point::fixed_msm(c, &e.sum, G1Affine::identity(), alpha);
-    let inputs = Point::fixed_msm(c, &e.sum, G1Affine::identity(), ic0).add(
-        c,
-        &Point::fixed_msm(c, &e.weighted_public, G1Affine::identity(), ic1),
-    );
+    assert_eq!(ic_bases.len(), e.weighted_publics.len() + 1);
+    let mut ic_scalars = Vec::with_capacity(ic_bases.len());
+    ic_scalars.push(e.sum.clone());
+    ic_scalars.extend(e.weighted_publics.iter().cloned());
+    let inputs = Point::fixed_multi_msm(c, &ic_bases, &ic_scalars);
     let folded = &e.folds.last().unwrap().gt;
     let mut lhs = Vec::with_capacity(10);
     let mut rhs = Vec::with_capacity(10);

@@ -36,7 +36,7 @@ fn decode(s: &str) -> (VerificationKey, Proof, Fr) {
             beta: g2(&j["beta"]),
             gamma: g2(&j["gamma"]),
             delta: g2(&j["delta"]),
-            k: [g1(&j["K"][0]), g1(&j["K"][1])],
+            k: vec![g1(&j["K"][0]), g1(&j["K"][1])],
         },
         Proof {
             a: g1(&j["A"]),
@@ -49,7 +49,7 @@ fn decode(s: &str) -> (VerificationKey, Proof, Fr) {
 fn fixture() -> (VerificationKey, Proof, Fr) {
     decode(include_str!("../testdata/ordinary-1.json"))
 }
-fn native(v: &VerificationKey, p: &Proof, x: Fr) -> bool {
+fn native(v: &VerificationKey, p: &Proof, xs: &[Fr]) -> bool {
     let g1_ok = |p: G1Affine| {
         p.is_on_curve()
             && p.is_in_correct_subgroup_assuming_on_curve()
@@ -60,12 +60,22 @@ fn native(v: &VerificationKey, p: &Proof, x: Fr) -> bool {
             && p.is_in_correct_subgroup_assuming_on_curve()
             && (!p.infinity || (p.x == Fq2::ZERO && p.y == Fq2::ZERO))
     };
-    if ![v.alpha, v.k[0], v.k[1], p.a, p.c].into_iter().all(g1_ok)
+    if v.k.is_empty() || xs.len() + 1 != v.k.len() {
+        return false;
+    }
+    if !std::iter::once(v.alpha)
+        .chain(v.k.iter().copied())
+        .chain([p.a, p.c])
+        .all(g1_ok)
         || ![v.beta, v.gamma, v.delta, p.b].into_iter().all(g2_ok)
     {
         return false;
     }
-    let l = (v.k[0] + v.k[1] * x).into_affine();
+    let mut l = v.k[0].into_group();
+    for (&ic, &x) in v.k[1..].iter().zip(xs) {
+        l += ic * x;
+    }
+    let l = l.into_affine();
     Bn254::multi_pairing([p.a, l, p.c], [p.b, -v.gamma, -v.delta])
         == Bn254::pairing(v.alpha, v.beta)
 }
@@ -76,7 +86,7 @@ fn complete_original_relation_and_attacks() {
     let io = VerifierCircuit::synthesize(&b, &v);
     let trace = b.build();
     assert_eq!(trace.public.len(), 4);
-    assert!(native(&v, &p, x));
+    assert!(native(&v, &p, &[x]));
     let mut variant = p.clone();
     variant.a = (p.a * Fr::from(2u32)).into_affine();
     variant.b = (p.b * Fr::from(2u32).inverse().unwrap()).into_affine();
@@ -108,18 +118,18 @@ fn complete_original_relation_and_attacks() {
     }
     for (i, (p, x, valid)) in cases.into_iter().enumerate() {
         let mut w = trace.new_witness_filler();
-        io.populate(&mut w, &p, x);
+        io.populate(&mut w, &p, &[x]);
         trace.populate_wire_witness(&mut w);
         assert_eq!(trace.satisfies(&w), valid, "case {i}");
         println!("CASE {i} valid={valid}");
     }
     for scalar in [true, false] {
         let mut w = trace.new_witness_filler();
-        io.populate(&mut w, &p, x);
+        io.populate(&mut w, &p, &[x]);
         if scalar {
             let mut alias = flock_bn254::SCALAR_MODULUS;
             alias[0] += 9;
-            io.scalar.populate_limbs(&mut w, &alias);
+            io.scalars[0].populate_limbs(&mut w, &alias);
         } else {
             io.a.x.0.populate_limbs(&mut w, &flock_bn254::BASE_MODULUS);
         }
@@ -143,9 +153,9 @@ fn shared_key_two_statements() {
         (&p, x2, false),
         (&p2, x, false),
     ] {
-        assert_eq!(native(&v, p, x), ok);
+        assert_eq!(native(&v, p, &[x]), ok);
         let mut w = trace.new_witness_filler();
-        io.populate(&mut w, p, x);
+        io.populate(&mut w, p, &[x]);
         trace.populate_wire_witness(&mut w);
         assert_eq!(trace.satisfies(&w), ok);
     }
@@ -159,7 +169,7 @@ fn complete_relation_accepts_paired_infinity() {
         beta: h,
         gamma: h,
         delta: h,
-        k: [G1Affine::identity(); 2],
+        k: vec![G1Affine::identity(); 2],
     };
     let b = CircuitBuilder::new();
     let io = VerifierCircuit::synthesize(&b, &v);
@@ -169,9 +179,9 @@ fn complete_relation_accepts_paired_infinity() {
         b: G2Affine::identity(),
         c: -g,
     };
-    assert!(native(&v, &p, Fr::ZERO));
+    assert!(native(&v, &p, &[Fr::ZERO]));
     let mut w = trace.new_witness_filler();
-    io.populate(&mut w, &p, Fr::ZERO);
+    io.populate(&mut w, &p, &[Fr::ZERO]);
     trace.populate_wire_witness(&mut w);
     assert!(trace.satisfies(&w));
 }
@@ -197,7 +207,7 @@ fn diverse_proofs(vk: &VerificationKey, proof: &Proof, scalar: Fr, count: usize)
                 b: (proof.b * r.inverse().unwrap()).into_affine(),
                 c: proof.c,
             };
-            assert!(native(vk, &variant, scalar));
+            assert!(native(vk, &variant, &[scalar]));
             if i > 0 {
                 assert_ne!(variant.a, proof.a);
             }
@@ -240,8 +250,8 @@ fn batch_lengths_order_and_nonfinal_rejection() {
     );
     let mut bad = proofs.clone();
     bad[0].a = -bad[0].a;
-    assert!(!native(&vk, &bad[0], scalar));
-    assert!(native(&vk, &bad[1], scalar));
+    assert!(!native(&vk, &bad[0], &[scalar]));
+    assert!(native(&vk, &bad[1], &[scalar]));
     let mut w = trace.new_witness_filler();
     io.populate(&mut w, &bad, &scalars);
     trace.populate_wire_witness(&mut w);
@@ -261,7 +271,7 @@ fn batch_shared_fixture_order_and_rejection() {
         [vk.beta, vk.gamma, vk.delta],
         [vk16.beta, vk16.gamma, vk16.delta]
     );
-    assert!(native(&vk, &p9, x9) && native(&vk, &p16, x16));
+    assert!(native(&vk, &p9, &[x9]) && native(&vk, &p16, &[x16]));
     let builder = CircuitBuilder::new();
     let io = BatchVerifierCircuit::synthesize(&builder, &vk, 2);
     let trace = builder.build();
@@ -370,17 +380,23 @@ fn native_transcript(v: &VerificationKey, ps: &[Proof], xs: &[Fr], omit_a: bool)
     for p in [v.beta, v.gamma, v.delta] {
         g2(&mut words, p);
     }
-    for p in v.k {
+    for &p in &v.k {
         g1(&mut words, p);
     }
     words.push(ps.len() as u64);
-    for (p, x) in ps.iter().zip(xs) {
+    let l = v.k.len() - 1;
+    assert_eq!(xs.len(), ps.len() * l);
+    for (p, chunk) in ps.iter().zip(xs.chunks(l.max(1))) {
         if !omit_a {
             g1(&mut words, p.a);
         }
         g2(&mut words, p.b);
         g1(&mut words, p.c);
-        words.extend(x.into_bigint().0);
+        if l > 0 {
+            for x in chunk {
+                words.extend(x.into_bigint().0);
+            }
+        }
     }
     let mut bytes = 22u64.to_le_bytes().to_vec();
     bytes.extend(b"ordinary-bn254-groth16");
@@ -403,10 +419,17 @@ fn native_weights(v: &VerificationKey, ps: &[Proof], xs: &[Fr], omit_a: bool) ->
 fn weighted_native(v: &VerificationKey, ps: &[Proof], xs: &[Fr], weights: &[Fr]) -> bool {
     let mut left = Vec::new();
     let mut right = Vec::new();
-    for ((p, x), rho) in ps.iter().zip(xs).zip(weights) {
+    let l = v.k.len() - 1;
+    for ((p, chunk), rho) in ps.iter().zip(xs.chunks(l.max(1))).zip(weights) {
+        let mut input = v.k[0].into_group();
+        if l > 0 {
+            for (&ic, &x) in v.k[1..].iter().zip(chunk) {
+                input += ic * x;
+            }
+        }
         left.extend([
             (p.a * rho).into_affine(),
-            ((v.k[0] + v.k[1] * x) * rho).into_affine(),
+            (input * rho).into_affine(),
             (p.c * rho).into_affine(),
             (v.alpha * rho).into_affine(),
         ]);
@@ -432,7 +455,7 @@ fn weighted_cancellation() {
     let mut ps = vec![p.clone(), p.clone()];
     ps[0].a = (p.a + q).into_affine();
     ps[1].a = (p.a - q).into_affine();
-    assert!(ps.iter().all(|p| !native(&v, p, x)));
+    assert!(ps.iter().all(|p| !native(&v, p, &[x])));
     assert!(weighted_native(&v, &ps, &[x; 2], &[Fr::ONE; 2]));
     let rho = native_weights(&v, &ps, &[x; 2], false);
     assert!(!weighted_native(&v, &ps, &[x; 2], &rho));
@@ -446,7 +469,7 @@ fn weighted_adaptive_omission() {
     let q = G1Affine::generator();
     ps[0].a = (p.a + q).into_affine();
     ps[1].a = (p.a - q * (old[0] * old[1].inverse().unwrap())).into_affine();
-    assert!(ps.iter().all(|p| !native(&v, p, x)));
+    assert!(ps.iter().all(|p| !native(&v, p, &[x])));
     assert_eq!(old, native_weights(&v, &ps, &[x; 2], true));
     assert!(weighted_native(&v, &ps, &[x; 2], &old));
     let fresh = native_weights(&v, &ps, &[x; 2], false);
@@ -488,7 +511,7 @@ fn weighted_transcript_full_binding_and_positions() {
     for bad_index in 0..3 {
         let mut bad = ps.clone();
         bad[bad_index].a = -bad[bad_index].a;
-        assert!(!native(&v, &bad[bad_index], x));
+        assert!(!native(&v, &bad[bad_index], &[x]));
         io.populate(&mut w, &bad, &xs);
         trace.populate_wire_witness(&mut w);
         assert!(!trace.satisfies(&w), "invalid index {bad_index}");
@@ -527,7 +550,7 @@ fn weighted_raw_canonical_oracle() {
     }
     let (v, mut p, x) = fixture();
     p.a.infinity = true;
-    assert!(!native(&v, &p, x));
+    assert!(!native(&v, &p, &[x]));
     let b = CircuitBuilder::new();
     let io = BatchVerifierCircuit::synthesize(&b, &v, 2);
     let trace = b.build();
@@ -566,7 +589,7 @@ fn weighted_proof_key_count_and_coordinate_controls() {
             6 => bad.b = subgroup_bad,
             _ => bad.c = -bad.c,
         }
-        assert!(!native(&v, &bad, x));
+        assert!(!native(&v, &bad, &[x]));
         let mut w = trace.new_witness_filler();
         io.populate(&mut w, &[p.clone(), bad], &[x; 2]);
         trace.populate_wire_witness(&mut w);
@@ -586,7 +609,7 @@ fn weighted_proof_key_count_and_coordinate_controls() {
     assert!(!trace.satisfies(&w));
     let mut wrong_key = v.clone();
     wrong_key.k[0] = (wrong_key.k[0] + G1Affine::generator()).into_affine();
-    assert!(!native(&wrong_key, &p, x));
+    assert!(!native(&wrong_key, &p, &[x]));
     production_rejects(&wrong_key, &[p.clone(), p], &[x; 2]);
     for count in [0, usize::MAX] {
         assert!(
@@ -604,4 +627,108 @@ fn weighted_proof_key_count_and_coordinate_controls() {
         }))
         .is_err()
     );
+}
+
+fn synthetic_groth16_instance(l: usize, count: usize) -> (VerificationKey, Vec<Proof>, Vec<Fr>) {
+    let g1 = G1Affine::generator();
+    let g2 = G2Affine::generator();
+    let alpha_s = Fr::from(7u64);
+    let beta_s = Fr::from(11u64);
+    let gamma_s = Fr::from(13u64);
+    let delta_s = Fr::from(17u64);
+    let delta_inv = delta_s.inverse().unwrap();
+    let ic_s: Vec<Fr> = (0..=l).map(|j| Fr::from((19 + 5 * j) as u64)).collect();
+    let vk = VerificationKey {
+        alpha: (g1 * alpha_s).into_affine(),
+        beta: (g2 * beta_s).into_affine(),
+        gamma: (g2 * gamma_s).into_affine(),
+        delta: (g2 * delta_s).into_affine(),
+        k: ic_s.iter().map(|&s| (g1 * s).into_affine()).collect(),
+    };
+    let mut proofs = Vec::with_capacity(count);
+    let mut scalars = Vec::with_capacity(count * l);
+    for i in 0..count {
+        let a_s = Fr::from((23 + 7 * i) as u64);
+        let b_s = Fr::from((29 + 11 * i) as u64);
+        let mut l_s = ic_s[0];
+        for j in 0..l {
+            let u = Fr::from(((i + 1) * (j + 3) + 100) as u64);
+            scalars.push(u);
+            l_s += ic_s[j + 1] * u;
+        }
+        let c_s = (a_s * b_s - alpha_s * beta_s - l_s * gamma_s) * delta_inv;
+        proofs.push(Proof {
+            a: (g1 * a_s).into_affine(),
+            b: (g2 * b_s).into_affine(),
+            c: (g1 * c_s).into_affine(),
+        });
+    }
+    (vk, proofs, scalars)
+}
+
+#[test]
+fn groth16_empty_k_rejected_and_multi_pi_zero_two_four() {
+    let (mut bad_vk, _, _) = fixture();
+    bad_vk.k.clear();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            VerifierCircuit::synthesize(&CircuitBuilder::new(), &bad_vk)
+        }))
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            BatchVerifierCircuit::synthesize(&CircuitBuilder::new(), &bad_vk, 2)
+        }))
+        .is_err()
+    );
+
+    for l in [0usize, 2, 4] {
+        // Singleton VerifierCircuit
+        let (vk, proofs, scalars) = synthetic_groth16_instance(l, 1);
+        assert!(native(&vk, &proofs[0], &scalars));
+        let b = CircuitBuilder::new();
+        let io = VerifierCircuit::synthesize(&b, &vk);
+        let trace = b.build();
+        assert_eq!(trace.public.len(), 4 * l);
+        let mut w = trace.new_witness_filler();
+        io.populate(&mut w, &proofs[0], &scalars);
+        trace.populate_wire_witness(&mut w);
+        assert!(trace.satisfies(&w), "singleton l={l}");
+
+        if l > 0 {
+            let mut bad_scalars = scalars.clone();
+            bad_scalars[l - 1] += Fr::ONE;
+            io.populate(&mut w, &proofs[0], &bad_scalars);
+            trace.populate_wire_witness(&mut w);
+            assert!(!trace.satisfies(&w), "singleton wrong PI l={l}");
+        }
+
+        // BatchVerifierCircuit (count = 2)
+        let (vk, proofs, scalars) = synthetic_groth16_instance(l, 2);
+        let b = CircuitBuilder::new();
+        let batch = BatchVerifierCircuit::synthesize(&b, &vk, 2);
+        let trace = b.build();
+        assert_eq!(trace.public.len(), 4 * 2 * l);
+        let mut w = trace.new_witness_filler();
+        batch.populate(&mut w, &proofs, &scalars);
+        trace.populate_wire_witness(&mut w);
+        assert!(trace.satisfies(&w), "batch l={l}");
+
+        let mut bad_proof = proofs.clone();
+        bad_proof[1].a = -bad_proof[1].a;
+        batch.populate(&mut w, &bad_proof, &scalars);
+        trace.populate_wire_witness(&mut w);
+        assert!(!trace.satisfies(&w), "batch bad proof l={l}");
+
+        if l > 0 {
+            for idx in 0..scalars.len() {
+                let mut bad_scalars = scalars.clone();
+                bad_scalars[idx] += Fr::ONE;
+                batch.populate(&mut w, &proofs, &bad_scalars);
+                trace.populate_wire_witness(&mut w);
+                assert!(!trace.satisfies(&w), "batch wrong PI l={l} idx={idx}");
+            }
+        }
+    }
 }

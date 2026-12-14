@@ -150,19 +150,18 @@ impl TrustedBundle {
             return Err("caller SRS digest mismatch");
         }
         let vk = native::vk(key)?;
-        let key_record = wire::record(
-            10,
-            &[
-                wire::record(1, &[1]),
-                G1::from_value(key.alpha)?.encode(),
-                G2::from_value(key.beta)?.encode(),
-                G2::from_value(key.gamma)?.encode(),
-                G2::from_value(key.delta)?.encode(),
-                G1::from_value(key.k[0])?.encode(),
-                G1::from_value(key.k[1])?.encode(),
-            ]
-            .concat(),
-        );
+        let l = key.k.len() - 1;
+        let mut key_fields = vec![
+            wire::record(1, &[l as u64]),
+            G1::from_value(key.alpha)?.encode(),
+            G2::from_value(key.beta)?.encode(),
+            G2::from_value(key.gamma)?.encode(),
+            G2::from_value(key.delta)?.encode(),
+        ];
+        for &p in &key.k {
+            key_fields.push(G1::from_value(p)?.encode());
+        }
+        let key_record = wire::record(10, &key_fields.concat());
         let (prover, verifier) = srs.specialize(n);
         let trust_record = wire::record(
             11,
@@ -193,6 +192,9 @@ impl TrustedBundle {
     pub fn n(&self) -> usize {
         self.n
     }
+    pub fn l(&self) -> usize {
+        self.vk.gamma_abc_g1.len() - 1
+    }
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -200,7 +202,13 @@ impl TrustedBundle {
         self.digest
     }
     pub fn publics(&self, words: &[u64]) -> Result<Vec<Scalar>> {
-        if words.len() != 4 * self.n {
+        let expected = self
+            .n
+            .checked_mul(self.l())
+            .and_then(|x| x.checked_add(0))
+            .and_then(|x| x.checked_mul(4))
+            .ok_or("public word count overflow")?;
+        if words.len() != expected {
             return Err("public word count");
         }
         words
@@ -210,6 +218,7 @@ impl TrustedBundle {
     }
     pub fn statement(&self, words: &[u64]) -> Result<Vec<u64>> {
         let values = self.publics(words)?;
+        let l = self.l();
         let out = wire::record(
             12,
             &[
@@ -222,7 +231,17 @@ impl TrustedBundle {
             ]
             .concat(),
         );
-        if out.len() * 8 != 1760 + 48 * self.n {
+        let expected_bytes = 1584usize
+            .checked_add(
+                88usize
+                    .checked_mul(l + 1)
+                    .ok_or("statement size overflow")?,
+            )
+            .and_then(|x| {
+                x.checked_add(48usize.checked_mul(self.n)?.checked_mul(l)?)
+            })
+            .ok_or("statement size overflow")?;
+        if out.len() * 8 != expected_bytes {
             return Err("statement size");
         }
         Ok(out)
@@ -258,7 +277,7 @@ mod prep_tests {
         crate::groth16::VerificationKey {
             alpha: g(&j["alpha"]), beta: h(&j["beta"]),
             gamma: h(&j["gamma"]), delta: h(&j["delta"]),
-            k: [g(&j["K"][0]), g(&j["K"][1])],
+            k: vec![g(&j["K"][0]), g(&j["K"][1])],
         }
     }
 

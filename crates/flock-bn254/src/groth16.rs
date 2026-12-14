@@ -1,4 +1,4 @@
-//! Ordinary fixed-key BN254 Groth16 with one public scalar and a private variable proof.
+//! Ordinary fixed-key BN254 Groth16 with L >= 0 public scalars and a private variable proof.
 use crate::trace::BigUint;
 use crate::trace::{CircuitBuilder, WitnessFiller};
 use crate::{PrimeField, SCALAR_MODULUS, transcript};
@@ -17,7 +17,7 @@ pub struct VerificationKey {
     pub beta: G2Affine,
     pub gamma: G2Affine,
     pub delta: G2Affine,
-    pub k: [G1Affine; 2],
+    pub k: Vec<G1Affine>,
 }
 #[derive(Clone)]
 pub struct Proof {
@@ -27,7 +27,7 @@ pub struct Proof {
 }
 
 pub struct VerifierCircuit {
-    pub scalar: BigUint,
+    pub scalars: Vec<BigUint>,
     pub a: Point<Fp>,
     pub b: Point<Fp2>,
     pub c: Point<Fp>,
@@ -36,26 +36,35 @@ impl VerifierCircuit {
     /// Key validation is performed on fixed constants. Proof validation is entirely constrained.
     pub fn synthesize(builder: &CircuitBuilder, vk: &VerificationKey) -> Self {
         Self::validate_key(vk);
+        let l = vk.k.len() - 1;
         let ctx = Context::new(builder);
         let c = &ctx;
-        let instance = Self::allocate(c);
+        let instance = Self::allocate(c, l);
         let Self {
-            scalar,
+            scalars,
             a,
             b,
             c: proof_c,
         } = &instance;
-        let l = Point::fixed_msm(c, scalar, vk.k[0], vk.k[1]);
+        let l_point = if l == 0 {
+            Point::<Fp>::from_native(c, vk.k[0])
+        } else if l == 1 {
+            Point::fixed_msm(c, &scalars[0], vk.k[0], vk.k[1])
+        } else {
+            Point::<Fp>::from_native(c, vk.k[0])
+                .add(c, &Point::fixed_multi_msm(c, &vk.k[1..], scalars))
+        };
         let variable = Prepared::variable(c, b);
         let gamma = Prepared::constant(c, -vk.gamma);
         let delta = Prepared::constant(c, -vk.delta);
-        let miller = miller_loop(c, &[(a, &variable), (&l, &gamma), (proof_c, &delta)]);
+        let miller = miller_loop(c, &[(a, &variable), (&l_point, &gamma), (proof_c, &delta)]);
         let paired = final_exponentiation(c, &miller);
         paired.assert_equal(c, &Fp12::constant(c, Bn254::pairing(vk.alpha, vk.beta).0));
         instance
     }
     fn validate_key(vk: &VerificationKey) {
-        for p in [vk.alpha, vk.k[0], vk.k[1]] {
+        assert!(!vk.k.is_empty(), "verification key must contain IC_0");
+        for p in std::iter::once(&vk.alpha).chain(&vk.k) {
             assert!(p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve());
             assert!(
                 !p.infinity || (p.x == Default::default() && p.y == Default::default()),
@@ -70,9 +79,15 @@ impl VerifierCircuit {
             );
         }
     }
-    fn allocate(c: &Context<'_>) -> Self {
-        let scalar = BigUint::new_inout(c.b, 4);
-        PrimeField::new(c.b, SCALAR_MODULUS).assert_canonical(c.b, &scalar);
+    fn allocate(c: &Context<'_>, l: usize) -> Self {
+        let fr = PrimeField::new(c.b, SCALAR_MODULUS);
+        let scalars = (0..l)
+            .map(|_| {
+                let scalar = BigUint::new_inout(c.b, 4);
+                fr.assert_canonical(c.b, &scalar);
+                scalar
+            })
+            .collect();
         let a = Point {
             x: Fp::witness(c),
             y: Fp::witness(c),
@@ -89,14 +104,15 @@ impl VerifierCircuit {
         b.assert_g2(c);
         proof_c.assert_g1(c);
         Self {
-            scalar,
+            scalars,
             a,
             b,
             c: proof_c,
         }
     }
     /// Supplies encodings only; no native proof verification participates in witness generation.
-    pub fn populate(&self, w: &mut WitnessFiller, proof: &Proof, scalar: Fr) {
+    pub fn populate(&self, w: &mut WitnessFiller, proof: &Proof, scalars: &[Fr]) {
+        assert_eq!(scalars.len(), self.scalars.len(), "scalar count mismatch");
         assert!(
             !proof.a.infinity
                 || (proof.a.x == ark_bn254::Fq::ZERO && proof.a.y == ark_bn254::Fq::ZERO),
@@ -112,7 +128,9 @@ impl VerifierCircuit {
                 || (proof.b.x == ark_bn254::Fq2::ZERO && proof.b.y == ark_bn254::Fq2::ZERO),
             "noncanonical infinity"
         );
-        self.scalar.populate_limbs(w, &scalar.into_bigint().0);
+        for (wire, &scalar) in self.scalars.iter().zip(scalars) {
+            wire.populate_limbs(w, &scalar.into_bigint().0);
+        }
         for (wire, p) in [(&self.a, proof.a), (&self.c, proof.c)] {
             if p.infinity {
                 wire.populate(w, ark_bn254::Fq::ZERO, ark_bn254::Fq::ZERO);
@@ -132,7 +150,7 @@ impl VerifierCircuit {
 /// Transcript-weighted Groth16 equations under one trusted fixed key.
 /// Classical random-oracle error is at most (Q+1)*2^-128 plus the applicable
 /// outer knowledge/extraction failure and concrete hash-model error.
-/// Public scalars occupy four canonical u64 words per proof, in proof order.
+/// Public scalars occupy four canonical u64 words per public input, in proof-major order.
 pub struct BatchVerifierCircuit {
     instances: Vec<VerifierCircuit>,
 }
@@ -141,21 +159,33 @@ impl BatchVerifierCircuit {
     pub fn synthesize(builder: &CircuitBuilder, vk: &VerificationKey, count: usize) -> Self {
         assert!(count > 0, "batch must contain at least one proof");
         let _ = u64::try_from(count).expect("batch count exceeds u64");
-        let bytes = count
-            .checked_mul(312)
-            .and_then(|n| n.checked_add(664))
+        VerifierCircuit::validate_key(vk);
+        let l = vk.k.len() - 1;
+        let per_proof = 32usize
+            .checked_mul(l)
+            .and_then(|n| n.checked_add(280))
             .expect("transcript size overflow");
-        count.checked_mul(4).expect("public size overflow");
+        let header = 72usize
+            .checked_mul(l + 1)
+            .and_then(|n| n.checked_add(520))
+            .expect("transcript size overflow");
+        let bytes = count
+            .checked_mul(per_proof)
+            .and_then(|n| n.checked_add(header))
+            .expect("transcript size overflow");
+        count
+            .checked_mul(l)
+            .and_then(|n| n.checked_mul(4))
+            .expect("public size overflow");
         if count == 1 {
             return Self {
                 instances: vec![VerifierCircuit::synthesize(builder, vk)],
             };
         }
-        VerifierCircuit::validate_key(vk);
         let ctx = Context::new(builder);
         let c = &ctx;
         let instances = (0..count)
-            .map(|_| VerifierCircuit::allocate(c))
+            .map(|_| VerifierCircuit::allocate(c, l))
             .collect::<Vec<_>>();
         let mut framing = (transcript::DOMAIN.len() as u64).to_le_bytes().to_vec();
         framing.extend(transcript::DOMAIN);
@@ -174,7 +204,7 @@ impl BatchVerifierCircuit {
                 &Point::<Fp2>::from_native(c, point),
             ));
         }
-        for point in vk.k {
+        for &point in &vk.k {
             words.extend(transcript::point_words(
                 c,
                 &Point::<Fp>::from_native(c, point),
@@ -185,7 +215,9 @@ impl BatchVerifierCircuit {
             words.extend(transcript::point_words(c, &instance.a));
             words.extend(transcript::point_words(c, &instance.b));
             words.extend(transcript::point_words(c, &instance.c));
-            words.extend(&instance.scalar.limbs);
+            for scalar in &instance.scalars {
+                words.extend(&scalar.limbs);
+            }
         }
         assert_eq!(words.len() * 8, bytes);
         let output = transcript::xof(builder, &words, count.checked_mul(2).unwrap());
@@ -198,18 +230,25 @@ impl BatchVerifierCircuit {
         let zero = BigUint {
             limbs: vec![builder.add_constant_64(0); 4],
         };
-        let mut public_sum = builder.weighted_mac(&coefficients[0], &instances[0].scalar, &zero);
+        let mut public_sums = vec![zero; l];
+        for (acc, scalar) in public_sums.iter_mut().zip(&instances[0].scalars) {
+            *acc = builder.weighted_mac(&coefficients[0], scalar, acc);
+        }
         let mut cs = instances[0].c.mul_coefficient(c, &coefficients[0]);
         let mut weighted_a = vec![instances[0].a.mul_coefficient(c, &coefficients[0])];
         for i in 1..count {
             sum = fr.add(builder, &sum, &coefficients[i]);
-            public_sum = builder.weighted_mac(&coefficients[i], &instances[i].scalar, &public_sum);
+            for (acc, scalar) in public_sums.iter_mut().zip(&instances[i].scalars) {
+                *acc = builder.weighted_mac(&coefficients[i], scalar, acc);
+            }
             cs = cs.add(c, &instances[i].c.mul_coefficient(c, &coefficients[i]));
             weighted_a.push(instances[i].a.mul_coefficient(c, &coefficients[i]));
         }
         let identity = G1Affine::identity();
-        let l = Point::fixed_msm(c, &sum, identity, vk.k[0])
-            .add(c, &Point::fixed_msm(c, &public_sum, identity, vk.k[1]));
+        let mut l_scalars = Vec::with_capacity(1 + l);
+        l_scalars.push(sum.clone());
+        l_scalars.extend(public_sums);
+        let l_point = Point::fixed_multi_msm(c, &vk.k, &l_scalars);
         let alpha = Point::fixed_msm(c, &sum, identity, vk.alpha);
         let bs = instances
             .iter()
@@ -219,7 +258,7 @@ impl BatchVerifierCircuit {
         let delta = Prepared::constant(c, -vk.delta);
         let beta = Prepared::constant(c, -vk.beta);
         let mut pairs = weighted_a.iter().zip(&bs).collect::<Vec<_>>();
-        pairs.extend([(&l, &gamma), (&cs, &delta), (&alpha, &beta)]);
+        pairs.extend([(&l_point, &gamma), (&cs, &delta), (&alpha, &beta)]);
         let miller = miller_loop(c, &pairs);
         final_exponentiation(c, &miller).assert_equal(c, &Fp12::one(c));
         Self { instances }
@@ -228,9 +267,28 @@ impl BatchVerifierCircuit {
     /// Populates each private proof independently; all lengths must match the circuit.
     pub fn populate(&self, w: &mut WitnessFiller, proofs: &[Proof], scalars: &[Fr]) {
         assert_eq!(proofs.len(), self.instances.len(), "proof count mismatch");
-        assert_eq!(scalars.len(), self.instances.len(), "scalar count mismatch");
-        for ((instance, proof), &scalar) in self.instances.iter().zip(proofs).zip(scalars) {
-            instance.populate(w, proof, scalar);
+        let l = self.instances[0].scalars.len();
+        assert_eq!(
+            scalars.len(),
+            self.instances
+                .len()
+                .checked_mul(l)
+                .expect("scalar count overflow"),
+            "scalar count mismatch"
+        );
+        if l == 0 {
+            for (instance, proof) in self.instances.iter().zip(proofs) {
+                instance.populate(w, proof, &[]);
+            }
+        } else {
+            for ((instance, proof), chunk) in self
+                .instances
+                .iter()
+                .zip(proofs)
+                .zip(scalars.chunks_exact(l))
+            {
+                instance.populate(w, proof, chunk);
+            }
         }
     }
 }
@@ -246,7 +304,7 @@ mod tests {
             beta: G2Affine::generator(),
             gamma: G2Affine::generator(),
             delta: G2Affine::generator(),
-            k: [G1Affine::generator(); 2],
+            k: vec![G1Affine::generator(); 2],
         }
     }
 
@@ -271,7 +329,7 @@ mod tests {
         let builder = CircuitBuilder::new();
         let mut vk = key();
         vk.alpha = G1Affine::identity();
-        vk.k = [G1Affine::identity(); 2];
+        vk.k = vec![G1Affine::identity(); 2];
         let circuit = BatchVerifierCircuit::synthesize(&builder, &vk, 2);
         let trace = builder.build();
         let mut w = trace.new_witness_filler();
