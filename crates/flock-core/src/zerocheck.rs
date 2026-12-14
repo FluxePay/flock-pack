@@ -1450,8 +1450,8 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             r_next[1..].copy_from_slice(&r[k_skip + i + 2..]);
             let cap = st.folded2_quad_cover_len();
             if a_nxt.len() < cap {
-                a_nxt = SlabBuf::empty();
-                b_nxt = SlabBuf::empty();
+                a_nxt.release();
+                b_nxt.release();
                 a_nxt = slab_take_f128(cap);
                 b_nxt = slab_take_f128(cap);
             }
@@ -1502,8 +1502,8 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
                 b_mlv = b_full;
                 sparse_dirty = false;
                 if domain / 2 >= 1024 && a_nxt.len() < domain / 4 {
-                    a_nxt = SlabBuf::empty();
-                    b_nxt = SlabBuf::empty();
+                    a_nxt.release();
+                    b_nxt.release();
                     a_nxt = slab_take_f128(domain / 4);
                     b_nxt = slab_take_f128(domain / 4);
                 }
@@ -1546,8 +1546,8 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             // can force this exit at `domain >= 1024` even at gate = 1 —
             // interval ends round `st.len()` outward past the domain.
             if log_n_before >= 10 && a_nxt.len() < domain / 2 {
-                a_nxt = SlabBuf::empty();
-                b_nxt = SlabBuf::empty();
+                a_nxt.release();
+                b_nxt.release();
                 a_nxt = slab_take_f128(domain / 2);
                 b_nxt = slab_take_f128(domain / 2);
             }
@@ -1558,8 +1558,8 @@ fn prove_packed_padded_core<C: Challenger, S: AbTileStream>(
             let st = store.as_ref().expect("use_sparse implies store");
             let cap = st.folded_pair_cover_len();
             if a_nxt.len() < cap {
-                a_nxt = SlabBuf::empty();
-                b_nxt = SlabBuf::empty();
+                a_nxt.release();
+                b_nxt.release();
                 a_nxt = slab_take_f128(cap);
                 b_nxt = slab_take_f128(cap);
             }

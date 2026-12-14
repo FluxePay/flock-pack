@@ -1551,6 +1551,12 @@ impl<T: SlabElement> SlabBuf<T> {
             }
         }
     }
+
+    /// Release the underlying slab slice or fallback vector immediately, leaving
+    /// an empty buffer that can be reassigned later.
+    pub fn release(&mut self) {
+        *self = Self::empty();
+    }
 }
 
 impl<T: SlabElement> From<Vec<T>> for SlabBuf<T> {

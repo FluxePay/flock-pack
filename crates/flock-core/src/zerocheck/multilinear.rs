@@ -7135,8 +7135,8 @@ mod tests {
 
                 let t3 = Instant::now();
                 let cap = st.folded_pair_cover_len();
-                let mut a_nxt = crate::scratch::take_f128(cap);
-                let mut b_nxt = crate::scratch::take_f128(cap);
+                let mut a_nxt = crate::scratch::slab_take_f128(cap);
+                let mut b_nxt = crate::scratch::slab_take_f128(cap);
                 let mut domain = quarter;
                 let mut round_i = 2usize;
                 let mut tail_sum = F128::ZERO;
@@ -7165,10 +7165,10 @@ mod tests {
                     round_i += 1;
                 }
                 let dt_tail = t3.elapsed().as_secs_f64() * 1e3;
-                crate::scratch::give_f128(a_cur);
-                crate::scratch::give_f128(b_cur);
-                crate::scratch::give_f128(a_nxt);
-                crate::scratch::give_f128(b_nxt);
+                drop(a_cur);
+                drop(b_cur);
+                drop(a_nxt);
+                drop(b_nxt);
 
                 let chk = (
                     ab.iter().copied().fold(F128::ZERO, |a, b| a + b)
