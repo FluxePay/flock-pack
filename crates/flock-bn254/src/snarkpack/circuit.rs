@@ -119,7 +119,7 @@ pub struct Fold {
     pub q: Point<Fp>,
 }
 pub struct Endpoints {
-    /// Includes initial accumulators, then one entry per chronological round.
+    /// Initial and final collapsed accumulators.
     pub folds: Vec<Fold>,
     pub fv_z: BigUint,
     pub fw_z: BigUint,
@@ -273,7 +273,7 @@ impl Circuit {
                 &BigUint { limbs: u.to_vec() },
             );
         }
-        let mut folds = vec![Fold {
+        let initial = Fold {
             gt: [
                 p.z.clone(),
                 p.d1.clone(),
@@ -282,9 +282,12 @@ impl Circuit {
                 p.t2.clone(),
             ],
             q: p.q.clone(),
-        }];
+        };
+        let mut gt_terms: [Vec<(&Gt, &BigUint)>; 5] =
+            std::array::from_fn(|_| Vec::with_capacity(2 * k));
+        let mut q_bases = Vec::with_capacity(2 * k);
+        let mut q_scalars = Vec::with_capacity(2 * k);
         for ((r, x), c) in p.rounds.iter().zip(&xs).zip(&cs) {
-            let prev = folds.last().unwrap();
             let pairs = [
                 (&r.zl, &r.zr),
                 (&r.d1l, &r.d1r),
@@ -292,15 +295,28 @@ impl Circuit {
                 (&r.t1l, &r.t1r),
                 (&r.t2l, &r.t2r),
             ];
-            let gt = std::array::from_fn(|i| {
-                prev.gt[i].mul(&ctx, &Gt::pow_product2(&ctx, pairs[i].0, c, pairs[i].1, x))
-            });
-            let q = prev
-                .q
-                .add(&ctx, &r.ql.mul_scalar(&ctx, c))
-                .add(&ctx, &r.qr.mul_scalar(&ctx, x));
-            folds.push(Fold { gt, q });
+            for (i, (l, rr)) in pairs.into_iter().enumerate() {
+                gt_terms[i].push((l, c));
+                gt_terms[i].push((rr, x));
+            }
+            q_bases.push(r.ql.clone());
+            q_scalars.push(c.clone());
+            q_bases.push(r.qr.clone());
+            q_scalars.push(x.clone());
         }
+        let gt_final = std::array::from_fn(|i| {
+            initial.gt[i].mul(&ctx, &Gt::multi_pow(&ctx, &gt_terms[i]))
+        });
+        let q_final = initial
+            .q
+            .add(&ctx, &Point::multi_scalar_mul(&ctx, &q_bases, &q_scalars));
+        let folds = vec![
+            initial,
+            Fold {
+                gt: gt_final,
+                q: q_final,
+            },
+        ];
         let q_expected = p.c.mul_scalar(&ctx, &a_star);
         let q = &folds.last().unwrap().q;
         q.x.assert_equal(&ctx, &q_expected.x);

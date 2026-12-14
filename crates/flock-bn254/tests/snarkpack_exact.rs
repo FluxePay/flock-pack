@@ -50,6 +50,48 @@ fn joint_gt_structural_cost() {
     assert_eq!(baseline - candidate, 7071, "actual joint emission saving");
 }
 
+#[test]
+fn multi_pow_structural_cost() {
+    let build = |multi: bool| {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let bases: Vec<Gt> = (0..8).map(|_| Gt::checked(&c, &Fp12::witness(&c))).collect();
+        let scalars: Vec<BigUint> = (0..8).map(|_| BigUint::new_witness(&b, 4)).collect();
+        let pre = b.build();
+        let pre_ops = pre.ops.len();
+        let pre_prod = products(&pre);
+        drop(pre);
+        // Rebuild cleanly and subtract the 8 Gt::checked admissions.
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let bases: Vec<Gt> = (0..8).map(|_| Gt::checked(&c, &Fp12::witness(&c))).collect();
+        let scalars: Vec<BigUint> = (0..8).map(|_| BigUint::new_witness(&b, 4)).collect();
+        if multi {
+            let terms: Vec<(&Gt, &BigUint)> = bases.iter().zip(&scalars).collect();
+            let _ = Gt::multi_pow(&c, &terms);
+        } else {
+            let mut acc = Gt::pow_product2(&c, &bases[0], &scalars[0], &bases[1], &scalars[1]);
+            for i in (2..8).step_by(2) {
+                acc = acc.mul(&c, &Gt::pow_product2(&c, &bases[i], &scalars[i], &bases[i + 1], &scalars[i + 1]));
+            }
+        }
+        let trace = b.build();
+        let cyc = trace.ops[pre_ops..]
+            .iter()
+            .filter(|o| o.kind == OpKind::CyclotomicSums)
+            .count();
+        (products(&trace) - pre_prod, cyc)
+    };
+    let (seq_prod, seq_cyc) = build(false);
+    let (multi_prod, multi_cyc) = build(true);
+    println!(
+        "MULTI_POW_COST sequential=(prod={seq_prod}, cyc_sums={seq_cyc}) multi=(prod={multi_prod}, cyc_sums={multi_cyc})"
+    );
+    assert!(multi_prod < seq_prod);
+    assert_eq!(seq_cyc, 4 * 3 * 127);
+    assert_eq!(multi_cyc, 3 * 127);
+}
+
 fn boundary_scalars() -> Vec<Fr> {
     let mut cases = (0u64..16).map(Fr::from).collect::<Vec<_>>();
     cases.push(-Fr::ONE);

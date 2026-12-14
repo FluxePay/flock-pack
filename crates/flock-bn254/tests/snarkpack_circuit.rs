@@ -534,17 +534,26 @@ fn whole(n: usize, mixed: bool) {
             "{name}"
         );
     }
-    for (i, fold) in c.endpoints.folds.iter().enumerate() {
+    let expected_gt_folds = expected["gt_folds"].as_array().unwrap();
+    let expected_q_folds = expected["q_folds"].as_array().unwrap();
+    assert_eq!(c.endpoints.folds.len(), 2);
+    for (fold, (exp_gt, exp_q)) in c.endpoints.folds.iter().zip([
+        (&expected_gt_folds[0], &expected_q_folds[0]),
+        (
+            expected_gt_folds.last().unwrap(),
+            expected_q_folds.last().unwrap(),
+        ),
+    ]) {
         for (j, gt) in fold.gt.iter().enumerate() {
             assert_eq!(
                 oracle::gt_words(gt.value().read(&w)),
-                serde_json::from_value::<Vec<u64>>(expected["gt_folds"][i][j].clone()).unwrap(),
-                "fold {i}/{j}"
+                serde_json::from_value::<Vec<u64>>(exp_gt[j].clone()).unwrap(),
+                "fold {j}"
             );
         }
         assert_eq!(
             oracle::pg1(point(&fold.q, &w)),
-            serde_json::from_value::<Vec<u8>>(expected["q_folds"][i].clone()).unwrap()
+            serde_json::from_value::<Vec<u8>>(exp_q.clone()).unwrap()
         );
     }
     assert_eq!(

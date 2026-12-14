@@ -405,3 +405,135 @@ fn repeated_admission_of_one_point_emits_no_operations() {
         .unwrap();
     repeated_admission(Point::<Fp2>::assert_g2, (h.x, h.y), (bad.x, bad.y));
 }
+
+#[test]
+fn multi_scalar_mul_boundaries_aliases_and_cost() {
+    let g = G1Affine::generator();
+    let bases_pool = [
+        G1Affine::identity(),
+        g,
+        -g,
+        (g * Fr::from(7u64)).into_affine(),
+        (g * Fr::from(13u64)).into_affine(),
+        (g * Fr::from(29u64)).into_affine(),
+    ];
+    let scalars_pool = [
+        Fr::ZERO,
+        Fr::ONE,
+        -Fr::ONE,
+        Fr::from(2u64).pow([253]),
+        Fr::from(0x1234_5678_9abc_def0u64),
+        Fr::from(99u64),
+    ];
+
+    for count in [0usize, 1, 2, 3, 4, 5, 8] {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let bases: Vec<Point<Fp>> = (0..count)
+            .map(|_| {
+                let p = Point::<Fp>::input(&c);
+                p.assert_g1(&c);
+                p
+            })
+            .collect();
+        let scalars: Vec<BigUint> = (0..count).map(|_| BigUint::new_inout(&b, 4)).collect();
+        let out = Point::multi_scalar_mul(&c, &bases, &scalars);
+        let expected = Point::<Fp>::input(&c);
+        out.x.assert_equal(&c, &expected.x);
+        out.y.assert_equal(&c, &expected.y);
+        let trace = b.build();
+
+        let mut w = trace.new_witness_filler();
+        let mut acc = ark_bn254::G1Projective::ZERO;
+        for i in 0..count {
+            let p = bases_pool[(i + count) % bases_pool.len()];
+            let s = scalars_pool[(i * 3 + count) % scalars_pool.len()];
+            bases[i].populate(&mut w, if p.infinity { Fq::ZERO } else { p.x }, if p.infinity { Fq::ZERO } else { p.y });
+            scalars[i].populate_limbs(&mut w, &s.into_bigint().0);
+            acc += p * s;
+        }
+        let acc = acc.into_affine();
+        let (ex, ey) = if acc.infinity {
+            (Fq::ZERO, Fq::ZERO)
+        } else {
+            (acc.x, acc.y)
+        };
+        expected.populate(&mut w, ex, ey);
+        trace.populate_wire_witness(&mut w);
+        assert_eq!(out.read(&w), (ex, ey), "count={count}");
+        assert!(trace.satisfies(&w), "honest count={count}");
+
+        if count > 0 {
+            let mut bad = w.clone();
+            let wrong = (acc + g).into_affine();
+            expected.populate(
+                &mut bad,
+                if wrong.infinity { Fq::ZERO } else { wrong.x },
+                if wrong.infinity { Fq::ZERO } else { wrong.y },
+            );
+            trace.populate_wire_witness(&mut bad);
+            assert!(!trace.satisfies(&bad), "wrong output count={count}");
+
+            for alias in [
+                flock_bn254::SCALAR_MODULUS,
+                [0, 0, 0, 1 << 63],
+                [u64::MAX; 4],
+            ] {
+                let mut bad = trace.new_witness_filler();
+                for i in 0..count {
+                    bases[i].populate(&mut bad, Fq::ZERO, Fq::ZERO);
+                    scalars[i].populate_limbs(
+                        &mut bad,
+                        if i == count - 1 { &alias } else { &[0; 4] },
+                    );
+                }
+                expected.populate(&mut bad, Fq::ZERO, Fq::ZERO);
+                trace.populate_wire_witness(&mut bad);
+                assert!(!trace.satisfies(&bad), "alias count={count}");
+            }
+        }
+    }
+
+    // Also test exact cancellation P + (-P) = O via multi_scalar_mul.
+    {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let p0 = Point::<Fp>::input(&c);
+        let p1 = Point::<Fp>::input(&c);
+        let s0 = BigUint::new_inout(&b, 4);
+        let s1 = BigUint::new_inout(&b, 4);
+        let out = Point::multi_scalar_mul(&c, &[p0.clone(), p1.clone()], &[s0.clone(), s1.clone()]);
+        let trace = b.build();
+        let mut w = trace.new_witness_filler();
+        p0.populate(&mut w, g.x, g.y);
+        p1.populate(&mut w, g.x, g.y);
+        s0.populate_limbs(&mut w, &Fr::from(5u64).into_bigint().0);
+        s1.populate_limbs(&mut w, &(-Fr::from(5u64)).into_bigint().0);
+        trace.populate_wire_witness(&mut w);
+        assert_eq!(out.read(&w), (Fq::ZERO, Fq::ZERO));
+    }
+
+    // Verify 8-base MSM shares doublings vs 8 separate mul_scalar calls.
+    let inv_count = |multi: bool| {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let bases: Vec<Point<Fp>> = (0..8).map(|_| Point::<Fp>::input(&c)).collect();
+        let scalars: Vec<BigUint> = (0..8).map(|_| BigUint::new_witness(&b, 4)).collect();
+        if multi {
+            let _ = Point::multi_scalar_mul(&c, &bases, &scalars);
+        } else {
+            let mut acc = bases[0].mul_scalar(&c, &scalars[0]);
+            for i in 1..8 {
+                acc = acc.add(&c, &bases[i].mul_scalar(&c, &scalars[i]));
+            }
+        }
+        b.build()
+            .ops
+            .iter()
+            .filter(|o| o.kind == OpKind::InverseFq)
+            .count()
+    };
+    let (seq_inv, multi_inv) = (inv_count(false), inv_count(true));
+    println!("G1_MSM_8 seq_inverses={seq_inv} multi_inverses={multi_inv}");
+    assert!(multi_inv * 2 < seq_inv);
+}

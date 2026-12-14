@@ -60,33 +60,94 @@ impl Gt {
     pub fn mul(&self, c: &Context<'_>, rhs: &Self) -> Self {
         Self(self.0.mul(c, &rhs.0))
     }
-    /// Joint power of checked bases with two canonical, full-width Fr exponents.
-    pub fn pow_product2(c: &Context<'_>, l: &Self, a: &BigUint, r: &Self, b: &BigUint) -> Self {
-        let (aq, ar) = a.scalar_split(c.b);
-        let (bq, br) = b.scalar_split(c.b);
-        let scalars = [&ar, &aq, &br, &bq];
-        let bases = [l.0.clone(), l.0.frobenius(c, 1), r.0.clone(), r.0.frobenius(c, 1)];
-        // Subset mask uses one bit for each base in the same order as scalars.
-        let mut table = vec![Fp12::one(c)];
-        for mask in 1usize..16 {
-            let bit = mask.trailing_zeros() as usize;
-            let rest = mask & (mask - 1);
-            table.push(if rest == 0 { bases[bit].clone() }
-                else { bases[bit].mul(c, &table[rest]) });
+    /// Joint power of checked bases with canonical, full-width Fr exponents:
+    /// computes \prod_i base_i^{scalar_i}.
+    pub fn multi_pow(c: &Context<'_>, terms: &[(&Self, &BigUint)]) -> Self {
+        if terms.is_empty() {
+            return Self(Fp12::one(c));
         }
-        let table: [Fp12; 16] = table.try_into().ok().expect("16 subset entries");
-        let lookup = |bit: usize| {
-            let selectors = std::array::from_fn(|i| {
-                c.b.shl(scalars[i].limbs[bit / 64], (63 - bit % 64) as u32)
-            });
-            Fp12::select16(c, selectors, &table)
+        let mut bases = Vec::with_capacity(2 * terms.len());
+        let mut scalars = Vec::with_capacity(2 * terms.len());
+        for &(base, scalar) in terms {
+            assert_eq!(scalar.limbs.len(), 4);
+            let (q, r) = scalar.scalar_split(c.b);
+            bases.push(base.0.clone());
+            scalars.push(r);
+            bases.push(base.0.frobenius(c, 1));
+            scalars.push(q);
+        }
+        let mut group_tables: Vec<[Fp12; 16]> = Vec::with_capacity(bases.len() / 4);
+        let mut group_scalars: Vec<[usize; 4]> = Vec::with_capacity(bases.len() / 4);
+        let mut rem_table: Option<[Fp12; 4]> = None;
+        let mut rem_scalars: Option<[usize; 2]> = None;
+
+        for (chunk_idx, chunk) in bases.chunks(4).enumerate() {
+            let start = chunk_idx * 4;
+            if chunk.len() == 4 {
+                let mut table = Vec::with_capacity(16);
+                table.push(Fp12::one(c));
+                for mask in 1usize..16 {
+                    let bit = mask.trailing_zeros() as usize;
+                    let rest = mask & (mask - 1);
+                    table.push(if rest == 0 {
+                        chunk[bit].clone()
+                    } else {
+                        chunk[bit].mul(c, &table[rest])
+                    });
+                }
+                group_tables.push(table.try_into().ok().expect("16 subset entries"));
+                group_scalars.push([start, start + 1, start + 2, start + 3]);
+            } else {
+                // Each input pair yields two bases, so any remainder has length 2.
+                debug_assert_eq!(chunk.len(), 2);
+                let table = [
+                    Fp12::one(c),
+                    chunk[0].clone(),
+                    chunk[1].clone(),
+                    chunk[0].mul(c, &chunk[1]),
+                ];
+                rem_table = Some(table);
+                rem_scalars = Some([start, start + 1]);
+            }
+        }
+
+        let lookup_bit = |bit: usize| -> Fp12 {
+            let limb = bit / 64;
+            let shift = (63 - bit % 64) as u32;
+            let mut acc: Option<Fp12> = None;
+            for (table, idxs) in group_tables.iter().zip(&group_scalars) {
+                let selectors =
+                    std::array::from_fn(|i| c.b.shl(scalars[idxs[i]].limbs[limb], shift));
+                let picked = Fp12::select16(c, selectors, table);
+                acc = Some(match acc {
+                    None => picked,
+                    Some(prev) => prev.mul(c, &picked),
+                });
+            }
+            if let (Some(table), Some(idxs)) = (&rem_table, &rem_scalars) {
+                let s0 = c.b.shl(scalars[idxs[0]].limbs[limb], shift);
+                let s1 = c.b.shl(scalars[idxs[1]].limbs[limb], shift);
+                let p0 = Fp12::select(c, s0, &table[1], &table[0]);
+                let p1 = Fp12::select(c, s0, &table[3], &table[2]);
+                let picked = Fp12::select(c, s1, &p1, &p0);
+                acc = Some(match acc {
+                    None => picked,
+                    Some(prev) => prev.mul(c, &picked),
+                });
+            }
+            acc.unwrap()
         };
-        let mut out = lookup(127);
+
+        let mut out = lookup_bit(127);
         for bit in (0..127).rev() {
             out = crate::pairing::cyclotomic_square(c, &out);
-            out = out.mul(c, &lookup(bit));
+            out = out.mul(c, &lookup_bit(bit));
         }
         Self(out)
+    }
+    /// Joint power of checked bases with two canonical, full-width Fr exponents.
+    pub fn pow_product2(c: &Context<'_>, l: &Self, a: &BigUint, r: &Self, b: &BigUint) -> Self {
+        Self::multi_pow(c, &[(l, a), (r, b)])
     }
     /// Exponent uses all 254 bits of a canonical Fr, including zero.
     pub fn pow(&self, c: &Context<'_>, scalar: &BigUint) -> Self {

@@ -92,6 +92,15 @@ impl<E: Element> Point<E> {
         let out = Self::select(c, self.is_infinity(c), q, &out);
         Self::select(c, q.is_infinity(c), self, &out)
     }
+    /// Total point doubling, mapping infinity and 2-torsion points (`y == 0`) to infinity.
+    pub fn double(&self, c: &Context<'_>) -> Self {
+        let y_zero = self.y.is_zero(c);
+        let safe = E::select(c, y_zero, &E::one(c), &self.y.double(c));
+        let slope = self.x.square(c).triple(c).mul(c, &safe.inverse(c));
+        let x = slope.square(c).sub(c, &self.x.double(c));
+        let y = slope.mul(c, &self.x.sub(c, &x)).sub(c, &self.y);
+        Self::select(c, y_zero, &Self::infinity(c), &Self { x, y })
+    }
     pub fn mul_constant(&self, c: &Context<'_>, scalar: &[u64]) -> Self {
         let mut out = Self::infinity(c);
         for i in (0..scalar.len() * 64).rev() {
@@ -103,8 +112,124 @@ impl<E: Element> Point<E> {
         out
     }
     pub fn mul_scalar(&self, c: &Context<'_>, scalar: &BigUint) -> Self {
+        assert_eq!(scalar.limbs.len(), 4);
         PrimeField::new(c.b, SCALAR_MODULUS).assert_canonical(c.b, scalar);
-        self.mul_bits(c, scalar, 254)
+        let mut table = Vec::with_capacity(16);
+        table.push(Self::infinity(c));
+        table.push(self.clone());
+        for i in 2..16 {
+            table.push(if i % 2 == 0 {
+                table[i / 2].double(c)
+            } else {
+                table[i - 1].add(c, self)
+            });
+        }
+        let full_table: [Self; 16] = table.try_into().ok().expect("16 window entries");
+        let lookup = |start: usize, width: usize| {
+            if width == 4 {
+                let selectors = std::array::from_fn(|offset| {
+                    let bit = start + offset;
+                    c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32)
+                });
+                return Self::select16(c, selectors, &full_table);
+            }
+            let mut entries = full_table[..1 << width].to_vec();
+            for bit in start..start + width {
+                let selector = c.b.shl(scalar.limbs[bit / 64], (63 - bit % 64) as u32);
+                entries = entries
+                    .chunks_exact(2)
+                    .map(|p| Self::select(c, selector, &p[1], &p[0]))
+                    .collect();
+            }
+            entries[0].clone()
+        };
+        let mut out = lookup(252, 2);
+        for start in (0..252).step_by(4).rev() {
+            for _ in 0..4 {
+                out = out.double(c);
+            }
+            out = out.add(c, &lookup(start, 4));
+        }
+        out
+    }
+    /// Exact 254-bit multi-scalar multiplication: computes \sum_i [scalar_i] base_i.
+    pub fn multi_scalar_mul(c: &Context<'_>, bases: &[Self], scalars: &[BigUint]) -> Self {
+        assert_eq!(bases.len(), scalars.len());
+        let f = PrimeField::new(c.b, SCALAR_MODULUS);
+        for s in scalars {
+            assert_eq!(s.limbs.len(), 4);
+            f.assert_canonical(c.b, s);
+        }
+        if bases.is_empty() {
+            return Self::infinity(c);
+        }
+        if bases.len() == 1 {
+            return bases[0].mul_scalar(c, &scalars[0]);
+        }
+        let mut group_tables: Vec<[Self; 16]> = Vec::with_capacity(bases.len() / 4);
+        let mut group_scalars: Vec<[usize; 4]> = Vec::with_capacity(bases.len() / 4);
+        let mut rem_table: Vec<Self> = Vec::new();
+        let mut rem_scalars: Vec<usize> = Vec::new();
+
+        for (chunk_idx, chunk) in bases.chunks(4).enumerate() {
+            let start = chunk_idx * 4;
+            let len = chunk.len();
+            let mut table = Vec::with_capacity(1 << len);
+            table.push(Self::infinity(c));
+            for mask in 1usize..1 << len {
+                let bit = mask.trailing_zeros() as usize;
+                let rest = mask & (mask - 1);
+                table.push(if rest == 0 {
+                    chunk[bit].clone()
+                } else {
+                    chunk[bit].add(c, &table[rest])
+                });
+            }
+            if len == 4 {
+                group_tables.push(table.try_into().ok().expect("16 subset entries"));
+                group_scalars.push([start, start + 1, start + 2, start + 3]);
+            } else {
+                rem_table = table;
+                rem_scalars = (start..start + len).collect();
+            }
+        }
+
+        let lookup_bit = |bit: usize| -> Self {
+            let limb = bit / 64;
+            let shift = (63 - bit % 64) as u32;
+            let mut acc: Option<Self> = None;
+            for (table, idxs) in group_tables.iter().zip(&group_scalars) {
+                let selectors =
+                    std::array::from_fn(|i| c.b.shl(scalars[idxs[i]].limbs[limb], shift));
+                let picked = Self::select16(c, selectors, table);
+                acc = Some(match acc {
+                    None => picked,
+                    Some(prev) => prev.add(c, &picked),
+                });
+            }
+            if !rem_scalars.is_empty() {
+                let mut entries = rem_table.clone();
+                for &idx in &rem_scalars {
+                    let selector = c.b.shl(scalars[idx].limbs[limb], shift);
+                    entries = entries
+                        .chunks_exact(2)
+                        .map(|p| Self::select(c, selector, &p[1], &p[0]))
+                        .collect();
+                }
+                let picked = entries.into_iter().next().unwrap();
+                acc = Some(match acc {
+                    None => picked,
+                    Some(prev) => prev.add(c, &picked),
+                });
+            }
+            acc.unwrap()
+        };
+
+        let mut out = lookup_bit(253);
+        for bit in (0..253).rev() {
+            out = out.double(c).add(c, &lookup_bit(bit));
+        }
+        out
     }
     /// Only transcript::coefficient results reach this path: exact u128 + 1.
     pub(crate) fn mul_coefficient(&self, c: &Context<'_>, scalar: &BigUint) -> Self {
