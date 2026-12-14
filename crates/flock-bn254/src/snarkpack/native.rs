@@ -193,6 +193,9 @@ pub fn import(p: &Aggregate, expected_n: usize) -> Result<AggregateProof<Bn254>>
 pub(crate) fn vk(
     v: &crate::groth16::VerificationKey,
 ) -> Result<ark04_groth16::VerifyingKey<Bn254>> {
+    if v.k.is_empty() {
+        return Err("empty verification key");
+    }
     Ok(ark04_groth16::VerifyingKey {
         alpha_g1: g1(G1::from_value(v.alpha)?),
         beta_g2: g2(G2::from_value(v.beta)?),
@@ -240,11 +243,15 @@ pub fn verify(
     publics: &[u64],
     proof: &Aggregate,
 ) -> Result<()> {
-    let inputs = trust
-        .publics(publics)?
-        .into_iter()
-        .map(|s| vec![scalar(s)])
-        .collect::<Vec<_>>();
+    let flat = trust.publics(publics)?;
+    let l = trust.l();
+    let inputs = if l == 0 {
+        vec![Vec::new(); trust.n()]
+    } else {
+        flat.chunks_exact(l)
+            .map(|row| row.iter().copied().map(scalar).collect())
+            .collect()
+    };
     let p = import(proof, trust.n())?;
     let mut t = super::transcript::NativeTranscript::new(trust, publics)?;
     snarkpack_native::verify_aggregate_proof(
@@ -282,7 +289,7 @@ mod tests {
             beta: h(&j["beta"]),
             gamma: h(&j["gamma"]),
             delta: h(&j["delta"]),
-            k: [g(&j["K"][0]), g(&j["K"][1])],
+            k: vec![g(&j["K"][0]), g(&j["K"][1])],
         };
         let proof = groth16::Proof {
             a: g(&j["A"]),

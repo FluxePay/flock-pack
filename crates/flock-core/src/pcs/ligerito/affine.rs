@@ -1787,7 +1787,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
             if streamed_l0 {
                 deferred_l0_witness = Some(witness);
             } else {
-                crate::scratch::give_f128(witness);
+                crate::scratch::give_f128_persistent(witness);
             }
             t_folds += t.elapsed();
             (level, Some(gammas))
@@ -1857,7 +1857,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
                     lanes_0,
                     &queries,
                 );
-                crate::scratch::give_f128(w);
+                crate::scratch::give_f128_persistent(w);
                 rows
             } else {
                 queries.iter().map(|&q| prev.row(q).to_vec()).collect()
@@ -1924,7 +1924,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
                 lanes_0,
                 &queries,
             );
-            crate::scratch::give_f128(w);
+            crate::scratch::give_f128_persistent(w);
             rows
         } else {
             queries.iter().map(|&q| prev.row(q).to_vec()).collect()

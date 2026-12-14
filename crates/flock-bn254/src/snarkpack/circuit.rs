@@ -125,7 +125,7 @@ pub struct Endpoints {
     pub fw_z: BigUint,
     pub a_star: BigUint,
     pub sum: BigUint,
-    pub weighted_public: BigUint,
+    pub weighted_publics: Vec<BigUint>,
     /// Actual final exponentiation results, each constrained against its RHS.
     pub terminal_lhs: Vec<Fp12>,
     pub terminal_rhs: Vec<Fp12>,
@@ -176,10 +176,23 @@ fn geometric_sum(b: &CircuitBuilder, rho: &BigUint, k: usize) -> BigUint {
 
 /// Trace/wire computation only. This does not authorize packed matrices or proofs.
 pub fn trace_preflight(n: usize, attempt: &EnforcedAttempt) -> Result<(u64, u64), String> {
+    trace_preflight_with_l(n, 1, attempt)
+}
+
+/// Trace/wire computation for arbitrary `l >= 0` public inputs per proof.
+/// Returns identical `(operations, variable)` to `trace_preflight` when `l <= 1`.
+pub fn trace_preflight_with_l(
+    n: usize,
+    l: usize,
+    attempt: &EnforcedAttempt,
+) -> Result<(u64, u64), String> {
     let k = wire::batch(n)? as u64;
+    let extra_l = l.saturating_sub(1) as u64;
     let operations = 4_000_000u64
         .checked_add(2_000_000 * k)
         .and_then(|x| x.checked_add(512u64.checked_mul(n as u64)?))
+        .and_then(|x| x.checked_add(512u64.checked_mul(n as u64)?.checked_mul(extra_l)?))
+        .and_then(|x| x.checked_add(4096u64.checked_mul(extra_l)?))
         .ok_or("trace planning overflow")?;
     let variable = operations
         .div_ceil(10_000_000)
@@ -196,8 +209,8 @@ impl Circuit {
     pub fn emit(trust: &TrustedBundle) -> wire::Result<Self> {
         let attempt =
             EnforcedAttempt::current().map_err(|_| "enforced resource controls required")?;
-        let (operation_bound, _) =
-            trace_preflight(trust.n(), &attempt).map_err(|_| "resource trace admission denied")?;
+        let (operation_bound, _) = trace_preflight_with_l(trust.n(), trust.l(), &attempt)
+            .map_err(|_| "resource trace admission denied")?;
         let k = wire::batch(trust.n())?;
         let b = CircuitBuilder::new();
         let ctx = Context::new(&b);
@@ -264,14 +277,24 @@ impl Circuit {
         }
         let fw_z = f.mul(&b, &zn, &polynomial(&b, &f.mul(&b, &rho_inverse, &z), &cs));
         let sum = geometric_sum(&b, &rho, k);
-        let mut weighted_public = constant(&b, 0);
-        // Horner preserves the caller's original order.
-        for u in publics.limbs.chunks_exact(4).rev() {
-            weighted_public = f.add(
-                &b,
-                &f.mul(&b, &weighted_public, &rho),
-                &BigUint { limbs: u.to_vec() },
-            );
+        let n = trust.n();
+        let l = trust.l();
+        let mut weighted_publics = Vec::with_capacity(l);
+        // Proof-major flat packing: [u_{0,0}, ..., u_{0,L-1}, ..., u_{N-1,0}, ..., u_{N-1,L-1}].
+        // Horner preserves the caller's original proof order for each column j in 0..L.
+        for j in 0..l {
+            let mut acc = constant(&b, 0);
+            for i in (0..n).rev() {
+                let start = 4 * (i * l + j);
+                acc = f.add(
+                    &b,
+                    &f.mul(&b, &acc, &rho),
+                    &BigUint {
+                        limbs: publics.limbs[start..start + 4].to_vec(),
+                    },
+                );
+            }
+            weighted_publics.push(acc);
         }
         let initial = Fold {
             gt: [
@@ -327,7 +350,7 @@ impl Circuit {
             fw_z,
             a_star,
             sum,
-            weighted_public,
+            weighted_publics,
             terminal_lhs: vec![],
             terminal_rhs: vec![],
             q_expected,
@@ -341,7 +364,7 @@ impl Circuit {
             states,
             rho_inverse,
             coin_inverses: cs,
-            trust_statement: trust.statement(&vec![0; 4 * trust.n()])?,
+            trust_statement: trust.statement(&vec![0; 4 * n * l])?,
         };
         let trace = b.build();
         assert_eq!(trace.public, plan.publics.limbs);

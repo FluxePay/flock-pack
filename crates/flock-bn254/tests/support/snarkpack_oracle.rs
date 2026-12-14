@@ -169,19 +169,18 @@ pub fn statement(
     p: &[u64],
 ) -> Vec<u8> {
     let capacity = s.g_alpha_powers.len() / 2;
-    let vk = rec(
-        10,
-        &[
-            rec(1, &le(&[1])),
-            pg1(v.alpha),
-            pg2(v.beta),
-            pg2(v.gamma),
-            pg2(v.delta),
-            pg1(v.k[0]),
-            pg1(v.k[1]),
-        ]
-        .concat(),
-    );
+    let l = v.k.len() - 1;
+    let mut vk_items = vec![
+        rec(1, &le(&[l as u64])),
+        pg1(v.alpha),
+        pg2(v.beta),
+        pg2(v.gamma),
+        pg2(v.delta),
+    ];
+    for &ic in &v.k {
+        vk_items.push(pg1(ic));
+    }
+    let vk = rec(10, &vk_items.concat());
     let trust = rec(
         11,
         &[
@@ -341,13 +340,26 @@ pub fn exact(
         gt_folds.push(acc.iter().copied().map(gt_words).collect::<Vec<_>>());
         q_folds.push(pg1(q.into_affine()));
     }
+    let l = v.k.len() - 1;
+    assert_eq!(publics.len(), 4 * p.n * l);
     let mut sum = Fr::ZERO;
-    let mut u = Fr::ZERO;
     let mut power = Fr::ONE;
-    for w in publics.chunks_exact(4) {
+    for _ in 0..p.n {
         sum += power;
-        u += fr(w.try_into().unwrap()) * power;
         power *= rho;
+    }
+    let mut us = vec![Fr::ZERO; l];
+    for j in 0..l {
+        let mut power = Fr::ONE;
+        for i in 0..p.n {
+            let start = 4 * (i * l + j);
+            us[j] += fr(publics[start..start + 4].try_into().unwrap()) * power;
+            power *= rho;
+        }
+    }
+    let mut input_point = v.k[0] * sum;
+    for (&ic, &u_j) in v.k[1..].iter().zip(&us) {
+        input_point += ic * u_j;
     }
     let pairing = |a: G1Affine, b: G2Affine| Bn254::pairing(a, b).0;
     let g = g104(s.g_alpha_powers[0]);
@@ -357,7 +369,7 @@ pub fn exact(
     let c = g1(p.c.words());
     let mut residual = vec![
         pairing((v.alpha * sum).into_affine(), v.beta)
-            * pairing((v.k[0] * sum + v.k[1] * u).into_affine(), v.gamma)
+            * pairing(input_point.into_affine(), v.gamma)
             * pairing(g1(p.q.words()), v.delta)
             / gt(p.z.words()),
     ];
@@ -389,5 +401,7 @@ pub fn exact(
     assert_eq!(residual.len(), 10);
     assert!(residual.iter().all(|r| *r == Fq12::ONE));
     assert_eq!(q, c * ar);
-    serde_json::json!({"fv":fv.iter().map(|s|s.into_bigint().0).collect::<Vec<_>>(),"fw":fw.iter().map(|s|s.into_bigint().0).collect::<Vec<_>>(),"fv_z":fz.into_bigint().0,"fw_z":wz.into_bigint().0,"a_star":ar.into_bigint().0,"S":sum.into_bigint().0,"U":u.into_bigint().0,"residuals":residual.into_iter().map(gt_words).collect::<Vec<_>>(),"g1_equal":true,"gt_folds":gt_folds,"q_folds":q_folds})
+    let u_first = us.first().copied().unwrap_or(Fr::ZERO).into_bigint().0;
+    let us_words: Vec<_> = us.iter().map(|u| u.into_bigint().0).collect();
+    serde_json::json!({"fv":fv.iter().map(|s|s.into_bigint().0).collect::<Vec<_>>(),"fw":fw.iter().map(|s|s.into_bigint().0).collect::<Vec<_>>(),"fv_z":fz.into_bigint().0,"fw_z":wz.into_bigint().0,"a_star":ar.into_bigint().0,"S":sum.into_bigint().0,"U":u_first,"Us":us_words,"residuals":residual.into_iter().map(gt_words).collect::<Vec<_>>(),"g1_equal":true,"gt_folds":gt_folds,"q_folds":q_folds})
 }

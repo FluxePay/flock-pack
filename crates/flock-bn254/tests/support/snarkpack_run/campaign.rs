@@ -167,7 +167,7 @@ fn geometry(g: &Geometry, c: &Circuit, n: usize, mixed: bool) -> serde_json::Val
 }
 fn emit(t: &TrustedBundle) -> Circuit {
     let c = Circuit::emit(t).unwrap();
-    assert_eq!(c.trace.public.len(), 4 * t.n());
+    assert_eq!(c.trace.public.len(), 4 * t.n() * t.l());
     assert_eq!(c.endpoints.terminal_lhs.len(), 10);
     assert_eq!(c.endpoints.miller_terms, 18);
     c
