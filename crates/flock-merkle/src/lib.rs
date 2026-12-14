@@ -4,7 +4,7 @@
 
 use std::{env::var, slice::from_ref};
 
-use flock_parallel::all_core_pool;
+use flock_parallel::{all_core_install, all_core_num_threads};
 use rayon::current_num_threads;
 
 #[cfg(feature = "hash-count")]
@@ -52,7 +52,7 @@ const MERKLE_ALLCORE_MIN_BYTES: usize = 8 << 20;
 fn merkle_use_all_cores(data_len: usize) -> bool {
     data_len >= MERKLE_ALLCORE_MIN_BYTES
         && var("MERKLE_PCORES_ONLY").is_err()
-        && all_core_pool().current_num_threads() > current_num_threads()
+        && all_core_num_threads() > current_num_threads()
 }
 
 /// Compute the full Merkle tree (flat layout, see module docs) for `data`
@@ -68,7 +68,7 @@ pub fn merkle_tree(data: &[u8], num_leaves: usize, kind: HashKind) -> Vec<Hash> 
 
 pub fn merkle_tree_with<H: MerkleHash>(data: &[u8], num_leaves: usize) -> Vec<Hash> {
     if merkle_use_all_cores(data.len()) {
-        all_core_pool().install(|| merkle_tree_impl::<H>(data, num_leaves))
+        all_core_install(|| merkle_tree_impl::<H>(data, num_leaves))
     } else {
         merkle_tree_impl::<H>(data, num_leaves)
     }

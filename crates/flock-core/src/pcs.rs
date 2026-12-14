@@ -59,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use {crate::field::gf2_128::op_count::MULS_PER_INV, crate::field::gf2_128::op_count::snapshot};
 
 use crate::{
-    all_core_pool,
+    all_core_install,
     challenger::Challenger,
     ecore_rich_topology,
     field::{F128, F256, F256Unreduced},
@@ -1033,7 +1033,7 @@ fn compute_combined_basis_and_target<Ch: Challenger>(
         }
     };
     let (mut round0_u0, mut round0_u2) = if combine_all_cores {
-        all_core_pool().install(combine)
+        all_core_install(combine)
     } else {
         combine()
     };

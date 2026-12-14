@@ -148,7 +148,7 @@ pub use crate::lincheck::union::{
     verify_union_deferred, verify_union_deferred_with_grinding, verify_union_with_grinding,
 };
 use crate::{
-    all_core_pool, alloc_maybe_uninit_vec, assume_init_vec,
+    all_core_install, all_core_num_threads, alloc_maybe_uninit_vec, assume_init_vec,
     challenger::Challenger,
     ecore_rich_topology,
     field::F128,
@@ -176,7 +176,7 @@ pub static FOLD_IBLOCK: AtomicBool = AtomicBool::new(false);
 
 /// A/B toggle: when set, lincheck's two heavy passes (the z partial fold and
 /// `fold_alpha_batched`) stay on the caller's (P-core) rayon pool instead of
-/// [`crate::all_core_pool`]. Both passes are flat parallel-fors with dynamic
+/// [`crate::all_core_install`]. Both passes are flat parallel-fors with dynamic
 /// work assignment, so the work-stealing scheduler drains around the slower
 /// E-cores and the extra cores are a straight throughput win (same shape as
 /// the PCS combine's −29%). Thread count / pool choice cannot change output
@@ -198,7 +198,7 @@ pub static LC_PCORES_ONLY: AtomicBool = AtomicBool::new(false);
 fn lincheck_all_cores_enabled() -> bool {
     !LC_PCORES_ONLY.load(Ordering::Relaxed)
         && var("LINCHECK_PCORES_ONLY").is_err()
-        && all_core_pool().current_num_threads() > current_num_threads()
+        && all_core_num_threads() > current_num_threads()
 }
 
 /// [`lincheck_all_cores_enabled`] plus the E-rich topology requirement — the
@@ -224,7 +224,7 @@ fn fold_alpha_batched_pooled(
     eq_inner: &[F128],
 ) -> Vec<F128> {
     if circuit.n_cols() >= SUMCHECK_PAR_THRESHOLD && lincheck_all_cores_enabled() {
-        all_core_pool().install(|| circuit.fold_alpha_batched(alpha, eq_inner))
+        all_core_install(|| circuit.fold_alpha_batched(alpha, eq_inner))
     } else {
         circuit.fold_alpha_batched(alpha, eq_inner)
     }
