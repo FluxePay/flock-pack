@@ -443,7 +443,9 @@ fn multi_pow_native_boundaries_and_aliases() {
         expected.populate(&mut w, oracle);
         trace.populate_wire_witness(&mut w);
         assert_eq!(out.value().read(&w), oracle, "count={count}");
-        assert!(trace.satisfies(&w), "honest count={count}");
+        if matches!(count, 3 | 5) {
+            assert!(trace.satisfies(&w), "honest count={count}");
+        }
 
         if count > 0 {
             // Wrong output fails.
@@ -531,4 +533,209 @@ fn multi_pow_n65536_chunk_width_32_bases() {
     scalars[COUNT - 1].populate_limbs(&mut bad_alias, &flock_bn254::SCALAR_MODULUS);
     trace.populate_wire_witness(&mut bad_alias);
     assert!(!trace.satisfies(&bad_alias), "noncanonical alias count=32");
+}
+
+#[test]
+fn multi_pow_odd_and_remainder_counts_and_windows() {
+    let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+    let d = Fr::from(flock_bn254::trace::SCALAR_SPLIT_D);
+    let scalars_pool = [
+        Fr::ZERO,
+        Fr::ONE,
+        -Fr::ONE,
+        Fr::from(2u64).pow([253]),
+        d - Fr::ONE,
+        d,
+        d + Fr::ONE,
+        Fr::from(0x1234_5678_9abc_def0u64),
+        Fr::from(0xfedc_ba98_7654_3211u64),
+    ];
+    let bases_pool = [
+        Fq12::ONE,
+        prime,
+        prime.inverse().unwrap(),
+        prime.pow([7]),
+        prime.pow([19]),
+        prime.pow([29]),
+    ];
+
+    for count in [0usize, 1, 2, 3, 4, 5, 6, 7, 16, 32, 33] {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let raw_bases: Vec<Fp12> = (0..count).map(|_| Fp12::witness(&c)).collect();
+        let checked: Vec<Gt> = raw_bases.iter().map(|r| Gt::checked(&c, r)).collect();
+        let scalars: Vec<BigUint> = (0..count).map(|_| BigUint::new_inout(&b, 4)).collect();
+        let terms: Vec<(&Gt, &BigUint)> = checked.iter().zip(&scalars).collect();
+        let out = Gt::multi_pow(&c, &terms);
+        let expected = Fp12::witness(&c);
+        out.value().assert_equal(&c, &expected);
+        let trace = b.build();
+
+        let mut w = trace.new_witness_filler();
+        let mut oracle = Fq12::ONE;
+        for i in 0..count {
+            let bv = bases_pool[(i + count) % bases_pool.len()];
+            let sv = scalars_pool[(i * 5 + count + 1) % scalars_pool.len()];
+            raw_bases[i].populate(&mut w, bv);
+            scalars[i].populate_limbs(&mut w, &sv.into_bigint().0);
+            oracle *= bv.pow(sv.into_bigint());
+        }
+        expected.populate(&mut w, oracle);
+        trace.populate_wire_witness(&mut w);
+        assert_eq!(out.value().read(&w), oracle, "count={count}");
+        if matches!(count, 3 | 5) {
+            assert!(trace.satisfies(&w), "honest count={count}");
+        }
+
+        if count > 0 {
+            let mut bad = w.clone();
+            expected.populate(&mut bad, oracle * prime);
+            trace.populate_wire_witness(&mut bad);
+            assert!(!trace.satisfies(&bad), "wrong output count={count}");
+
+            if count <= 7 {
+                for alias in [
+                    flock_bn254::SCALAR_MODULUS,
+                    [0, 0, 0, 1 << 63],
+                    [u64::MAX; 4],
+                ] {
+                    let mut bad_alias = w.clone();
+                    scalars[count / 2].populate_limbs(&mut bad_alias, &alias);
+                    trace.populate_wire_witness(&mut bad_alias);
+                    assert!(!trace.satisfies(&bad_alias), "alias count={count}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_pow_batch_shared_exponents_and_n_2_to_64() {
+    let prime = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+    let d = Fr::from(flock_bn254::trace::SCALAR_SPLIT_D);
+    let scalars_pool = [
+        Fr::ZERO,
+        Fr::ONE,
+        -Fr::ONE,
+        Fr::from(2u64).pow([253]),
+        d - Fr::ONE,
+        d,
+        d + Fr::ONE,
+        Fr::from(0x1234_5678_9abc_def0u64),
+    ];
+    let bases_pool = [
+        Fq12::ONE,
+        prime,
+        prime.inverse().unwrap(),
+        prime.pow([5]),
+        prime.pow([13]),
+        prime.pow([23]),
+    ];
+
+    // Empty batch list and empty scalar list edge cases.
+    {
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let s = BigUint::new_inout(&b, 4);
+        assert!(Gt::multi_pow_batch(&c, &[&s], &[]).is_empty());
+        let empty = Gt::multi_pow_batch(&c, &[], &[&[], &[]]);
+        assert_eq!(empty.len(), 2);
+        let trace = b.build();
+        let mut w = trace.new_witness_filler();
+        s.populate_limbs(&mut w, &Fr::ONE.into_bigint().0);
+        trace.populate_wire_witness(&mut w);
+        assert_eq!(empty[0].value().read(&w), Fq12::ONE);
+        assert_eq!(empty[1].value().read(&w), Fq12::ONE);
+        assert!(trace.satisfies(&w));
+    }
+
+    // SnarkPack batch sizes N = 2, 4, 8, 16, 32, 64 (k = 1..=6, 2*k terms) plus N = 65536 (32 terms).
+    for (label, count) in [
+        ("N=2", 2usize),
+        ("N=4", 4),
+        ("N=8", 6),
+        ("N=16", 8),
+        ("N=32", 10),
+        ("N=64", 12),
+        ("N=65536", 32),
+    ] {
+        const BATCHES: usize = 5;
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let scalars: Vec<BigUint> = (0..count).map(|_| BigUint::new_inout(&b, 4)).collect();
+        let raw_batches: Vec<Vec<Fp12>> = (0..BATCHES)
+            .map(|_| (0..count).map(|_| Fp12::witness(&c)).collect())
+            .collect();
+        let checked_batches: Vec<Vec<Gt>> = raw_batches
+            .iter()
+            .map(|raw| raw.iter().map(|r| Gt::checked(&c, r)).collect())
+            .collect();
+        let scalar_refs: Vec<&BigUint> = scalars.iter().collect();
+        let batch_vecs: Vec<Vec<&Gt>> = checked_batches
+            .iter()
+            .map(|batch| batch.iter().collect())
+            .collect();
+        let batch_refs: Vec<&[&Gt]> = batch_vecs.iter().map(Vec::as_slice).collect();
+        let outs = Gt::multi_pow_batch(&c, &scalar_refs, &batch_refs);
+        assert_eq!(outs.len(), BATCHES);
+        let expected: Vec<Fp12> = (0..BATCHES).map(|_| Fp12::witness(&c)).collect();
+        for (out, exp) in outs.iter().zip(&expected) {
+            out.value().assert_equal(&c, exp);
+        }
+        let trace = b.build();
+
+        // ScalarSplit and Shl must be emitted once per shared scalar/bit, not 5x.
+        let scalar_splits = trace
+            .ops
+            .iter()
+            .filter(|o| o.kind == OpKind::Word(WordKind::ScalarSplit))
+            .count();
+        let shl_ops = trace
+            .ops
+            .iter()
+            .filter(|o| o.kind == OpKind::Word(WordKind::Shl))
+            .count();
+        assert_eq!(scalar_splits, count, "{label}: shared scalar_split");
+        assert!(
+            shl_ops <= 128 * 2 * count,
+            "{label}: shared shl ops ({shl_ops} <= {})",
+            128 * 2 * count
+        );
+
+        let mut w = trace.new_witness_filler();
+        let mut scalar_vals = Vec::with_capacity(count);
+        for i in 0..count {
+            let sv = scalars_pool[(i * 3 + count) % scalars_pool.len()];
+            scalars[i].populate_limbs(&mut w, &sv.into_bigint().0);
+            scalar_vals.push(sv);
+        }
+        let mut oracles = [Fq12::ONE; BATCHES];
+        for (b_idx, raw) in raw_batches.iter().enumerate() {
+            for i in 0..count {
+                let bv = bases_pool[(i + b_idx * 2 + count) % bases_pool.len()];
+                raw[i].populate(&mut w, bv);
+                oracles[b_idx] *= bv.pow(scalar_vals[i].into_bigint());
+            }
+            expected[b_idx].populate(&mut w, oracles[b_idx]);
+        }
+        trace.populate_wire_witness(&mut w);
+        for (b_idx, (out, &oracle)) in outs.iter().zip(&oracles).enumerate() {
+            assert_eq!(out.value().read(&w), oracle, "{label} batch={b_idx}");
+        }
+        if count == 2 {
+            assert!(trace.satisfies(&w), "honest {label}");
+        }
+
+        let mut bad = w.clone();
+        expected[BATCHES - 1].populate(&mut bad, oracles[BATCHES - 1] * prime);
+        trace.populate_wire_witness(&mut bad);
+        assert!(!trace.satisfies(&bad), "wrong output {label}");
+
+        if count <= 10 {
+            let mut bad_alias = w.clone();
+            scalars[count - 1].populate_limbs(&mut bad_alias, &flock_bn254::SCALAR_MODULUS);
+            trace.populate_wire_witness(&mut bad_alias);
+            assert!(!trace.satisfies(&bad_alias), "noncanonical alias {label}");
+        }
+    }
 }

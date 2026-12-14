@@ -283,8 +283,8 @@ impl Circuit {
             ],
             q: p.q.clone(),
         };
-        let mut gt_terms: [Vec<(&Gt, &BigUint)>; 5] =
-            std::array::from_fn(|_| Vec::with_capacity(2 * k));
+        let mut gt_bases: [Vec<&Gt>; 5] = std::array::from_fn(|_| Vec::with_capacity(2 * k));
+        let mut gt_scalars: Vec<&BigUint> = Vec::with_capacity(2 * k);
         let mut q_bases = Vec::with_capacity(2 * k);
         let mut q_scalars = Vec::with_capacity(2 * k);
         for ((r, x), c) in p.rounds.iter().zip(&xs).zip(&cs) {
@@ -296,17 +296,19 @@ impl Circuit {
                 (&r.t2l, &r.t2r),
             ];
             for (i, (l, rr)) in pairs.into_iter().enumerate() {
-                gt_terms[i].push((l, c));
-                gt_terms[i].push((rr, x));
+                gt_bases[i].push(l);
+                gt_bases[i].push(rr);
             }
+            gt_scalars.push(c);
+            gt_scalars.push(x);
             q_bases.push(r.ql.clone());
             q_scalars.push(c.clone());
             q_bases.push(r.qr.clone());
             q_scalars.push(x.clone());
         }
-        let gt_final = std::array::from_fn(|i| {
-            initial.gt[i].mul(&ctx, &Gt::multi_pow(&ctx, &gt_terms[i]))
-        });
+        let gt_batch_refs: [&[&Gt]; 5] = std::array::from_fn(|i| gt_bases[i].as_slice());
+        let gt_pows = Gt::multi_pow_batch(&ctx, &gt_scalars, &gt_batch_refs);
+        let gt_final = std::array::from_fn(|i| initial.gt[i].mul(&ctx, &gt_pows[i]));
         let q_final = initial
             .q
             .add(&ctx, &Point::multi_scalar_mul(&ctx, &q_bases, &q_scalars));
