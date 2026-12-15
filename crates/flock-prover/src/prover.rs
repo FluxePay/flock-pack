@@ -654,7 +654,23 @@ pub fn prove_fast_ligerito_union_circuit_streaming<Ch: Challenger, S: zerocheck:
         "streaming prover requires a non-empty boolean-only union"
     );
     assert_eq!(bool_circuits.len(), union.num_boolean());
-    assert_eq!(q.len(), union.committed_words());
+    assert!(
+        q.len() >= union.dense_words() && q.len() <= union.committed_words(),
+        "dense stack length {} outside [dense_words={}, committed_words={}]",
+        q.len(),
+        union.dense_words(),
+        union.committed_words(),
+    );
+    if let Some(num_lanes) = pcs_params.num_lanes {
+        let c0 = pcs_params.log_dim();
+        assert_eq!(
+            q.len(),
+            num_lanes * (1usize << c0),
+            "live-lane q length must equal num_lanes * (1 << c0)"
+        );
+    } else {
+        assert_eq!(q.len(), union.committed_words());
+    }
     let nu = union.n_log();
     let m_bool = union.m_bool();
     assert!(nu >= 8, "streaming prover requires nu >= 8");

@@ -18,7 +18,7 @@ pub fn fixture(text: &str) -> (groth16::VerificationKey, groth16::Proof, Fr) {
             beta: g2(&v["beta"]),
             gamma: g2(&v["gamma"]),
             delta: g2(&v["delta"]),
-            k: [g1(&v["K"][0]), g1(&v["K"][1])],
+            k: vec![g1(&v["K"][0]), g1(&v["K"][1])],
         },
         groth16::Proof {
             a: g1(&v["A"]),
@@ -97,12 +97,15 @@ fn input_size(n: usize) -> wire::Result<usize> {
     Ok(8 * (79 + 39 * n))
 }
 fn input_vk_words(vk: &groth16::VerificationKey) -> wire::Result<Vec<u64>> {
+    if vk.k.len() != 2 {
+        return Err("input cache requires L=1 VK");
+    }
     let mut words = wire::G1::from_value(vk.alpha)?.words().to_vec();
     for p in [vk.beta, vk.gamma, vk.delta] {
         if p.infinity { return Err("infinite input VK"); }
         words.extend(wire::G2::from_value(p)?.words());
     }
-    for p in vk.k {
+    for &p in &vk.k {
         if p.infinity { return Err("infinite input VK"); }
         words.extend(wire::G1::from_value(p)?.words());
     }

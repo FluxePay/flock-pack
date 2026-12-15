@@ -1649,7 +1649,11 @@ pub(crate) fn build_merged_weight_and_prime(
             }
         })
         .collect();
-    assert_eq!(q.len(), n_total);
+    assert!(
+        q.len() >= area && q.len() <= n_total,
+        "q.len()={} outside [area={area}, n_total={n_total}]",
+        q.len()
+    );
     let mut w = take_f128(n_total);
     // Segmented fill: per chunk, one cursor into `col_prefix_sums`, then per
     // column segment a claim-outer sweep — the column factor hoisted, rows read
@@ -1703,8 +1707,26 @@ pub(crate) fn build_merged_weight_and_prime(
         let prime_len = ((live_end - base) as usize)
             .next_multiple_of(2)
             .min(out.len());
-        let qc = &q[base as usize..base as usize + prime_len];
-        simd::round0_prime_chunk(qc, &out[..prime_len])
+        let b_usize = base as usize;
+        if b_usize + prime_len <= q.len() {
+            let qc = &q[b_usize..b_usize + prime_len];
+            simd::round0_prime_chunk(qc, &out[..prime_len])
+        } else {
+            let avail = q.len().saturating_sub(b_usize).min(prime_len);
+            let even = avail & !1;
+            let (mut u0, mut u2) = if even > 0 {
+                simd::round0_prime_chunk(&q[b_usize..b_usize + even], &out[..even])
+            } else {
+                (F256Unreduced::ZERO, F256Unreduced::ZERO)
+            };
+            if avail > even {
+                let ql = q[b_usize + even];
+                let wl = out[even];
+                u0 ^= ql.mul_unreduced(wl);
+                u2 ^= ql.mul_unreduced(wl);
+            }
+            (u0, u2)
+        }
     };
     let prime = {
         let wp = w.as_mut_ptr() as usize;
@@ -2065,8 +2087,25 @@ impl<'a> MergedWeightStream<'a> {
             } else {
                 tlen
             };
-            let qc = &q[t0 as usize..t0 as usize + prime_len];
-            let (d0, d2) = simd::round0_prime_chunk(qc, &w_tile[..prime_len]);
+            let t0_usize = t0 as usize;
+            let (d0, d2) = if t0_usize + prime_len <= q.len() {
+                let qc = &q[t0_usize..t0_usize + prime_len];
+                simd::round0_prime_chunk(qc, &w_tile[..prime_len])
+            } else {
+                let even = tlen & !1;
+                let (mut d0, mut d2) = if even > 0 {
+                    simd::round0_prime_chunk(&q[t0_usize..t0_usize + even], &w_tile[..even])
+                } else {
+                    (F256Unreduced::ZERO, F256Unreduced::ZERO)
+                };
+                if tlen > even {
+                    let ql = q[t0_usize + even];
+                    let wl = w_tile[even];
+                    d0 ^= ql.mul_unreduced(wl);
+                    d2 ^= ql.mul_unreduced(wl);
+                }
+                (d0, d2)
+            };
             u0 ^= d0;
             u2 ^= d2;
             t0 = t1;
@@ -2078,8 +2117,12 @@ impl<'a> MergedWeightStream<'a> {
     /// without allocating or writing the `2^m` weight vector `W`.
     pub(crate) fn round0_prime(&self, q: &[F128]) -> (F128, F128) {
         let n_total = 1usize << self.params.m;
-        assert_eq!(q.len(), n_total);
         let area = self.params.area();
+        assert!(
+            q.len() >= area as usize && q.len() <= n_total,
+            "q.len()={} outside [area={area}, n_total={n_total}]",
+            q.len()
+        );
         if area == 0 || self.claims.is_empty() || n_total < 2 {
             return (F128::ZERO, F128::ZERO);
         }
@@ -2139,11 +2182,16 @@ impl<'a> MergedWeightStream<'a> {
         let lhalf = da.len();
         assert_eq!(db.len(), lhalf);
         assert!(lhalf >= 2 && lhalf.is_multiple_of(2));
-        assert!(q.len() >= 2 * lhalf);
+        let area = self.params.area();
+        assert!(
+            q.len() >= (area as usize).min(2 * lhalf),
+            "q.len()={} < min(area={area}, 2*lhalf={})",
+            q.len(),
+            2 * lhalf
+        );
 
         let ps = &self.params.col_prefix_sums;
         let n_cols = ps.len() - 1;
-        let area = self.params.area();
         let tw = self.tab_words();
 
         // Identify even-start columns with at least one interior pair `[ps[c], ps[c+1] & !1)`.
@@ -2305,7 +2353,19 @@ impl<'a> MergedWeightStream<'a> {
             } else {
                 n_cols
             };
-            let q_in = &q[2 * j_base..2 * (j_base + oa.len())];
+            let q_start = 2 * j_base;
+            let q_end = 2 * (j_base + oa.len());
+            let mut q_pad = Vec::new();
+            let q_in: &[F128] = if q_end <= q.len() {
+                &q[q_start..q_end]
+            } else {
+                q_pad.resize(q_end - q_start, F128::ZERO);
+                if q_start < q.len() {
+                    let avail = q.len() - q_start;
+                    q_pad[..avail].copy_from_slice(&q[q_start..]);
+                }
+                &q_pad
+            };
             simd::fold0_virtual_chunk(q_in, r0, oa, ob, use_nt, |off, b_dst| {
                 let tlen = b_dst.len();
                 let j0 = j_base + off;
@@ -2427,11 +2487,16 @@ impl<'a> MergedWeightStream<'a> {
         use crate::pcs::ring_switch::fold_one_slot;
         let lhalf = da1.len();
         assert!(lhalf >= 2 && lhalf.is_multiple_of(2));
-        assert!(q.len() >= 2 * lhalf);
+        let area = self.params.area();
+        assert!(
+            q.len() >= (area as usize).min(2 * lhalf),
+            "q.len()={} < min(area={area}, 2*lhalf={})",
+            q.len(),
+            2 * lhalf
+        );
 
         let ps = &self.params.col_prefix_sums;
         let n_cols = ps.len() - 1;
-        let area = self.params.area();
         let tw = self.tab_words();
 
         let mut even_cols = Vec::new();
@@ -2590,7 +2655,19 @@ impl<'a> MergedWeightStream<'a> {
             } else {
                 n_cols
             };
-            let q_in = &q[2 * j_base..2 * (j_base + oa.len())];
+            let q_start = 2 * j_base;
+            let q_end = 2 * (j_base + oa.len());
+            let mut q_pad = Vec::new();
+            let q_in: &[F128] = if q_end <= q.len() {
+                &q[q_start..q_end]
+            } else {
+                q_pad.resize(q_end - q_start, F128::ZERO);
+                if q_start < q.len() {
+                    let avail = q.len() - q_start;
+                    q_pad[..avail].copy_from_slice(&q[q_start..]);
+                }
+                &q_pad
+            };
             simd::fold0_q_virtual_chunk(q_in, r0, oa, use_nt, |off, b_dst| {
                 let tlen = b_dst.len();
                 let j0 = j_base + off;

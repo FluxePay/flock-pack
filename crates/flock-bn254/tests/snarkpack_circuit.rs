@@ -32,7 +32,7 @@ fn fixture(text: &str) -> (groth16::VerificationKey, groth16::Proof, Fr) {
             beta: g2(&v["beta"]),
             gamma: g2(&v["gamma"]),
             delta: g2(&v["delta"]),
-            k: [g1(&v["K"][0]), g1(&v["K"][1])],
+            k: vec![g1(&v["K"][0]), g1(&v["K"][1])],
         },
         groth16::Proof {
             a: g1(&v["A"]),
@@ -140,6 +140,30 @@ fn diagnostics(trace: &Trace, w: &WitnessFiller) -> bool {
                 v.iter().chain(&r).all(|x| x < &p)
                     && r[0] == (&v[0] * 9u32 + &p - &v[1]) % &p
                     && r[1] == (&v[0] + &v[1] * 9u32) % &p
+            }
+            OpKind::FpMulConst(id) => {
+                let fq = |v: &[u64]| Fq::from_bigint(ark_ff::BigInt(v.try_into().unwrap()));
+                match (fq(&input), fq(&output)) {
+                    (Some(x), Some(r)) => x * id.constant_fq() == r,
+                    _ => false,
+                }
+            }
+            OpKind::Fp2Frobenius(id) => {
+                let fq = |v: &[u64]| Fq::from_bigint(ark_ff::BigInt(v.try_into().unwrap()));
+                match (
+                    input.chunks_exact(4).map(fq).collect::<Option<Vec<_>>>(),
+                    output.chunks_exact(4).map(fq).collect::<Option<Vec<_>>>(),
+                ) {
+                    (Some(v), Some(r)) if v.len() == 2 && r.len() == 2 => {
+                        let a = if id.conjugate_input() {
+                            Fq2::new(v[0], -v[1])
+                        } else {
+                            Fq2::new(v[0], v[1])
+                        };
+                        a * id.constant_fq2() == Fq2::new(r[0], r[1])
+                    }
+                    _ => false,
+                }
             }
             OpKind::InverseFq => field(BASE_MODULUS, Kind::Mul, &input, &output, true),
             OpKind::Fp6Evaluate | OpKind::Fp6Interpolate => {
@@ -526,7 +550,7 @@ fn whole(n: usize, mixed: bool) {
         (&c.endpoints.fw_z, "fw_z"),
         (&c.endpoints.a_star, "a_star"),
         (&c.endpoints.sum, "S"),
-        (&c.endpoints.weighted_public, "U"),
+        (&c.endpoints.weighted_publics[0], "U"),
     ] {
         assert_eq!(
             scalar(a, &w),
@@ -933,4 +957,175 @@ fn small_n_geometry_and_prove_roundtrip() {
             );
         }
     }
+}
+
+fn synthetic_bundle_and_proofs(
+    l: usize,
+    n: usize,
+) -> (
+    groth16::VerificationKey,
+    snarkpack_native::srs::GenericSRS<ark04_bn254::Bn254>,
+    [u8; 32],
+    TrustedBundle,
+    Vec<groth16::Proof>,
+    Vec<u64>,
+) {
+    let g1 = G1Affine::generator();
+    let g2 = G2Affine::generator();
+    let alpha_s = Fr::from(7u64);
+    let beta_s = Fr::from(11u64);
+    let gamma_s = Fr::from(13u64);
+    let delta_s = Fr::from(17u64);
+    let delta_inv = delta_s.inverse().unwrap();
+    let ic_s: Vec<Fr> = (0..=l).map(|j| Fr::from((19 + 5 * j) as u64)).collect();
+    let vk = groth16::VerificationKey {
+        alpha: (g1 * alpha_s).into_affine(),
+        beta: (g2 * beta_s).into_affine(),
+        gamma: (g2 * gamma_s).into_affine(),
+        delta: (g2 * delta_s).into_affine(),
+        k: ic_s.iter().map(|&s| (g1 * s).into_affine()).collect(),
+    };
+    let mut proofs = Vec::with_capacity(n);
+    let mut publics = Vec::with_capacity(4 * n * l);
+    for i in 0..n {
+        let a_s = Fr::from((23 + 7 * i) as u64);
+        let b_s = Fr::from((29 + 11 * i) as u64);
+        let mut l_s = ic_s[0];
+        for j in 0..l {
+            let u = Fr::from(((i + 1) * (j + 3) + 100) as u64);
+            publics.extend(u.into_bigint().0);
+            l_s += ic_s[j + 1] * u;
+        }
+        let c_s = (a_s * b_s - alpha_s * beta_s - l_s * gamma_s) * delta_inv;
+        proofs.push(groth16::Proof {
+            a: (g1 * a_s).into_affine(),
+            b: (g2 * b_s).into_affine(),
+            c: (g1 * c_s).into_affine(),
+        });
+    }
+    let r16 = include_bytes!("../testdata/snarkpack/aggregate-srs-r16.bin");
+    let pin: [u8; 32] = oracle::hash(b"srs", &[r16.to_vec()], 32)
+        .try_into()
+        .unwrap();
+    let srs = trust::decode_srs(r16, 16, pin).unwrap();
+    let t = TrustedBundle::new(&vk, &srs, 16, n, pin).unwrap();
+    (vk, srs, pin, t, proofs, publics)
+}
+
+#[test]
+fn multi_pi_trust_native_and_empty_vk_rejection() {
+    let (mut bad_vk, srs, pin, _, _, _) = synthetic_bundle_and_proofs(1, 2);
+    bad_vk.k.clear();
+    assert!(TrustedBundle::new(&bad_vk, &srs, 16, 2, pin).is_err());
+
+    for l in [0usize, 1, 2, 4] {
+        for n in [2usize, 4] {
+            let (vk, srs, _, t, proofs, publics) = synthetic_bundle_and_proofs(l, n);
+            assert_eq!(t.l(), l);
+            assert_eq!(publics.len(), 4 * n * l);
+            let agg = native::aggregate(&t, &publics, &proofs).unwrap();
+            native::verify(&t, &publics, &agg).unwrap();
+
+            let mut o = oracle::Oracle::new(oracle::statement(&vk, &srs, n, &publics));
+            let coins = oracle::schedule(&mut o, &agg);
+            oracle::exact(&vk, &srs, &agg, &publics, &coins);
+
+            let replay = witness::replay(&t, &publics, &agg).unwrap();
+            assert_eq!(replay.challenges().len(), o.vectors.len());
+
+            // Wrong public input lengths must reject cleanly (including non-empty for l=0).
+            assert!(t.publics(&[0; 4]).is_err() || l * n == 1);
+            let bad_len = vec![0u64; 4 * n * l + 4];
+            assert!(native::verify(&t, &bad_len, &agg).is_err());
+            if l > 0 {
+                assert!(native::verify(&t, &[], &agg).is_err());
+                let mut mutated = publics.clone();
+                mutated[0] ^= 1;
+                assert!(native::verify(&t, &mutated, &agg).is_err());
+                let mut last_mutated = publics.clone();
+                let last = last_mutated.len() - 4;
+                last_mutated[last] ^= 1;
+                assert!(native::verify(&t, &last_mutated, &agg).is_err());
+            }
+        }
+    }
+}
+
+fn whole_multi_pi(n: usize, l: usize) {
+    let (vk, srs, _, t, proofs, publics) = synthetic_bundle_and_proofs(l, n);
+    let p = native::aggregate(&t, &publics, &proofs).unwrap();
+    native::verify(&t, &publics, &p).unwrap();
+    let mut o = oracle::Oracle::new(oracle::statement(&vk, &srs, n, &publics));
+    let coins = oracle::schedule(&mut o, &p);
+    let expected = oracle::exact(&vk, &srs, &p, &publics, &coins);
+
+    let c = Circuit::emit(&t).unwrap();
+    let mut w = c.trace.new_witness_filler();
+    c.plan.populate(&t, &publics, &p, &mut w).unwrap();
+    c.trace.populate_wire_witness(&mut w);
+    assert_eq!(c.trace.public.len(), 4 * n * l);
+    assert_eq!(c.endpoints.weighted_publics.len(), l);
+    assert_eq!(c.endpoints.terminal_lhs.len(), 10);
+    assert_eq!(c.endpoints.miller_terms, 18);
+
+    let exp_us: Vec<[u64; 4]> = serde_json::from_value(expected["Us"].clone()).unwrap();
+    assert_eq!(exp_us.len(), l);
+    for (wp, exp_u) in c.endpoints.weighted_publics.iter().zip(&exp_us) {
+        assert_eq!(scalar(wp, &w), *exp_u);
+    }
+    for (i, (a, b)) in c
+        .endpoints
+        .terminal_lhs
+        .iter()
+        .zip(&c.endpoints.terminal_rhs)
+        .enumerate()
+    {
+        assert_eq!(a.read(&w), b.read(&w), "n={n} l={l} E{i}");
+    }
+    assert!(diagnostics(&c.trace, &w), "honest n={n} l={l}");
+
+    // Negative: wrong public inputs must fail circuit diagnostics.
+    if l == 0 {
+        assert!(c.plan.populate(&t, &[0; 4], &p, &mut w).is_err());
+    } else {
+        for idx in (0..publics.len()).step_by(4) {
+            let mut bad_pub = publics.clone();
+            bad_pub[idx] ^= 1;
+            c.plan.populate(&t, &bad_pub, &p, &mut w).unwrap();
+            c.trace.populate_wire_witness(&mut w);
+            assert!(!diagnostics(&c.trace, &w), "wrong PI n={n} l={l} idx={idx}");
+        }
+        // Swap columns 0 and 1 within proof 0.
+        if l >= 2 {
+            let mut swapped = publics.clone();
+            for word in 0..4 {
+                swapped.swap(word, 4 + word);
+            }
+            c.plan.populate(&t, &swapped, &p, &mut w).unwrap();
+            c.trace.populate_wire_witness(&mut w);
+            assert!(!diagnostics(&c.trace, &w), "swapped PI columns n={n} l={l}");
+        }
+        // Swap proofs 0 and 1's PIs.
+        let mut swapped_proofs = publics.clone();
+        for word in 0..4 * l {
+            swapped_proofs.swap(word, 4 * l + word);
+        }
+        c.plan.populate(&t, &swapped_proofs, &p, &mut w).unwrap();
+        c.trace.populate_wire_witness(&mut w);
+        assert!(!diagnostics(&c.trace, &w), "swapped proof PIs n={n} l={l}");
+    }
+}
+
+#[test]
+fn whole_l0_b2_and_b4_trace() {
+    whole_multi_pi(2, 0);
+    whole_multi_pi(4, 0);
+}
+
+#[test]
+fn whole_l2_and_l4_b2_and_b4_trace() {
+    whole_multi_pi(2, 2);
+    whole_multi_pi(4, 2);
+    whole_multi_pi(2, 4);
+    whole_multi_pi(4, 4);
 }

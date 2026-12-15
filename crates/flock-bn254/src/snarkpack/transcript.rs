@@ -120,20 +120,21 @@ pub struct ConstrainedTranscript<'a> {
 }
 impl<'a> ConstrainedTranscript<'a> {
     pub fn new(b: &'a CircuitBuilder, trust: &TrustedBundle) -> Self {
-        let publics = BigUint::new_inout(b, 4 * trust.n());
+        let count = trust.n() * trust.l();
+        let publics = BigUint::new_inout(b, 4 * count);
         let f = CircuitField::new(b, crate::SCALAR_MODULUS);
         for v in publics.limbs.chunks_exact(4) {
             f.assert_canonical(b, &BigUint { limbs: v.to_vec() });
         }
         let statement = trust
-            .statement(&vec![0; 4 * trust.n()])
+            .statement(&vec![0; 4 * count])
             .expect("checked trust");
-        let offset = statement.len() - 6 * trust.n();
+        let offset = statement.len() - 6 * count;
         let mut wires = statement
             .iter()
             .map(|&w| b.add_constant_64(w))
             .collect::<Vec<_>>();
-        for i in 0..trust.n() {
+        for i in 0..count {
             wires[offset + 6 * i + 2..offset + 6 * i + 6]
                 .copy_from_slice(&publics.limbs[4 * i..4 * i + 4]);
         }

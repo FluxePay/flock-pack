@@ -31,6 +31,7 @@ use crate::ntt::additive_ntt_f128::kernels::portable::butterfly_fused_3layer as 
 use crate::ntt::additive_ntt_f128::kernels::x86_64::{
     butterfly_fused_3layer_rows_x86,
     butterfly_fused_4layer_from_lane_major_tile as butterfly_fused_4layer_from_lane_major_tile_x86_64,
+    transpose_lane_major_pts_tile as transpose_lane_major_pts_tile_x86_64,
 };
 #[cfg(all(
     target_arch = "x86_64",
@@ -40,6 +41,7 @@ use crate::ntt::additive_ntt_f128::kernels::x86_64::{
 use crate::ntt::additive_ntt_f128::kernels::x86_64::{
     butterfly_fused_2layer as butterfly_fused_2layer_x86_64,
     butterfly_fused_4layer_rows as butterfly_fused_4layer_rows_x86_64,
+    butterfly_fused_4layer_rows_io as butterfly_fused_4layer_rows_io_x86_64,
     butterfly_row_pair as butterfly_row_pair_x86_64,
 };
 use crate::field::F128;
@@ -215,6 +217,111 @@ pub(super) unsafe fn butterfly_fused_4layer_rows(
         butterfly_fused_4layer_rows_portable(
             ptr, sixteenth, num_ntts, live, row_start, row_end, twiddles,
         );
+    }
+}
+
+/// Out-of-place (or in-place when `src_ptr == dst_ptr`) fused four-layer row-range butterfly.
+///
+/// # Safety
+/// Same geometry contract as [`butterfly_fused_4layer_rows`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) unsafe fn butterfly_fused_4layer_rows_io(
+    src_ptr: *const F128,
+    dst_ptr: *mut F128,
+    sixteenth: usize,
+    num_ntts: usize,
+    live: usize,
+    row_start: usize,
+    row_end: usize,
+    twiddles: &[F128; 15],
+) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
+    ))]
+    // SAFETY: target features are guaranteed by cfg; caller owns geometry contract.
+    unsafe {
+        butterfly_fused_4layer_rows_io_x86_64(
+            src_ptr, dst_ptr, sixteenth, num_ntts, live, row_start, row_end, twiddles,
+        );
+    }
+
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "vpclmulqdq",
+        any(target_feature = "avx512f", target_feature = "avx2")
+    )))]
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        if !core::ptr::eq(src_ptr, dst_ptr as *const F128) {
+            let row_stride = sixteenth * num_ntts;
+            for i in 0..16 {
+                let s = src_ptr.add(i * row_stride);
+                let d = dst_ptr.add(i * row_stride);
+                for r in row_start..row_end {
+                    core::ptr::copy_nonoverlapping(s.add(r * num_ntts), d.add(r * num_ntts), live);
+                }
+            }
+        }
+        butterfly_fused_4layer_rows_portable(
+            dst_ptr, sixteenth, num_ntts, live, row_start, row_end, twiddles,
+        );
+    }
+}
+
+/// Transpose `num_pts` points (spaced by `pt_stride`), `nr` consecutive rows
+/// starting at `row_off`, across `live` lane-major lanes into interleaved `dst`.
+///
+/// # Safety
+/// Caller guarantees `q` has `live * d` readable elements, `dst` has
+/// `num_pts * nr * batch_cap` writable elements, `live <= batch_cap`, and
+/// `(num_pts - 1) * pt_stride + row_off + nr <= d`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) unsafe fn transpose_lane_major_pts_tile(
+    q: *const F128,
+    dst: *mut F128,
+    d: usize,
+    batch_cap: usize,
+    live: usize,
+    pt_stride: usize,
+    row_off: usize,
+    num_pts: usize,
+    nr: usize,
+) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    ))]
+    // SAFETY: cfg gate guarantees avx2; caller owns pointer contract.
+    unsafe {
+        transpose_lane_major_pts_tile_x86_64(
+            q, dst, d, batch_cap, live, pt_stride, row_off, num_pts, nr,
+        );
+    }
+
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "vpclmulqdq",
+        not(target_feature = "avx512f")
+    )))]
+    // SAFETY: caller owns pointer geometry.
+    unsafe {
+        for idx in 0..num_pts {
+            let dst_i = dst.add(idx * nr * batch_cap);
+            let q_pt_off = idx * pt_stride + row_off;
+            for lane in 0..live {
+                let p_ql = q.add(lane * d + q_pt_off);
+                for dr in 0..nr {
+                    *dst_i.add(dr * batch_cap + lane) = *p_ql.add(dr);
+                }
+            }
+        }
     }
 }
 

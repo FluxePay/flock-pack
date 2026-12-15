@@ -59,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use {crate::field::gf2_128::op_count::MULS_PER_INV, crate::field::gf2_128::op_count::snapshot};
 
 use crate::{
-    all_core_pool,
+    all_core_install,
     challenger::Challenger,
     ecore_rich_topology,
     field::{F128, F256, F256Unreduced},
@@ -67,7 +67,7 @@ use crate::{
     matrix_fold::{JaggedAssertion, JaggedClaim, JaggedRowWeight, JaggedTable},
     merkle::cap_layer,
     pcs::tensor_algebra::TensorAlgebra256,
-    scratch::{give_f128, take_f128},
+    scratch::{give_f128, slab_take_f128, take_f128},
     zerocheck::PaddingSpec,
 };
 pub mod commit;
@@ -1033,7 +1033,7 @@ fn compute_combined_basis_and_target<Ch: Challenger>(
         }
     };
     let (mut round0_u0, mut round0_u2) = if combine_all_cores {
-        all_core_pool().install(combine)
+        all_core_install(combine)
     } else {
         combine()
     };
@@ -1771,9 +1771,14 @@ fn block_first_phase<Ch: Challenger>(
         let off = ci * 2048;
         chunk.fill(F128::ZERO);
         for e in 0..n_live_e {
+            let start = e * blk + off;
+            if start >= q.len() {
+                break;
+            }
+            let avail = (q.len() - start).min(chunk.len());
             let w = eq_blk[e];
-            let src = &q[e * blk + off..e * blk + off + chunk.len()];
-            for (d, &x) in chunk.iter_mut().zip(src) {
+            let src = &q[start..start + avail];
+            for (d, &x) in chunk[..avail].iter_mut().zip(src) {
                 *d += w * x;
             }
         }
@@ -1883,7 +1888,7 @@ fn merged_sumcheck_rounds<Ch: Challenger>(
     }
     let mut live = live.min(l);
     let mid = l / 2;
-    let mut s = take_f128(l);
+    let mut s = slab_take_f128(l);
     let mut cur = l;
     let mut seeded_stats: Option<Vec<F128>> = None;
     for round in 0..n_rounds {
@@ -1960,7 +1965,7 @@ fn merged_sumcheck_rounds<Ch: Challenger>(
     } else {
         (b0[0], b0[mid], seeded_stats)
     };
-    give_f128(s);
+    drop(s);
     give_f128(b0);
     out
 }
@@ -1977,6 +1982,7 @@ fn merged_sumcheck_rounds<Ch: Challenger>(
 #[allow(clippy::too_many_arguments)]
 fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
     q: &[F128],
+    dense_log: usize,
     params: &JaggedParams,
     weight_claims: &[MergedWeightClaim<'_>],
     target: F128,
@@ -1989,9 +1995,9 @@ fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
     trace: bool,
 ) -> (F128, F128, Option<Vec<F128>>) {
     let t0 = Instant::now();
-    let l = q.len();
-    let n_rounds = l.trailing_zeros() as usize;
-    debug_assert_eq!(1usize << n_rounds, l);
+    let n_rounds = dense_log;
+    let l = 1usize << dense_log;
+    debug_assert!(q.len() <= l);
     let stream = jagged::MergedWeightStream::new(params, weight_claims);
     if n_rounds == 0 {
         return (q[0], stream.eval_single(0), None);
@@ -2017,9 +2023,10 @@ fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
     merged_rounds.push((g_one_0, g_inf_0));
     rho.push(r0);
     if n_rounds == 1 {
+        let q1 = q.get(1).copied().unwrap_or(F128::ZERO);
         let w0 = stream.eval_single(0);
         let w1 = stream.eval_single(1);
-        return (q[0] + r0 * (q[0] + q[1]), w0 + r0 * (w0 + w1), None);
+        return (q[0] + r0 * (q[0] + q1), w0 + r0 * (w0 + w1), None);
     }
 
     let area = (params.area() as usize).min(l);
@@ -2028,7 +2035,7 @@ fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
 
     if n_rounds == 2 {
         // Tiny `l == 4` case: 1-round virtual materialize + final fold.
-        let mut s = take_f128(l);
+        let mut s = slab_take_f128(l);
         let (g_one_1, g_inf_1) = {
             let (da, db) = s.split_at_mut(mid);
             stream.fold0_and_round1(q, r0, da, db)
@@ -2049,7 +2056,7 @@ fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
         }
         let qa = s[0] + r1 * (s[0] + s[1]);
         let wb = s[mid] + r1 * (s[mid] + s[mid + 1]);
-        give_f128(s);
+        drop(s);
         return (qa, wb, seeded_stats);
     }
 
@@ -2058,10 +2065,10 @@ fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
     // - Round 1 folds `a1_buf -> s2[..l/4]` and materializes `W_2` directly at
     //   quarter size into `s2[l/4..l/2]` (`l / 2` total).
     // - Rounds 2..n_rounds ping-pong between `s2` (`l / 2`) and `a1_buf` (`l / 2`),
-    //   needing ZERO `2^m` scratch buffers (-16 GiB peak RSS at `m = 30`).
+    //   sliced from the persistent `ScratchSlab` (zero `MADV_DONTNEED` churn).
     let live0 = area.next_multiple_of(4).clamp(4, l);
     let lhalf0 = live0 / 2;
-    let mut a1_buf = take_f128(mid);
+    let mut a1_buf = slab_take_f128(mid);
     let (r1_state, (g_one_1, g_inf_1)) =
         stream.fold0_q_and_round1_virtual(q, r0, &mut a1_buf[..lhalf0]);
     let live1 = lhalf0.next_multiple_of(4).min(mid).max(lhalf0);
@@ -2086,7 +2093,7 @@ fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
     rho.push(r1);
 
     let mid2 = mid / 2; // `l / 4`
-    let mut s2 = take_f128(mid);
+    let mut s2 = slab_take_f128(mid);
     let (mut g_one, mut g_inf) = {
         let (da2, db2) = s2.split_at_mut(mid2);
         let msg = r1_state.fold1_and_round2(
@@ -2174,8 +2181,8 @@ fn merged_sumcheck_rounds_virtual<Ch: Challenger>(
     } else {
         (a1_buf[0], a1_buf[mid2], seeded_stats)
     };
-    crate::scratch::release_f128(s2);
-    crate::scratch::release_f128(a1_buf);
+    drop(s2);
+    drop(a1_buf);
     out
 }
 
@@ -2289,12 +2296,20 @@ pub fn open_batch_merged<Ch: Challenger>(
     }
 
     let dense_log = commitment.params.m - LOG_PACKING;
-    assert_eq!(
-        q.len(),
-        1usize << dense_log,
-        "q must be the committed stack"
-    );
     let params = JaggedParams::from_heights(heights, n_log, dense_log);
+    let d = 1usize << commitment.params.log_dim();
+    assert!(
+        q.len() >= params.area() as usize && q.len() <= (1usize << dense_log),
+        "q length {} outside [area={}, 2^dense_log={}]",
+        q.len(),
+        params.area(),
+        1usize << dense_log
+    );
+    assert!(
+        q.len().is_multiple_of(d),
+        "q length {} must be a multiple of d={d}",
+        q.len()
+    );
     let k_cols = params.k;
     // Packed-direct claims are γ-SCALAR maps (`x ↦ γ·x`), so claims sharing
     // a row point collapse into merged-column scalar groups, built ONCE and
@@ -2431,6 +2446,7 @@ pub fn open_batch_merged<Ch: Challenger>(
         // 2^m weight W or half-size W_1; materializes W_2 at quarter size.
         merged_sumcheck_rounds_virtual(
             &q,
+            dense_log,
             &params,
             &weight_claims,
             target,
@@ -2540,6 +2556,15 @@ pub fn open_batch_merged<Ch: Challenger>(
                     ligerito: LigeritoProof::from_affine(affine),
                 }
             } else {
+                let q = if q.len() < (1usize << dense_log) {
+                    let mut padded = take_f128(1usize << dense_log);
+                    padded[..q.len()].copy_from_slice(&q);
+                    padded[q.len()..].fill(F128::ZERO);
+                    give_f128(q);
+                    padded
+                } else {
+                    q
+                };
                 open_batch_mixed_ligerito_seeded(
                     q,
                     prover_data,

@@ -2,8 +2,9 @@
 use crate::{
     BASE_MODULUS, SCALAR_MODULUS,
     tables::{
-        ArithmeticTable, BooleanBuilder, BooleanTable, Combination, Expr, Gate, Kind, LinearTable,
-        fq_mul_std, fr_mul_std, reduce_limbs,
+        ArithmeticTable, BooleanBuilder, BooleanTable, Combination, Expr, Fp2FrobeniusTable,
+        FpMulConstTable, FrobFp2Id, FrobFpId, Gate, Kind, LinearTable, fq_mul_std, fr_mul_std,
+        reduce_limbs,
     },
 };
 use ark_bn254::{Fq, Fr};
@@ -88,6 +89,10 @@ pub enum OpKind {
     Fp2Mul,
     /// Fq-only (a+bu)(9+u): two canonical components in, two canonical components out.
     Fp2Nonresidue,
+    /// Fq-only constant multiplication by a fixed BN254 Frobenius Fp root: four limbs in, four out.
+    FpMulConst(FrobFpId),
+    /// Fq-only constant multiplication by a fixed BN254 Frobenius Fp2 root: eight limbs in, eight out.
+    Fp2Frobenius(FrobFp2Id),
     /// Fq-only Toom-3 values of an Fp6 element at 1, -1 and u: six canonical components in and out.
     Fp6Evaluate,
     /// Fq-only Fp6 product from the Fp2 products at 0, 1, -1, u and ∞: ten canonical
@@ -176,7 +181,8 @@ impl Interned {
             OpKind::Fp2Mul if output_arity == 8 => {
                 return Some(Self::Fp2(OperationKey::new(kind, inputs, output_arity, 8)));
             }
-            OpKind::Fp2Nonresidue if output_arity == 8 => 0,
+            OpKind::Fp2Nonresidue | OpKind::Fp2Frobenius(_) if output_arity == 8 => 0,
+            OpKind::FpMulConst(_) if output_arity == 4 => 0,
             k if k.linear().is_some_and(|(_, outputs)| output_arity == 4 * outputs.len()) => {
                 return Some(Self::Wide(OperationKey::new(kind, inputs, output_arity, 0)));
             }
@@ -421,6 +427,67 @@ impl CircuitBuilder {
             self.state.borrow_mut().canonical.insert((part.try_into().unwrap(), BASE_MODULUS));
         }
         (BigUint { limbs: output[..4].to_vec() }, BigUint { limbs: output[4..].to_vec() })
+    }
+    pub(crate) fn fp_mul_const(&self, id: FrobFpId, value: &BigUint) -> BigUint {
+        assert_eq!(value.limbs.len(), 4);
+        let inputs = value.limbs.clone();
+        let constants = inputs
+            .iter()
+            .map(|&i| self.state.borrow().values[i])
+            .collect::<Option<Vec<_>>>();
+        let output = if let Some(v) = constants.filter(|v| integer(v) < integer(&BASE_MODULUS)) {
+            let fixed: [u64; 4] = v.try_into().unwrap();
+            FpMulConstTable::evaluate_fixed(id, &fixed)
+                .into_iter()
+                .map(|x| self.add_constant_64(x))
+                .collect()
+        } else {
+            self.emit(OpKind::FpMulConst(id), inputs, 4)
+        };
+        self.state
+            .borrow_mut()
+            .canonical
+            .insert((output.clone().try_into().unwrap(), BASE_MODULUS));
+        BigUint { limbs: output }
+    }
+    pub(crate) fn fp2_frobenius(&self, id: FrobFp2Id, values: [&BigUint; 2]) -> (BigUint, BigUint) {
+        for v in values {
+            assert_eq!(v.limbs.len(), 4);
+        }
+        let inputs = values
+            .iter()
+            .flat_map(|v| v.limbs.iter().copied())
+            .collect::<Vec<_>>();
+        let constants = inputs
+            .iter()
+            .map(|&i| self.state.borrow().values[i])
+            .collect::<Option<Vec<_>>>();
+        let output = if let Some(v) = constants.filter(|v| {
+            v.chunks_exact(4)
+                .all(|x| integer(x) < integer(&BASE_MODULUS))
+        }) {
+            let fixed: [u64; 8] = v.try_into().unwrap();
+            Fp2FrobeniusTable::evaluate_fixed(id, &fixed)
+                .into_iter()
+                .map(|x| self.add_constant_64(x))
+                .collect()
+        } else {
+            self.emit(OpKind::Fp2Frobenius(id), inputs, 8)
+        };
+        for part in output.chunks_exact(4) {
+            self.state
+                .borrow_mut()
+                .canonical
+                .insert((part.try_into().unwrap(), BASE_MODULUS));
+        }
+        (
+            BigUint {
+                limbs: output[..4].to_vec(),
+            },
+            BigUint {
+                limbs: output[4..].to_vec(),
+            },
+        )
     }
     /// Exact linear relation of `kind` over canonical Fq elements; canonical
     /// constants fold natively.
@@ -745,6 +812,20 @@ impl Trace {
                         w[outs[j]] = out[j];
                     }
                 }
+                OpKind::FpMulConst(id) => {
+                    let v: [u64; 4] = std::array::from_fn(|j| w[ins[j]]);
+                    let out = FpMulConstTable::evaluate_fixed(id, &v);
+                    for j in 0..4 {
+                        w[outs[j]] = out[j];
+                    }
+                }
+                OpKind::Fp2Frobenius(id) => {
+                    let v: [u64; 8] = std::array::from_fn(|j| w[ins[j]]);
+                    let out = Fp2FrobeniusTable::evaluate_fixed(id, &v);
+                    for j in 0..8 {
+                        w[outs[j]] = out[j];
+                    }
+                }
                 OpKind::WeightedMac => {
                     let rho = reduce_limbs(std::array::from_fn(|j| w[ins[j]]), SCALAR_MODULUS);
                     let x = reduce_limbs(std::array::from_fn(|j| w[ins[4 + j]]), SCALAR_MODULUS);
@@ -806,6 +887,8 @@ impl Trace {
         let mut scalar = None;
         let mut fused = None;
         let mut nonresidue = None;
+        let mut frob_fp = HashMap::new();
+        let mut frob_fp2 = HashMap::new();
         let mut linear = HashMap::new();
         let mut select16 = None;
         let mut hash = None;
@@ -845,6 +928,18 @@ impl Trace {
                 }
                 OpKind::Fp2Nonresidue => {
                     let table = nonresidue.get_or_insert_with(crate::tables::Fp2NonresidueTable::new);
+                    table.table.satisfies(&table.witness(&inputs, &outputs))
+                }
+                OpKind::FpMulConst(id) => {
+                    let table = frob_fp
+                        .entry(id)
+                        .or_insert_with(|| FpMulConstTable::new(id));
+                    table.table.satisfies(&table.witness(&inputs, &outputs))
+                }
+                OpKind::Fp2Frobenius(id) => {
+                    let table = frob_fp2
+                        .entry(id)
+                        .or_insert_with(|| Fp2FrobeniusTable::new(id));
                     table.table.satisfies(&table.witness(&inputs, &outputs))
                 }
                 k if k.linear().is_some() => {
@@ -942,6 +1037,11 @@ const POP_FP6_INTERP: u8 = 21;
 const POP_CYC_SUMS: u8 = 22;
 const POP_CYC_OUT: u8 = 23;
 const POP_CYC_OUT_XI: u8 = 24;
+const POP_FP_MUL_CONST_6_1_2: u8 = 25;
+const POP_FP_MUL_CONST_6_1_4: u8 = 26;
+const POP_FP2_FROB_6_1_1: u8 = 27;
+const POP_FP2_FROB_6_2_1: u8 = 28;
+const POP_FP2_FROB_12_1_1: u8 = 29;
 
 impl FlatPopulate {
     pub(crate) fn new(trace: &Trace) -> Self {
@@ -991,6 +1091,11 @@ impl FlatPopulate {
                 OpKind::CyclotomicSums => (POP_CYC_SUMS, 16, 16),
                 OpKind::CyclotomicOutputs => (POP_CYC_OUT, 32, 16),
                 OpKind::CyclotomicOutputsXi => (POP_CYC_OUT_XI, 32, 16),
+                OpKind::FpMulConst(FrobFpId::Fp6C1_2) => (POP_FP_MUL_CONST_6_1_2, 4, 4),
+                OpKind::FpMulConst(FrobFpId::Fp6C1_4) => (POP_FP_MUL_CONST_6_1_4, 4, 4),
+                OpKind::Fp2Frobenius(FrobFp2Id::Fp6C1_1) => (POP_FP2_FROB_6_1_1, 8, 8),
+                OpKind::Fp2Frobenius(FrobFp2Id::Fp6C2_1) => (POP_FP2_FROB_6_2_1, 8, 8),
+                OpKind::Fp2Frobenius(FrobFp2Id::Fp12C1_1) => (POP_FP2_FROB_12_1_1, 8, 8),
             };
             assert_eq!(op.inputs.len(), exp_in);
             assert_eq!(op.outputs.len(), exp_out);
@@ -1152,6 +1257,32 @@ impl FlatPopulate {
                     POP_FP2_NONRESIDUE => {
                         let v: [u64; 8] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
                         let out = crate::tables::Fp2NonresidueTable::evaluate_fixed(&v);
+                        for j in 0..8 {
+                            *wp.add(*cur.add(8 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(16);
+                    }
+                    POP_FP_MUL_CONST_6_1_2 | POP_FP_MUL_CONST_6_1_4 => {
+                        let id = if tag == POP_FP_MUL_CONST_6_1_2 {
+                            FrobFpId::Fp6C1_2
+                        } else {
+                            FrobFpId::Fp6C1_4
+                        };
+                        let v: [u64; 4] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let out = FpMulConstTable::evaluate_fixed(id, &v);
+                        for j in 0..4 {
+                            *wp.add(*cur.add(4 + j) as usize) = out[j];
+                        }
+                        cur = cur.add(8);
+                    }
+                    POP_FP2_FROB_6_1_1 | POP_FP2_FROB_6_2_1 | POP_FP2_FROB_12_1_1 => {
+                        let id = match tag {
+                            POP_FP2_FROB_6_1_1 => FrobFp2Id::Fp6C1_1,
+                            POP_FP2_FROB_6_2_1 => FrobFp2Id::Fp6C2_1,
+                            _ => FrobFp2Id::Fp12C1_1,
+                        };
+                        let v: [u64; 8] = std::array::from_fn(|j| *wp.add(*cur.add(j) as usize));
+                        let out = Fp2FrobeniusTable::evaluate_fixed(id, &v);
                         for j in 0..8 {
                             *wp.add(*cur.add(8 + j) as usize) = out[j];
                         }

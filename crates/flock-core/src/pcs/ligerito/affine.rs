@@ -1056,7 +1056,7 @@ fn recompute_l0_query_rows_direct(
     queries: &[usize],
 ) -> Vec<Vec<F128>> {
     let d = 1usize << c0;
-    debug_assert_eq!(q.len(), (1usize << k0) * d);
+    debug_assert!(q.len() >= num_lanes * d && q.len() <= (1usize << k0) * d);
     debug_assert!(num_lanes <= (1usize << k0));
     if queries.is_empty() || num_lanes == 0 {
         return vec![vec![F128::ZERO; num_lanes]; queries.len()];
@@ -1666,10 +1666,24 @@ pub fn prove_affine_l0<Ch: Challenger>(
     l0_tree: &[Hash],
     challenger: &mut Ch,
 ) -> AffineProof {
-    let witness_len = match &l0 {
-        AffineL0::Dense { witness, .. } | AffineL0::Lanes { witness, .. } => witness.len(),
-    };
-    let log_n = witness_len.trailing_zeros() as usize;
+    let log_n = config.initial_k + config.initial_log_msg_cols;
+    match &l0 {
+        AffineL0::Dense { witness, .. } => {
+            assert_eq!(witness.len(), 1usize << log_n);
+        }
+        AffineL0::Lanes {
+            witness, num_lanes, ..
+        } => {
+            let d = 1usize << config.initial_log_msg_cols;
+            assert!(
+                witness.len() >= num_lanes * d
+                    && witness.len() <= (1usize << log_n)
+                    && witness.len().is_multiple_of(d),
+                "affine L0 witness length {} invalid for num_lanes={num_lanes}, d={d}",
+                witness.len()
+            );
+        }
+    }
     let r = config.recursive_steps;
     let shapes = level_shapes(log_n, config.initial_k, &config.recursive_ks);
     assert_eq!(
@@ -1773,7 +1787,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
             if streamed_l0 {
                 deferred_l0_witness = Some(witness);
             } else {
-                crate::scratch::give_f128(witness);
+                crate::scratch::give_f128_persistent(witness);
             }
             t_folds += t.elapsed();
             (level, Some(gammas))
@@ -1843,7 +1857,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
                     lanes_0,
                     &queries,
                 );
-                crate::scratch::drop_and_purge_f128(w);
+                crate::scratch::give_f128_persistent(w);
                 rows
             } else {
                 queries.iter().map(|&q| prev.row(q).to_vec()).collect()
@@ -1910,7 +1924,7 @@ pub fn prove_affine_l0<Ch: Challenger>(
                 lanes_0,
                 &queries,
             );
-            crate::scratch::drop_and_purge_f128(w);
+            crate::scratch::give_f128_persistent(w);
             rows
         } else {
             queries.iter().map(|&q| prev.row(q).to_vec()).collect()
@@ -2254,7 +2268,11 @@ fn lane_rounds<Ch: Challenger>(
     trace: bool,
 ) -> (Level, Vec<(F128, F128)>) {
     let (lanes, d) = (1usize << k, 1usize << c);
-    assert_eq!(witness.len(), lanes * d);
+    assert!(
+        witness.len() >= num_lanes * d && witness.len() <= lanes * d && witness.len().is_multiple_of(d),
+        "lane_rounds witness length {} invalid for num_lanes={num_lanes}, lanes={lanes}, d={d}",
+        witness.len()
+    );
     assert_eq!(point.len(), k + c);
     let claim_bits = config.claim_batch_grinding_bits[0] as u32;
     let t0 = Instant::now();
@@ -3962,14 +3980,14 @@ mod tests {
             &mut ch_ref,
         );
         let pf_stream = open_batch_merged(
-            q,
+            q.clone(),
             None,
             &pd_stream,
             &c_stream,
             &[],
             &[],
             &[],
-            &[pd_claim],
+            &[pd_claim.clone()],
             &PaddingSpec::dense(m),
             &heights,
             n_log,
@@ -3980,6 +3998,30 @@ mod tests {
         assert_eq!(
             pf_ref.inner.ligerito, pf_stream.inner.ligerito,
             "m=16 streamed L0 affine proof diverged from materialized codeword"
+        );
+
+        let q_live = q[..t * d].to_vec();
+        let (c_live, pd_live) = commit_lane_major_streaming(&q_live, &params);
+        let mut ch_live = FsChallenger::new(b"streamed-l0-m16-test");
+        let pf_live = open_batch_merged(
+            q_live,
+            None,
+            &pd_live,
+            &c_live,
+            &[],
+            &[],
+            &[],
+            &[pd_claim],
+            &PaddingSpec::dense(m),
+            &heights,
+            n_log,
+            &lig_p,
+            OpeningGrinding::disabled(),
+            &mut ch_live,
+        );
+        assert_eq!(
+            pf_live, pf_stream,
+            "live-lane-only q proof diverged from full-q proof"
         );
 
         let mut ch_v = FsChallenger::new(b"streamed-l0-m16-test");

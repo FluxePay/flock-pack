@@ -460,7 +460,7 @@ fn input_cache_campaign_counts_decode_repeated_source_proof_codec_only() {
         for point in [vk.beta, vk.gamma, vk.delta] {
             words.extend(wire::G2::from_value(point).unwrap().words());
         }
-        for point in vk.k {
+        for &point in &vk.k {
             words.extend(wire::G1::from_value(point).unwrap().words());
         }
         words.extend(&public);

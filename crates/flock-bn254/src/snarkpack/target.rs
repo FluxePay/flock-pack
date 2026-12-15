@@ -28,25 +28,7 @@ impl Gt {
             .frobenius(c, 4)
             .mul(c, value)
             .assert_equal(c, &frobenius2);
-        let inverse = value.conjugate(c);
-        let mut d = 29793968203157093288u128;
-        let mut digits = Vec::new();
-        while d != 0 {
-            let digit = if d & 1 == 0 { 0 } else { 2 - (d % 4) as i8 };
-            digits.push(digit);
-            d = if digit < 0 {
-                (d + 1) / 2
-            } else {
-                (d - digit as u128) / 2
-            };
-        }
-        let mut power = value.clone();
-        for &digit in digits[..digits.len() - 1].iter().rev() {
-            power = crate::pairing::cyclotomic_square(c, &power);
-            if digit != 0 {
-                power = power.mul(c, if digit > 0 { value } else { &inverse });
-            }
-        }
+        let power = crate::pairing::cyclotomic_exp_u128(c, value, 29793968203157093288u128);
         power
             .mul(c, &value.frobenius(c, 1))
             .mul(c, &frobenius2.conjugate(c))

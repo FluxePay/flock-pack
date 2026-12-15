@@ -186,16 +186,56 @@ pub(crate) fn cyclotomic_square(c: &Context<'_>, f: &Fp12) -> Fp12 {
         },
     }
 }
-fn exp_neg_x(c: &Context<'_>, f: &Fp12) -> Fp12 {
-    let x = 4965661367192848881u64;
-    let mut out = f.clone();
-    for i in (0..62).rev() {
+/// Signed `w = 4` wNAF scalar exponentiation in the cyclotomic subgroup
+/// (`Fp12::conjugate` gives exact inversion).
+pub(crate) fn cyclotomic_exp_u128(c: &Context<'_>, base: &Fp12, exp: u128) -> Fp12 {
+    if exp == 0 {
+        return Fp12::one(c);
+    }
+    let mut d = exp;
+    let mut digits = Vec::new();
+    while d != 0 {
+        let digit = if d & 1 == 0 {
+            0i8
+        } else {
+            let rem = (d & 15) as i8;
+            if rem >= 8 { rem - 16 } else { rem }
+        };
+        digits.push(digit);
+        d = if digit < 0 {
+            (d >> 1) + ((-digit) as u128 >> 1) + 1
+        } else {
+            (d - digit as u128) >> 1
+        };
+    }
+    let p1 = base.clone();
+    let p2 = cyclotomic_square(c, &p1);
+    let p3 = p1.mul(c, &p2);
+    let p5 = p3.mul(c, &p2);
+    let p7 = p5.mul(c, &p2);
+    let odd_pos = [p1, p3, p5, p7];
+    let mut odd_neg: [Option<Fp12>; 4] = [None, None, None, None];
+    let d_top = *digits.last().expect("nonzero exponent");
+    debug_assert!(matches!(d_top, 1 | 3 | 5 | 7));
+    let mut out = odd_pos[((d_top - 1) / 2) as usize].clone();
+    for &digit in digits[..digits.len() - 1].iter().rev() {
         out = cyclotomic_square(c, &out);
-        if (x >> i) & 1 == 1 {
-            out = out.mul(c, f);
+        if digit != 0 {
+            let idx = (digit.unsigned_abs() as usize - 1) / 2;
+            let term = if digit > 0 {
+                &odd_pos[idx]
+            } else {
+                odd_neg[idx].get_or_insert_with(|| odd_pos[idx].conjugate(c))
+            };
+            out = out.mul(c, term);
         }
     }
-    out.conjugate(c)
+    out
+}
+
+fn exp_neg_x(c: &Context<'_>, f: &Fp12) -> Fp12 {
+    let x = 4965661367192848881u128;
+    cyclotomic_exp_u128(c, f, x).conjugate(c)
 }
 /// The inversion constraint rejects zero Miller outputs. All exponent steps are constrained.
 pub fn final_exponentiation(c: &Context<'_>, f: &Fp12) -> Fp12 {
@@ -268,5 +308,89 @@ mod cyclotomic_cost_tests {
         assert_eq!(delta(OpKind::Fp2Mul), 6);
         assert_eq!([delta(add), delta(sub), delta(OpKind::Fp2Nonresidue)], [0, 0, 0]);
         assert_eq!(total, 12, "six Fp2 products, three sum rows and three output rows");
+    }
+
+    #[test]
+    fn wnaf4_cyclotomic_exp_and_exp_neg_x_match_ark_and_reject_forgeries() {
+        use ark_bn254::{Bn254, Fq12, G1Affine, G2Affine};
+        use ark_ec::{AffineRepr, pairing::Pairing};
+        use ark_ff::{Field, CyclotomicMultSubgroup};
+
+        let g = Bn254::pairing(G1Affine::generator(), G2Affine::generator()).0;
+        let prime = g.pow([7u64]);
+        // Also test an element in the cyclotomic subgroup that is not in r-torsion.
+        let unit = {
+            let a = Fq12::new(
+                ark_bn254::Fq6::new(
+                    ark_bn254::Fq2::new(Fq::from(2u64), Fq::from(3u64)),
+                    ark_bn254::Fq2::new(Fq::from(5u64), Fq::from(7u64)),
+                    ark_bn254::Fq2::new(Fq::from(11u64), Fq::from(13u64)),
+                ),
+                ark_bn254::Fq6::new(
+                    ark_bn254::Fq2::new(Fq::from(17u64), Fq::from(19u64)),
+                    ark_bn254::Fq2::new(Fq::from(23u64), Fq::from(29u64)),
+                    ark_bn254::Fq2::new(Fq::from(31u64), Fq::from(37u64)),
+                ),
+            );
+            let u = a.frobenius_map(6) * a.inverse().unwrap();
+            u.frobenius_map(2) * u
+        };
+
+        // Test exponents covering d_top in {1, 3, 5, 7} and boundaries including 0, u, 6u+2, u128::MAX.
+        let exponents = [
+            0u128,
+            1,
+            3,
+            5,
+            7,
+            9,
+            11,
+            13,
+            15,
+            0x7000_0000_0000_0001,
+            0x5000_0000_0000_0003,
+            0x3000_0000_0000_0005,
+            4965661367192848881u128,
+            29793968203157093288u128,
+            u128::MAX,
+        ];
+        for &exp in &exponents {
+            let b = CircuitBuilder::new();
+            let c = Context::new(&b);
+            let base = Fp12::input(&c);
+            let out = cyclotomic_exp_u128(&c, &base, exp);
+            let trace = b.build();
+            for val in [Fq12::ONE, prime, unit] {
+                let mut w = trace.new_witness_filler();
+                base.populate(&mut w, val);
+                trace.populate_wire_witness(&mut w);
+                let expected = val.pow([exp as u64, (exp >> 64) as u64]);
+                assert_eq!(out.read(&w), expected, "exp={exp:#x}");
+                if exp != 0 {
+                    assert!(trace.satisfies(&w), "honest exp={exp:#x}");
+                    let mut bad = w.clone();
+                    bad[out.wires()[0]] ^= 1;
+                    assert!(!trace.satisfies(&bad), "forged output exp={exp:#x}");
+                }
+            }
+        }
+
+        // Verify exp_neg_x specifically in-circuit and against arkworks.
+        let b = CircuitBuilder::new();
+        let c = Context::new(&b);
+        let base = Fp12::input(&c);
+        let out = exp_neg_x(&c, &base);
+        let trace = b.build();
+        for val in [Fq12::ONE, prime, unit] {
+            let mut w = trace.new_witness_filler();
+            base.populate(&mut w, val);
+            trace.populate_wire_witness(&mut w);
+            let expected = val.pow([4965661367192848881u64]).cyclotomic_inverse().unwrap();
+            assert_eq!(out.read(&w), expected);
+            assert!(trace.satisfies(&w));
+            let mut bad = w.clone();
+            bad[out.wires()[0]] ^= 1;
+            assert!(!trace.satisfies(&bad));
+        }
     }
 }
