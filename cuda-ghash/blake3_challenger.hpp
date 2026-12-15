@@ -513,12 +513,11 @@ struct Blake3Challenger {
     }
 
     uint64_t grind_pow_below_and_sample_f128(uint64_t target, ChF128* out) {
+        if (target == 0ull) return 0ull;
         uint8_t sd[32];
         state_digest(sd);
         uint64_t nonce = 0;
-        if (target < UINT64_MAX) {
-            while (!pow_is_below_target(sd, nonce, target)) nonce++;
-        }
+        while (!pow_is_below_target(sd, nonce, target)) nonce++;
         uint8_t nb[8];
         le64(nb, nonce);
         observe_bytes(nb, 8);

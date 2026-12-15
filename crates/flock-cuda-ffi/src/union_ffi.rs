@@ -586,6 +586,49 @@ impl Drop for UnionProofOutput {
     }
 }
 
+// Compile-time ABI layout guards (paired with static_asserts in union_ffi.h).
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<FlockF128>() == 16);
+    assert!(align_of::<FlockF128>() == 8);
+    assert!(size_of::<FlockPaddingRun>() == 24);
+    assert!(size_of::<FlockLiveInterval>() == 16);
+    assert!(size_of::<FlockCellSlotDesc>() == 56);
+    assert!(size_of::<FlockLevelSchedule>() == 4 * (2 + FLOCK_MAX_STRATA));
+    assert!(size_of::<FlockGrindingConfig>() == 92);
+    assert!(size_of::<FlockPcsConfig>() == 4848);
+    assert!(offset_of!(FlockPcsConfig, log_inv_rates) == 48);
+    assert!(offset_of!(FlockPcsConfig, stratified) == 624);
+
+    if size_of::<usize>() == 8 {
+        assert!(size_of::<FlockTableDesc>() == 152);
+        assert!(size_of::<FlockWiringDesc>() == 128);
+        assert!(size_of::<FlockQInput>() == 32);
+        assert!(size_of::<FlockUnionProofOutput>() == 344);
+        assert!(size_of::<FlockUnionCtxConfig>() == 5264);
+
+        assert!(offset_of!(FlockTableDesc, a_num_rows) == 56);
+        assert!(offset_of!(FlockTableDesc, a_row_ptr) == 72);
+        assert!(offset_of!(FlockTableDesc, b_num_rows) == 104);
+        assert!(offset_of!(FlockTableDesc, b_row_ptr) == 120);
+        assert!(offset_of!(FlockWiringDesc, cell_slots) == 32);
+        assert!(offset_of!(FlockWiringDesc, gathered_slots) == 56);
+        assert!(offset_of!(FlockWiringDesc, sigma) == 80);
+        assert!(offset_of!(FlockWiringDesc, copy_class_ptr) == 96);
+        assert!(offset_of!(FlockWiringDesc, num_wired_cells) == 120);
+        assert!(offset_of!(FlockUnionCtxConfig, registry_digest) == 48);
+        assert!(offset_of!(FlockUnionCtxConfig, tables) == 128);
+        assert!(offset_of!(FlockUnionCtxConfig, wiring) == 192);
+        assert!(offset_of!(FlockUnionCtxConfig, pcs) == 320);
+        assert!(offset_of!(FlockUnionCtxConfig, grinding) == 5168);
+        assert!(offset_of!(FlockUnionProofOutput, proof_byte_len) == 16);
+        assert!(offset_of!(FlockUnionProofOutput, total_ns) == 64);
+        assert!(offset_of!(FlockUnionProofOutput, cuda_error) == 80);
+        assert!(offset_of!(FlockUnionProofOutput, error_msg) == 88);
+    }
+};
+
 #[cfg(test)]
 mod tests {
     use core::mem::{align_of, size_of};
@@ -624,7 +667,7 @@ mod tests {
                     + 9 * 4 * FLOCK_MAX_LADDERS
                     + FLOCK_MAX_LADDERS * size_of::<FlockLevelSchedule>()
             );
-            assert!(size_of::<FlockUnionCtxConfig>() > 0);
+            assert_eq!(size_of::<FlockUnionCtxConfig>(), 5264);
         }
     }
 

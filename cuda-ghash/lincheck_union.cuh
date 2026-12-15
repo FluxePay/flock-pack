@@ -618,11 +618,11 @@ inline int prove_lincheck_union_gpu(
     }
 
     // 11. s_hat_v_ab = s_hat_v_from_z_vec(&z_vec_pre, &r_inner_rest[1..])
-    size_t tail_len = out_claim.r_inner_rest.size() - 1;
     out_s_hat_v_ab.assign(128, F128{0, 0});
-    if (tail_len == 0) {
+    if (out_claim.r_inner_rest.size() <= 1) {
         for (size_t b = 0; b < 128; b++) out_s_hat_v_ab[b] = out_z_vec_pre[b];
     } else {
+        size_t tail_len = out_claim.r_inner_rest.size() - 1;
         auto eq_tail = build_eq_table_hd(out_claim.r_inner_rest.data() + 1, tail_len);
         for (size_t k = 0; k < eq_tail.size(); k++) {
             F128 ek = eq_tail[k];

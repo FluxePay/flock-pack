@@ -391,8 +391,8 @@ int32_t flock_cuda_union_ctx_create(
         write_err(err_buf, err_buf_len, "unsupported PCS recursive_steps or dense_m mismatch");
         return FLOCK_CUDA_ERR_UNSUPPORTED_CONFIG;
     }
-    if (cfg->m_bool < 13 || cfg->m_total < cfg->m_bool) {
-        write_err(err_buf, err_buf_len, "invalid m_bool / m_total");
+    if (cfg->nu < 6 || cfg->m_bool < 13 || cfg->m_bool < cfg->nu + 7 || cfg->m_total < cfg->m_bool) {
+        write_err(err_buf, err_buf_len, "invalid nu / m_bool / m_total (require nu >= 6, m_bool >= max(13, nu + 7), m_total >= m_bool)");
         return FLOCK_CUDA_ERR_UNSUPPORTED_CONFIG;
     }
 
@@ -517,6 +517,36 @@ int32_t flock_cuda_union_ctx_create(
             if (src.b_nnz > 0) cudaMemcpyAsync(tb.b_csc_row_idx.ptr, src.b_csc_row_idx, (size_t)src.b_nnz * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
             dst.d_b_csc_col_ptr = tb.b_csc_col_ptr.ptr;
             dst.d_b_csc_row_idx = tb.b_csc_row_idx.ptr;
+        }
+    }
+
+    // Reject rectangular_prefix_columns configurations: CPU open_batch_merged runs
+    // block_first_phase + rho.rotate_left(k_cols - 1), whereas GPU open_merged_union.cuh
+    // implements the general virtual 2-round sumcheck without block-first rotation.
+    {
+        uint32_t total_col_bits = ctx->m_total - 7u - ctx->nu;
+        if (total_col_bits < 30u && ctx->nu < 63u) {
+            std::vector<uint64_t> heights(1ull << total_col_bits, 0ull);
+            for (const auto& tb : ctx->tables) {
+                uint64_t col_off = tb.padded_word_start >> ctx->nu;
+                for (uint32_t c = 0; c < tb.used_cols; c++) {
+                    if (col_off + c < heights.size()) heights[col_off + c] = tb.n_t;
+                }
+            }
+            if (heights.size() >= 2 && (heights.size() & (heights.size() - 1)) == 0) {
+                uint64_t full = 1ull << ctx->nu;
+                size_t p = 0;
+                while (p < heights.size() && heights[p] == full) p++;
+                bool tail_zero = true;
+                for (size_t i = p; i < heights.size(); i++) {
+                    if (heights[i] != 0ull) { tail_zero = false; break; }
+                }
+                if (p >= 1 && tail_zero) {
+                    flock_cuda_union_ctx_free(ctx);
+                    write_err(err_buf, err_buf_len, "rectangular_prefix_columns requires CPU fallback");
+                    return FLOCK_CUDA_ERR_UNSUPPORTED_CONFIG;
+                }
+            }
         }
     }
 

@@ -272,7 +272,7 @@ B3M_HD void hash_pair_non_root(const uint8_t left[32], const uint8_t right[32], 
 #ifdef __CUDACC__
 
 // Initialize num_leaves chaining values to BLAKE3_IV (blake3_iv_hash).
-__global__ void init_cvs_kernel(uint32_t* __restrict__ d_cvs, uint64_t num_leaves) {
+static __global__ void init_cvs_kernel(uint32_t* __restrict__ d_cvs, uint64_t num_leaves) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= num_leaves) return;
     uint32_t* dst = d_cvs + i * 8;
@@ -283,7 +283,7 @@ __global__ void init_cvs_kernel(uint32_t* __restrict__ d_cvs, uint64_t num_leave
 // Absorb one streaming block (1 <= valid_bytes <= 64) per leaf from contiguous
 // `valid_bytes`-byte slices into pre-initialized leaf CVs (matches
 // blake3_absorb_leaf_blocks).
-__global__ void absorb_contiguous_blocks_kernel(
+static __global__ void absorb_contiguous_blocks_kernel(
     const uint8_t* __restrict__ d_data,
     uint32_t valid_bytes,
     uint32_t flags,
@@ -306,7 +306,7 @@ __global__ void absorb_contiguous_blocks_kernel(
 // Absorb up to 4 lane-major F128 lanes (active_lanes in 1..4) directly into
 // leaf CVs with coalesced 128-bit loads and zero intermediate transpose buffer.
 // Each lane array has length num_leaves (16 bytes per element).
-__global__ void absorb_lane_major_4_kernel(
+static __global__ void absorb_lane_major_4_kernel(
     const uint4* __restrict__ lane0,
     const uint4* __restrict__ lane1,
     const uint4* __restrict__ lane2,
@@ -350,7 +350,7 @@ __global__ void absorb_lane_major_4_kernel(
 
 // Absorb an all-zero block of valid_bytes (1..64) into every leaf CV (matches
 // blake3_absorb_zero_leaf_blocks).
-__global__ void absorb_zero_blocks_kernel(
+static __global__ void absorb_zero_blocks_kernel(
     uint32_t valid_bytes,
     uint32_t flags,
     uint32_t* __restrict__ d_cvs,
@@ -369,7 +369,7 @@ __global__ void absorb_zero_blocks_kernel(
 }
 
 // General one-thread-per-leaf non-root BLAKE3 kernel for arbitrary leaf_size.
-__global__ void hash_merkle_leaves_kernel(
+static __global__ void hash_merkle_leaves_kernel(
     const uint8_t* __restrict__ d_data,
     uint8_t* __restrict__ d_tree,
     uint64_t num_leaves,
@@ -384,7 +384,7 @@ __global__ void hash_merkle_leaves_kernel(
 // and 64 <= leaf_size <= 1024 (including 960 B at m=36, 512 B, 1024 B).
 // A warp owns 32 consecutive leaves and stages 64-byte blocks via coalesced
 // uint4 loads into 32 * 17 shared u32 words (gcd(17, 32) = 1 -> bank-conflict-free).
-__global__ void hash_staged_merkle_leaves_64_kernel(
+static __global__ void hash_staged_merkle_leaves_64_kernel(
     const uint8_t* __restrict__ d_data,
     uint8_t* __restrict__ d_tree,
     uint64_t num_leaves,
@@ -438,7 +438,7 @@ __global__ void hash_staged_merkle_leaves_64_kernel(
 }
 
 // One thread per parent node: non-root BLAKE3 parent merge (PARENT flag, 64 B).
-__global__ void hash_merkle_level_kernel(
+static __global__ void hash_merkle_level_kernel(
     uint8_t* __restrict__ d_tree,
     uint64_t read_start,
     uint64_t write_start,

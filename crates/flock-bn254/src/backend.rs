@@ -4032,6 +4032,11 @@ impl CompiledTrace {
         if use_streaming
             && self.params.m >= 24
             && self.params.profile == LigeritoProfile::FastAffine
+            && flock_core::pcs::jagged::rectangular_prefix_columns(
+                &union.jagged_heights(),
+                union.n_log(),
+            )
+            .is_none()
         {
             return self.prove_with_timings_gpu(&union, &public, &w, prepare);
         }

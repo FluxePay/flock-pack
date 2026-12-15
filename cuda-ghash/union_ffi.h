@@ -13,6 +13,7 @@
 //     for standalone `R1csProofCircuitMerged`.
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -327,4 +328,38 @@ void flock_cuda_free_union_proof(FlockUnionProofOutput* out);
 
 #ifdef __cplusplus
 }
+// Compile-time ABI layout guards (paired with const assertions in union_ffi.rs).
+static_assert(sizeof(FlockF128) == 16, "FlockF128 size mismatch");
+static_assert(sizeof(FlockPaddingRun) == 24, "FlockPaddingRun size mismatch");
+static_assert(sizeof(FlockLiveInterval) == 16, "FlockLiveInterval size mismatch");
+static_assert(sizeof(FlockCellSlotDesc) == 56, "FlockCellSlotDesc size mismatch");
+static_assert(sizeof(FlockLevelSchedule) == 4 * (2 + FLOCK_MAX_STRATA), "FlockLevelSchedule size mismatch");
+static_assert(sizeof(FlockGrindingConfig) == 92, "FlockGrindingConfig size mismatch");
+static_assert(sizeof(FlockPcsConfig) == 4848, "FlockPcsConfig size mismatch");
+static_assert(sizeof(void*) != 8 || sizeof(FlockTableDesc) == 152, "FlockTableDesc size mismatch");
+static_assert(sizeof(void*) != 8 || sizeof(FlockWiringDesc) == 128, "FlockWiringDesc size mismatch");
+static_assert(sizeof(void*) != 8 || sizeof(FlockQInput) == 32, "FlockQInput size mismatch");
+static_assert(sizeof(void*) != 8 || sizeof(FlockUnionProofOutput) == 344, "FlockUnionProofOutput size mismatch");
+static_assert(sizeof(void*) != 8 || sizeof(FlockUnionCtxConfig) == 5264, "FlockUnionCtxConfig size mismatch");
+
+static_assert(sizeof(void*) != 8 || offsetof(FlockTableDesc, a_num_rows) == 56, "FlockTableDesc::a_num_rows offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockTableDesc, a_row_ptr) == 72, "FlockTableDesc::a_row_ptr offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockTableDesc, b_num_rows) == 104, "FlockTableDesc::b_num_rows offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockTableDesc, b_row_ptr) == 120, "FlockTableDesc::b_row_ptr offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockWiringDesc, cell_slots) == 32, "FlockWiringDesc::cell_slots offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockWiringDesc, gathered_slots) == 56, "FlockWiringDesc::gathered_slots offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockWiringDesc, sigma) == 80, "FlockWiringDesc::sigma offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockWiringDesc, copy_class_ptr) == 96, "FlockWiringDesc::copy_class_ptr offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockWiringDesc, num_wired_cells) == 120, "FlockWiringDesc::num_wired_cells offset");
+static_assert(offsetof(FlockPcsConfig, log_inv_rates) == 48, "FlockPcsConfig::log_inv_rates offset");
+static_assert(offsetof(FlockPcsConfig, stratified) == 624, "FlockPcsConfig::stratified offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionCtxConfig, registry_digest) == 48, "FlockUnionCtxConfig::registry_digest offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionCtxConfig, tables) == 128, "FlockUnionCtxConfig::tables offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionCtxConfig, wiring) == 192, "FlockUnionCtxConfig::wiring offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionCtxConfig, pcs) == 320, "FlockUnionCtxConfig::pcs offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionCtxConfig, grinding) == 5168, "FlockUnionCtxConfig::grinding offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, proof_byte_len) == 16, "FlockUnionProofOutput::proof_byte_len offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, total_ns) == 64, "FlockUnionProofOutput::total_ns offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, cuda_error) == 80, "FlockUnionProofOutput::cuda_error offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, error_msg) == 88, "FlockUnionProofOutput::error_msg offset");
 #endif

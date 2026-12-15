@@ -370,7 +370,7 @@ prove_ffi.o: prove_ffi.cu ntt_f128.cuh merkle.cuh merkle_open.hpp induce_sumchec
              blake3_witness.cuh zerocheck_round1.cuh zerocheck_round1_cpustyle.cuh \
              zerocheck_round2.cuh zerocheck_tail.cuh phi8_table.cuh challenger.hpp \
              pow_grind.cuh f128.cuh f256.cuh ligerito_f256.cuh merkle_open_device.cuh
-	$(NVCC) $(NVCCFLAGS) -Xcompiler -fPIC -c prove_ffi.cu -o $@
+	$(NVCC) $(NVCCFLAGS) -rdc=true -Xcompiler -fPIC -dc prove_ffi.cu -o $@
 
 fast_affine_pcs.o: fast_affine_pcs.cu fast_affine_pcs.cuh fast_affine_ntt.cuh \
                    blake3_merkle.cuh blake3_pow.cuh blake3_challenger.hpp \

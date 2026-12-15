@@ -11,10 +11,12 @@
 #include "merkle_open.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <utility>
@@ -86,19 +88,13 @@ static TwiddleTable build_twiddle_table_fast(int L) {
 
 static const TwiddleTable& cached_twiddle_table(int k_code) {
     static std::mutex mu;
-    static std::vector<TwiddleTable> cache;
-    static std::vector<bool> ready;
+    static std::array<std::unique_ptr<TwiddleTable>, 49> cache;
     std::lock_guard<std::mutex> lk(mu);
     if (k_code < 0) k_code = 0;
-    if ((size_t)k_code >= cache.size()) {
-        cache.resize((size_t)k_code + 1);
-        ready.resize((size_t)k_code + 1, false);
+    if (!cache[(size_t)k_code]) {
+        cache[(size_t)k_code] = std::make_unique<TwiddleTable>(build_twiddle_table_fast(k_code));
     }
-    if (!ready[k_code]) {
-        cache[k_code] = build_twiddle_table_fast(k_code);
-        ready[k_code] = true;
-    }
-    return cache[k_code];
+    return *cache[(size_t)k_code];
 }
 
 // Cached host TwiddleTable + per-call device buffer pair.
@@ -1320,8 +1316,12 @@ static cudaError_t launch_interleaved_smem_chunk(
         log_lb--;
     }
     size_t smem = ((size_t)(1 << K) * (size_t)lb + (size_t)((1 << K) - 1)) * sizeof(F128);
-    cudaFuncSetAttribute(fa_interleaved_ntt_smem_kernel<K>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    if (smem > (48u * 1024u)) {
+        cudaError_t attr_err = cudaFuncSetAttribute(
+            fa_interleaved_ntt_smem_kernel<K>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        if (attr_err != cudaSuccess) return attr_err;
+    }
     uint64_t tiles = (1ull << (log_d - K)) * (uint64_t)(num_ntts / lb);
     fa_interleaved_ntt_smem_kernel<K><<<(unsigned)tiles, 256, smem, stream>>>(
         d_data, d_tw, layer, log_d, num_ntts, log_lb);
@@ -1509,6 +1509,8 @@ int fa_blake3_pow_grind(
     FastAffinePowState local_state;
     FastAffinePowState* ps = pow_state;
     if (!ps) ps = &local_state;
+    // union_prove_ffi.cu pre-initializes ctx->pow_state once at context creation;
+    // when pow_state == nullptr, local_state allocates 40 B transiently and frees before FA_CK(err).
     if (bits > 10u) {
         FA_CK(ps->init());
     }
@@ -2540,12 +2542,21 @@ int prove_affine_l0(
     FA_CK(cudaStreamSynchronize(stream));
     challenger.observe_bytes(out_proof.initial_cap.data(), out_proof.initial_cap.size());
 
+    if (!pow_state) {
+        cudaError_t pow_err = local_pow.init(alloc);
+        if (pow_err != cudaSuccess) {
+            return (pow_err == cudaErrorMemoryAllocation)
+                       ? (int)FLOCK_CUDA_ERR_OOM
+                       : (int)FLOCK_CUDA_ERR_CUDA;
+        }
+    }
+
     std::vector<F128> p = carry_products_host(log_n + 1);
     uint64_t d0 = 1ull << c0;
     uint32_t live = (live_lanes_hint == 0) ? lanes_0 : std::min(live_lanes_hint, lanes_0);
     if (live_lanes_hint == 0) {
         int rc = detect_live_lanes_impl(d_q, d0, lanes_0, live, alloc, stream);
-        if (rc != 0) { if (!pow_state) local_pow.free(); return rc; }
+        if (rc != 0) { if (!pow_state) local_pow.free(alloc); return rc; }
     }
 
     // 2. L0 lane_rounds: compute per-lane shifted eq statistics.
@@ -2553,7 +2564,7 @@ int prove_affine_l0(
     {
         int rc = compute_lane_statistics_device(
             d_q, c0, lanes_0, live, point, k0, flat_stats, alloc, stream);
-        if (rc != 0) { if (!pow_state) local_pow.free(); return rc; }
+        if (rc != 0) { if (!pow_state) local_pow.free(alloc); return rc; }
     }
     uint32_t full_lanes = 1u << k0;
     uint32_t stride_s = k0 + 1u;
@@ -2588,7 +2599,7 @@ int prove_affine_l0(
         F128 beta{};
         int rc = fa_blake3_pow_grind_and_sample_f128(
             challenger, cfg.claim_batch_grinding_bits[0], nonce, beta, ps, stream);
-        if (rc != 0) { if (!pow_state) local_pow.free(); return rc; }
+        if (rc != 0) { if (!pow_state) local_pow.free(alloc); return rc; }
         out_proof.claim_batch_grinding_nonces.push_back(nonce);
 
         claim = f128_add_hd(claim, fa_mul_host(beta, y));
@@ -2623,7 +2634,7 @@ int prove_affine_l0(
         F128 ch3[3];
         int rc = fa_blake3_pow_grind_and_sample_f128_vec(
             challenger, cfg.fold_grinding_bits[0], nonce, ch3, 3, ps, stream);
-        if (rc != 0) { if (!pow_state) local_pow.free(); return rc; }
+        if (rc != 0) { if (!pow_state) local_pow.free(alloc); return rc; }
         out_proof.fold_grinding_nonces.push_back(nonce);
 
         F128 alpha = ch3[0], beta = ch3[1], rr = ch3[2];
@@ -2683,7 +2694,7 @@ int prove_affine_l0(
         if (d_w) alloc.free(d_w);
         if (d_f_alt) alloc.free(d_f_alt);
         if (d_f) alloc.free(d_f);
-        if (!pow_state) local_pow.free();
+        if (!pow_state) local_pow.free(alloc);
     };
 
     if (alloc.allocate((void**)&d_f, (size_t)(d0 + k0) * sizeof(F128)) != cudaSuccess ||
@@ -3331,7 +3342,7 @@ bool verify_affine_l0_host(
     uint32_t c0 = cfg.initial_log_msg_cols;
     uint32_t log_n = k0 + c0;
     uint32_t r = cfg.recursive_steps;
-    if (r < 1 || proof.initial_cap != expected_initial_cap) return false;
+    if (r == 0 || r + 1 > FLOCK_MAX_LADDERS || proof.initial_cap != expected_initial_cap) return false;
     uint32_t lanes_0 = (cfg.num_lanes == 0) ? (1u << k0) : cfg.num_lanes;
     if (lanes_0 == 0 || lanes_0 > (1u << k0)) return false;
 
@@ -3340,7 +3351,11 @@ bool verify_affine_l0_host(
     for (uint32_t i = 0; i < r; i++) {
         uint32_t k_i = cfg.recursive_ks[i];
         uint32_t c_prev = shapes[i].second;
-        if (k_i == 0 || c_prev <= k_i || cfg.recursive_log_msg_cols[i] != c_prev - k_i) return false;
+        if (k_i == 0 || c_prev <= k_i ||
+            ((c_prev - k_i) < 32u && k_i > (1u << (c_prev - k_i))) ||
+            cfg.recursive_log_msg_cols[i] != c_prev - k_i) {
+            return false;
+        }
         shapes[i + 1] = {k_i, c_prev - k_i};
     }
 

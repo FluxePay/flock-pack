@@ -1028,7 +1028,13 @@ mod union_tests {
         (row_ptr, col_idx)
     }
 
-    fn union_roundtrip(nu: usize, counts: Vec<usize>, expected_dense_m: usize) {
+    fn union_roundtrip(
+        nu: usize,
+        counts: Vec<usize>,
+        expected_dense_m: usize,
+        use_chunk_cb: bool,
+        with_public: bool,
+    ) {
         let _test_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let r1cs = build_block_r1cs(3);
         let schema = vec![IoWord::input(0), IoWord::output(2)];
@@ -1051,15 +1057,18 @@ mod union_tests {
         let n0 = counts[0];
         let n1 = counts[1];
         let wired_rows = n0.min(n1);
+        let num_public = if with_public { n0 } else { 0 };
         let pub_slot = 4usize; // 4 gate cell-slots (2 types * 2 io_schema words), then public slot 4
-        let mut wires = Vec::with_capacity(n0 + wired_rows);
-        for r in 0..n0 {
-            wires.push(vec![Cell::new(pub_slot, r), Cell::new(0, r)]);
+        let mut wires = Vec::with_capacity((if with_public { n0 } else { 0 }) + wired_rows);
+        if with_public {
+            for r in 0..n0 {
+                wires.push(vec![Cell::new(pub_slot, r), Cell::new(0, r)]);
+            }
         }
         for r in 0..wired_rows {
             wires.push(vec![Cell::new(1, r), Cell::new(2, r)]);
         }
-        let circuit = Circuit::new(&registry, counts.clone(), n0, wires)
+        let circuit = Circuit::new(&registry, counts.clone(), num_public, wires)
             .unwrap()
             .with_unwired_pruned()
             .with_public_columns_opened()
@@ -1107,7 +1116,11 @@ mod union_tests {
             let msg = [idx as u32 ^ 0xA5A5_5A5A; 16];
             (cv, msg, (idx as u64) + 1000, 64u32, 0u32)
         });
-        let public: Vec<F128> = q[s0_start..s0_start + n0].to_vec();
+        let public: Vec<F128> = if with_public {
+            q[s0_start..s0_start + n0].to_vec()
+        } else {
+            Vec::new()
+        };
 
         // Build FlockUnionCtxConfig
         let mut csr_storage = Vec::with_capacity(2);
@@ -1401,14 +1414,53 @@ mod union_tests {
             .iter()
             .map(|w| FlockF128 { lo: w.lo, hi: w.hi })
             .collect();
-        let q_in = FlockQInput {
-            q_host: q_ffi.as_ptr(),
-            q_len: q_ffi.len() as u64,
-            q_chunk_cb: None,
-            q_cb_user_data: null_mut(),
+        struct CbState<'a> {
+            q: &'a [FlockF128],
+            calls: usize,
+            words: u64,
+        }
+        unsafe extern "C" fn test_q_chunk_cb(
+            user_data: *mut std::ffi::c_void,
+            word_offset: u64,
+            word_count: u64,
+            dst_pinned: *mut FlockF128,
+        ) -> i32 {
+            let st = unsafe { &mut *user_data.cast::<CbState<'_>>() };
+            let off = word_offset as usize;
+            let cnt = word_count as usize;
+            let dst = unsafe { std::slice::from_raw_parts_mut(dst_pinned, cnt) };
+            dst.copy_from_slice(&st.q[off..off + cnt]);
+            st.calls += 1;
+            st.words += word_count;
+            0
+        }
+
+        let mut cb_state = CbState {
+            q: &q_ffi,
+            calls: 0,
+            words: 0,
+        };
+        let q_in = if use_chunk_cb {
+            FlockQInput {
+                q_host: null(),
+                q_len: q_ffi.len() as u64,
+                q_chunk_cb: Some(test_q_chunk_cb),
+                q_cb_user_data: (&raw mut cb_state).cast(),
+            }
+        } else {
+            FlockQInput {
+                q_host: q_ffi.as_ptr(),
+                q_len: q_ffi.len() as u64,
+                q_chunk_cb: None,
+                q_cb_user_data: null_mut(),
+            }
         };
 
         let out = unsafe { ctx.prove(&q_in, &pub_ffi) }.expect("UnionGpuContext::prove failed");
+        if use_chunk_cb {
+            assert!(cb_state.calls >= 1);
+            assert_eq!(cb_state.words, q_ffi.len() as u64);
+        }
         let (proof, commitment) = UnionReader {
             b: out.as_bytes(),
             o: 0,
@@ -1473,36 +1525,57 @@ mod union_tests {
             "verifier accepted tampered wiring union proof"
         );
 
-        // Tamper check 3: corrupt public word
-        let mut bad_pub = public.clone();
-        bad_pub[0].lo ^= 1;
-        assert!(
-            verify_ligerito_union_circuit(
-                &union,
-                &circuit,
-                &bad_pub,
-                &circuits,
-                &commitment,
-                &proof,
-                &params,
-                &mut FsChallenger::new(UNION_DOMAIN),
-            )
-            .is_err(),
-            "verifier accepted wrong public input on GPU union proof"
-        );
+        // Tamper check 3: corrupt public word (when L > 0)
+        if with_public {
+            let mut bad_pub = public.clone();
+            bad_pub[0].lo ^= 1;
+            assert!(
+                verify_ligerito_union_circuit(
+                    &union,
+                    &circuit,
+                    &bad_pub,
+                    &circuits,
+                    &commitment,
+                    &proof,
+                    &params,
+                    &mut FsChallenger::new(UNION_DOMAIN),
+                )
+                .is_err(),
+                "verifier accepted wrong public input on GPU union proof"
+            );
+        }
     }
 
     #[test]
     #[ignore = "needs Blackwell (sm_120) GPU and --features gpu"]
     fn gpu_union_roundtrip_m24() {
         // 92 * (700 + 600) = 119,600 <= 2^17 -> dense_m = 24
-        union_roundtrip(10, vec![700, 600], 24);
+        union_roundtrip(10, vec![700, 600], 24, false, true);
+    }
+
+    #[test]
+    #[ignore = "needs Blackwell (sm_120) GPU and --features gpu"]
+    fn gpu_union_roundtrip_m24_chunked_cb() {
+        union_roundtrip(10, vec![700, 600], 24, true, true);
+    }
+
+    #[test]
+    #[ignore = "needs Blackwell (sm_120) GPU and --features gpu"]
+    fn gpu_union_roundtrip_m24_no_public() {
+        union_roundtrip(10, vec![700, 600], 24, false, false);
     }
 
     #[test]
     #[ignore = "needs Blackwell (sm_120) GPU and --features gpu"]
     fn gpu_union_roundtrip_m26() {
         // 92 * (2900 + 2200) = 469,200 <= 2^19 -> dense_m = 26
-        union_roundtrip(12, vec![2900, 2200], 26);
+        union_roundtrip(12, vec![2900, 2200], 26, false, true);
+    }
+
+    #[test]
+    #[ignore = "needs Blackwell (sm_120) GPU and --features gpu"]
+    fn gpu_union_roundtrip_m28() {
+        // 92 * (11600 + 8800) = 1,876,800 <= 2^21 -> dense_m = 28
+        union_roundtrip(14, vec![11600, 8800], 28, false, true);
     }
 }

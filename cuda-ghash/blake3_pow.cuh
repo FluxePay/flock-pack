@@ -48,7 +48,7 @@ __device__ __forceinline__ bool digest_is_below_target(const uint32_t out[8], ui
     return digest_head_be64(out) < target;
 }
 
-__global__ void search_blake3_pow_bits_kernel(
+static __global__ void search_blake3_pow_bits_kernel(
     const uint32_t* __restrict__ d_state_words,
     uint64_t start,
     uint64_t count,
@@ -80,7 +80,7 @@ __global__ void search_blake3_pow_bits_kernel(
     }
 }
 
-__global__ void search_blake3_pow_below_kernel(
+static __global__ void search_blake3_pow_below_kernel(
     const uint32_t* __restrict__ d_state_words,
     uint64_t start,
     uint64_t count,
@@ -230,10 +230,6 @@ inline cudaError_t search_nonce_below_device(
     cudaStream_t stream = 0)
 {
     if (target == 0ull) return cudaErrorInvalidValue;
-    if (target == UINT64_MAX) {
-        nonce_out = 0ull;
-        return cudaSuccess;
-    }
     cudaError_t err = detail::upload_state_digest(state_digest, scratch, stream);
     if (err != cudaSuccess) return err;
 
@@ -314,9 +310,7 @@ inline cudaError_t grind_pow_below_device(
         uint8_t sd[32];
         challenger.state_digest(sd);
         uint64_t n = 0;
-        if (target < UINT64_MAX) {
-            while (!blake3_ch::pow_is_below_target(sd, n, target)) n++;
-        }
+        while (!blake3_ch::pow_is_below_target(sd, n, target)) n++;
         nonce_out = n;
     } else {
         uint8_t sd[32];

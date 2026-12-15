@@ -985,10 +985,10 @@ static void test_open_merged_odd_area() {
     TEST_CHECK(fast_affine::make_fast_affine_pcs_config(
         dense_m, 6u, 64u, pcs, FLOCK_PROFILE_FAST_AFFINE), "make_fast_affine_pcs_config failed");
     for (uint32_t i = 0; i < pcs.num_levels; i++) {
-        pcs.grinding_bits[i] = 0;
-        pcs.fold_grinding_bits[i] = 0;
-        pcs.claim_batch_grinding_bits[i] = 0;
-        pcs.consistency_batch_grinding_bits[i] = 0;
+        pcs.grinding_bits[i] = 1u;
+        pcs.fold_grinding_bits[i] = 1u;
+        pcs.claim_batch_grinding_bits[i] = 1u;
+        pcs.consistency_batch_grinding_bits[i] = 1u;
     }
 
     uint64_t q_len = 64ull * (1ull << pcs.initial_log_msg_cols);
