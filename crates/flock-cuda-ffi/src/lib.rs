@@ -1,9 +1,12 @@
 //! FFI bridge to the cuda-ghash GPU prover.
 //!
 //! The `gpu` feature gates the whole surface: without it this crate is empty
-//! and costs nothing to build. The C ABI is defined by
-//! `cuda-ghash/prove_ffi.cu`; the roundtrip test in `tests/` deserializes the
-//! returned bytes into the flock proof types and runs the Rust verifier.
+//! and costs nothing to build. The legacy C ABI is defined by
+//! `cuda-ghash/prove_ffi.cu` and the frozen union-circuit C ABI is defined by
+//! `cuda-ghash/union_ffi.h` (`union_ffi` module).
+
+#[cfg(feature = "gpu")]
+pub mod union_ffi;
 
 #[cfg(feature = "gpu")]
 pub mod gpu {

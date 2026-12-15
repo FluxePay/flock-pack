@@ -109,6 +109,14 @@ test_introduce_glue: test_introduce_glue.cu introduce_glue.cuh f128.cuh
 test_commit_merkle: test_commit_merkle.cu merkle.cuh sha256.cuh
 	$(NVCC) $(NVCCFLAGS) test_commit_merkle.cu -o $@
 
+# BLAKE3 non-root Merkle tree & 4-lane incremental CV streaming (M1).
+test_blake3_merkle: test_blake3_merkle.cu blake3_merkle.cuh
+	$(NVCC) $(NVCCFLAGS) test_blake3_merkle.cu -o $@
+
+# BLAKE3 FsChallenger (FsState::Blake3) + GPU PoW bits/target grind (M1).
+test_blake3_pow: test_blake3_pow.cu blake3_pow.cuh blake3_merkle.cuh blake3_challenger.hpp
+	$(NVCC) $(NVCCFLAGS) test_blake3_pow.cu -o $@
+
 # Throughput for the P3 Merkle kernel (on-device leaves, no oracle).
 bench_merkle: bench_merkle.cu merkle.cuh sha256.cuh
 	$(NVCC) $(NVCCFLAGS) bench_merkle.cu -o $@
@@ -336,7 +344,7 @@ TEST_BINS = test_f128 test_commit_ntt test_sumcheck_ab test_lincheck \
             test_challenger test_merkle_open test_ligerito_l0 \
             test_transpose_induce test_eq_builders test_zerocheck_lookahead \
             test_fold_lookahead test_f256_host test_ligerito_f256 \
-            test_ligerito_f256_host
+            test_ligerito_f256_host test_blake3_merkle test_blake3_pow
 
 # FFI prover TU (linked into Rust by crates/flock-cuda-ffi's build.rs; the
 # object build here is the hosted compile leg's bit-rot check — no GPU needed).
@@ -358,11 +366,11 @@ run-tests: test commit_ntt sumcheck_ab sumcheck_ab_ligerito lincheck zc_cpustyle
            blake3_witness blake3_witness_host zerocheck_tail zerocheck_round2 \
            zerocheck_full induce introduce_glue sumcheck_prover challenger \
            merkle_open ligerito_l0 eq_builders zerocheck_lookahead fold_lookahead \
-           f256_host ligerito_f256_host ligerito_f256
+           f256_host ligerito_f256_host ligerito_f256 blake3_merkle blake3_pow
 
 # Self-checking equivalence tests: no Rust oracle to dump, they pin a fast path
 # to the slower reference path that the vector tests above already validate.
-.PHONY: eq_builders zerocheck_lookahead fold_lookahead
+.PHONY: eq_builders zerocheck_lookahead fold_lookahead blake3_merkle blake3_pow
 eq_builders: test_eq_builders
 	./test_eq_builders
 
@@ -371,3 +379,9 @@ zerocheck_lookahead: test_zerocheck_lookahead
 
 fold_lookahead: test_fold_lookahead
 	./test_fold_lookahead
+
+blake3_merkle: test_blake3_merkle
+	./test_blake3_merkle
+
+blake3_pow: test_blake3_pow
+	./test_blake3_pow
