@@ -1002,14 +1002,39 @@ impl Trace {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PopChunk {
+    tag_start: usize,
+    tag_end: usize,
+    wire_start: usize,
+}
+
+enum PopStage {
+    Sequential(PopChunk),
+    Parallel(Vec<PopChunk>),
+}
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut u64);
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
+impl SendMutPtr {
+    #[inline(always)]
+    fn as_ptr(self) -> *mut u64 {
+        self.0
+    }
+}
+
 /// Compact, contiguous wire-population program built once per `CompiledTrace`.
 /// Eliminates per-op `Vec<Wire>` heap pointer chases, skips no-op constraint ops,
-/// and validates every wire index at compile time so population runs with zero bounds checks.
+/// validates every wire index at compile time, and schedules wide DAG levels in
+/// parallel across Rayon threads with zero data races (verified SSA output wires).
 pub(crate) struct FlatPopulate {
     num_wires: usize,
     nonzero_constants: Vec<(u32, u64)>,
     tags: Vec<u8>,
     wires: Vec<u32>,
+    stages: Vec<PopStage>,
 }
 
 const POP_SELECT: u8 = 0;
@@ -1055,9 +1080,15 @@ impl FlatPopulate {
                 }
             }
         }
-        let mut tags = Vec::with_capacity(trace.ops.len());
-        let mut wires = Vec::new();
-        for op in &trace.ops {
+        let mut raw_ops: Vec<(u8, usize)> = Vec::with_capacity(trace.ops.len());
+        let mut wire_depth = vec![0u32; num_wires];
+        let mut wire_written = vec![false; num_wires];
+        let mut wire_read = vec![false; num_wires];
+        let mut op_depths: Vec<u32> = Vec::with_capacity(trace.ops.len());
+        let mut max_depth = 0u32;
+        let mut is_ssa = true;
+
+        for (op_idx, op) in trace.ops.iter().enumerate() {
             let (tag, exp_in, exp_out) = match op.kind {
                 OpKind::Word(
                     WordKind::AssertEq
@@ -1099,10 +1130,123 @@ impl FlatPopulate {
             };
             assert_eq!(op.inputs.len(), exp_in);
             assert_eq!(op.outputs.len(), exp_out);
-            tags.push(tag);
-            for &idx in op.inputs.iter().chain(&op.outputs) {
+            let mut d = 0u32;
+            for &idx in &op.inputs {
                 assert!(idx < num_wires);
-                wires.push(idx as u32);
+                wire_read[idx] = true;
+                d = d.max(wire_depth[idx]);
+            }
+            d += 1;
+            for &idx in &op.outputs {
+                assert!(idx < num_wires);
+                if wire_written[idx] || wire_read[idx] {
+                    is_ssa = false;
+                }
+                wire_written[idx] = true;
+                wire_depth[idx] = d;
+            }
+            max_depth = max_depth.max(d);
+            raw_ops.push((tag, op_idx));
+            op_depths.push(d);
+        }
+
+        let mut tags = Vec::with_capacity(raw_ops.len());
+        let mut wires = Vec::new();
+        let mut stages = Vec::new();
+
+        if !is_ssa || raw_ops.len() < 128 {
+            for &(tag, op_idx) in &raw_ops {
+                let op = &trace.ops[op_idx];
+                tags.push(tag);
+                for &idx in op.inputs.iter().chain(&op.outputs) {
+                    wires.push(idx as u32);
+                }
+            }
+            if !tags.is_empty() {
+                stages.push(PopStage::Sequential(PopChunk {
+                    tag_start: 0,
+                    tag_end: tags.len(),
+                    wire_start: 0,
+                }));
+            }
+        } else {
+            let mut level_counts = vec![0usize; max_depth as usize + 1];
+            for &d in &op_depths {
+                level_counts[d as usize] += 1;
+            }
+            let mut level_offs = vec![0usize; max_depth as usize + 2];
+            for d in 1..=max_depth as usize {
+                level_offs[d + 1] = level_offs[d] + level_counts[d];
+            }
+            let mut level_cursors = level_offs[..=max_depth as usize].to_vec();
+            let mut ordered = vec![(0u8, 0usize); raw_ops.len()];
+            for (&entry, &d) in raw_ops.iter().zip(&op_depths) {
+                let pos = level_cursors[d as usize];
+                ordered[pos] = entry;
+                level_cursors[d as usize] = pos + 1;
+            }
+
+            const PAR_LEVEL_MIN: usize = 64;
+            let mut pending_seq: Option<PopChunk> = None;
+
+            for d in 1..=max_depth as usize {
+                let lo = level_offs[d];
+                let hi = level_offs[d + 1];
+                let count = hi - lo;
+                if count == 0 {
+                    continue;
+                }
+                if count < PAR_LEVEL_MIN {
+                    let t0 = tags.len();
+                    let w0 = wires.len();
+                    for &(tag, op_idx) in &ordered[lo..hi] {
+                        let op = &trace.ops[op_idx];
+                        tags.push(tag);
+                        for &idx in op.inputs.iter().chain(&op.outputs) {
+                            wires.push(idx as u32);
+                        }
+                    }
+                    match &mut pending_seq {
+                        Some(chunk) => chunk.tag_end = tags.len(),
+                        None => {
+                            pending_seq = Some(PopChunk {
+                                tag_start: t0,
+                                tag_end: tags.len(),
+                                wire_start: w0,
+                            });
+                        }
+                    }
+                } else {
+                    if let Some(seq) = pending_seq.take() {
+                        stages.push(PopStage::Sequential(seq));
+                    }
+                    let num_chunks = (count / 32).clamp(2, 64);
+                    let chunk_size = count.div_ceil(num_chunks);
+                    let mut chunks = Vec::with_capacity(num_chunks);
+                    let mut pos = lo;
+                    while pos < hi {
+                        let end = (pos + chunk_size).min(hi);
+                        let t0 = tags.len();
+                        let w0 = wires.len();
+                        for &(tag, op_idx) in &ordered[pos..end] {
+                            let op = &trace.ops[op_idx];
+                            tags.push(tag);
+                            for &idx in op.inputs.iter().chain(&op.outputs) {
+                                wires.push(idx as u32);
+                            }
+                        }
+                        chunks.push(PopChunk {
+                            tag_start: t0,
+                            tag_end: tags.len(),
+                            wire_start: w0,
+                        });
+                        pos = end;
+                    }
+                    stages.push(PopStage::Parallel(chunks));
+                }
+            }
+            if let Some(seq) = pending_seq.take() {
+                stages.push(PopStage::Sequential(seq));
             }
         }
         Self {
@@ -1110,6 +1254,7 @@ impl FlatPopulate {
             nonzero_constants,
             tags,
             wires,
+            stages,
         }
     }
 
@@ -1126,13 +1271,38 @@ impl FlatPopulate {
     }
 
     pub(crate) fn populate_wire_witness(&self, w: &mut WitnessFiller) {
+        use rayon::prelude::*;
         assert!(w.len() >= self.num_wires);
-        let wp = w.as_mut_ptr();
-        let mut cur = self.wires.as_ptr();
+        let wp = SendMutPtr(w.as_mut_ptr());
+        for stage in &self.stages {
+            match stage {
+                PopStage::Sequential(c) => unsafe {
+                    Self::exec_range(
+                        wp.0,
+                        &self.tags[c.tag_start..c.tag_end],
+                        self.wires.as_ptr().add(c.wire_start),
+                    );
+                },
+                PopStage::Parallel(chunks) => {
+                    chunks.par_iter().for_each(|c| unsafe {
+                        Self::exec_range(
+                            wp.as_ptr(),
+                            &self.tags[c.tag_start..c.tag_end],
+                            self.wires.as_ptr().add(c.wire_start),
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn exec_range(wp: *mut u64, tags: &[u8], mut cur: *const u32) {
         // SAFETY: Every wire index in `self.wires` was verified `< self.num_wires <= w.len()`,
-        // and the exact number of input + output wires was pushed for every tag in `self.tags`.
+        // and for parallel stages all inputs belong to strictly earlier topological levels
+        // while all output wire indices are verified SSA-unique across the trace.
         unsafe {
-            for &tag in &self.tags {
+            for &tag in tags {
                 match tag {
                     POP_SELECT => {
                         let cond = *wp.add(*cur as usize);
