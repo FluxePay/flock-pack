@@ -64,6 +64,8 @@ __global__ void search_blake3_pow_bits_kernel(
     constexpr uint32_t ROOT_FLAGS =
         blake3_merkle::FLAG_CHUNK_START | blake3_merkle::FLAG_CHUNK_END | blake3_merkle::FLAG_ROOT;
 
+    uint32_t iv[8];
+    blake3_merkle::load_iv(iv);
     for (; offset < count; offset += stride) {
         uint64_t nonce = start + offset;
         uint32_t m[16] = {
@@ -71,7 +73,7 @@ __global__ void search_blake3_pow_bits_kernel(
             (uint32_t)nonce, (uint32_t)(nonce >> 32), 0u, 0u, 0u, 0u, 0u, 0u
         };
         uint32_t out[8];
-        blake3_merkle::compress8(blake3_merkle::IV, m, 0u, 0u, 64u, ROOT_FLAGS, out);
+        blake3_merkle::compress8(iv, m, 0u, 0u, 64u, ROOT_FLAGS, out);
         if (digest_has_leading_zero_bits(out, bits)) {
             atomicMin(d_best, (unsigned long long)nonce);
         }
@@ -94,6 +96,8 @@ __global__ void search_blake3_pow_below_kernel(
     constexpr uint32_t ROOT_FLAGS =
         blake3_merkle::FLAG_CHUNK_START | blake3_merkle::FLAG_CHUNK_END | blake3_merkle::FLAG_ROOT;
 
+    uint32_t iv[8];
+    blake3_merkle::load_iv(iv);
     for (; offset < count; offset += stride) {
         uint64_t nonce = start + offset;
         uint32_t m[16] = {
@@ -101,7 +105,7 @@ __global__ void search_blake3_pow_below_kernel(
             (uint32_t)nonce, (uint32_t)(nonce >> 32), 0u, 0u, 0u, 0u, 0u, 0u
         };
         uint32_t out[8];
-        blake3_merkle::compress8(blake3_merkle::IV, m, 0u, 0u, 64u, ROOT_FLAGS, out);
+        blake3_merkle::compress8(iv, m, 0u, 0u, 64u, ROOT_FLAGS, out);
         if (digest_is_below_target(out, target)) {
             atomicMin(d_best, (unsigned long long)nonce);
         }

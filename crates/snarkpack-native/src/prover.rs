@@ -46,6 +46,11 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     if !srs.has_correct_len(proofs.len()) {
         return Err(Error::InvalidSRS("SRS len != proofs len".to_string()));
     }
+    #[cfg(feature = "gpu")]
+    let _gpu_workspace_guard = ip::gpu_accel::WorkspaceGuard(
+        std::any::TypeId::of::<E>() == std::any::TypeId::of::<ark_bn254::Bn254>()
+            && proofs.len() >= ip::gpu_accel::GPU_PAIRING_THRESHOLD,
+    );
     // We first commit to A B and C - these commitments are what the verifier
     // will use later to verify the TIPP and MIPP proofs
     let (a, (b, c)) = if proofs.len() >= 256 {
@@ -125,27 +130,52 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     );
 
     // B^{r} and w^{r^{-1}}
-    let (b_r, wkey_r_inv) = rayon::join(
+    let (b_r, wkey_r_inv): (Result<Vec<E::G2Affine>, Error>, Result<WKey<E>, Error>) = rayon::join(
         || {
             if let (Some(b_bn), Some(r_bn)) = (
                 crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(&b),
                 crate::bn254::cast_slice::<E::ScalarField, ark_bn254::Fr>(&r_vec),
             ) {
-                crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(
+                #[cfg(feature = "gpu")]
+                if b_bn.len() >= ip::gpu_accel::GPU_SCALE_THRESHOLD {
+                    let scaled = ip::gpu_accel::scale_g2(b_bn, r_bn)?;
+                    return Ok(crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(scaled)
+                        .unwrap());
+                }
+                Ok(crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(
                     crate::bn254::glv::scale_g2(b_bn, r_bn),
                 )
-                .unwrap()
+                .unwrap())
             } else {
-                batch_into_affine(
+                Ok(batch_into_affine(
                     &b.par_iter()
                         .zip(r_vec.par_iter())
                         .map(|(bi, ri)| mul!(bi.into_group(), ri.clone()))
                         .collect::<Vec<_>>(),
-                )
+                ))
             }
         },
-        || srs.wkey.scale(&r_inv),
+        || {
+            #[cfg(feature = "gpu")]
+            if srs.wkey.a.len() >= ip::gpu_accel::GPU_SCALE_THRESHOLD {
+                if let (Some(wa), Some(wb), Some(r_inv_bn)) = (
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(&srs.wkey.a),
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(&srs.wkey.b),
+                    crate::bn254::cast_slice::<E::ScalarField, ark_bn254::Fr>(&r_inv),
+                ) {
+                    let (out_a, out_b) = ip::gpu_accel::scale_g1_pair(wa, wb, r_inv_bn)?;
+                    return Ok(WKey::<E> {
+                        a: crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(out_a)
+                            .unwrap(),
+                        b: crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(out_b)
+                            .unwrap(),
+                    });
+                }
+            }
+            srs.wkey.scale(&r_inv)
+        },
     );
+    let b_r = b_r?;
     let wkey_r_inv = wkey_r_inv?;
 
     let (br_l, br_r) = b_r.split_at(half);
@@ -444,66 +474,161 @@ fn gipa_tipp_mipp<E: Pairing>(
             crate::bn254::cast_ref::<E::ScalarField, ark_bn254::Fr>(&c),
             crate::bn254::cast_ref::<E::ScalarField, ark_bn254::Fr>(&c_inv),
         ) {
-            let g1_decomp = crate::bn254::glv::G1GlvDecomp::from_scalar(c_bn);
-            let g2_decomp = crate::bn254::glv::G2GlvDecomp::from_scalar(c_inv_bn);
-            let fold_g1 = |left: &[E::G1Affine], right: &[E::G1Affine]| -> Vec<E::G1Affine> {
-                let l = crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(left).unwrap();
-                let r =
-                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(right).unwrap();
-                let out = crate::bn254::glv::fold_g1_with_decomp(l, r, &g1_decomp);
-                crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(out).unwrap()
-            };
-            let fold_g2 = |left: &[E::G2Affine], right: &[E::G2Affine]| -> Vec<E::G2Affine> {
-                let l = crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(left).unwrap();
-                let r =
-                    crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(right).unwrap();
-                let out = crate::bn254::glv::fold_g2_with_decomp(l, r, &g2_decomp);
-                crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(out).unwrap()
-            };
+            #[cfg(feature = "gpu")]
+            let mut gpu_folded = false;
+            #[cfg(feature = "gpu")]
+            if split >= ip::gpu_accel::GPU_FOLD_THRESHOLD
+                && std::any::TypeId::of::<E>() == std::any::TypeId::of::<ark_bn254::Bn254>()
+            {
+                let (a_l, a_r) = m_a.split_at(split);
+                let (b_l, b_r) = m_b.split_at(split);
+                let (c_l, c_r) = m_c.split_at(split);
+                let (r_left, r_right) = m_r.split_at_mut(split);
 
-            let mut next_a = Vec::new();
-            let mut next_b = Vec::new();
-            let mut next_c = Vec::new();
-            let mut next_vk_a = Vec::new();
-            let mut next_vk_b = Vec::new();
-            let mut next_wk_a = Vec::new();
-            let mut next_wk_b = Vec::new();
-            let (a_l, a_r) = m_a.split_at(split);
-            let (b_l, b_r) = m_b.split_at(split);
-            let (c_l, c_r) = m_c.split_at(split);
-            let (r_left, r_right) = m_r.split_at_mut(split);
+                let g1_l = [
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(a_l).unwrap(),
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(c_l).unwrap(),
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(wk_a_l).unwrap(),
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(wk_b_l).unwrap(),
+                ];
+                let g1_r = [
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(a_r).unwrap(),
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(c_r).unwrap(),
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(wk_a_r).unwrap(),
+                    crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(wk_b_r).unwrap(),
+                ];
+                let g2_l = [
+                    crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(b_l).unwrap(),
+                    crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(vk_a_l).unwrap(),
+                    crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(vk_b_l).unwrap(),
+                ];
+                let g2_r = [
+                    crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(b_r).unwrap(),
+                    crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(vk_a_r).unwrap(),
+                    crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(vk_b_r).unwrap(),
+                ];
 
-            rayon::scope(|s| {
-                s.spawn(|_| next_a = fold_g1(a_l, a_r));
-                s.spawn(|_| next_b = fold_g2(b_l, b_r));
-                s.spawn(|_| next_c = fold_g1(c_l, c_r));
-                s.spawn(|_| next_vk_a = fold_g2(vk_a_l, vk_a_r));
-                s.spawn(|_| next_vk_b = fold_g2(vk_b_l, vk_b_r));
-                s.spawn(|_| next_wk_a = fold_g1(wk_a_l, wk_a_r));
-                s.spawn(|_| next_wk_b = fold_g1(wk_b_l, wk_b_r));
-                s.spawn(|_| {
-                    r_left
-                        .par_iter_mut()
-                        .zip(r_right.par_iter_mut())
-                        .for_each(|(r_l, r_r)| {
-                            r_r.mul_assign(&c_inv);
-                            r_l.add_assign(r_r.clone());
-                        });
+                let mut gpu_g1_res: Result<Vec<Vec<ark_bn254::G1Affine>>, Error> = Ok(Vec::new());
+                let mut gpu_g2_res: Result<Vec<Vec<ark_bn254::G2Affine>>, Error> = Ok(Vec::new());
+                rayon::scope(|s| {
+                    s.spawn(|_| {
+                        gpu_g1_res = ip::gpu_accel::fold_g1_batch(&g1_l, &g1_r, c_bn);
+                        if gpu_g1_res.is_ok() {
+                            gpu_g2_res = ip::gpu_accel::fold_g2_batch(&g2_l, &g2_r, c_inv_bn);
+                        }
+                    });
+                    s.spawn(|_| {
+                        r_left
+                            .par_iter_mut()
+                            .zip(r_right.par_iter_mut())
+                            .for_each(|(r_l, r_r)| {
+                                r_r.mul_assign(&c_inv);
+                                r_l.add_assign(r_r.clone());
+                            });
+                    });
                 });
-            });
+                let mut g1_vecs = gpu_g1_res?;
+                let mut g2_vecs = gpu_g2_res?;
+                let next_wk_b =
+                    crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(g1_vecs.pop().unwrap())
+                        .unwrap();
+                let next_wk_a =
+                    crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(g1_vecs.pop().unwrap())
+                        .unwrap();
+                m_c =
+                    crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(g1_vecs.pop().unwrap())
+                        .unwrap();
+                m_a =
+                    crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(g1_vecs.pop().unwrap())
+                        .unwrap();
+                let next_vk_b =
+                    crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(g2_vecs.pop().unwrap())
+                        .unwrap();
+                let next_vk_a =
+                    crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(g2_vecs.pop().unwrap())
+                        .unwrap();
+                m_b =
+                    crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(g2_vecs.pop().unwrap())
+                        .unwrap();
+                m_r.resize(split, E::ScalarField::zero());
+                next_vkey_res = Some(Ok(VKey::<E> {
+                    a: next_vk_a,
+                    b: next_vk_b,
+                }));
+                next_wkey_res = Some(Ok(WKey::<E> {
+                    a: next_wk_a,
+                    b: next_wk_b,
+                }));
+                gpu_folded = true;
+            }
+            #[cfg(feature = "gpu")]
+            let run_cpu = !gpu_folded;
+            #[cfg(not(feature = "gpu"))]
+            let run_cpu = true;
+            if run_cpu {
+                let g1_decomp = crate::bn254::glv::G1GlvDecomp::from_scalar(c_bn);
+                let g2_decomp = crate::bn254::glv::G2GlvDecomp::from_scalar(c_inv_bn);
+                let fold_g1 = |left: &[E::G1Affine], right: &[E::G1Affine]| -> Vec<E::G1Affine> {
+                    let l =
+                        crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(left).unwrap();
+                    let r = crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(right)
+                        .unwrap();
+                    let out = crate::bn254::glv::fold_g1_with_decomp(l, r, &g1_decomp);
+                    crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(out).unwrap()
+                };
+                let fold_g2 = |left: &[E::G2Affine], right: &[E::G2Affine]| -> Vec<E::G2Affine> {
+                    let l =
+                        crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(left).unwrap();
+                    let r = crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(right)
+                        .unwrap();
+                    let out = crate::bn254::glv::fold_g2_with_decomp(l, r, &g2_decomp);
+                    crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(out).unwrap()
+                };
 
-            m_a = next_a;
-            m_b = next_b;
-            m_c = next_c;
-            m_r.resize(split, E::ScalarField::zero());
-            next_vkey_res = Some(Ok(VKey::<E> {
-                a: next_vk_a,
-                b: next_vk_b,
-            }));
-            next_wkey_res = Some(Ok(WKey::<E> {
-                a: next_wk_a,
-                b: next_wk_b,
-            }));
+                let mut next_a = Vec::new();
+                let mut next_b = Vec::new();
+                let mut next_c = Vec::new();
+                let mut next_vk_a = Vec::new();
+                let mut next_vk_b = Vec::new();
+                let mut next_wk_a = Vec::new();
+                let mut next_wk_b = Vec::new();
+                let (a_l, a_r) = m_a.split_at(split);
+                let (b_l, b_r) = m_b.split_at(split);
+                let (c_l, c_r) = m_c.split_at(split);
+                let (r_left, r_right) = m_r.split_at_mut(split);
+
+                rayon::scope(|s| {
+                    s.spawn(|_| next_a = fold_g1(a_l, a_r));
+                    s.spawn(|_| next_b = fold_g2(b_l, b_r));
+                    s.spawn(|_| next_c = fold_g1(c_l, c_r));
+                    s.spawn(|_| next_vk_a = fold_g2(vk_a_l, vk_a_r));
+                    s.spawn(|_| next_vk_b = fold_g2(vk_b_l, vk_b_r));
+                    s.spawn(|_| next_wk_a = fold_g1(wk_a_l, wk_a_r));
+                    s.spawn(|_| next_wk_b = fold_g1(wk_b_l, wk_b_r));
+                    s.spawn(|_| {
+                        r_left
+                            .par_iter_mut()
+                            .zip(r_right.par_iter_mut())
+                            .for_each(|(r_l, r_r)| {
+                                r_r.mul_assign(&c_inv);
+                                r_l.add_assign(r_r.clone());
+                            });
+                    });
+                });
+
+                m_a = next_a;
+                m_b = next_b;
+                m_c = next_c;
+                m_r.resize(split, E::ScalarField::zero());
+                next_vkey_res = Some(Ok(VKey::<E> {
+                    a: next_vk_a,
+                    b: next_vk_b,
+                }));
+                next_wkey_res = Some(Ok(WKey::<E> {
+                    a: next_wk_a,
+                    b: next_wk_b,
+                }));
+            }
         } else {
             let vk_left = VKey::<E> {
                 a: vk_a_l.to_vec(),
@@ -755,6 +880,30 @@ fn create_kzg_opening<G: AffineRepr>(
         return Err(Error::InvalidProof(
             "KZG evaluation leaves a nonzero remainder".to_string(),
         ));
+    }
+
+    #[cfg(feature = "gpu")]
+    if quotient_polynomial_coeffs.len() >= ip::gpu_accel::GPU_MSM_THRESHOLD {
+        if let (Some(aa), Some(ab), Some(sc)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(srs_powers_alpha_table),
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(srs_powers_beta_table),
+            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(&quotient_polynomial_coeffs),
+        ) {
+            let (a, b) = ip::gpu_accel::msm_g1_pair(aa, ab, sc)?;
+            let a = *crate::bn254::cast_ref::<ark_bn254::G1Projective, G::Group>(&a).unwrap();
+            let b = *crate::bn254::cast_ref::<ark_bn254::G1Projective, G::Group>(&b).unwrap();
+            return Ok(KZGOpening::new_from_proj(a, b));
+        }
+        if let (Some(aa), Some(ab), Some(sc)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(srs_powers_alpha_table),
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(srs_powers_beta_table),
+            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(&quotient_polynomial_coeffs),
+        ) {
+            let (a, b) = ip::gpu_accel::msm_g2_pair(aa, ab, sc)?;
+            let a = *crate::bn254::cast_ref::<ark_bn254::G2Projective, G::Group>(&a).unwrap();
+            let b = *crate::bn254::cast_ref::<ark_bn254::G2Projective, G::Group>(&b).unwrap();
+            return Ok(KZGOpening::new_from_proj(a, b));
+        }
     }
 
     // Share parallel signed w-NAF digit extraction across both SRS tables.

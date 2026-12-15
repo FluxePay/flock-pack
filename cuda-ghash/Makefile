@@ -117,6 +117,18 @@ test_blake3_merkle: test_blake3_merkle.cu blake3_merkle.cuh
 test_blake3_pow: test_blake3_pow.cu blake3_pow.cuh blake3_merkle.cuh blake3_challenger.hpp
 	$(NVCC) $(NVCCFLAGS) test_blake3_pow.cu -o $@
 
+# FastAffine PCS: 4-lane streaming commit, pruned L0 query recomputation, L1..L4 prover (M2).
+test_fast_affine_pcs: test_fast_affine_pcs.cu fast_affine_pcs.cu fast_affine_pcs.cuh \
+                      fast_affine_ntt.cuh blake3_merkle.cuh blake3_pow.cuh \
+                      blake3_challenger.hpp f128.cuh ntt_host.hpp merkle_open.hpp union_ffi.h
+	$(NVCC) $(NVCCFLAGS) -rdc=true test_fast_affine_pcs.cu fast_affine_pcs.cu -o $@
+
+test_union_subprotocols: test_union_subprotocols.cu union_prove_ffi.o fast_affine_pcs.o \
+                         zerocheck_union.cuh lincheck_union.cuh product_gkr.cuh \
+                         open_merged_union.cuh fast_affine_pcs.cuh fast_affine_ntt.cuh \
+                         blake3_challenger.hpp f128.cuh ntt_host.hpp phi8_table.cuh union_ffi.h
+	$(NVCC) $(NVCCFLAGS) -rdc=true -Xcompiler -fPIC test_union_subprotocols.cu union_prove_ffi.o fast_affine_pcs.o -o $@
+
 # Throughput for the P3 Merkle kernel (on-device leaves, no oracle).
 bench_merkle: bench_merkle.cu merkle.cuh sha256.cuh
 	$(NVCC) $(NVCCFLAGS) bench_merkle.cu -o $@
@@ -344,7 +356,8 @@ TEST_BINS = test_f128 test_commit_ntt test_sumcheck_ab test_lincheck \
             test_challenger test_merkle_open test_ligerito_l0 \
             test_transpose_induce test_eq_builders test_zerocheck_lookahead \
             test_fold_lookahead test_f256_host test_ligerito_f256 \
-            test_ligerito_f256_host test_blake3_merkle test_blake3_pow
+            test_ligerito_f256_host test_blake3_merkle test_blake3_pow \
+            test_fast_affine_pcs test_union_subprotocols
 
 # FFI prover TU (linked into Rust by crates/flock-cuda-ffi's build.rs; the
 # object build here is the hosted compile leg's bit-rot check — no GPU needed).
@@ -355,8 +368,19 @@ prove_ffi.o: prove_ffi.cu ntt_f128.cuh merkle.cuh merkle_open.hpp induce_sumchec
              pow_grind.cuh f128.cuh f256.cuh ligerito_f256.cuh merkle_open_device.cuh
 	$(NVCC) $(NVCCFLAGS) -Xcompiler -fPIC -c prove_ffi.cu -o $@
 
+fast_affine_pcs.o: fast_affine_pcs.cu fast_affine_pcs.cuh fast_affine_ntt.cuh \
+                   blake3_merkle.cuh blake3_pow.cuh blake3_challenger.hpp \
+                   f128.cuh ntt_host.hpp merkle_open.hpp union_ffi.h
+	$(NVCC) $(NVCCFLAGS) -rdc=true -Xcompiler -fPIC -dc fast_affine_pcs.cu -o $@
+
+union_prove_ffi.o: union_prove_ffi.cu zerocheck_union.cuh lincheck_union.cuh \
+                   product_gkr.cuh open_merged_union.cuh fast_affine_pcs.cuh \
+                   fast_affine_ntt.cuh blake3_challenger.hpp f128.cuh \
+                   ntt_host.hpp phi8_table.cuh union_ffi.h
+	$(NVCC) $(NVCCFLAGS) -rdc=true -Xcompiler -fPIC -dc union_prove_ffi.cu -o $@
+
 .PHONY: build-tests run-tests
-build-tests: $(TEST_BINS) prove_ffi.o
+build-tests: $(TEST_BINS) prove_ffi.o fast_affine_pcs.o union_prove_ffi.o
 
 # Every vector-validated end-to-end target: dump the oracle via the Rust
 # dump_* bin, then replay it on device. Needs a Blackwell GPU (clmad) plus
@@ -366,11 +390,12 @@ run-tests: test commit_ntt sumcheck_ab sumcheck_ab_ligerito lincheck zc_cpustyle
            blake3_witness blake3_witness_host zerocheck_tail zerocheck_round2 \
            zerocheck_full induce introduce_glue sumcheck_prover challenger \
            merkle_open ligerito_l0 eq_builders zerocheck_lookahead fold_lookahead \
-           f256_host ligerito_f256_host ligerito_f256 blake3_merkle blake3_pow
+           f256_host ligerito_f256_host ligerito_f256 blake3_merkle blake3_pow \
+           fast_affine_pcs union_subprotocols
 
 # Self-checking equivalence tests: no Rust oracle to dump, they pin a fast path
 # to the slower reference path that the vector tests above already validate.
-.PHONY: eq_builders zerocheck_lookahead fold_lookahead blake3_merkle blake3_pow
+.PHONY: eq_builders zerocheck_lookahead fold_lookahead blake3_merkle blake3_pow fast_affine_pcs union_subprotocols
 eq_builders: test_eq_builders
 	./test_eq_builders
 
@@ -385,3 +410,9 @@ blake3_merkle: test_blake3_merkle
 
 blake3_pow: test_blake3_pow
 	./test_blake3_pow
+
+fast_affine_pcs: test_fast_affine_pcs
+	./test_fast_affine_pcs
+
+union_subprotocols: test_union_subprotocols
+	./test_union_subprotocols

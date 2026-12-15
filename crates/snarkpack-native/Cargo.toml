@@ -4,7 +4,11 @@ version = "0.1.1"
 authors = ["nalos"]
 edition = "2021"
 
+[features]
+gpu = ["flock-cuda-ffi/gpu"]
+
 [dependencies]
+flock-cuda-ffi = { path = "../flock-cuda-ffi", optional = true }
 zeroize = "1"
 ark-ff = { version = "0.4.2", default-features = false, features = ["asm", "std", "parallel"] }
 ark-ec = { version = "0.4.2", default-features = false, features = ["std", "parallel"] }

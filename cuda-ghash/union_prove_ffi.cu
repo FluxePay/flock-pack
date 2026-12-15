@@ -1,0 +1,907 @@
+// Union Circuit GPU Prover FFI Entrypoint (M3: cuda-ghash/union_prove_ffi.cu)
+//
+// Implements the frozen C ABI declared in `cuda-ghash/union_ffi.h`:
+//   * flock_cuda_union_abi_version
+//   * flock_cuda_union_ctx_create
+//   * flock_cuda_union_ctx_free
+//   * flock_cuda_prove_union_circuit
+//   * flock_cuda_free_union_proof
+//
+// Architecture invariants:
+//   * No global single-circuit `std::once_flag` caching: all resident CSRs,
+//     twiddles, tables, DeviceArena, FastAffinePowState, and stream live inside
+//     the opaque `FlockUnionGpuContext`.
+//   * Compiled with `-rdc=true -Xcompiler -fPIC -dc` and linked with `fast_affine_pcs.o`.
+//     Never includes `blake3_merkle.cuh` or `blake3_pow.cuh` directly; delegates all
+//     L0/L1..L4 PCS, eq-build, and GPU PoW grinding to `fast_affine::*`.
+//   * Executes Phases 1 -> 2 -> 3 -> 4 sequentially on GPU within the 32 GiB VRAM budget,
+//     freeing each phase's transient allocations before entering the next phase.
+
+#include <cuda_runtime.h>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <new>
+#include <vector>
+
+#include "blake3_challenger.hpp"
+#include "f128.cuh"
+#include "fast_affine_ntt.cuh"
+#include "fast_affine_pcs.cuh"
+#include "lincheck_union.cuh"
+#include "ntt_host.hpp"
+#include "open_merged_union.cuh"
+#include "product_gkr.cuh"
+#include "union_ffi.h"
+#include "zerocheck_union.cuh"
+
+namespace {
+
+inline void write_err(char* buf, uint32_t cap, const char* msg) {
+    if (!buf || cap == 0) return;
+    std::snprintf(buf, cap, "%s", msg ? msg : "unknown error");
+}
+
+// Per-context coalescing 256-byte aligned device memory arena.
+// Thread-safe per context; tracks live and peak allocated device bytes accurately.
+struct ContextDeviceArena {
+    struct Block {
+        void* ptr = nullptr;
+        size_t size = 0;
+        bool free = false;
+    };
+
+    std::mutex mu;
+    std::vector<Block> blocks;
+    std::map<void*, size_t> active_sizes;
+    size_t live_bytes = 0;
+    size_t peak_bytes = 0;
+    size_t persistent_bytes = 0;
+
+    static size_t align256(size_t n) {
+        return (n == 0) ? 256ull : ((n + 255ull) & ~255ull);
+    }
+
+    void reset_peak_to_current() {
+        std::lock_guard<std::mutex> lk(mu);
+        peak_bytes = live_bytes;
+    }
+
+    uint64_t get_peak_bytes() {
+        std::lock_guard<std::mutex> lk(mu);
+        return (uint64_t)peak_bytes;
+    }
+
+    void* alloc(size_t bytes) {
+        size_t req = align256(bytes);
+        std::lock_guard<std::mutex> lk(mu);
+
+        // Best-fit free block search
+        size_t best_idx = blocks.size();
+        for (size_t i = 0; i < blocks.size(); i++) {
+            if (blocks[i].free && blocks[i].size >= req) {
+                if (best_idx == blocks.size() || blocks[i].size < blocks[best_idx].size) {
+                    best_idx = i;
+                }
+            }
+        }
+        if (best_idx < blocks.size()) {
+            blocks[best_idx].free = false;
+            void* p = blocks[best_idx].ptr;
+            size_t sz = blocks[best_idx].size;
+            active_sizes[p] = sz;
+            live_bytes += sz;
+            if (live_bytes > peak_bytes) peak_bytes = live_bytes;
+            return p;
+        }
+
+        void* raw = nullptr;
+        cudaError_t e = cudaMalloc(&raw, req);
+        if (e != cudaSuccess) {
+            // Reclaim cached free blocks if VRAM is tight, then retry cudaMalloc
+            for (size_t i = 0; i < blocks.size();) {
+                if (blocks[i].free) {
+                    cudaFree(blocks[i].ptr);
+                    blocks[i] = blocks.back();
+                    blocks.pop_back();
+                } else {
+                    i++;
+                }
+            }
+            e = cudaMalloc(&raw, req);
+            if (e != cudaSuccess) return nullptr;
+        }
+        blocks.push_back(Block{raw, req, false});
+        active_sizes[raw] = req;
+        live_bytes += req;
+        if (live_bytes > peak_bytes) peak_bytes = live_bytes;
+        return raw;
+    }
+
+    void free(void* ptr) {
+        if (!ptr) return;
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = active_sizes.find(ptr);
+        if (it == active_sizes.end()) {
+            cudaFree(ptr);
+            return;
+        }
+        size_t sz = it->second;
+        active_sizes.erase(it);
+        if (live_bytes >= sz) live_bytes -= sz;
+        else live_bytes = 0;
+
+        for (size_t i = 0; i < blocks.size(); i++) {
+            if (blocks[i].ptr == ptr) {
+                blocks[i].free = true;
+                return;
+            }
+        }
+        cudaFree(ptr);
+    }
+
+    void release_transient_cache() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t i = 0; i < blocks.size();) {
+            if (blocks[i].free) {
+                cudaFree(blocks[i].ptr);
+                blocks[i] = blocks.back();
+                blocks.pop_back();
+            } else {
+                i++;
+            }
+        }
+    }
+
+    void destroy_all() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& b : blocks) {
+            if (b.ptr) cudaFree(b.ptr);
+        }
+        blocks.clear();
+        active_sizes.clear();
+        live_bytes = 0;
+        peak_bytes = 0;
+    }
+};
+
+cudaError_t arena_alloc_cb(void* user, void** out_ptr, size_t bytes) {
+    if (!out_ptr) return cudaErrorInvalidValue;
+    void* p = reinterpret_cast<ContextDeviceArena*>(user)->alloc(bytes);
+    *out_ptr = p;
+    return p ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+
+cudaError_t arena_free_cb(void* user, void* ptr) {
+    reinterpret_cast<ContextDeviceArena*>(user)->free(ptr);
+    return cudaSuccess;
+}
+
+// Compute BLAKE3 publics_digest matching union.rs::publics_digest
+void compute_publics_digest(const FlockF128* public_words, uint64_t num_words, uint8_t out[32]) {
+    if (!public_words || num_words == 0) {
+        std::memset(out, 0, 32);
+        return;
+    }
+    const size_t total_bytes = (size_t)(num_words * 16ull);
+    std::vector<uint8_t> bytes(total_bytes);
+    for (uint64_t i = 0; i < num_words; i++) {
+        blake3_ch::le64(bytes.data() + i * 16ull, public_words[i].lo);
+        blake3_ch::le64(bytes.data() + i * 16ull + 8ull, public_words[i].hi);
+    }
+    auto hash_leaf = [](const uint8_t* data, size_t len, uint8_t dst[32]) {
+        blake3_ch::Blake3Hasher h;
+        h.update(data, len);
+        h.finalize_non_root(dst);
+    };
+    auto hash_pair = [](const uint8_t l[32], const uint8_t r[32], uint8_t dst[32]) {
+        uint32_t l_cv[8], r_cv[8], out_cv[8];
+        for (int i = 0; i < 8; i++) {
+            l_cv[i] = blake3_ch::rd_le32(l + 4 * i);
+            r_cv[i] = blake3_ch::rd_le32(r + 4 * i);
+        }
+        blake3_ch::parent_cv(l_cv, r_cv, out_cv);
+        for (int i = 0; i < 8; i++) blake3_ch::le32(dst + 4 * i, out_cv[i]);
+    };
+
+    uint8_t cv[32];
+    size_t first = std::min<size_t>(1024, total_bytes);
+    hash_leaf(bytes.data(), first, cv);
+    for (size_t off = first; off < total_bytes; off += 1024) {
+        size_t chunk_len = std::min<size_t>(1024, total_bytes - off);
+        uint8_t leaf[32];
+        hash_leaf(bytes.data() + off, chunk_len, leaf);
+        uint8_t nxt[32];
+        hash_pair(cv, leaf, nxt);
+        std::memcpy(cv, nxt, 32);
+    }
+    std::memcpy(out, cv, 32);
+}
+
+// Bincode v1 fixint + little-endian writer matching bincode::DefaultOptions::new().with_fixint_encoding().with_little_endian()
+struct BincodeWriter {
+    std::vector<uint8_t>& buf;
+
+    void u8(uint8_t v) { buf.push_back(v); }
+    void u64(uint64_t v) {
+        for (int i = 0; i < 8; i++) buf.push_back((uint8_t)(v >> (8 * i)));
+    }
+    void f128(F128 v) {
+        u64(v.lo);
+        u64(v.hi);
+    }
+    void f128_vec(const std::vector<F128>& v) {
+        u64(v.size());
+        for (const F128& x : v) f128(x);
+    }
+    void f128_pair_vec(const std::vector<std::pair<F128, F128>>& v) {
+        u64(v.size());
+        for (const auto& p : v) { f128(p.first); f128(p.second); }
+    }
+    void u64_vec(const std::vector<uint64_t>& v) {
+        u64(v.size());
+        for (uint64_t x : v) u64(x);
+    }
+
+    void write_zerocheck(const flock_union::ZerocheckProofOut& zc) {
+        f128_vec(zc.round1_ab);
+        f128_vec(zc.round1_c);
+        f128_pair_vec(zc.multilinear_rounds);
+        f128(zc.final_a_eval);
+        f128(zc.final_b_eval);
+        f128(zc.final_c_eval);
+        u64_vec(zc.grinding_nonces);
+    }
+
+    void write_lincheck(const flock_union::LincheckProofOut& lc) {
+        f128_pair_vec(lc.rounds);
+        f128_vec(lc.z_partial);
+        f128_pair_vec(lc.matrix_evals);
+        u64_vec(lc.grinding_nonces);
+    }
+
+    void write_wiring(const flock_union::WiringProofOut& wp) {
+        const auto& g = wp.gkr;
+        f128(g.top_lhs);
+        f128(g.top_rhs);
+        u64(g.layers.size());
+        for (const auto& l : g.layers) {
+            f128_pair_vec(l.rounds);
+            f128(l.vl0);
+            f128(l.vl1);
+            f128(l.vr0);
+            f128(l.vr1);
+        }
+        f128(g.f_eval);
+        f128(g.g_eval);
+        f128(g.s_sigma_eval);
+        u64_vec(g.grinding_nonces);
+        f128_vec(wp.gather);
+    }
+
+    void write_merged_open(const flock_union::MergedOpenProofOut& om) {
+        u64(om.ring_switches.size());
+        for (const auto& rs : om.ring_switches) {
+            f128_vec(rs.s_hat_v);
+            u64(rs.grinding_nonce);
+        }
+        u64_vec(om.batching_nonces);
+        f128_pair_vec(om.merged_rounds);
+        u64_vec(om.merged_round_nonces);
+        f128(om.q_eval);
+
+        // MultipointTwistedProof
+        const auto& mp = om.frobenius;
+        u64(mp.values.size());
+        for (const auto& v : mp.values) f128_vec(v);
+        f128_vec(mp.group_values);
+        u64(mp.gamma_grinding_nonce);
+        f128_pair_vec(mp.rounds);
+        u64_vec(mp.round_grinding_nonces);
+        // FrobeniusAssistProof
+        f128(mp.anchor.v);
+        f128_pair_vec(mp.anchor.rounds);
+        u64_vec(mp.anchor.grinding_nonces);
+
+        // inner: BatchOpeningProofLigerito
+        fast_affine::serialize_batch_opening_proof_from_affine(om.inner, buf);
+    }
+};
+
+} // namespace
+
+struct FlockUnionGpuContext {
+    int32_t device_id = -1;
+    ContextDeviceArena arena;
+    fast_affine::FastAffineAlloc alloc{};
+    fast_affine::FastAffinePowState pow_state;
+    cudaStream_t stream = nullptr;
+
+    // Dimensions & statement metadata
+    uint32_t nu = 0;
+    uint32_t m_total = 0;
+    uint32_t m_bool = 0;
+    uint32_t dense_m = 0;
+    uint64_t dense_words = 0;
+    uint64_t committed_words = 0;
+    uint8_t registry_digest[32]{};
+    uint8_t circuit_digest[32]{};
+    std::vector<uint8_t> domain;
+
+    // Resident GPU CSRs/CSCs for boolean tables
+    struct TableBuffers {
+        flock_union::DevBuf<uint32_t> a_row_ptr, a_col_idx, a_csc_col_ptr, a_csc_row_idx;
+        flock_union::DevBuf<uint32_t> b_row_ptr, b_col_idx, b_csc_col_ptr, b_csc_row_idx;
+    };
+    std::vector<TableBuffers> table_bufs;
+    std::vector<flock_union::UnionTableDevice> tables;
+    flock_union::ZerocheckTablesDev zc_tabs;
+
+    // Padding runs & intervals
+    std::vector<flock_union::PaddingRunSpec> bool_padding_runs;
+    std::vector<flock_union::PaddingRunSpec> union_padding_runs;
+
+    // Wiring metadata (sigma/copy_classes stored on host, uploaded only during Phase 3)
+    FlockWiringDesc wiring{};
+    std::vector<FlockCellSlotDesc> cell_slots;
+    std::vector<uint64_t> gkr_live_counts;
+    std::vector<uint32_t> gkr_owner_slots;
+    std::vector<uint32_t> gathered_slots;
+    std::vector<uint32_t> public_col_slots;
+    std::vector<uint32_t> host_sigma;
+    std::vector<uint32_t> host_copy_class_ptr;
+    std::vector<uint32_t> host_copy_class_cells;
+
+    // PCS & grinding configs + precomputed linear tables
+    FlockPcsConfig pcs{};
+    FlockGrindingConfig grinding{};
+    std::vector<F128> moore_inv;
+    std::vector<F128> sqrt_basis;
+};
+
+extern "C" {
+
+uint32_t flock_cuda_union_abi_version(void) {
+    return FLOCK_UNION_ABI_VERSION;
+}
+
+int32_t flock_cuda_union_ctx_create(
+    const FlockUnionCtxConfig* cfg,
+    FlockUnionGpuContext** out_ctx,
+    char* err_buf,
+    uint32_t err_buf_len)
+{
+    if (!cfg || !out_ctx) {
+        write_err(err_buf, err_buf_len, "null cfg or out_ctx pointer");
+        return FLOCK_CUDA_ERR_NULL_PTR;
+    }
+    *out_ctx = nullptr;
+    if (cfg->abi_version != FLOCK_UNION_ABI_VERSION) {
+        write_err(err_buf, err_buf_len, "ABI version mismatch");
+        return FLOCK_CUDA_ERR_ABI_MISMATCH;
+    }
+    if (cfg->num_tables == 0 || !cfg->tables || cfg->num_bool_padding_runs == 0 || !cfg->bool_padding_runs) {
+        write_err(err_buf, err_buf_len, "invalid empty tables or padding runs");
+        return FLOCK_CUDA_ERR_INVALID_ARG;
+    }
+    if (cfg->pcs.recursive_steps < 1 || cfg->pcs.m != cfg->dense_m) {
+        write_err(err_buf, err_buf_len, "unsupported PCS recursive_steps or dense_m mismatch");
+        return FLOCK_CUDA_ERR_UNSUPPORTED_CONFIG;
+    }
+    if (cfg->m_bool < 13 || cfg->m_total < cfg->m_bool) {
+        write_err(err_buf, err_buf_len, "invalid m_bool / m_total");
+        return FLOCK_CUDA_ERR_UNSUPPORTED_CONFIG;
+    }
+
+    if (cfg->device_id >= 0) {
+        cudaError_t se = cudaSetDevice(cfg->device_id);
+        if (se != cudaSuccess) {
+            write_err(err_buf, err_buf_len, cudaGetErrorString(se));
+            return FLOCK_CUDA_ERR_CUDA;
+        }
+    }
+
+    FlockUnionGpuContext* ctx = new (std::nothrow) FlockUnionGpuContext();
+    if (!ctx) {
+        write_err(err_buf, err_buf_len, "host OOM allocating FlockUnionGpuContext");
+        return FLOCK_CUDA_ERR_OOM;
+    }
+
+    ctx->device_id = cfg->device_id;
+    ctx->alloc = fast_affine::FastAffineAlloc{&ctx->arena, arena_alloc_cb, arena_free_cb};
+    if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess) {
+        delete ctx;
+        write_err(err_buf, err_buf_len, "cudaStreamCreateWithFlags failed");
+        return FLOCK_CUDA_ERR_CUDA;
+    }
+    if (ctx->pow_state.init() != 0) {
+        cudaStreamDestroy(ctx->stream);
+        delete ctx;
+        write_err(err_buf, err_buf_len, "FastAffinePowState init failed");
+        return FLOCK_CUDA_ERR_CUDA;
+    }
+
+    ctx->nu = cfg->nu;
+    ctx->m_total = cfg->m_total;
+    ctx->m_bool = cfg->m_bool;
+    ctx->dense_m = cfg->dense_m;
+    ctx->dense_words = cfg->dense_words;
+    ctx->committed_words = cfg->committed_words;
+    std::memcpy(ctx->registry_digest, cfg->registry_digest, 32);
+    std::memcpy(ctx->circuit_digest, cfg->circuit_digest, 32);
+    if (cfg->domain && cfg->domain_len > 0) {
+        ctx->domain.assign(cfg->domain, cfg->domain + cfg->domain_len);
+    }
+
+    // Upload Zerocheck Round 1 tables
+    if (int rc = ctx->zc_tabs.init(ctx->alloc, cfg->zc_mcol, cfg->zc_f8mul, ctx->stream)) {
+        flock_cuda_union_ctx_free(ctx);
+        write_err(err_buf, err_buf_len, "failed to initialize zerocheck Round 1 GPU tables");
+        return rc;
+    }
+
+    // Upload per-table SparseBinaryMatrix CSRs (and optional CSCs)
+    ctx->table_bufs.resize(cfg->num_tables);
+    ctx->tables.resize(cfg->num_tables);
+    for (uint32_t t = 0; t < cfg->num_tables; t++) {
+        const auto& src = cfg->tables[t];
+        auto& dst = ctx->tables[t];
+        auto& tb = ctx->table_bufs[t];
+        if (!src.a_row_ptr || !src.a_col_idx || !src.b_row_ptr || !src.b_col_idx) {
+            flock_cuda_union_ctx_free(ctx);
+            write_err(err_buf, err_buf_len, "null CSR pointer in FlockTableDesc");
+            return FLOCK_CUDA_ERR_NULL_PTR;
+        }
+        dst.k_log = src.k_log;
+        dst.useful_bits = src.useful_bits;
+        dst.padded_word_start = src.slot_offset_bits >> 7;
+        dst.n_t = src.n_t;
+        dst.dense_word_start = src.dense_word_start;
+        dst.used_cols = src.used_cols;
+        dst.const_pin_col = src.const_pin_col;
+        dst.slot_prefix = src.slot_prefix;
+        dst.slot_prefix_bits = src.slot_prefix_bits;
+
+        dst.a_num_rows = src.a_num_rows;
+        dst.a_num_cols = src.a_num_cols;
+        dst.a_nnz = src.a_nnz;
+        if (tb.a_row_ptr.allocate(ctx->alloc, src.a_num_rows + 1) ||
+            tb.a_col_idx.allocate(ctx->alloc, std::max<uint64_t>(1, src.a_nnz))) {
+            flock_cuda_union_ctx_free(ctx);
+            write_err(err_buf, err_buf_len, "GPU OOM allocating A CSR");
+            return FLOCK_CUDA_ERR_OOM;
+        }
+        cudaMemcpyAsync(tb.a_row_ptr.ptr, src.a_row_ptr, (size_t)(src.a_num_rows + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+        if (src.a_nnz > 0) {
+            cudaMemcpyAsync(tb.a_col_idx.ptr, src.a_col_idx, (size_t)src.a_nnz * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+        }
+        dst.d_a_row_ptr = tb.a_row_ptr.ptr;
+        dst.d_a_col_idx = tb.a_col_idx.ptr;
+        if (src.a_csc_col_ptr && src.a_csc_row_idx) {
+            if (tb.a_csc_col_ptr.allocate(ctx->alloc, src.a_num_cols + 1) ||
+                tb.a_csc_row_idx.allocate(ctx->alloc, std::max<uint64_t>(1, src.a_nnz))) {
+                flock_cuda_union_ctx_free(ctx);
+                return FLOCK_CUDA_ERR_OOM;
+            }
+            cudaMemcpyAsync(tb.a_csc_col_ptr.ptr, src.a_csc_col_ptr, (size_t)(src.a_num_cols + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+            if (src.a_nnz > 0) cudaMemcpyAsync(tb.a_csc_row_idx.ptr, src.a_csc_row_idx, (size_t)src.a_nnz * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+            dst.d_a_csc_col_ptr = tb.a_csc_col_ptr.ptr;
+            dst.d_a_csc_row_idx = tb.a_csc_row_idx.ptr;
+        }
+
+        dst.b_num_rows = src.b_num_rows;
+        dst.b_num_cols = src.b_num_cols;
+        dst.b_nnz = src.b_nnz;
+        if (tb.b_row_ptr.allocate(ctx->alloc, src.b_num_rows + 1) ||
+            tb.b_col_idx.allocate(ctx->alloc, std::max<uint64_t>(1, src.b_nnz))) {
+            flock_cuda_union_ctx_free(ctx);
+            write_err(err_buf, err_buf_len, "GPU OOM allocating B CSR");
+            return FLOCK_CUDA_ERR_OOM;
+        }
+        cudaMemcpyAsync(tb.b_row_ptr.ptr, src.b_row_ptr, (size_t)(src.b_num_rows + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+        if (src.b_nnz > 0) {
+            cudaMemcpyAsync(tb.b_col_idx.ptr, src.b_col_idx, (size_t)src.b_nnz * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+        }
+        dst.d_b_row_ptr = tb.b_row_ptr.ptr;
+        dst.d_b_col_idx = tb.b_col_idx.ptr;
+        if (src.b_csc_col_ptr && src.b_csc_row_idx) {
+            if (tb.b_csc_col_ptr.allocate(ctx->alloc, src.b_num_cols + 1) ||
+                tb.b_csc_row_idx.allocate(ctx->alloc, std::max<uint64_t>(1, src.b_nnz))) {
+                flock_cuda_union_ctx_free(ctx);
+                return FLOCK_CUDA_ERR_OOM;
+            }
+            cudaMemcpyAsync(tb.b_csc_col_ptr.ptr, src.b_csc_col_ptr, (size_t)(src.b_num_cols + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+            if (src.b_nnz > 0) cudaMemcpyAsync(tb.b_csc_row_idx.ptr, src.b_csc_row_idx, (size_t)src.b_nnz * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+            dst.d_b_csc_col_ptr = tb.b_csc_col_ptr.ptr;
+            dst.d_b_csc_row_idx = tb.b_csc_row_idx.ptr;
+        }
+    }
+
+    // Copy padding runs
+    ctx->bool_padding_runs.resize(cfg->num_bool_padding_runs);
+    for (uint32_t i = 0; i < cfg->num_bool_padding_runs; i++) {
+        const auto& r = cfg->bool_padding_runs[i];
+        ctx->bool_padding_runs[i] = flock_union::PaddingRunSpec{r.k_log, r.useful_bits_per_block, r.n_blocks};
+    }
+    if (cfg->union_padding_runs && cfg->num_union_padding_runs > 0) {
+        ctx->union_padding_runs.resize(cfg->num_union_padding_runs);
+        for (uint32_t i = 0; i < cfg->num_union_padding_runs; i++) {
+            const auto& r = cfg->union_padding_runs[i];
+            ctx->union_padding_runs[i] = flock_union::PaddingRunSpec{r.k_log, r.useful_bits_per_block, r.n_blocks};
+        }
+    }
+
+    // Copy wiring descriptors to host vectors
+    const auto& w = cfg->wiring;
+    if (w.num_cell_slots < 2 || !w.cell_slots || !w.gkr_live_counts || !w.gkr_owner_slots) {
+        flock_cuda_union_ctx_free(ctx);
+        write_err(err_buf, err_buf_len, "invalid wiring descriptors");
+        return FLOCK_CUDA_ERR_INVALID_ARG;
+    }
+    if (!w.sigma && (!w.copy_class_ptr || !w.copy_class_cells)) {
+        flock_cuda_union_ctx_free(ctx);
+        write_err(err_buf, err_buf_len, "wiring requires sigma or copy_classes");
+        return FLOCK_CUDA_ERR_INVALID_ARG;
+    }
+    ctx->wiring = w;
+    ctx->cell_slots.assign(w.cell_slots, w.cell_slots + w.num_cell_slots);
+    ctx->gkr_live_counts.assign(w.gkr_live_counts, w.gkr_live_counts + w.num_cell_slots);
+    ctx->gkr_owner_slots.assign(w.gkr_owner_slots, w.gkr_owner_slots + w.num_cell_slots);
+    ctx->wiring.cell_slots = ctx->cell_slots.data();
+    ctx->wiring.gkr_live_counts = ctx->gkr_live_counts.data();
+    ctx->wiring.gkr_owner_slots = ctx->gkr_owner_slots.data();
+
+    if (w.num_gathered_slots > 0 && w.gathered_slots) {
+        ctx->gathered_slots.assign(w.gathered_slots, w.gathered_slots + w.num_gathered_slots);
+        ctx->wiring.gathered_slots = ctx->gathered_slots.data();
+    } else {
+        ctx->wiring.gathered_slots = nullptr;
+    }
+    if (w.num_public_col_slots > 0 && w.public_col_slots) {
+        ctx->public_col_slots.assign(w.public_col_slots, w.public_col_slots + w.num_public_col_slots);
+        ctx->wiring.public_col_slots = ctx->public_col_slots.data();
+    } else {
+        ctx->wiring.public_col_slots = nullptr;
+    }
+
+    if (w.sigma && w.sigma_len > 0) {
+        ctx->host_sigma.assign(w.sigma, w.sigma + w.sigma_len);
+        ctx->wiring.sigma = ctx->host_sigma.data();
+    } else {
+        ctx->wiring.sigma = nullptr;
+    }
+    if (w.copy_class_ptr && w.copy_class_cells) {
+        ctx->host_copy_class_ptr.assign(w.copy_class_ptr, w.copy_class_ptr + w.num_copy_classes + 1);
+        ctx->host_copy_class_cells.assign(w.copy_class_cells, w.copy_class_cells + w.num_wired_cells);
+        ctx->wiring.copy_class_ptr = ctx->host_copy_class_ptr.data();
+        ctx->wiring.copy_class_cells = ctx->host_copy_class_cells.data();
+    } else {
+        ctx->wiring.copy_class_ptr = nullptr;
+        ctx->wiring.copy_class_cells = nullptr;
+    }
+
+    ctx->pcs = cfg->pcs;
+    ctx->grinding = cfg->grinding;
+    ctx->moore_inv = flock_union::compute_moore_inverse_hd();
+    ctx->sqrt_basis = flock_union::compute_sqrt_basis_hd();
+
+    if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+        flock_cuda_union_ctx_free(ctx);
+        write_err(err_buf, err_buf_len, "CUDA synchronize failed during ctx_create");
+        return FLOCK_CUDA_ERR_CUDA;
+    }
+
+    ctx->arena.persistent_bytes = ctx->arena.live_bytes;
+    *out_ctx = ctx;
+    return FLOCK_CUDA_OK;
+}
+
+void flock_cuda_union_ctx_free(FlockUnionGpuContext* ctx) {
+    if (!ctx) return;
+    ctx->zc_tabs.d_t0.reset();
+    ctx->zc_tabs.d_f8mul.reset();
+    ctx->zc_tabs.d_phi.reset();
+    ctx->zc_tabs.d_convert.reset();
+    ctx->table_bufs.clear();
+    ctx->pow_state.free();
+    ctx->arena.destroy_all();
+    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+    delete ctx;
+}
+
+int32_t flock_cuda_prove_union_circuit(
+    FlockUnionGpuContext* ctx,
+    const FlockQInput* q_in,
+    const FlockF128* public_words,
+    uint64_t num_public_words,
+    FlockUnionProofOutput* out)
+{
+    if (!ctx || !q_in || !out) {
+        if (out) {
+            std::memset(out, 0, sizeof(*out));
+            write_err(out->error_msg, FLOCK_ERR_MSG_LEN, "null ctx, q_in, or out");
+        }
+        return FLOCK_CUDA_ERR_NULL_PTR;
+    }
+    std::memset(out, 0, sizeof(*out));
+
+    if (ctx->device_id >= 0) {
+        cudaError_t se = cudaSetDevice(ctx->device_id);
+        if (se != cudaSuccess) {
+            out->cuda_error = (int32_t)se;
+            write_err(out->error_msg, FLOCK_ERR_MSG_LEN, cudaGetErrorString(se));
+            return FLOCK_CUDA_ERR_CUDA;
+        }
+    }
+    if (num_public_words != ctx->wiring.num_public_words) {
+        write_err(out->error_msg, FLOCK_ERR_MSG_LEN, "num_public_words does not match circuit");
+        return FLOCK_CUDA_ERR_INVALID_ARG;
+    }
+    if (!q_in->q_host && !q_in->q_chunk_cb) {
+        write_err(out->error_msg, FLOCK_ERR_MSG_LEN, "FlockQInput must supply q_host or q_chunk_cb");
+        return FLOCK_CUDA_ERR_NULL_PTR;
+    }
+
+    auto t_total_start = std::chrono::steady_clock::now();
+    ctx->arena.reset_peak_to_current();
+
+    auto fail_with = [&](int32_t code, const char* msg) -> int32_t {
+        cudaError_t le = cudaGetLastError();
+        out->cuda_error = (int32_t)le;
+        out->peak_vram_bytes = ctx->arena.get_peak_bytes();
+        write_err(out->error_msg, FLOCK_ERR_MSG_LEN, msg);
+        return code;
+    };
+
+    // ---- 0. Upload dense q (resident across Phases 1..4) and public words ----
+    uint32_t k0 = ctx->pcs.initial_k;
+    uint32_t c0 = ctx->pcs.initial_log_msg_cols;
+    uint32_t num_lanes = (ctx->pcs.num_lanes == 0) ? (1u << k0) : ctx->pcs.num_lanes;
+    uint64_t lane_words = 1ull << c0;
+    uint64_t total_q_alloc = std::max<uint64_t>(ctx->committed_words, (uint64_t)num_lanes * lane_words);
+    if (q_in->q_len > total_q_alloc) {
+        return fail_with(FLOCK_CUDA_ERR_INVALID_ARG, "q_len exceeds committed_words capacity");
+    }
+
+    flock_union::DevBuf<F128> d_q(ctx->alloc), d_public(ctx->alloc);
+    if (int rc = d_q.allocate(ctx->alloc, total_q_alloc)) {
+        return fail_with(rc, "GPU OOM allocating d_q");
+    }
+    if (total_q_alloc > q_in->q_len) {
+        if (cudaMemsetAsync(d_q.ptr + q_in->q_len, 0, (total_q_alloc - q_in->q_len) * sizeof(F128), ctx->stream) != cudaSuccess) {
+            return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemsetAsync failed on d_q tail");
+        }
+    }
+
+    if (q_in->q_host) {
+        if (cudaMemcpyAsync(d_q.ptr, q_in->q_host, (size_t)q_in->q_len * sizeof(F128), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+            return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading q_host");
+        }
+        cudaStreamSynchronize(ctx->stream);
+    } else {
+        const uint64_t chunk_words = std::min<uint64_t>(1ull << 22, q_in->q_len); // 64 MiB pinned staging
+        FlockF128* h_pinned = nullptr;
+        if (cudaHostAlloc(&h_pinned, (size_t)chunk_words * sizeof(FlockF128), cudaHostAllocDefault) != cudaSuccess) {
+            return fail_with(FLOCK_CUDA_ERR_OOM, "cudaHostAlloc failed for q_chunk_cb staging");
+        }
+        for (uint64_t off = 0; off < q_in->q_len; off += chunk_words) {
+            uint64_t cnt = std::min<uint64_t>(chunk_words, q_in->q_len - off);
+            int32_t cb_rc = q_in->q_chunk_cb(q_in->q_cb_user_data, off, cnt, h_pinned);
+            if (cb_rc != 0) {
+                cudaFreeHost(h_pinned);
+                return fail_with(FLOCK_CUDA_ERR_CALLBACK_FAILED, "q_chunk_cb returned non-zero");
+            }
+            if (cudaMemcpy(d_q.ptr + off, h_pinned, (size_t)cnt * sizeof(F128), cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFreeHost(h_pinned);
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpy failed during chunked q upload");
+            }
+        }
+        cudaFreeHost(h_pinned);
+    }
+
+    if (num_public_words > 0) {
+        if (!public_words) return fail_with(FLOCK_CUDA_ERR_NULL_PTR, "public_words is NULL");
+        if (int rc = d_public.allocate(ctx->alloc, num_public_words)) {
+            return fail_with(rc, "GPU OOM allocating d_public");
+        }
+        if (cudaMemcpyAsync(d_public.ptr, public_words, (size_t)num_public_words * sizeof(F128), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+            return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading public_words");
+        }
+        cudaStreamSynchronize(ctx->stream);
+    }
+
+    // ---- Phase 1: L0 Streaming Commit --------------------------------------
+    auto t1_start = std::chrono::steady_clock::now();
+    uint32_t blk_log_0 = c0 + ctx->pcs.log_inv_rates[0];
+    std::vector<uint32_t> strat0;
+    if (ctx->pcs.stratified[0].num_summands > 0 && ctx->pcs.stratified[0].log_block_len == blk_log_0) {
+        strat0.assign(ctx->pcs.stratified[0].summand_depths,
+                      ctx->pcs.stratified[0].summand_depths + ctx->pcs.stratified[0].num_summands);
+    } else {
+        strat0 = fast_affine::level_schedule_decompose(ctx->pcs.queries[0], blk_log_0);
+    }
+    uint32_t cap_depth_0 = blake3_ch::stratified_cap_depth(strat0);
+    uint64_t l0_num_leaves = 1ull << blk_log_0;
+    uint64_t l0_tree_nodes = 2ull * l0_num_leaves - 1ull;
+
+    flock_union::DevBuf<uint8_t> d_l0_tree(ctx->alloc);
+    if (int rc = d_l0_tree.allocate(ctx->alloc, l0_tree_nodes * 32ull)) {
+        return fail_with(rc, "GPU OOM allocating d_l0_tree");
+    }
+    fast_affine::FastAffineL0CommitResult commit_res;
+    if (int rc = fast_affine::commit_lane_major_streaming(
+            d_q.ptr, c0, ctx->pcs.log_inv_rates[0], num_lanes, cap_depth_0,
+            d_l0_tree.ptr, commit_res, ctx->alloc, ctx->stream, true)) {
+        return fail_with(rc, "commit_lane_major_streaming failed");
+    }
+    auto t1_end = std::chrono::steady_clock::now();
+    out->commit_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t1_end - t1_start).count();
+
+    // ---- Statement Binding (flock-mixed-v1 + flock-circuit-stmt-v2) --------
+    Blake3Challenger challenger(ctx->domain.data(), ctx->domain.size());
+    challenger.observe_label("flock-mixed-v1");
+    challenger.observe_bytes(ctx->registry_digest, 32);
+    {
+        std::vector<uint8_t> counts_le(ctx->tables.size() * 8ull);
+        for (size_t i = 0; i < ctx->tables.size(); i++) {
+            blake3_ch::le64(counts_le.data() + i * 8ull, ctx->tables[i].n_t);
+        }
+        challenger.observe_bytes(counts_le.data(), counts_le.size());
+    }
+    challenger.observe_bytes(commit_res.initial_cap.data(), commit_res.initial_cap.size());
+    challenger.observe_label("flock-circuit-stmt-v2");
+    challenger.observe_bytes(ctx->circuit_digest, 32);
+    {
+        uint8_t pub_dig[32];
+        compute_publics_digest(public_words, num_public_words, pub_dig);
+        challenger.observe_bytes(pub_dig, 32);
+    }
+
+    // Fork wiring challenger BEFORE Boolean zerocheck (must match Rust transcript order!)
+    Blake3Challenger ch_w = challenger.fork("flock-par-wiring-v1");
+
+    // ---- Phase 2: Boolean Zerocheck + Lincheck -----------------------------
+    auto t2_start = std::chrono::steady_clock::now();
+    flock_union::ZerocheckProofOut zc_proof;
+    flock_union::ZerocheckClaimOut zc_claim;
+    std::vector<F128> s_hat_v_c;
+    auto zc_grinding = flock_union::ZcGrindingSchedule::from_cfg(ctx->grinding, ctx->m_bool);
+    if (int rc = flock_union::prove_zerocheck_union_gpu(
+            d_q.ptr, ctx->tables, ctx->bool_padding_runs, ctx->nu, ctx->m_bool,
+            ctx->zc_tabs, zc_grinding, challenger, zc_proof, zc_claim, s_hat_v_c,
+            ctx->alloc, &ctx->pow_state, ctx->stream)) {
+        return fail_with(rc, "prove_zerocheck_union_gpu failed");
+    }
+    auto t2_zc_end = std::chrono::steady_clock::now();
+    out->zerocheck_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t2_zc_end - t2_start).count();
+
+    uint32_t bool_col_log = ctx->m_bool - 7u - ctx->nu;
+    std::vector<F128> x_inner_rest_ab;
+    x_inner_rest_ab.reserve(1u + bool_col_log);
+    x_inner_rest_ab.push_back(zc_claim.a_point_mlv[0]);
+    for (uint32_t j = 0; j < bool_col_log; j++) {
+        x_inner_rest_ab.push_back(zc_claim.a_point_mlv[1u + ctx->nu + j]);
+    }
+    std::vector<F128> x_outer_ab(zc_claim.a_point_mlv.begin() + 1, zc_claim.a_point_mlv.begin() + 1 + ctx->nu);
+
+    flock_union::LincheckProofOut lc_proof;
+    flock_union::LincheckClaimOut lc_claim;
+    std::vector<F128> z_vec_pre, s_hat_v_ab;
+    auto lc_grinding = flock_union::LcGrindingSchedule::from_cfg(ctx->grinding, 6u);
+    if (int rc = flock_union::prove_lincheck_union_gpu(
+            d_q.ptr, ctx->tables, ctx->nu, ctx->m_bool, zc_claim.z_skip,
+            x_inner_rest_ab.data(), x_outer_ab.data(), lc_grinding, challenger,
+            lc_proof, lc_claim, z_vec_pre, s_hat_v_ab,
+            ctx->alloc, &ctx->pow_state, ctx->stream)) {
+        return fail_with(rc, "prove_lincheck_union_gpu failed");
+    }
+    auto t2_lc_end = std::chrono::steady_clock::now();
+    out->lincheck_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t2_lc_end - t2_zc_end).count();
+    ctx->arena.release_transient_cache();
+
+    // ---- Phase 3: Sequential Wiring Product-GKR ----------------------------
+    auto t3_start = std::chrono::steady_clock::now();
+    uint32_t total_col_bits = ctx->m_total - 7u - ctx->nu;
+    flock_union::WiringProofOut wiring_proof;
+    std::vector<flock_union::PackedDirectClaimOut> packed_direct;
+    auto gkr_grinding = flock_union::GkrGrindingSchedule::from_cfg(ctx->grinding);
+    if (int rc = flock_union::prove_wiring_union_gpu(
+            d_q.ptr, d_public.ptr, ctx->wiring, ctx->nu, total_col_bits,
+            gkr_grinding, ch_w, wiring_proof, packed_direct,
+            ctx->alloc, &ctx->pow_state, ctx->stream)) {
+        return fail_with(rc, "prove_wiring_union_gpu failed");
+    }
+    d_public.reset(); // public words no longer needed on device
+    ctx->arena.release_transient_cache();
+    challenger.merge_child(ch_w);
+    auto t3_end = std::chrono::steady_clock::now();
+    out->wiring_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t3_end - t3_start).count();
+
+    // ---- Phase 4: Merged Opening + Multipoint + L1..L4 Affine PCS ----------
+    auto t4_start = std::chrono::steady_clock::now();
+    std::vector<uint64_t> heights(1ull << total_col_bits, 0ull);
+    for (const auto& tb : ctx->tables) {
+        uint64_t col_off = tb.padded_word_start >> ctx->nu;
+        for (uint32_t c = 0; c < tb.used_cols; c++) {
+            if (col_off + c < heights.size()) heights[col_off + c] = tb.n_t;
+        }
+    }
+
+    uint32_t frozen_high = ctx->m_total - ctx->m_bool;
+    // Construct quirky_x_outer_full(&ab_point) and quirky_x_outer_full(&c_point), len = m_total - 6
+    std::vector<F128> x_ab_full;
+    x_ab_full.reserve(ctx->m_total - 6u);
+    x_ab_full.push_back(lc_claim.r_inner_rest[0]); // dim6
+    for (uint32_t j = 0; j < ctx->nu; j++) x_ab_full.push_back(x_outer_ab[j]);
+    for (size_t j = 1; j < lc_claim.r_inner_rest.size(); j++) x_ab_full.push_back(lc_claim.r_inner_rest[j]);
+    for (uint32_t j = 0; j < frozen_high; j++) x_ab_full.push_back(F128{0, 0});
+
+    std::vector<F128> x_c_full;
+    x_c_full.reserve(ctx->m_total - 6u);
+    // Zerocheck r_rest = zc_claim.r_init[6 .. m_bool]
+    for (uint32_t j = 6u; j < ctx->m_bool; j++) x_c_full.push_back(zc_claim.r_init[j]);
+    for (uint32_t j = 0; j < frozen_high; j++) x_c_full.push_back(F128{0, 0});
+
+    std::vector<std::vector<F128>> x_outers = {std::move(x_ab_full), std::move(x_c_full)};
+    std::vector<std::vector<F128>> pre_shat = {std::move(s_hat_v_ab), std::move(s_hat_v_c)};
+
+    flock_union::MergedOpenProofOut merged_open_proof;
+    auto open_grinding = flock_union::OpenGrindingSchedule::from_cfg(ctx->grinding);
+    if (int rc = flock_union::prove_open_batch_merged_union_gpu(
+            ctx->pcs, d_q.ptr, d_l0_tree.ptr, q_in->q_len, ctx->nu, heights,
+            x_outers, pre_shat, packed_direct, ctx->moore_inv, ctx->sqrt_basis,
+            open_grinding, challenger, merged_open_proof,
+            ctx->alloc, &ctx->pow_state, ctx->stream)) {
+        return fail_with(rc, "prove_open_batch_merged_union_gpu failed");
+    }
+    d_q.reset();
+    d_l0_tree.reset();
+    ctx->arena.release_transient_cache();
+
+    auto t4_end = std::chrono::steady_clock::now();
+    out->merged_open_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t4_end - t4_start).count();
+
+    // ---- 5. Bincode v1 Serialization: (R1csProofCircuitMerged, Commitment) -
+    std::vector<uint8_t> bytes;
+    bytes.reserve(1024ull * 1024ull);
+    BincodeWriter W{bytes};
+    W.u8(1u); // boolean = Some(...)
+    W.write_zerocheck(zc_proof);
+    W.write_lincheck(lc_proof);
+    W.u8(0u); // element = None
+    W.write_wiring(wiring_proof);
+    W.write_merged_open(merged_open_proof);
+
+    uint64_t proof_prefix_len = (uint64_t)bytes.size();
+    fast_affine::serialize_pcs_commitment(ctx->pcs, commit_res.initial_cap, bytes);
+
+    out->data = reinterpret_cast<uint8_t*>(std::malloc(bytes.size()));
+    if (!out->data) {
+        return fail_with(FLOCK_CUDA_ERR_OOM, "host OOM allocating serialized proof output");
+    }
+    std::memcpy(out->data, bytes.data(), bytes.size());
+    out->len = (uint64_t)bytes.size();
+    out->proof_byte_len = proof_prefix_len;
+    out->peak_vram_bytes = ctx->arena.get_peak_bytes();
+    out->cuda_error = 0;
+
+    auto t_total_end = std::chrono::steady_clock::now();
+    out->total_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t_total_end - t_total_start).count();
+
+    return FLOCK_CUDA_OK;
+}
+
+void flock_cuda_free_union_proof(FlockUnionProofOutput* out) {
+    if (!out) return;
+    if (out->data) {
+        std::free(out->data);
+        out->data = nullptr;
+    }
+    out->len = 0;
+    out->proof_byte_len = 0;
+}
+
+} // extern "C"

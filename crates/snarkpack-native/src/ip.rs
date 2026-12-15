@@ -1,3 +1,7 @@
+#[cfg(feature = "gpu")]
+#[path = "gpu_accel.rs"]
+pub(crate) mod gpu_accel;
+
 use crate::Error;
 use ark_ec::{
     pairing::{MillerLoopOutput, Pairing},
@@ -52,6 +56,16 @@ pub(crate) fn miller_products<E: Pairing>(
             .collect();
         let prod_refs: Vec<&[(&[ark_bn254::G1Affine], usize)]> =
             prod_storage.iter().map(|v| v.as_slice()).collect();
+        #[cfg(feature = "gpu")]
+        {
+            let len = g2_bn.first().map_or(0, |v| v.len());
+            if len >= gpu_accel::GPU_PAIRING_THRESHOLD {
+                let out = gpu_accel::miller_products_bn254(&g2_bn, &prod_refs)?;
+                #[cfg(test)]
+                PREPARED_G2.with(|c| c.set(c.get() + g2_bn.len() * len));
+                return Ok(crate::bn254::cast_vec::<ark_bn254::Fq12, E::TargetField>(out).unwrap());
+            }
+        }
         let out = crate::bn254::pairing::miller_products_bn254(&g2_bn, &prod_refs)?;
         return Ok(crate::bn254::cast_vec::<ark_bn254::Fq12, E::TargetField>(out).unwrap());
     }
@@ -147,6 +161,23 @@ pub(crate) fn multiexponentiation<G: AffineRepr>(
 ) -> Result<G::Group, Error> {
     if left.len() != right.len() {
         return Err(Error::InvalidPairing);
+    }
+    #[cfg(feature = "gpu")]
+    if left.len() >= gpu_accel::GPU_MSM_THRESHOLD {
+        if let (Some(bases), Some(scalars)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(left),
+            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(right),
+        ) {
+            let res = gpu_accel::msm_g1(bases, scalars)?;
+            return Ok(*crate::bn254::cast_ref::<ark_bn254::G1Projective, G::Group>(&res).unwrap());
+        }
+        if let (Some(bases), Some(scalars)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(left),
+            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(right),
+        ) {
+            let res = gpu_accel::msm_g2(bases, scalars)?;
+            return Ok(*crate::bn254::cast_ref::<ark_bn254::G2Projective, G::Group>(&res).unwrap());
+        }
     }
     Ok(crate::bn254::msm::msm(left, right))
 }

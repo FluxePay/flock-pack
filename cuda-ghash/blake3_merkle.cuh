@@ -32,15 +32,28 @@
 
 namespace blake3_merkle {
 
-static constexpr uint32_t IV[8] = {
-    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+enum : uint32_t {
+    IV0 = 0x6a09e667u,
+    IV1 = 0xbb67ae85u,
+    IV2 = 0x3c6ef372u,
+    IV3 = 0xa54ff53au,
+    IV4 = 0x510e527fu,
+    IV5 = 0x9b05688cu,
+    IV6 = 0x1f83d9abu,
+    IV7 = 0x5be0cd19u,
 };
 
-static constexpr uint8_t FLAG_CHUNK_START = 1u << 0;
-static constexpr uint8_t FLAG_CHUNK_END   = 1u << 1;
-static constexpr uint8_t FLAG_PARENT      = 1u << 2;
-static constexpr uint8_t FLAG_ROOT        = 1u << 3;
+enum : uint32_t {
+    FLAG_CHUNK_START = 1u << 0,
+    FLAG_CHUNK_END   = 1u << 1,
+    FLAG_PARENT      = 1u << 2,
+    FLAG_ROOT        = 1u << 3,
+};
+
+B3M_HD void load_iv(uint32_t out[8]) {
+    out[0] = IV0; out[1] = IV1; out[2] = IV2; out[3] = IV3;
+    out[4] = IV4; out[5] = IV5; out[6] = IV6; out[7] = IV7;
+}
 
 B3M_HD uint32_t rotr32(uint32_t x, int n) {
 #ifdef __CUDA_ARCH__
@@ -87,7 +100,7 @@ B3M_HD void compress8(const uint32_t cv[8], const uint32_t block_words[16],
                       uint32_t block_len, uint32_t flags, uint32_t out_cv[8]) {
     uint32_t v[16] = {
         cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-        IV[0], IV[1], IV[2], IV[3], counter_lo, counter_hi, block_len, flags,
+        IV0, IV1, IV2, IV3, counter_lo, counter_hi, block_len, flags,
     };
     uint32_t m[16];
 B3M_UNROLL
@@ -108,7 +121,7 @@ B3M_HD void compress16(const uint32_t cv[8], const uint32_t block_words[16],
                        uint32_t block_len, uint32_t flags, uint32_t out[16]) {
     uint32_t v[16] = {
         cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-        IV[0], IV[1], IV[2], IV[3], counter_lo, counter_hi, block_len, flags,
+        IV0, IV1, IV2, IV3, counter_lo, counter_hi, block_len, flags,
     };
     uint32_t m[16];
 B3M_UNROLL
@@ -170,23 +183,25 @@ B3M_UNROLL
         m[i]     = left[i];
         m[i + 8] = right[i];
     }
-    compress8(IV, m, 0u, 0u, 64u, FLAG_PARENT, out);
+    uint32_t iv[8];
+    load_iv(iv);
+    compress8(iv, m, 0u, 0u, 64u, FLAG_PARENT, out);
 }
 
 // Non-root leaf CV of arbitrary length: Hasher::new().update(data).finalize_non_root().
 B3M_HD void hash_leaf_non_root(const uint8_t* data, size_t len, uint8_t out[32]) {
     if (len == 0) {
         uint32_t m[16] = {0};
-        uint32_t cv[8];
-        compress8(IV, m, 0u, 0u, 0u, FLAG_CHUNK_START | FLAG_CHUNK_END, cv);
+        uint32_t iv[8], cv[8];
+        load_iv(iv);
+        compress8(iv, m, 0u, 0u, 0u, FLAG_CHUNK_START | FLAG_CHUNK_END, cv);
         store_cv_bytes(cv, out);
         return;
     }
 
     if (len <= 1024) {
         uint32_t cv[8];
-B3M_UNROLL
-        for (int i = 0; i < 8; i++) cv[i] = IV[i];
+        load_iv(cv);
         size_t num_blocks = (len + 63) / 64;
         for (size_t b = 0; b < num_blocks; b++) {
             size_t off = b * 64;
@@ -212,8 +227,7 @@ B3M_UNROLL
         size_t num_blocks = (chunk_len + 63) / 64;
 
         uint32_t cv[8];
-B3M_UNROLL
-        for (int i = 0; i < 8; i++) cv[i] = IV[i];
+        load_iv(cv);
 
         uint32_t c_lo = (uint32_t)c;
         uint32_t c_hi = (uint32_t)(c >> 32);
@@ -262,8 +276,8 @@ __global__ void init_cvs_kernel(uint32_t* __restrict__ d_cvs, uint64_t num_leave
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= num_leaves) return;
     uint32_t* dst = d_cvs + i * 8;
-#pragma unroll
-    for (int k = 0; k < 8; k++) dst[k] = IV[k];
+    dst[0] = IV0; dst[1] = IV1; dst[2] = IV2; dst[3] = IV3;
+    dst[4] = IV4; dst[5] = IV5; dst[6] = IV6; dst[7] = IV7;
 }
 
 // Absorb one streaming block (1 <= valid_bytes <= 64) per leaf from contiguous
@@ -385,8 +399,7 @@ __global__ void hash_staged_merkle_leaves_64_kernel(
     uint64_t myleaf = warp0 + (uint64_t)lane;
 
     uint32_t cv[8];
-#pragma unroll
-    for (int i = 0; i < 8; i++) cv[i] = IV[i];
+    load_iv(cv);
 
     int nblocks = leaf_size >> 6;
     for (int b = 0; b < nblocks; b++) {
@@ -438,8 +451,9 @@ __global__ void hash_merkle_level_kernel(
     uint32_t m[16];
 #pragma unroll
     for (int i = 0; i < 16; i++) m[i] = children[i];
-    uint32_t out[8];
-    compress8(IV, m, 0u, 0u, 64u, FLAG_PARENT, out);
+    uint32_t iv[8], out[8];
+    load_iv(iv);
+    compress8(iv, m, 0u, 0u, 64u, FLAG_PARENT, out);
 #pragma unroll
     for (int i = 0; i < 8; i++) dst[i] = out[i];
 }
