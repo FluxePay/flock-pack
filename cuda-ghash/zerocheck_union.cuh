@@ -619,19 +619,28 @@ inline void build_b_med_counts_host(
 
 // ---- GPU Kernels for BatchMajor (A_0, B_0) Tile Evaluation -----------------
 
-// Evaluates `(A_0 * z, B_0 * z)` for one table `t`, output chunk-column `out_col`,
-// across contiguous row range `[row_begin, row_end)` into `d_a_tile` and `d_b_tile`
-// at destination word offset `tile_dst_base + (row - row_begin)`.
+// Evaluates `(A_0 * z, B_0 * z)` for one table `t` across all overlapping columns `[c0, c1]`
+// and row range `[row_begin, row_end)` into `d_a_tile` and `d_b_tile` using a 2D grid:
+//   - `blockIdx.x` = row tile (`blockDim.x` consecutive coalesced witness rows)
+//   - `blockIdx.y` = output column offset `c - c0` in `[0, c1 - c0]`
+// Note: Every warp processes 32 consecutive rows in lockstep, sharing uniform CSR `row_ptr`/`col_idx`
+// reads via `__ldg`, reading 8-byte `uint64_t` halves of `d_q` coalesced, and register-caching `d_q`
+// when consecutive nonzeros fall in the same 64-bit half-word.
 template <int Tag = 0>
-__global__ void zc_eval_ab_table_col_kernel(
-    const F128* __restrict__ d_q,
+__global__ void zc_eval_ab_table_2d_kernel(
+    const uint64_t* __restrict__ d_q_u64,
     uint64_t dense_word_start,
+    uint64_t padded_word_start,
     uint64_t n_t,
     uint32_t used_cols,
-    uint32_t out_col,
+    uint32_t nu,
+    uint32_t c0,
+    uint32_t c1,
     uint64_t row_begin,
     uint64_t row_end,
-    uint64_t tile_dst_base,
+    uint64_t ov_start,
+    uint64_t ov_end,
+    uint64_t tile_word_start,
     uint32_t a_num_rows,
     const uint32_t* __restrict__ a_row_ptr,
     const uint32_t* __restrict__ a_col_idx,
@@ -641,25 +650,34 @@ __global__ void zc_eval_ab_table_col_kernel(
     F128* __restrict__ d_a_tile,
     F128* __restrict__ d_b_tile)
 {
+    uint32_t c = c0 + blockIdx.y;
     uint64_t row = row_begin + (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= row_end) return;
+    if (c > c1 || row >= row_end) return;
+
+    uint64_t gword = padded_word_start + ((uint64_t)c << nu) + row;
+    if (gword < ov_start || gword >= ov_end) return;
 
     uint64_t a_lo = 0, a_hi = 0;
-    uint32_t base_bit = out_col * 128u;
+    uint32_t base_bit = c * 128u;
+    uint64_t cached_half = ~0ull;
+    uint64_t cached_word = 0ull;
+
     for (uint32_t b = 0; b < 128u; b++) {
         uint32_t mrow = base_bit + b;
         uint32_t parity = 0;
         if (mrow < a_num_rows) {
-            uint32_t p0 = a_row_ptr[mrow];
-            uint32_t p1 = a_row_ptr[mrow + 1];
+            uint32_t p0 = __ldg(&a_row_ptr[mrow]);
+            uint32_t p1 = __ldg(&a_row_ptr[mrow + 1]);
             for (uint32_t k = p0; k < p1; k++) {
-                uint32_t col = a_col_idx[k];
+                uint32_t col = __ldg(&a_col_idx[k]);
                 uint32_t cw = col >> 7;
                 if (cw < used_cols) {
-                    F128 w = d_q[dense_word_start + (uint64_t)cw * n_t + row];
-                    uint32_t cb = col & 127u;
-                    uint64_t bit = (cb < 64u) ? ((w.lo >> cb) & 1ull) : ((w.hi >> (cb - 64u)) & 1ull);
-                    parity ^= (uint32_t)bit;
+                    uint64_t half_id = col >> 6;
+                    if (half_id != cached_half) {
+                        cached_half = half_id;
+                        cached_word = __ldg(d_q_u64 + ((dense_word_start + (uint64_t)cw * n_t + row) << 1) + (half_id & 1ull));
+                    }
+                    parity ^= (uint32_t)((cached_word >> (col & 63u)) & 1ull);
                 }
             }
         }
@@ -674,16 +692,18 @@ __global__ void zc_eval_ab_table_col_kernel(
         uint32_t mrow = base_bit + b;
         uint32_t parity = 0;
         if (mrow < b_num_rows) {
-            uint32_t p0 = b_row_ptr[mrow];
-            uint32_t p1 = b_row_ptr[mrow + 1];
+            uint32_t p0 = __ldg(&b_row_ptr[mrow]);
+            uint32_t p1 = __ldg(&b_row_ptr[mrow + 1]);
             for (uint32_t k = p0; k < p1; k++) {
-                uint32_t col = b_col_idx[k];
+                uint32_t col = __ldg(&b_col_idx[k]);
                 uint32_t cw = col >> 7;
                 if (cw < used_cols) {
-                    F128 w = d_q[dense_word_start + (uint64_t)cw * n_t + row];
-                    uint32_t cb = col & 127u;
-                    uint64_t bit = (cb < 64u) ? ((w.lo >> cb) & 1ull) : ((w.hi >> (cb - 64u)) & 1ull);
-                    parity ^= (uint32_t)bit;
+                    uint64_t half_id = col >> 6;
+                    if (half_id != cached_half) {
+                        cached_half = half_id;
+                        cached_word = __ldg(d_q_u64 + ((dense_word_start + (uint64_t)cw * n_t + row) << 1) + (half_id & 1ull));
+                    }
+                    parity ^= (uint32_t)((cached_word >> (col & 63u)) & 1ull);
                 }
             }
         }
@@ -693,7 +713,7 @@ __global__ void zc_eval_ab_table_col_kernel(
         }
     }
 
-    uint64_t dst_idx = tile_dst_base + (row - row_begin);
+    uint64_t dst_idx = gword - tile_word_start;
     d_a_tile[dst_idx] = F128{a_lo, a_hi};
     d_b_tile[dst_idx] = F128{b_lo, b_hi};
 }
@@ -714,6 +734,7 @@ inline int eval_ab_tile_from_q_gpu(
     UNION_CUDA_TRY(cudaMemsetAsync(d_b_tile, 0, tile_words * sizeof(F128), stream));
 
     const uint64_t tile_end = word_start + tile_words;
+    const uint64_t* d_q_u64 = reinterpret_cast<const uint64_t*>(d_q);
 
     for (const auto& t : tables) {
         if (t.n_t == 0 || t.used_cols == 0) continue;
@@ -723,24 +744,26 @@ inline int eval_ab_tile_from_q_gpu(
         uint64_t ov_start = std::max(word_start, t.padded_word_start);
         uint64_t ov_end = std::min(tile_end, slot_end);
         uint32_t c0 = (uint32_t)((ov_start - t.padded_word_start) >> nu);
-        uint32_t c1 = (uint32_t)((ov_end - 1 - t.padded_word_start) >> nu);
+        uint32_t c1 = (uint32_t)((ov_end - 1ull - t.padded_word_start) >> nu);
 
-        for (uint32_t c = c0; c <= c1; c++) {
-            uint64_t col_word_base = t.padded_word_start + ((uint64_t)c << nu);
-            uint64_t r0 = (ov_start > col_word_base) ? (ov_start - col_word_base) : 0ull;
-            uint64_t r1_excl = std::min<uint64_t>(t.n_t, ov_end - col_word_base);
+        uint64_t r0 = 0ull;
+        uint64_t r1_excl = t.n_t;
+        if (c0 == c1) {
+            uint64_t col_word_base = t.padded_word_start + ((uint64_t)c0 << nu);
+            r0 = (ov_start > col_word_base) ? (ov_start - col_word_base) : 0ull;
+            r1_excl = std::min<uint64_t>(t.n_t, ov_end - col_word_base);
             if (r0 >= r1_excl) continue;
-
-            uint64_t dst_base = (col_word_base + r0) - word_start;
-            uint64_t nrows = r1_excl - r0;
-            unsigned tpb = 256u;
-            unsigned grid = (unsigned)((nrows + tpb - 1) / tpb);
-            zc_eval_ab_table_col_kernel<0><<<grid, tpb, 0, stream>>>(
-                d_q, t.dense_word_start, t.n_t, t.used_cols, c, r0, r1_excl,
-                dst_base, t.a_num_rows, t.d_a_row_ptr, t.d_a_col_idx,
-                t.b_num_rows, t.d_b_row_ptr, t.d_b_col_idx,
-                d_a_tile, d_b_tile);
         }
+
+        uint64_t row_span = r1_excl - r0;
+        unsigned tpb = (row_span >= 4096ull) ? 128u : 64u;
+        dim3 grid((unsigned)((row_span + tpb - 1) / tpb), c1 - c0 + 1u);
+        zc_eval_ab_table_2d_kernel<0><<<grid, tpb, 0, stream>>>(
+            d_q_u64, t.dense_word_start, t.padded_word_start, t.n_t, t.used_cols, nu,
+            c0, c1, r0, r1_excl, ov_start, ov_end, word_start,
+            t.a_num_rows, t.d_a_row_ptr, t.d_a_col_idx,
+            t.b_num_rows, t.d_b_row_ptr, t.d_b_col_idx,
+            d_a_tile, d_b_tile);
     }
     UNION_CUDA_TRY(cudaGetLastError());
     return 0;
@@ -1361,17 +1384,17 @@ __global__ void zc_sparse_fold_and_msg_kernel(
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
 
     for (uint64_t k = tid; k < total_out_pairs; k += stride) {
-        // Locate pair p in d_out_pair_cover
-        uint32_t iv = 0;
-        uint64_t rem = k;
-        while (iv < num_out_pairs_ivs) {
-            uint64_t len = d_out_pair_cover[iv].end - d_out_pair_cover[iv].start;
-            if (rem < len) break;
-            rem -= len;
-            iv++;
+        // Binary search pair p in d_out_pair_cover using d_out_offs[iv] == 2 * prefix_pairs[iv]
+        uint32_t lo = 0, hi = num_out_pairs_ivs;
+        uint64_t target2 = 2ull * k;
+        while (lo + 1u < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1);
+            if (d_out_offs[mid] <= target2) lo = mid;
+            else hi = mid;
         }
-        uint64_t p = d_out_pair_cover[iv].start + rem;
-        uint64_t dst_slot = d_out_offs[iv] + 2ull * rem;
+        uint64_t rem = k - (d_out_offs[lo] >> 1);
+        uint64_t p = d_out_pair_cover[lo].start + rem;
+        uint64_t dst_slot = target2;
 
         F128 a00, b00, a01, b01, a10, b10, a11, b11;
         uint64_t y0 = 4ull * p;
@@ -1737,10 +1760,11 @@ inline int prove_zerocheck_union_gpu(
             zc_tabs.d_phi.ptr, d_raw_c0.ptr, d_raw_c1.ptr);
     }
 
-    // 4. Round 1 AB-side streamed BatchMajor tiles
+    // 4. Round 1 AB-side streamed BatchMajor tiles (or full cached if <= 4M words = 128 MiB)
     uint64_t total_bool_words = 1ull << (m_bool - 7);
     uint64_t tile_words = std::min<uint64_t>(1ull << 22, total_bool_words); // 4M words = 64 MiB * 2 = 128 MiB
     if (tile_words < 64) tile_words = total_bool_words;
+    const bool full_ab_cached = (tile_words == total_bool_words);
 
     DevBuf<F128> d_a_tile(alloc), d_b_tile(alloc);
     if (int rc = d_a_tile.allocate(alloc, tile_words)) return rc;
@@ -1748,7 +1772,7 @@ inline int prove_zerocheck_union_gpu(
 
     for (uint64_t w_start = 0; w_start < total_bool_words; w_start += tile_words) {
         uint64_t cur_words = std::min<uint64_t>(tile_words, total_bool_words - w_start);
-        // Check if any window in this tile has b_med_count > 0 or overlaps any boolean table
+        // Check if any window in this tile overlaps any boolean table
         bool any_active = false;
         uint64_t w_end = w_start + cur_words;
         for (const auto& t : tables) {
@@ -1761,6 +1785,7 @@ inline int prove_zerocheck_union_gpu(
                 d_q, tables, nu, w_start, cur_words, d_a_tile.ptr, d_b_tile.ptr, stream)) {
             return rc;
         }
+
         uint64_t win_start = w_start >> 6;
         uint64_t num_wins = (cur_words + 63ull) >> 6;
         const int W = 4;
@@ -1897,19 +1922,48 @@ inline int prove_zerocheck_union_gpu(
         F128 r1_inv = f128_inv_host(r1);
         F128 kappa = f128_mul_hd(f128_add_hd(f128_one(), r1), r1_inv);
 
-        // Stream tiles over groups: each group = 4 rows of 64 bits = 32 B = 2 F128 words
-        for (const auto& g_iv : groups.intervals) {
-            uint64_t g0 = g_iv.start;
-            while (g0 < g_iv.end) {
-                uint64_t max_g_per_tile = tile_words / 2ull;
-                uint64_t g1 = std::min(g_iv.end, g0 + max_g_per_tile);
+        if (full_ab_cached) {
+            uint64_t ng = groups.intervals.empty() ? 0ull : groups.intervals.back().end;
+            if (ng > 0) {
+                unsigned tpb = 128u;
+                unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 2048ull);
+                if (grid == 0) grid = 1;
+                zc_pass1_round23_tile_kernel<0><<<grid, tpb, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
+                    reinterpret_cast<const uint8_t*>(d_b_tile.ptr),
+                    d_fold_tab.ptr, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b, kappa,
+                    d_p_ivs.ptr, (uint32_t)pair_ivs.size(), 0ull, ng,
+                    d_m1.ptr, d_mi.ptr, d_w6.ptr);
+            }
+        } else {
+            // Stream macro-tiles over groups: pack consecutive intervals up to `max_g_per_tile`
+            size_t gi = 0;
+            uint64_t g_pos = groups.intervals.empty() ? 0ull : groups.intervals[0].start;
+            uint64_t max_g_per_tile = std::max<uint64_t>(1ull, tile_words / 2ull);
+            while (gi < groups.intervals.size()) {
+                uint64_t g0 = g_pos;
+                uint64_t g_limit = g0 + max_g_per_tile;
+                uint64_t g1 = g0;
+                while (gi < groups.intervals.size() && groups.intervals[gi].start < g_limit) {
+                    if (groups.intervals[gi].end <= g_limit) {
+                        g1 = groups.intervals[gi].end;
+                        gi++;
+                        if (gi < groups.intervals.size()) g_pos = groups.intervals[gi].start;
+                    } else {
+                        g1 = g_limit;
+                        g_pos = g_limit;
+                        break;
+                    }
+                }
                 uint64_t ng = g1 - g0;
+                if (ng == 0) continue;
                 uint64_t w_start = g0 * 2ull;
                 uint64_t w_cnt = ng * 2ull;
                 if (int rc = eval_ab_tile_from_q_gpu(
                         d_q, tables, nu, w_start, w_cnt, d_a_tile.ptr, d_b_tile.ptr, stream)) {
                     return rc;
                 }
+
                 unsigned tpb = 128u;
                 unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 2048ull);
                 if (grid == 0) grid = 1;
@@ -1919,7 +1973,6 @@ inline int prove_zerocheck_union_gpu(
                     d_fold_tab.ptr, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b, kappa,
                     d_p_ivs.ptr, (uint32_t)pair_ivs.size(), g0, ng,
                     d_m1.ptr, d_mi.ptr, d_w6.ptr);
-                g0 = g1;
             }
         }
 
@@ -2003,18 +2056,11 @@ inline int prove_zerocheck_union_gpu(
         F128 lam2 = f128_mul_hd(op1, rho2);
         F128 lam3 = f128_mul_hd(rho1, rho2);
 
-        for (const auto& pc : pair_cover) {
-            uint64_t g_start = 2ull * pc.start;
-            uint64_t g_end = 2ull * pc.end;
-            while (g_start < g_end) {
-                uint64_t max_g = (tile_words / 2ull) & ~1ull; // even group count
-                if (max_g < 2ull) max_g = 2ull;
-                uint64_t g_cur_end = std::min(g_end, g_start + max_g);
+        if (full_ab_cached) {
+            if (!pair_cover.empty()) {
+                uint64_t g_start = 0ull;
+                uint64_t g_cur_end = 2ull * pair_cover.back().end;
                 uint64_t ng = g_cur_end - g_start;
-                if (int rc = eval_ab_tile_from_q_gpu(
-                        d_q, tables, nu, g_start * 2ull, ng * 2ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
-                    return rc;
-                }
                 unsigned tpb = 128u;
                 unsigned grid = (unsigned)std::min<uint64_t>((ng / 2ull + tpb - 1) / tpb, 2048ull);
                 if (grid == 0) grid = 1;
@@ -2026,7 +2072,46 @@ inline int prove_zerocheck_union_gpu(
                     d_givs.ptr, (uint32_t)groups.intervals.size(),
                     dq_lo.ptr, dq_hi.ptr, (uint32_t)q_lo_b,
                     d_a_cur.ptr, d_b_cur.ptr, dm4_1.ptr, dm4_i.ptr);
-                g_start = g_cur_end;
+            }
+        } else {
+            size_t pi = 0;
+            uint64_t p_pos = pair_cover.empty() ? 0ull : pair_cover[0].start;
+            uint64_t max_p_per_tile = std::max<uint64_t>(1ull, tile_words / 4ull);
+            while (pi < pair_cover.size()) {
+                uint64_t p0 = p_pos;
+                uint64_t p_limit = p0 + max_p_per_tile;
+                uint64_t p1 = p0;
+                while (pi < pair_cover.size() && pair_cover[pi].start < p_limit) {
+                    if (pair_cover[pi].end <= p_limit) {
+                        p1 = pair_cover[pi].end;
+                        pi++;
+                        if (pi < pair_cover.size()) p_pos = pair_cover[pi].start;
+                    } else {
+                        p1 = p_limit;
+                        p_pos = p_limit;
+                        break;
+                    }
+                }
+                uint64_t g_start = 2ull * p0;
+                uint64_t g_cur_end = 2ull * p1;
+                uint64_t ng = g_cur_end - g_start;
+                if (ng == 0) continue;
+                if (int rc = eval_ab_tile_from_q_gpu(
+                        d_q, tables, nu, g_start * 2ull, ng * 2ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                    return rc;
+                }
+
+                unsigned tpb = 128u;
+                unsigned grid = (unsigned)std::min<uint64_t>((ng / 2ull + tpb - 1) / tpb, 2048ull);
+                if (grid == 0) grid = 1;
+                zc_pass2_fold4_tile_kernel<0><<<grid, tpb, 0, stream>>>(
+                    reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
+                    reinterpret_cast<const uint8_t*>(d_b_tile.ptr),
+                    g_start, g_cur_end, d_fold_tab.ptr, lam0, lam1, lam2, lam3,
+                    d_pc.ptr, d_soffs.ptr, (uint32_t)pair_cover.size(),
+                    d_givs.ptr, (uint32_t)groups.intervals.size(),
+                    dq_lo.ptr, dq_hi.ptr, (uint32_t)q_lo_b,
+                    d_a_cur.ptr, d_b_cur.ptr, dm4_1.ptr, dm4_i.ptr);
             }
         }
         F128 m4_1{}, m4_i{};
@@ -2064,30 +2149,45 @@ inline int prove_zerocheck_union_gpu(
         UNION_CUDA_TRY(cudaMemcpyAsync(d_soffs.ptr, cur_layout.offs.data(), cur_layout.offs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
 
         // Stream elements: 1 word = 2 elems (`k_skip=6` -> 8 bytes/elem)
-        for (const auto& iv : cur_layout.intervals) {
-            uint64_t y0 = iv.start;
-            while (y0 < iv.end) {
-                uint64_t y_aligned = y0 & ~1ull;
-                uint64_t max_e = tile_words * 2ull;
-                uint64_t y1 = std::min(iv.end, y_aligned + max_e);
-                uint64_t w_start = y_aligned >> 1;
-                uint64_t w_end = (y1 + 1ull) >> 1;
-                uint64_t w_cnt = w_end - w_start;
-                if (int rc = eval_ab_tile_from_q_gpu(
-                        d_q, tables, nu, w_start, w_cnt, d_a_tile.ptr, d_b_tile.ptr, stream)) {
-                    return rc;
-                }
-                uint64_t cnt_e = y1 - y_aligned;
+        if (full_ab_cached) {
+            if (!cur_layout.intervals.empty()) {
+                uint64_t cnt_e = cur_layout.intervals.back().end;
                 unsigned tpb = 256u;
                 unsigned grid = (unsigned)std::min<uint64_t>((cnt_e + tpb - 1) / tpb, 2048ull);
                 if (grid == 0) grid = 1;
                 zc_round2_fold_tile_kernel<0><<<grid, tpb, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
                     reinterpret_cast<const uint8_t*>(d_b_tile.ptr),
-                    y_aligned, cnt_e, d_fold_tab.ptr,
+                    0ull, cnt_e, d_fold_tab.ptr,
                     d_sivs.ptr, d_soffs.ptr, (uint32_t)cur_layout.intervals.size(),
                     d_a_cur.ptr, d_b_cur.ptr);
-                y0 = y1;
+            }
+        } else {
+            for (const auto& iv : cur_layout.intervals) {
+                uint64_t y0 = iv.start;
+                while (y0 < iv.end) {
+                    uint64_t y_aligned = y0 & ~1ull;
+                    uint64_t max_e = tile_words * 2ull;
+                    uint64_t y1 = std::min(iv.end, y_aligned + max_e);
+                    uint64_t w_start = y_aligned >> 1;
+                    uint64_t w_end = (y1 + 1ull) >> 1;
+                    uint64_t w_cnt = w_end - w_start;
+                    if (int rc = eval_ab_tile_from_q_gpu(
+                            d_q, tables, nu, w_start, w_cnt, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                        return rc;
+                    }
+                    uint64_t cnt_e = y1 - y_aligned;
+                    unsigned tpb = 256u;
+                    unsigned grid = (unsigned)std::min<uint64_t>((cnt_e + tpb - 1) / tpb, 2048ull);
+                    if (grid == 0) grid = 1;
+                    zc_round2_fold_tile_kernel<0><<<grid, tpb, 0, stream>>>(
+                        reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
+                        reinterpret_cast<const uint8_t*>(d_b_tile.ptr),
+                        y_aligned, cnt_e, d_fold_tab.ptr,
+                        d_sivs.ptr, d_soffs.ptr, (uint32_t)cur_layout.intervals.size(),
+                        d_a_cur.ptr, d_b_cur.ptr);
+                    y0 = y1;
+                }
             }
         }
         UNION_CUDA_TRY(cudaStreamSynchronize(stream));

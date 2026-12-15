@@ -952,12 +952,234 @@ static void test_subprotocols_and_ffi(bool with_grinding, bool use_chunk_cb) {
     verify_zc_and_lc_cpu(fx, zc_p, lc_p, shat_ab, shat_c, ch_v);
     (void)q_eval;
 
-    flock_cuda_free_union_proof(&out);
-    flock_cuda_union_ctx_free(ctx);
-    std::printf("  PASS! proof_bytes=%llu (prefix=%llu), total_ms=%.2f\n",
+    std::printf("  PASS! proof_bytes=%llu (prefix=%llu), total=%.2fms (commit=%.2f zc=%.2f lc=%.2f wire=%.2f open=%.2f) vram=%.2fMiB\n",
                 (unsigned long long)out.len,
                 (unsigned long long)out.proof_byte_len,
-                (double)out.total_ns / 1e6);
+                (double)out.total_ns / 1e6,
+                (double)out.commit_ns / 1e6,
+                (double)out.zerocheck_ns / 1e6,
+                (double)out.lincheck_ns / 1e6,
+                (double)out.wiring_ns / 1e6,
+                (double)out.merged_open_ns / 1e6,
+                (double)out.peak_vram_bytes / (1024.0 * 1024.0));
+    flock_cuda_free_union_proof(&out);
+    flock_cuda_union_ctx_free(ctx);
+}
+
+static void test_open_merged_odd_area() {
+    std::printf("Running test_open_merged_odd_area (area=845 odd)...\n");
+    const uint32_t nu = 9u;
+    const uint32_t dense_m = 24u;
+    const uint32_t dense_log = dense_m - 7u; // 17
+    const uint32_t k_cols = dense_log - nu;   // 8 -> 256 cols
+
+    // Odd total area = 317*2 + 211*1 = 845 (non-power-of-two, odd!)
+    std::vector<uint64_t> heights(1ull << k_cols, 0ull);
+    heights[0] = 317ull;
+    heights[1] = 317ull;
+    heights[128] = 211ull;
+    uint64_t area = 317ull + 317ull + 211ull;
+    TEST_CHECK((area & 1ull) == 1ull, "area must be odd");
+
+    FlockPcsConfig pcs{};
+    TEST_CHECK(fast_affine::make_fast_affine_pcs_config(
+        dense_m, 6u, 64u, pcs, FLOCK_PROFILE_FAST_AFFINE), "make_fast_affine_pcs_config failed");
+    for (uint32_t i = 0; i < pcs.num_levels; i++) {
+        pcs.grinding_bits[i] = 0;
+        pcs.fold_grinding_bits[i] = 0;
+        pcs.claim_batch_grinding_bits[i] = 0;
+        pcs.consistency_batch_grinding_bits[i] = 0;
+    }
+
+    uint64_t q_len = 64ull * (1ull << pcs.initial_log_msg_cols);
+    DeterministicRng rng;
+    std::vector<F128> q_host(q_len, F128{0, 0});
+    for (uint64_t e = 0; e < area; e++) {
+        q_host[e] = F128{rng.next_u64(), rng.next_u64()};
+    }
+
+    // Build 2 RS points [x_ab, x_c] (`[dim6 | row(nu) | col(k_cols)]`) and 1 packed_direct claim
+    std::vector<std::vector<F128>> x_outers(2, std::vector<F128>(dense_log));
+    for (size_t i = 0; i < 2; i++) {
+        for (uint32_t d = 0; d < dense_log; d++) {
+            x_outers[i][d] = F128{rng.next_u64(), rng.next_u64()};
+        }
+    }
+    std::vector<std::vector<F128>> pre_shat(2, std::vector<F128>(128, F128{0, 0}));
+    for (size_t i = 0; i < 2; i++) {
+        auto eq_row = build_eq_table_hd(x_outers[i].data() + 1, nu);
+        auto eq_col = build_eq_table_hd(x_outers[i].data() + 1 + nu, k_cols);
+        uint64_t cur = 0;
+        for (size_t c = 0; c < heights.size(); c++) {
+            for (uint64_t r = 0; r < heights[c]; r++) {
+                F128 w = f128_mul_hd(eq_row[r], eq_col[c]);
+                F128 qv = q_host[cur++];
+                for (int b = 0; b < 128; b++) {
+                    uint64_t bit = (b < 64) ? ((qv.lo >> b) & 1ull) : ((qv.hi >> (b - 64)) & 1ull);
+                    if (bit) pre_shat[i][b] = f128_add_hd(pre_shat[i][b], w);
+                }
+            }
+        }
+    }
+
+    PackedDirectClaimOut pd{};
+    pd.point.resize(nu + k_cols);
+    for (auto& x : pd.point) x = F128{rng.next_u64(), rng.next_u64()};
+    {
+        auto eq_row = build_eq_table_hd(pd.point.data(), nu);
+        auto eq_col = build_eq_table_hd(pd.point.data() + nu, k_cols);
+        F128 acc{0, 0};
+        uint64_t cur = 0;
+        for (size_t c = 0; c < heights.size(); c++) {
+            for (uint64_t r = 0; r < heights[c]; r++) {
+                acc = f128_add_hd(acc, f128_mul_hd(q_host[cur++], f128_mul_hd(eq_row[r], eq_col[c])));
+            }
+        }
+        pd.value = acc;
+    }
+
+    auto raw_alloc = [](void*, void** p, size_t bytes) -> cudaError_t { return cudaMalloc(p, bytes); };
+    auto raw_free = [](void*, void* p) -> cudaError_t { return cudaFree(p); };
+    fast_affine::FastAffineAlloc alloc{nullptr, raw_alloc, raw_free};
+    cudaStream_t stream = nullptr;
+    TEST_CHECK(cudaStreamCreate(&stream) == cudaSuccess, "cudaStreamCreate failed");
+    fast_affine::FastAffinePowState pow_state{};
+    TEST_CHECK(pow_state.init() == 0, "pow_state.init failed");
+
+    F128* d_q = nullptr;
+    TEST_CHECK(cudaMalloc(&d_q, q_len * sizeof(F128)) == cudaSuccess, "cudaMalloc d_q failed");
+    TEST_CHECK(cudaMemcpy(d_q, q_host.data(), q_len * sizeof(F128), cudaMemcpyHostToDevice) == cudaSuccess, "upload d_q failed");
+
+    uint32_t c0 = pcs.initial_log_msg_cols;
+    uint32_t num_lanes = (pcs.num_lanes == 0) ? (1u << pcs.initial_k) : pcs.num_lanes;
+    uint32_t blk_log_0 = c0 + pcs.log_inv_rates[0];
+    std::vector<uint32_t> strat0;
+    if (pcs.stratified[0].num_summands > 0 && pcs.stratified[0].log_block_len == blk_log_0) {
+        strat0.assign(pcs.stratified[0].summand_depths, pcs.stratified[0].summand_depths + pcs.stratified[0].num_summands);
+    } else {
+        strat0 = fast_affine::level_schedule_decompose(pcs.queries[0], blk_log_0);
+    }
+    uint32_t cap_depth_0 = blake3_ch::stratified_cap_depth(strat0);
+    uint64_t l0_tree_nodes = 2ull * (1ull << blk_log_0) - 1ull;
+    uint8_t* d_l0_tree = nullptr;
+    TEST_CHECK(cudaMalloc(&d_l0_tree, l0_tree_nodes * 32ull) == cudaSuccess, "cudaMalloc d_l0_tree failed");
+
+    fast_affine::FastAffineL0CommitResult commit_res{};
+    TEST_CHECK(fast_affine::commit_lane_major_streaming(
+        d_q, c0, pcs.log_inv_rates[0], num_lanes, cap_depth_0,
+        d_l0_tree, commit_res, alloc, stream, true) == 0, "commit_lane_major_streaming failed");
+
+    auto moore_inv = compute_moore_inverse_hd();
+    auto sqrt_basis = compute_sqrt_basis_hd();
+    const uint8_t dom[] = "odd-area-test";
+    Blake3Challenger ch_prover(dom, sizeof(dom) - 1);
+    MergedOpenProofOut proof{};
+    OpenGrindingSchedule grind{};
+    TEST_CHECK(prove_open_batch_merged_union_gpu(
+        pcs, d_q, d_l0_tree, q_len, nu, heights,
+        x_outers, pre_shat, {pd}, moore_inv, sqrt_basis, grind,
+        ch_prover, proof, alloc, &pow_state, stream) == 0, "prove_open_batch_merged_union_gpu failed");
+
+    // Verify VirtualOpen + Multipoint + L0 independently on CPU!
+    Blake3Challenger ch_ver(dom, sizeof(dom) - 1);
+    ch_ver.observe_label("flock-merged-open-v1");
+    std::vector<F128> claims_sc(2);
+    std::vector<std::vector<F128>> eq_rdp(2);
+    for (size_t i = 0; i < 2; i++) {
+        ch_ver.observe_label("flock-ring-switch-v0");
+        std::vector<blake3_ch::ChF128> cs(128);
+        for (size_t b = 0; b < 128; b++) cs[b] = blake3_ch::ChF128{proof.ring_switches[i].s_hat_v[b].lo, proof.ring_switches[i].s_hat_v[b].hi};
+        ch_ver.observe_f128_slice(cs.data(), 128);
+        std::vector<blake3_ch::ChF128> cr(7);
+        ch_ver.sample_f128_vec(cr.data(), 7);
+        std::vector<F128> rdp(7);
+        for (int b = 0; b < 7; b++) rdp[b] = F128{cr[b].lo, cr[b].hi};
+        eq_rdp[i] = build_eq_table_hd(rdp.data(), 7);
+        auto su = tensor_algebra_transpose_hd(proof.ring_switches[i].s_hat_v);
+        F128 sc{0, 0};
+        for (size_t b = 0; b < 128; b++) sc = f128_add_hd(sc, f128_mul_hd(su[b], eq_rdp[i][b]));
+        claims_sc[i] = sc;
+    }
+    ch_ver.observe_f128(blake3_ch::ChF128{pd.value.lo, pd.value.hi});
+    std::vector<blake3_ch::ChF128> cg(3);
+    ch_ver.sample_f128_vec(cg.data(), 3);
+    std::vector<F128> gammas(3);
+    for (int i = 0; i < 3; i++) gammas[i] = F128{cg[i].lo, cg[i].hi};
+    F128 running = f128_add_hd(f128_add_hd(f128_mul_hd(gammas[0], claims_sc[0]),
+                                           f128_mul_hd(gammas[1], claims_sc[1])),
+                               f128_mul_hd(gammas[2], pd.value));
+    TEST_CHECK(proof.merged_rounds.size() == dense_log, "bad merged_rounds len");
+    std::vector<F128> rho(dense_log);
+    for (uint32_t i = 0; i < dense_log; i++) {
+        F128 g1 = proof.merged_rounds[i].first, gi = proof.merged_rounds[i].second;
+        ch_ver.observe_f128(blake3_ch::ChF128{g1.lo, g1.hi});
+        ch_ver.observe_f128(blake3_ch::ChF128{gi.lo, gi.hi});
+        auto s = ch_ver.sample_f128();
+        F128 r{s.lo, s.hi};
+        rho[i] = r;
+        F128 g0 = f128_add_hd(running, g1);
+        running = f128_add_hd(f128_add_hd(g0, f128_mul_hd(f128_add_hd(f128_add_hd(g0, g1), gi), r)),
+                              f128_mul_hd(gi, f128_mul_hd(r, r)));
+    }
+
+    Blake3Challenger ch_a = ch_ver.fork("flock-par-assist-v1");
+    ch_a.observe_label("flock-multipoint-twisted-v1");
+    for (const auto& vs : proof.frobenius.values) {
+        for (const F128& v : vs) ch_a.observe_f128(blake3_ch::ChF128{v.lo, v.hi});
+    }
+    for (const F128& v : proof.frobenius.group_values) ch_a.observe_f128(blake3_ch::ChF128{v.lo, v.hi});
+    auto sg = ch_a.sample_f128();
+    F128 gamma_mp{sg.lo, sg.hi};
+    std::vector<F128> gpow(257);
+    { F128 p = f128_one(); for (auto& x : gpow) { x = p; p = f128_mul_hd(p, gamma_mp); } }
+    F128 mp_run{0, 0};
+    for (size_t i = 0; i < 2; i++) {
+        for (size_t j = 0; j < 128; j++) mp_run = f128_add_hd(mp_run, f128_mul_hd(gpow[128 * i + j], proof.frobenius.values[i][j]));
+    }
+    mp_run = f128_add_hd(mp_run, f128_mul_hd(gpow[256], proof.frobenius.group_values[0]));
+    TEST_CHECK(proof.frobenius.rounds.size() == dense_log, "bad mp rounds len");
+    std::vector<F128> mp_pt(dense_log);
+    for (uint32_t i = 0; i < dense_log; i++) {
+        F128 g1 = proof.frobenius.rounds[i].first, gi = proof.frobenius.rounds[i].second;
+        ch_a.observe_f128(blake3_ch::ChF128{g1.lo, g1.hi});
+        ch_a.observe_f128(blake3_ch::ChF128{gi.lo, gi.hi});
+        auto sr = ch_a.sample_f128();
+        F128 r{sr.lo, sr.hi};
+        mp_pt[i] = r;
+        F128 g0 = f128_add_hd(mp_run, g1);
+        mp_run = f128_add_hd(f128_add_hd(g0, f128_mul_hd(f128_add_hd(f128_add_hd(g0, g1), gi), r)),
+                             f128_mul_hd(gi, f128_mul_hd(r, r)));
+    }
+    // Check anchor.v == mp_run! (Previously FAILED on odd area because round 0 g_inf dropped eq(rho, area)!)
+    TEST_CHECK(f128_eq(proof.frobenius.anchor.v, mp_run),
+               "ODD AREA MP BUG: frobenius.anchor.v != mp_run!");
+
+    // Check VirtualOpen target = sum c_{i,j} A_{i,j}^{2^j} + B_0 against running / q_eval
+    F128 w_total{0, 0};
+    for (size_t i = 0; i < 2; i++) {
+        std::vector<F128> scaled(128);
+        for (size_t b = 0; b < 128; b++) scaled[b] = f128_mul_hd(gammas[i], eq_rdp[i][b]);
+        auto tab = build_fold_byte_table_hd(scaled);
+        auto coeffs = linearized_coefficients_hd(tab.data(), moore_inv.data());
+        for (size_t j = 0; j < 128; j++) {
+            F128 x = proof.frobenius.values[i][j];
+            for (size_t s = 0; s < j; s++) x = f128_mul_hd(x, x);
+            w_total = f128_add_hd(w_total, f128_mul_hd(coeffs[j], x));
+        }
+    }
+    w_total = f128_add_hd(w_total, proof.frobenius.group_values[0]);
+    TEST_CHECK(f128_eq(running, f128_mul_hd(proof.q_eval, w_total)), "VirtualOpen running != q_eval * w_total");
+
+    TEST_CHECK(fast_affine::verify_affine_l0_host(
+        pcs, proof.inner, rho.data(), f128_one(), proof.q_eval, commit_res.initial_cap, ch_ver),
+        "verify_affine_l0_host failed on odd area");
+
+    cudaFree(d_l0_tree);
+    cudaFree(d_q);
+    pow_state.free();
+    cudaStreamDestroy(stream);
+    std::printf("  PASS odd-area open_merged! (area=%llu, mp_run==anchor.v verified)\n",
+                (unsigned long long)area);
 }
 
 } // namespace
@@ -965,6 +1187,7 @@ static void test_subprotocols_and_ffi(bool with_grinding, bool use_chunk_cb) {
 int main() {
     test_subprotocols_and_ffi(false, false);
     test_subprotocols_and_ffi(true, true);
+    test_open_merged_odd_area();
     std::printf("ALL UNION SUBPROTOCOL + FFI TESTS PASSED!\n");
     return 0;
 }
