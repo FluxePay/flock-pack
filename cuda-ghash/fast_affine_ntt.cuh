@@ -18,6 +18,14 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#ifndef __CUDA_ARCH__
+#include <emmintrin.h>
+#include <wmmintrin.h>
+#endif
+#define FA_HAS_X86_PCLMUL 1
+#endif
+
 #include "f128.cuh"
 #include "ntt_host.hpp"
 #include "union_ffi.h"
@@ -33,6 +41,52 @@ inline bool f128_is_zero(F128 a) { return a.lo == 0ull && a.hi == 0ull; }
 
 inline F128 f128_from_flock(FlockF128 a) { return F128{a.lo, a.hi}; }
 inline FlockF128 f128_to_flock(F128 a) { return FlockF128{a.lo, a.hi}; }
+
+#if defined(FA_HAS_X86_PCLMUL) && !defined(__CUDA_ARCH__)
+__attribute__((target("pclmul,sse2")))
+inline F128 fa_mul_host_pclmul(F128 a, F128 b) {
+    __m128i va = _mm_set_epi64x((long long)a.hi, (long long)a.lo);
+    __m128i vb = _mm_set_epi64x((long long)b.hi, (long long)b.lo);
+    __m128i poly = _mm_set_epi64x(0, 0x87LL);
+    __m128i t0 = _mm_clmulepi64_si128(va, vb, 0x00);
+    __m128i t2 = _mm_clmulepi64_si128(va, vb, 0x11);
+    __m128i t1 = _mm_xor_si128(
+        _mm_clmulepi64_si128(va, vb, 0x01),
+        _mm_clmulepi64_si128(va, vb, 0x10));
+    t1 = _mm_xor_si128(
+        t1,
+        _mm_xor_si128(_mm_slli_si128(t2, 8), _mm_clmulepi64_si128(t2, poly, 0x01)));
+    __m128i res = _mm_xor_si128(
+        t0,
+        _mm_xor_si128(_mm_slli_si128(t1, 8), _mm_clmulepi64_si128(t1, poly, 0x01)));
+    F128 out;
+    out.lo = (u64)_mm_cvtsi128_si64(res);
+    out.hi = (u64)_mm_cvtsi128_si64(_mm_srli_si128(res, 8));
+    return out;
+}
+#endif
+
+inline F128 fa_mul_host(F128 a, F128 b) {
+#if defined(FA_HAS_X86_PCLMUL) && !defined(__CUDA_ARCH__)
+#ifdef __PCLMUL__
+    return fa_mul_host_pclmul(a, b);
+#else
+    static const bool has_pclmul = __builtin_cpu_supports("pclmul");
+    if (has_pclmul) return fa_mul_host_pclmul(a, b);
+#endif
+#endif
+    return f128_mul_hd(a, b);
+}
+
+inline F128 fa_inv_host(F128 a) {
+    F128 result{1ull, 0ull};
+    F128 base = a;
+    for (int i = 0; i < 128; i++) {
+        if (i >= 1) result = fa_mul_host(result, base);
+        base = fa_mul_host(base, base);
+    }
+    return result;
+}
 
 // ---- Device F128 & LCH primitives ------------------------------------------
 
@@ -85,7 +139,7 @@ __device__ __forceinline__ F128 t_at_step_dev(
 // ---- Host novel-basis & carry-product helpers ------------------------------
 
 inline F128 next_s_host(F128 s, F128 s_at_root) {
-    return f128_add_hd(f128_mul_hd(s, s), f128_mul_hd(s_at_root, s));
+    return f128_add_hd(fa_mul_host(s, s), fa_mul_host(s_at_root, s));
 }
 
 // Port of ligerito.rs::eval_sk_at_vks(dim): length dim + 1.
@@ -111,7 +165,7 @@ inline std::vector<F128> eval_sk_at_vks_host(size_t dim) {
 }
 
 // Port of affine.rs::carry_products(dim): P_i = a_0 ... a_{i-1}, length dim + 1.
-inline std::vector<F128> carry_products_host(size_t dim) {
+inline std::vector<F128> compute_carry_products_host(size_t dim) {
     std::vector<F128> w(dim + 1);
     for (size_t i = 0; i <= dim; i++) {
         w[i] = (i < 64) ? F128{1ull << i, 0ull} : F128{0ull, 1ull << (i - 64)};
@@ -122,49 +176,93 @@ inline std::vector<F128> carry_products_host(size_t dim) {
         F128 ci = w[i];
         c.push_back(ci);
         for (size_t j = 0; j <= dim; j++) {
-            w[j] = f128_mul_hd(w[j], f128_add_hd(w[j], ci));
+            w[j] = fa_mul_host(w[j], f128_add_hd(w[j], ci));
         }
     }
     std::vector<F128> p;
     p.reserve(dim + 1);
     p.push_back(f128_one());
     for (size_t i = 0; i < dim; i++) {
-        F128 c2 = f128_mul_hd(c[i], c[i]);
-        F128 a = f128_mul_hd(c[i + 1], f128_inv_host(c2));
-        p.push_back(f128_mul_hd(p[i], a));
+        F128 c2 = fa_mul_host(c[i], c[i]);
+        F128 a = fa_mul_host(c[i + 1], fa_inv_host(c2));
+        p.push_back(fa_mul_host(p[i], a));
     }
     return p;
 }
 
-// Port of affine.rs::subspace_evals(x, count)
-inline std::vector<F128> subspace_evals_host(F128 x, size_t count) {
-    static const size_t MAX_CACHED = 48;
-    size_t dim = std::max(count, MAX_CACHED);
-    std::vector<F128> sks = eval_sk_at_vks_host(dim);
-    std::vector<F128> inv(dim);
-    for (size_t k = 0; k < dim; k++) inv[k] = f128_inv_host(sks[k]);
+inline const std::vector<F128>& carry_products_cache64() {
+    static const std::vector<F128> cache = compute_carry_products_host(64);
+    return cache;
+}
 
-    std::vector<F128> w;
-    w.reserve(count);
+inline std::vector<F128> carry_products_host(size_t dim) {
+    if (dim <= 64) {
+        const auto& cache = carry_products_cache64();
+        return std::vector<F128>(cache.begin(), cache.begin() + dim + 1);
+    }
+    return compute_carry_products_host(dim);
+}
+
+struct SubspaceConstantsCache {
+    static constexpr size_t MAX_DIM = 64;
+    std::vector<F128> sks;
+    std::vector<F128> inv;
+    SubspaceConstantsCache() {
+        sks = eval_sk_at_vks_host(MAX_DIM);
+        inv.resize(MAX_DIM);
+        for (size_t k = 0; k < MAX_DIM; k++) {
+            inv[k] = fa_inv_host(sks[k]);
+        }
+    }
+};
+
+inline const SubspaceConstantsCache& subspace_constants_cache() {
+    static const SubspaceConstantsCache cache;
+    return cache;
+}
+
+// Port of affine.rs::subspace_evals(x, count), writing directly into w_out[0..count).
+inline void subspace_evals_into_host(F128 x, size_t count, F128* w_out) {
+    if (count == 0) return;
+    if (count <= SubspaceConstantsCache::MAX_DIM) {
+        const auto& cache = subspace_constants_cache();
+        F128 s = x;
+        for (size_t k = 0; k < count; k++) {
+            if (k > 0) s = next_s_host(s, cache.sks[k - 1]);
+            w_out[k] = fa_mul_host(s, cache.inv[k]);
+        }
+        return;
+    }
+    std::vector<F128> sks = eval_sk_at_vks_host(count);
     F128 s = x;
     for (size_t k = 0; k < count; k++) {
         if (k > 0) s = next_s_host(s, sks[k - 1]);
-        w.push_back(f128_mul_hd(s, inv[k]));
+        w_out[k] = fa_mul_host(s, fa_inv_host(sks[k]));
     }
+}
+
+// Port of affine.rs::subspace_evals(x, count)
+inline std::vector<F128> subspace_evals_host(F128 x, size_t count) {
+    std::vector<F128> w(count);
+    subspace_evals_into_host(x, count, w.data());
     return w;
 }
 
-inline std::vector<F128> novel_basis_evals_from_w_host(const F128* w, size_t w_len) {
-    std::vector<F128> tab;
-    tab.reserve((size_t)1 << w_len);
-    tab.push_back(f128_one());
+inline void novel_basis_evals_from_w_into_host(const F128* w, size_t w_len, F128* tab) {
+    tab[0] = f128_one();
+    size_t len = 1;
     for (size_t b = 0; b < w_len; b++) {
         F128 wb = w[b];
-        size_t len = tab.size();
         for (size_t i = 0; i < len; i++) {
-            tab.push_back(f128_mul_hd(tab[i], wb));
+            tab[len + i] = fa_mul_host(tab[i], wb);
         }
+        len <<= 1;
     }
+}
+
+inline std::vector<F128> novel_basis_evals_from_w_host(const F128* w, size_t w_len) {
+    std::vector<F128> tab((size_t)1 << w_len);
+    novel_basis_evals_from_w_into_host(w, w_len, tab.data());
     return tab;
 }
 
@@ -173,8 +271,15 @@ inline std::vector<F128> novel_basis_evals_host(F128 x, size_t len) {
     size_t v = (len > 1) ? (len - 1) : 0;
     while (v > 0) { bits++; v >>= 1; }
     if (len <= 1) bits = 0;
-    std::vector<F128> w = subspace_evals_host(x, bits);
-    std::vector<F128> tab = novel_basis_evals_from_w_host(w.data(), bits);
+    F128 w_stack[64];
+    std::vector<F128> w_heap;
+    F128* w_ptr = w_stack;
+    if (bits > 64) {
+        w_heap.resize(bits);
+        w_ptr = w_heap.data();
+    }
+    subspace_evals_into_host(x, bits, w_ptr);
+    std::vector<F128> tab = novel_basis_evals_from_w_host(w_ptr, bits);
     tab.resize(len);
     return tab;
 }
@@ -190,8 +295,8 @@ inline std::vector<F128> build_eq_table_host(const F128* point, size_t d) {
         out.resize(2 * len);
         for (size_t i = 0; i < len; i++) {
             F128 val = out[i];
-            out[i + len] = f128_mul_hd(val, r);
-            out[i] = f128_mul_hd(val, opr);
+            out[i + len] = fa_mul_host(val, r);
+            out[i] = fa_mul_host(val, opr);
         }
     }
     return out;
@@ -203,7 +308,7 @@ inline F128 t_at_host(Getter&& g, size_t len, size_t m, const std::vector<F128>&
     uint32_t tz = (uint32_t)__builtin_ctzll((unsigned long long)m);
     size_t j = m + ((size_t)1 << tz) - 1;
     F128 sum = (j < len) ? f128_add_hd(g(m - 1), g(j)) : g(m - 1);
-    return (tz == 0) ? sum : f128_mul_hd(p[tz], sum);
+    return (tz == 0) ? sum : fa_mul_host(p[tz], sum);
 }
 
 // Port of affine.rs::split_correction
@@ -222,7 +327,7 @@ inline void split_correction_host(
         F128 e = f128_one();
         for (size_t i = 0; i < b; i++) {
             F128 fac = ((j >> i) & 1) ? z[i] : f128_add_hd(f128_one(), z[i]);
-            e = f128_mul_hd(e, fac);
+            e = fa_mul_host(e, fac);
         }
         low_eq[j] = e;
     }
@@ -237,9 +342,9 @@ inline void split_correction_host(
         }
         F128 overflow = f128_zero();
         for (size_t j = half; j < lo + win.size(); j++) {
-            overflow = f128_add_hd(overflow, f128_mul_hd(win[j - lo], low_eq[j - half]));
+            overflow = f128_add_hd(overflow, fa_mul_host(win[j - lo], low_eq[j - half]));
         }
-        out[s] = f128_add_hd(out[s], f128_mul_hd(z[b], overflow));
+        out[s] = f128_add_hd(out[s], fa_mul_host(z[b], overflow));
     }
 }
 
@@ -268,7 +373,7 @@ inline std::vector<F128> shifted_eq_functionals_host(
         split_correction_host(std::move(win), b, z, p, out);
         std::vector<F128> next(half);
         for (size_t j = 0; j < half; j++) {
-            next[j] = f128_add_hd(cur[j], f128_mul_hd(zb, f128_add_hd(cur[j], cur[j + half])));
+            next[j] = f128_add_hd(cur[j], fa_mul_host(zb, f128_add_hd(cur[j], cur[j + half])));
         }
         cur = std::move(next);
     }
@@ -277,7 +382,7 @@ inline std::vector<F128> shifted_eq_functionals_host(
     for (size_t s = 0; s <= max_s; s++) {
         F128 dot = f128_zero();
         for (size_t i = 0; i < xs.size() && i < eq.size(); i++) {
-            dot = f128_add_hd(dot, f128_mul_hd(xs[i], eq[i]));
+            dot = f128_add_hd(dot, fa_mul_host(xs[i], eq[i]));
         }
         out[s] = f128_add_hd(out[s], dot);
         size_t len = xs.size();
@@ -294,29 +399,37 @@ inline std::vector<F128> shifted_eq_functionals_host(
 inline F128 fold_claim_host(const F128 g[6], F128 alpha, F128 beta, F128 r) {
     F128 e0 = f128_add_hd(f128_one(), r);
     auto pair = [&](F128 x, F128 y) {
-        return f128_add_hd(f128_mul_hd(e0, x), f128_mul_hd(r, y));
+        return f128_add_hd(fa_mul_host(e0, x), fa_mul_host(r, y));
     };
     F128 p0 = pair(g[0], g[1]);
-    F128 p1 = f128_mul_hd(alpha, pair(g[2], g[3]));
-    F128 p2 = f128_mul_hd(beta, pair(g[4], g[5]));
+    F128 p1 = fa_mul_host(alpha, pair(g[2], g[3]));
+    F128 p2 = fa_mul_host(beta, pair(g[4], g[5]));
     return f128_add_hd(f128_add_hd(p0, p1), p2);
 }
 
-// Port of affine.rs::row_weights
+// Port of affine.rs::row_weights (into caller-provided buffer of length 2^gammas.size())
+inline void row_weights_into_host(
+    const std::vector<std::pair<F128, F128>>& gammas,
+    F128 x,
+    F128* tab)
+{
+    tab[0] = f128_one();
+    size_t len = 1;
+    for (const auto& ab : gammas) {
+        F128 g = f128_add_hd(ab.first, fa_mul_host(ab.second, x));
+        for (size_t i = 0; i < len; i++) {
+            tab[len + i] = fa_mul_host(tab[i], g);
+        }
+        len <<= 1;
+    }
+}
+
 inline std::vector<F128> row_weights_host(
     const std::vector<std::pair<F128, F128>>& gammas,
     F128 x)
 {
-    std::vector<F128> tab;
-    tab.reserve((size_t)1 << gammas.size());
-    tab.push_back(f128_one());
-    for (const auto& ab : gammas) {
-        F128 g = f128_add_hd(ab.first, f128_mul_hd(ab.second, x));
-        size_t len = tab.size();
-        for (size_t i = 0; i < len; i++) {
-            tab.push_back(f128_mul_hd(tab[i], g));
-        }
-    }
+    std::vector<F128> tab((size_t)1 << gammas.size());
+    row_weights_into_host(gammas, x, tab.data());
     return tab;
 }
 
@@ -331,19 +444,51 @@ inline F128 consistency_value_host(
     size_t log_cols)
 {
     F128 x{q, 0ull};
-    std::vector<F128> omega = row_weights_host(gammas, x);
+    F128 omega_stack[256];
+    std::vector<F128> omega_heap;
+    size_t full_omega_len = (size_t)1 << gammas.size();
+    F128* omega = omega_stack;
+    if (full_omega_len > 256) {
+        omega_heap.resize(full_omega_len);
+        omega = omega_heap.data();
+    }
+    row_weights_into_host(gammas, x, omega);
     F128 folded = f128_zero();
     for (size_t i = 0; i < row_len; i++) {
-        folded = f128_add_hd(folded, f128_mul_hd(row[i], omega[i]));
+        folded = f128_add_hd(folded, fa_mul_host(row[i], omega[i]));
     }
     if (overflow_len == 0) return folded;
-    std::vector<F128> w = subspace_evals_host(x, log_cols + 1);
-    std::vector<F128> low = novel_basis_evals_host(x, overflow_len);
+
+    size_t bits = 0;
+    size_t v = (overflow_len > 1) ? (overflow_len - 1) : 0;
+    while (v > 0) { bits++; v >>= 1; }
+    if (overflow_len <= 1) bits = 0;
+
+    size_t need_w = std::max(log_cols + 1, bits);
+    F128 w_stack[65];
+    std::vector<F128> w_heap;
+    F128* w = w_stack;
+    if (need_w > 65) {
+        w_heap.resize(need_w);
+        w = w_heap.data();
+    }
+    subspace_evals_into_host(x, need_w, w);
+
+    size_t low_pow = (size_t)1 << bits;
+    F128 low_stack[256];
+    std::vector<F128> low_heap;
+    F128* low = low_stack;
+    if (low_pow > 256) {
+        low_heap.resize(low_pow);
+        low = low_heap.data();
+    }
+    novel_basis_evals_from_w_into_host(w, bits, low);
+
     F128 tail = f128_zero();
     for (size_t i = 0; i < overflow_len; i++) {
-        tail = f128_add_hd(tail, f128_mul_hd(overflow[i], low[i]));
+        tail = f128_add_hd(tail, fa_mul_host(overflow[i], low[i]));
     }
-    return f128_add_hd(folded, f128_mul_hd(w[log_cols], tail));
+    return f128_add_hd(folded, fa_mul_host(w[log_cols], tail));
 }
 
 // Port of affine.rs::batched_consistency
@@ -364,7 +509,7 @@ inline F128 batched_consistency_host(
         F128 cv = consistency_value_host(
             opened_rows_flat + i * row_len, row_len,
             queries[i], gammas, overflow, overflow_len, log_cols);
-        acc = f128_add_hd(acc, f128_mul_hd(weights[i], cv));
+        acc = f128_add_hd(acc, fa_mul_host(weights[i], cv));
     }
     return acc;
 }

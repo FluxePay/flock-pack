@@ -15,7 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
+#include <mutex>
 #include <numeric>
 #include <utility>
 #include <vector>
@@ -47,21 +47,76 @@ namespace fast_affine {
         }                                                                      \
     } while (0)
 
-// Host TwiddleTable + Device buffer pair, built on demand (no global static
-// circuit state; scoped per prove call or small read-only twiddle table).
+static TwiddleTable build_twiddle_table_fast(int L) {
+    TwiddleTable tt;
+    tt.L = L;
+    if (L <= 0) return tt;
+    std::vector<std::vector<F128>> evals;
+    evals.reserve(L);
+    {
+        std::vector<F128> basis(L);
+        for (int i = 0; i < L; i++) {
+            basis[i] = (i < 64) ? F128{1ull << i, 0ull} : F128{0ull, 1ull << (i - 64)};
+        }
+        evals.push_back(std::move(basis));
+    }
+    for (int i = 1; i < L; i++) {
+        const std::vector<F128>& prev = evals[i - 1];
+        std::vector<F128> row;
+        row.reserve(prev.size() - 1);
+        for (size_t k = 1; k < prev.size(); k++) {
+            row.push_back(fa_mul_host(prev[k], f128_add_hd(prev[k], prev[0])));
+        }
+        evals.push_back(std::move(row));
+    }
+    for (auto& row : evals) {
+        F128 inv = fa_inv_host(row[0]);
+        for (auto& v : row) v = fa_mul_host(v, inv);
+    }
+    tt.off.resize(L);
+    int total = 0;
+    for (int l = 0; l < L; l++) { tt.off[l] = total; total += l; }
+    tt.data.resize(total);
+    for (int l = 0; l < L; l++) {
+        const std::vector<F128>& row = evals[L - l - 1];
+        for (int j = 0; j < l; j++) tt.data[tt.off[l] + j] = row[1 + j];
+    }
+    return tt;
+}
+
+static const TwiddleTable& cached_twiddle_table(int k_code) {
+    static std::mutex mu;
+    static std::vector<TwiddleTable> cache;
+    static std::vector<bool> ready;
+    std::lock_guard<std::mutex> lk(mu);
+    if (k_code < 0) k_code = 0;
+    if ((size_t)k_code >= cache.size()) {
+        cache.resize((size_t)k_code + 1);
+        ready.resize((size_t)k_code + 1, false);
+    }
+    if (!ready[k_code]) {
+        cache[k_code] = build_twiddle_table_fast(k_code);
+        ready[k_code] = true;
+    }
+    return cache[k_code];
+}
+
+// Cached host TwiddleTable + per-call device buffer pair.
 struct DevTwiddles {
-    TwiddleTable host;
+    const TwiddleTable* host = nullptr;
+    TwiddleTable owned_fallback;
     F128* d_tw = nullptr;
 
     int init(int k_code, const FastAffineAlloc& alloc, cudaStream_t stream) {
-        host = build_twiddle_table(k_code);
-        if (host.data.empty()) {
+        host = (k_code <= 48) ? &cached_twiddle_table(k_code)
+                              : &(owned_fallback = build_twiddle_table_fast(k_code));
+        if (host->data.empty()) {
             d_tw = nullptr;
             return 0;
         }
-        FA_ALLOC(alloc, &d_tw, host.data.size() * sizeof(F128));
-        FA_CK(cudaMemcpyAsync(d_tw, host.data.data(),
-                              host.data.size() * sizeof(F128),
+        FA_ALLOC(alloc, &d_tw, host->data.size() * sizeof(F128));
+        FA_CK(cudaMemcpyAsync(d_tw, host->data.data(),
+                              host->data.size() * sizeof(F128),
                               cudaMemcpyHostToDevice, stream));
         return 0;
     }
@@ -2284,9 +2339,9 @@ static int materialize_lanes_device(
                 size_t len = a.size();
                 std::vector<F128> r(len + 1);
                 for (size_t q = 0; q <= len; q++) {
-                    F128 base = (q < len) ? f128_add_hd(a[q], f128_mul_hd(ab.first, b[q])) : f128_zero();
+                    F128 base = (q < len) ? f128_add_hd(a[q], fa_mul_host(ab.first, b[q])) : f128_zero();
                     F128 tv = t_at_host([&](size_t idx) { return b[idx]; }, len, q, p);
-                    r[q] = f128_add_hd(base, f128_mul_hd(ab.second, tv));
+                    r[q] = f128_add_hd(base, fa_mul_host(ab.second, tv));
                 }
                 next_rows.push_back(std::move(r));
             }
@@ -2308,7 +2363,7 @@ static int materialize_lanes_device(
         h_rc[j].beta = gammas[j].second;
         h_rc[j].alpha_beta = f128_add_hd(gammas[j].first, gammas[j].second);
         for (size_t z = 0; z < 64 && z < p.size(); z++) {
-            h_rc[j].beta_p[z] = f128_mul_hd(gammas[j].second, p[z]);
+            h_rc[j].beta_p[z] = fa_mul_host(gammas[j].second, p[z]);
         }
     }
 
@@ -2392,7 +2447,7 @@ static int materialize_lanes_device(
                 } else {
                     F128 v1 = (pos < len) ? at(x1, pos) : f128_zero();
                     F128 tv = t_at_host([&](size_t q) { return at(x1, (uint64_t)q); }, (size_t)len, (size_t)pos, p);
-                    F128 val = f128_add_hd(v0, f128_add_hd(f128_mul_hd(gammas[j].first, v1), f128_mul_hd(gammas[j].second, tv)));
+                    F128 val = f128_add_hd(v0, f128_add_hd(fa_mul_host(gammas[j].first, v1), fa_mul_host(gammas[j].second, tv)));
                     row_ov.push_back(val);
                 }
             }
@@ -2513,7 +2568,7 @@ int prove_affine_l0(
     }
 
     std::vector<F128> rows = build_eq_table_host(point + c0, k0);
-    for (F128& w : rows) w = f128_mul_hd(w, gamma);
+    for (F128& w : rows) w = fa_mul_host(w, gamma);
     F128 claim = target;
 
     for (uint32_t o = 0; o < cfg.ood_samples[0]; o++) {
@@ -2524,7 +2579,7 @@ int prove_affine_l0(
         std::vector<F128> ood_rows = build_eq_table_host(pt.data(), k0);
         F128 y = f128_zero();
         for (uint32_t m = 0; m < full_lanes; m++) {
-            y = f128_add_hd(y, f128_mul_hd(ood_rows[m], stats[m][0]));
+            y = f128_add_hd(y, fa_mul_host(ood_rows[m], stats[m][0]));
         }
         challenger.observe_f128(blake3_ch::ChF128{y.lo, y.hi});
         out_proof.ood_values.push_back(y);
@@ -2536,9 +2591,9 @@ int prove_affine_l0(
         if (rc != 0) { if (!pow_state) local_pow.free(); return rc; }
         out_proof.claim_batch_grinding_nonces.push_back(nonce);
 
-        claim = f128_add_hd(claim, f128_mul_hd(beta, y));
+        claim = f128_add_hd(claim, fa_mul_host(beta, y));
         for (uint32_t m = 0; m < full_lanes; m++) {
-            rows[m] = f128_add_hd(rows[m], f128_mul_hd(beta, ood_rows[m]));
+            rows[m] = f128_add_hd(rows[m], fa_mul_host(beta, ood_rows[m]));
         }
     }
 
@@ -2550,12 +2605,12 @@ int prove_affine_l0(
         for (uint32_t m = 0; m < half; m++) {
             F128 w0 = rows[2 * m], w1 = rows[2 * m + 1];
             F128 u0 = stats[2 * m][0], u1 = stats[2 * m + 1][0], u2 = stats[2 * m + 1][1];
-            g[0] = f128_add_hd(g[0], f128_mul_hd(w0, u0));
-            g[1] = f128_add_hd(g[1], f128_mul_hd(w1, u0));
-            g[2] = f128_add_hd(g[2], f128_mul_hd(w0, u1));
-            g[3] = f128_add_hd(g[3], f128_mul_hd(w1, u1));
-            g[4] = f128_add_hd(g[4], f128_mul_hd(w0, u2));
-            g[5] = f128_add_hd(g[5], f128_mul_hd(w1, u2));
+            g[0] = f128_add_hd(g[0], fa_mul_host(w0, u0));
+            g[1] = f128_add_hd(g[1], fa_mul_host(w1, u0));
+            g[2] = f128_add_hd(g[2], fa_mul_host(w0, u1));
+            g[3] = f128_add_hd(g[3], fa_mul_host(w1, u1));
+            g[4] = f128_add_hd(g[4], fa_mul_host(w0, u2));
+            g[5] = f128_add_hd(g[5], fa_mul_host(w1, u2));
         }
         assert(f128_eq(f128_add_hd(g[0], g[3]), claim) && "L0 grid must split claim");
         std::array<F128, 5> sent = {g[0], g[1], g[2], g[4], g[5]};
@@ -2581,11 +2636,11 @@ int prove_affine_l0(
             for (size_t s = 0; s + 1 < s0.size(); s++) {
                 next_stats[m][s] = f128_add_hd(
                     s0[s],
-                    f128_add_hd(f128_mul_hd(alpha, s1[s]), f128_mul_hd(beta, s1[s + 1])));
+                    f128_add_hd(fa_mul_host(alpha, s1[s]), fa_mul_host(beta, s1[s + 1])));
             }
             next_rows[m] = f128_add_hd(
                 rows[2 * m],
-                f128_mul_hd(rr, f128_add_hd(rows[2 * m], rows[2 * m + 1])));
+                fa_mul_host(rr, f128_add_hd(rows[2 * m], rows[2 * m + 1])));
         }
         stats = std::move(next_stats);
         rows = std::move(next_rows);
@@ -2851,7 +2906,7 @@ int prove_affine_l0(
                 return (int)FLOCK_CUDA_ERR_CUDA;
             }
             rc = launch_interleaved_ntt_inplace(
-                d_cw_next, tw_next.d_tw, tw_next.host,
+                d_cw_next, tw_next.d_tw, *tw_next.host,
                 (int)rate_next, (int)k_code_next, (int)lanes_next, stream);
             tw_next.free(alloc);
             if (rc != 0) {
@@ -2920,7 +2975,7 @@ int prove_affine_l0(
             if (cudaGetLastError() != cudaSuccess) {
                 alloc.free(d_cw_next); alloc.free(d_tree_next); free_all(); return (int)FLOCK_CUDA_ERR_CUDA;
             }
-            claim = f128_add_hd(claim, f128_mul_hd(beta, y));
+            claim = f128_add_hd(claim, fa_mul_host(beta, y));
         }
 
         // Queries & consistency challenge on prev.
@@ -3005,18 +3060,24 @@ int prove_affine_l0(
 
         {
             std::vector<F128> wts = build_eq_table_host(alpha.data(), alpha.size());
-            std::map<uint64_t, F128> acc;
+            std::vector<std::pair<uint64_t, F128>> qw(queries.size());
             for (size_t i = 0; i < queries.size(); i++) {
-                auto it = acc.emplace(queries[i], wts[i]);
-                if (!it.second) it.first->second = f128_add_hd(it.first->second, wts[i]);
+                qw[i] = {queries[i], wts[i]};
             }
+            std::sort(qw.begin(), qw.end(), [](const auto& a, const auto& b) {
+                return a.first < b.first;
+            });
             std::vector<uint64_t> u_pos;
             std::vector<F128> u_wts;
-            u_pos.reserve(acc.size());
-            u_wts.reserve(acc.size());
-            for (const auto& kv : acc) {
-                u_pos.push_back(kv.first);
-                u_wts.push_back(kv.second);
+            u_pos.reserve(qw.size());
+            u_wts.reserve(qw.size());
+            for (const auto& kv : qw) {
+                if (!u_pos.empty() && u_pos.back() == kv.first) {
+                    u_wts.back() = f128_add_hd(u_wts.back(), kv.second);
+                } else {
+                    u_pos.push_back(kv.first);
+                    u_wts.push_back(kv.second);
+                }
             }
             if (cudaMemcpyAsync(d_ind_pos, u_pos.data(), u_pos.size() * sizeof(uint64_t),
                                 cudaMemcpyHostToDevice, stream) != cudaSuccess ||
@@ -3043,7 +3104,7 @@ int prove_affine_l0(
             uint64_t blocks_ind = (half_ind + 255ull) / 256ull;
             for (int layer = log_blk - 1; layer >= 0; layer--) {
                 fa_transposed_ntt_layer_kernel<<<(unsigned)blocks_ind, 256, 0, stream>>>(
-                    d_ind_basis, tw_ind.d_tw + tw_ind.host.off[layer], layer, log_blk);
+                    d_ind_basis, tw_ind.d_tw + tw_ind.host->off[layer], layer, log_blk);
                 if (cudaGetLastError() != cudaSuccess) {
                     tw_ind.free(alloc); free_all(); return (int)FLOCK_CUDA_ERR_CUDA;
                 }
@@ -3061,7 +3122,7 @@ int prove_affine_l0(
         fa_axpy_kernel<<<(unsigned)((msg_len + 255ull) / 256ull), 256, 0, stream>>>(
             d_w, d_ind_basis, beta, msg_len);
         if (cudaGetLastError() != cudaSuccess) { free_all(); return (int)FLOCK_CUDA_ERR_CUDA; }
-        claim = f128_add_hd(claim, f128_mul_hd(beta, enforced));
+        claim = f128_add_hd(claim, fa_mul_host(beta, enforced));
 
         out_proof.overflows.push_back(std::move(overflow));
     }
@@ -3331,7 +3392,7 @@ bool verify_affine_l0_host(
             return false;
         }
         F128 beta{beta_ch.lo, beta_ch.hi};
-        claim = f128_add_hd(claim, f128_mul_hd(beta, y));
+        claim = f128_add_hd(claim, fa_mul_host(beta, y));
         contexts.push_back(Ctx{true, log_n, std::move(full_pt), 0, {}, {}, beta});
     }
 
@@ -3388,7 +3449,7 @@ bool verify_affine_l0_host(
                 std::vector<F128> nb = novel_basis_evals_host(x, proof.yr.size());
                 F128 enc = f128_zero();
                 for (size_t i = 0; i < proof.yr.size(); i++) {
-                    enc = f128_add_hd(enc, f128_mul_hd(proof.yr[i], nb[i]));
+                    enc = f128_add_hd(enc, fa_mul_host(proof.yr[i], nb[i]));
                 }
                 F128 cv = consistency_value_host(
                     op.opened_rows_flat.data() + qi * (size_t)op.row_len,
@@ -3401,45 +3462,53 @@ bool verify_affine_l0_host(
             std::rotate(rotated.begin(), rotated.begin() + c0, rotated.end());
             F128 prefix = gamma;
             for (size_t i = 0; i < all_rs.size(); i++) {
-                prefix = f128_mul_hd(prefix, f128_add_hd(f128_one(), f128_add_hd(rotated[i], all_rs[i])));
+                prefix = fa_mul_host(prefix, f128_add_hd(f128_one(), f128_add_hd(rotated[i], all_rs[i])));
             }
             std::vector<F128> w = build_eq_table_host(rotated.data() + all_rs.size(), c);
-            for (F128& val : w) val = f128_mul_hd(val, prefix);
+            for (F128& val : w) val = fa_mul_host(val, prefix);
 
             for (const auto& ctx : contexts) {
                 size_t fixed_off = log_n - ctx.dim;
                 if (ctx.is_ood) {
                     F128 pfx = ctx.beta;
                     for (size_t i = 0; i < all_rs.size() - fixed_off; i++) {
-                        pfx = f128_mul_hd(
+                        pfx = fa_mul_host(
                             pfx, f128_add_hd(f128_one(), f128_add_hd(ctx.point[i], all_rs[fixed_off + i])));
                     }
                     std::vector<F128> eq_r = build_eq_table_host(ctx.point.data() + (all_rs.size() - fixed_off), c);
                     for (size_t i = 0; i < w.size(); i++) {
-                        w[i] = f128_add_hd(w[i], f128_mul_hd(pfx, eq_r[i]));
+                        w[i] = f128_add_hd(w[i], fa_mul_host(pfx, eq_r[i]));
                     }
                 } else {
                     std::vector<F128> wts = build_eq_table_host(ctx.alpha.data(), ctx.alpha.size());
                     size_t n_fixed = all_rs.size() - fixed_off;
+                    F128 wk_stack[64];
+                    std::vector<F128> wk_heap;
+                    F128* wk = wk_stack;
+                    if (ctx.log_cols > 64) {
+                        wk_heap.resize(ctx.log_cols);
+                        wk = wk_heap.data();
+                    }
+                    std::vector<F128> tab((size_t)1 << c);
                     for (size_t qi = 0; qi < ctx.queries.size(); qi++) {
-                        std::vector<F128> wk = subspace_evals_host(F128{ctx.queries[qi], 0ull}, ctx.log_cols);
-                        F128 pfx = f128_mul_hd(ctx.beta, wts[qi]);
+                        subspace_evals_into_host(F128{ctx.queries[qi], 0ull}, ctx.log_cols, wk);
+                        F128 pfx = fa_mul_host(ctx.beta, wts[qi]);
                         for (size_t i = 0; i < n_fixed; i++) {
                             F128 fac = f128_add_hd(
                                 f128_one(),
-                                f128_mul_hd(all_rs[fixed_off + i], f128_add_hd(f128_one(), wk[i])));
-                            pfx = f128_mul_hd(pfx, fac);
+                                fa_mul_host(all_rs[fixed_off + i], f128_add_hd(f128_one(), wk[i])));
+                            pfx = fa_mul_host(pfx, fac);
                         }
-                        std::vector<F128> tab = novel_basis_evals_from_w_host(wk.data() + n_fixed, c);
+                        novel_basis_evals_from_w_into_host(wk + n_fixed, c, tab.data());
                         for (size_t i = 0; i < w.size(); i++) {
-                            w[i] = f128_add_hd(w[i], f128_mul_hd(pfx, tab[i]));
+                            w[i] = f128_add_hd(w[i], fa_mul_host(pfx, tab[i]));
                         }
                     }
                 }
             }
             F128 residual_claim = f128_zero();
             for (size_t i = 0; i < ((size_t)1 << c); i++) {
-                residual_claim = f128_add_hd(residual_claim, f128_mul_hd(proof.yr[i], w[i]));
+                residual_claim = f128_add_hd(residual_claim, fa_mul_host(proof.yr[i], w[i]));
             }
             return f128_eq(residual_claim, claim)
                 && ood_i == proof.ood_values.size()
@@ -3478,7 +3547,7 @@ bool verify_affine_l0_host(
                 return false;
             }
             F128 beta{beta_ch.lo, beta_ch.hi};
-            claim = f128_add_hd(claim, f128_mul_hd(beta, y));
+            claim = f128_add_hd(claim, fa_mul_host(beta, y));
             contexts.push_back(Ctx{true, c, std::move(pt), 0, {}, {}, beta});
         }
 
@@ -3516,7 +3585,7 @@ bool verify_affine_l0_host(
             return false;
         }
         F128 beta{beta_ch.lo, beta_ch.hi};
-        claim = f128_add_hd(claim, f128_mul_hd(beta, enforced));
+        claim = f128_add_hd(claim, fa_mul_host(beta, enforced));
         contexts.push_back(Ctx{false, c, {}, c, std::move(queries), std::move(alpha), beta});
         prev_cap = &cap;
     }

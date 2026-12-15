@@ -4,6 +4,7 @@
 //   3. Pruned L0 query recomputation vs full-codeword row extraction + lane stats
 //   4. Recursive L1..L4 prove_affine_l0 (m=24, m=26, m=29, m=33 5-level L0..L4)
 //      with streaming == materialized bit-identity, PoW verification, and tamper rejection
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -81,6 +82,25 @@ static bool eq_proofs(const FastAffineProof& a, const FastAffineProof& b) {
 
 // 1. FastAffine additive NTT vs direct novel-basis polynomial evaluation + X*g check.
 static int test_ntt_vs_direct_poly() {
+    {
+        auto xs = gen_det_f128(64, 0xABCD1234ull);
+        for (size_t i = 0; i + 1 < xs.size(); i++) {
+            F128 got = fa_mul_host(xs[i], xs[i + 1]);
+            F128 ref = f128_mul_hd(xs[i], xs[i + 1]);
+            if (!f128_eq(got, ref)) {
+                fprintf(stderr, "FAIL fa_mul_host != f128_mul_hd at i=%zu\n", i);
+                return 1;
+            }
+        }
+        auto p12 = carry_products_host(12);
+        auto p32 = carry_products_host(32);
+        for (size_t i = 0; i <= 12; i++) {
+            if (!f128_eq(p12[i], p32[i])) {
+                fprintf(stderr, "FAIL carry_products prefix mismatch at i=%zu\n", i);
+                return 1;
+            }
+        }
+    }
     struct Case { uint32_t log_dim; uint32_t rate; uint32_t lanes; uint32_t live; };
     const Case cases[] = {
         {4, 1, 4, 4},
@@ -123,7 +143,7 @@ static int test_ntt_vs_direct_poly() {
             for (uint32_t l = 0; l < cs.lanes; l++) {
                 F128 want = f128_zero();
                 for (uint64_t col = 0; col < D; col++) {
-                    want = f128_add_hd(want, f128_mul_hd(h_q[(size_t)l * D + col], nb[col]));
+                    want = f128_add_hd(want, fa_mul_host(h_q[(size_t)l * D + col], nb[col]));
                 }
                 F128 got = h_cw[(size_t)pos * cs.lanes + l];
                 if (!f128_eq(got, want)) {
@@ -149,9 +169,9 @@ static int test_ntt_vs_direct_poly() {
             F128 x{pos, 0ull};
             auto nb = novel_basis_evals_host(x, len + 1);
             F128 eg = f128_zero(), etg = f128_zero();
-            for (size_t i = 0; i < len; i++) eg = f128_add_hd(eg, f128_mul_hd(g[i], nb[i]));
-            for (size_t i = 0; i <= len; i++) etg = f128_add_hd(etg, f128_mul_hd(tg[i], nb[i]));
-            if (!f128_eq(etg, f128_mul_hd(x, eg))) {
+            for (size_t i = 0; i < len; i++) eg = f128_add_hd(eg, fa_mul_host(g[i], nb[i]));
+            for (size_t i = 0; i <= len; i++) etg = f128_add_hd(etg, fa_mul_host(tg[i], nb[i]));
+            if (!f128_eq(etg, fa_mul_host(x, eg))) {
                 fprintf(stderr, "FAIL T*g(x) != x*g(x) at pos=%llu\n", (unsigned long long)pos);
                 return 1;
             }
@@ -336,12 +356,12 @@ static int run_end_to_end_case(uint32_t m, uint32_t initial_k, uint32_t num_lane
         F128 dot = f128_zero();
         const F128* ql = h_q.data() + (size_t)l * D;
         for (uint64_t col = 0; col < D; col++) {
-            dot = f128_add_hd(dot, f128_mul_hd(ql[col], eq_col[col]));
+            dot = f128_add_hd(dot, fa_mul_host(ql[col], eq_col[col]));
         }
         seeded_stats[l] = dot;
-        target = f128_add_hd(target, f128_mul_hd(dot, eq_row[l]));
+        target = f128_add_hd(target, fa_mul_host(dot, eq_row[l]));
     }
-    target = f128_mul_hd(target, gamma);
+    target = fa_mul_host(target, gamma);
 
     F128* d_q = nullptr;
     uint8_t* d_tree = nullptr;
@@ -466,18 +486,43 @@ static int run_end_to_end_case(uint32_t m, uint32_t initial_k, uint32_t num_lane
 }
 
 int main() {
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](clk::time_point t0) -> double {
+        return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    };
+    auto t_all = clk::now();
+
+    auto t0 = clk::now();
     if (test_ntt_vs_direct_poly() != 0) return 1;
+    printf("  [time 1/4: %.1f ms]\n", ms_since(t0));
+
+    t0 = clk::now();
     if (test_streaming_commit_vs_materialized() != 0) return 1;
+    printf("  [time 2/4: %.1f ms]\n", ms_since(t0));
+
+    t0 = clk::now();
     if (test_pruned_queries_and_lane_stats() != 0) return 1;
+    printf("  [time 3/4: %.1f ms]\n", ms_since(t0));
 
     // m=24 (2 levels L0..L1, 46 lanes), m=26 (3 levels L0..L2, 60 lanes),
     // m=29 (4 levels L0..L3, 29 lanes), m=33 (5 levels L0..L4, 60 lanes — same
     // 5-level rates &[1,3,5,7,9] and (4,c) shapes as m=36!).
+    t0 = clk::now();
     if (run_end_to_end_case(24, 6, 46, 41, true) != 0) return 1;
-    if (run_end_to_end_case(26, 6, 60, 52, true) != 0) return 1;
-    if (run_end_to_end_case(29, 5, 29, 25, true) != 0) return 1;
-    if (run_end_to_end_case(33, 6, 60, 56, false) != 0) return 1;
+    printf("  [time 4/4 m=24: %.1f ms]\n", ms_since(t0));
 
-    printf("ALL FAST_AFFINE_PCS TESTS PASSED\n");
+    t0 = clk::now();
+    if (run_end_to_end_case(26, 6, 60, 52, true) != 0) return 1;
+    printf("  [time 4/4 m=26: %.1f ms]\n", ms_since(t0));
+
+    t0 = clk::now();
+    if (run_end_to_end_case(29, 5, 29, 25, true) != 0) return 1;
+    printf("  [time 4/4 m=29: %.1f ms]\n", ms_since(t0));
+
+    t0 = clk::now();
+    if (run_end_to_end_case(33, 6, 60, 56, false) != 0) return 1;
+    printf("  [time 4/4 m=33: %.1f ms]\n", ms_since(t0));
+
+    printf("ALL FAST_AFFINE_PCS TESTS PASSED (total %.1f ms)\n", ms_since(t_all));
     return 0;
 }
