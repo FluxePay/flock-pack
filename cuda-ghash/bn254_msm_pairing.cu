@@ -80,8 +80,11 @@ struct Bn254Workspace {
     BufSlot miller_lines;
     BufSlot miller_prods;
     BufSlot miller_terms;
+    BufSlot miller_plan;
     BufSlot miller_partials;
     BufSlot miller_acc;
+    BufSlot val_c;
+    BufSlot val_first_bad;
 
     void release_all() {
         bases_a.release();
@@ -112,8 +115,11 @@ struct Bn254Workspace {
         miller_lines.release();
         miller_prods.release();
         miller_terms.release();
+        miller_plan.release();
         miller_partials.release();
         miller_acc.release();
+        val_c.release();
+        val_first_bad.release();
     }
 };
 
@@ -1004,6 +1010,11 @@ __device__ inline void miller_eval_step(
     }
 }
 
+struct MillerAccumPlan {
+    uint32_t acc_offset;
+    uint32_t acc_count;
+};
+
 __global__ void miller_accumulate_kernel(
     const G1Affine* __restrict__ d_g1,
     const uint8_t* __restrict__ d_g2_inf,
@@ -1011,17 +1022,26 @@ __global__ void miller_accumulate_kernel(
     uint32_t num_g2,
     uint64_t m,
     const Bn254MillerProductDesc* __restrict__ d_prods,
+    const MillerAccumPlan* __restrict__ d_plan,
     uint32_t num_prods,
+    uint32_t total_threads,
     const Bn254MillerTermDesc* __restrict__ d_terms,
-    uint32_t num_acc_per_prod,
     Fp12* __restrict__ d_partials)
 {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t total_threads = num_prods * num_acc_per_prod;
     if (tid >= total_threads) return;
 
-    uint32_t prod_id = tid / num_acc_per_prod;
-    uint32_t acc_id = tid % num_acc_per_prod;
+    uint32_t prod_id = 0;
+    for (uint32_t p = 0; p < num_prods; p++) {
+        MillerAccumPlan pl = d_plan[p];
+        if (tid >= pl.acc_offset && tid < pl.acc_offset + pl.acc_count) {
+            prod_id = p;
+            break;
+        }
+    }
+    MillerAccumPlan pl = d_plan[prod_id];
+    uint32_t acc_id = tid - pl.acc_offset;
+    uint32_t acc_count = pl.acc_count;
     Bn254MillerProductDesc pdesc = d_prods[prod_id];
 
     if (pdesc.term_count == 0 || acc_id >= m) {
@@ -1035,16 +1055,16 @@ __global__ void miller_accumulate_kernel(
     int step = 0;
     for (int i = 63; i >= 0; i--) {
         if (i != 63) f = fp12_sqr(f);
-        miller_eval_step(step++, line_stride, num_g2, m, acc_id, num_acc_per_prod,
+        miller_eval_step(step++, line_stride, num_g2, m, acc_id, acc_count,
                          d_g1, d_g2_inf, d_lines, pdesc, d_terms, f);
         if (ate_loop_bit(i) != 0) {
-            miller_eval_step(step++, line_stride, num_g2, m, acc_id, num_acc_per_prod,
+            miller_eval_step(step++, line_stride, num_g2, m, acc_id, acc_count,
                              d_g1, d_g2_inf, d_lines, pdesc, d_terms, f);
         }
     }
-    miller_eval_step(step++, line_stride, num_g2, m, acc_id, num_acc_per_prod,
+    miller_eval_step(step++, line_stride, num_g2, m, acc_id, acc_count,
                      d_g1, d_g2_inf, d_lines, pdesc, d_terms, f);
-    miller_eval_step(step++, line_stride, num_g2, m, acc_id, num_acc_per_prod,
+    miller_eval_step(step++, line_stride, num_g2, m, acc_id, acc_count,
                      d_g1, d_g2_inf, d_lines, pdesc, d_terms, f);
 
     d_partials[tid] = f;
@@ -1052,19 +1072,49 @@ __global__ void miller_accumulate_kernel(
 
 __global__ void miller_reduce_kernel(
     const Fp12* __restrict__ d_partials,
+    const MillerAccumPlan* __restrict__ d_plan,
     uint32_t num_prods,
-    uint32_t num_acc_per_prod,
     Fp12* __restrict__ d_acc)
 {
-    uint32_t prod_id = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ Fp12 s_red[64];
+    uint32_t prod_id = blockIdx.x;
     if (prod_id >= num_prods) return;
+    uint32_t tx = threadIdx.x;
+    MillerAccumPlan pl = d_plan[prod_id];
 
-    Fp12 acc = d_acc[prod_id];
-    const Fp12* base = d_partials + (uint64_t)prod_id * num_acc_per_prod;
-    for (uint32_t i = 0; i < num_acc_per_prod; i++) {
-        acc = fp12_mul(acc, base[i]);
+    Fp12 local = fp12_one();
+    const Fp12* base = d_partials + pl.acc_offset;
+    for (uint32_t i = tx; i < pl.acc_count; i += 64U) {
+        local = fp12_mul(local, base[i]);
     }
-    d_acc[prod_id] = acc;
+    s_red[tx] = local;
+    __syncthreads();
+
+    for (uint32_t s = 32U; s > 0U; s >>= 1U) {
+        if (tx < s) {
+            s_red[tx] = fp12_mul(s_red[tx], s_red[tx + s]);
+        }
+        __syncthreads();
+    }
+    if (tx == 0U) {
+        d_acc[prod_id] = fp12_mul(d_acc[prod_id], s_red[0]);
+    }
+}
+
+__global__ void validate_groth16_proofs_kernel(
+    const G1Affine* __restrict__ d_a,
+    const G2Affine* __restrict__ d_b,
+    const G1Affine* __restrict__ d_c,
+    uint64_t len,
+    unsigned long long* __restrict__ d_first_bad)
+{
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= len) return;
+    if (!g1_is_valid_point(d_a[idx]) ||
+        !g2_is_valid_point(d_b[idx]) ||
+        !g1_is_valid_point(d_c[idx])) {
+        atomicMin(d_first_bad, (unsigned long long)idx);
+    }
 }
 
 __global__ void miller_init_acc_kernel(Fp12* d_acc, uint32_t num_prods) {
@@ -1599,14 +1649,47 @@ int32_t bn254_cuda_miller_products(
         }
     }
 
-    // Cap EllCoeff line buffer at ~256 MiB per batch so transient VRAM stays small.
+    // Adaptive EllCoeff line buffer: 4 GiB on >= 40 GiB GPUs (1-shot Pass 1 at N=65536),
+    // 1 GiB on 32 GiB GPUs so transient VRAM stays well under 32 GiB.
     const size_t bytes_per_g2_elem = (size_t)NUM_MILLER_LINES * sizeof(EllCoeff); // 91 * 192 = 17,472 B
-    const size_t target_line_bytes = 256ULL * 1024ULL * 1024ULL;
+    size_t vram_free = 0, vram_total = 0;
+    size_t target_line_bytes = 1024ULL * 1024ULL * 1024ULL;
+    if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess && vram_total >= (40ULL << 30)) {
+        target_line_bytes = 4096ULL * 1024ULL * 1024ULL;
+    }
     uint64_t batch_cap = (uint64_t)(target_line_bytes / ((size_t)num_g2_vecs * bytes_per_g2_elem));
     if (batch_cap == 0) batch_cap = 1;
     uint64_t max_m = std::min(len, batch_cap);
-    uint32_t num_acc_per_prod = (uint32_t)std::min<uint64_t>(max_m, 512ULL);
-    if (num_acc_per_prod == 0) num_acc_per_prod = 1;
+
+    // Load-balanced accumulator plan: assign accumulators proportional to each product's
+    // term_count to saturate all SMs (~49k threads) with balanced per-thread work.
+    uint64_t active_terms = 0;
+    for (uint32_t p = 0; p < num_products; p++) active_terms += products[p].term_count;
+    uint64_t base_acc = 512ULL;
+    if (active_terms > 0) {
+        const uint64_t target_threads = 49152ULL;
+        base_acc = (target_threads + active_terms - 1ULL) / active_terms;
+        if (base_acc < 256ULL) base_acc = 256ULL;
+        base_acc = ((base_acc + 63ULL) / 64ULL) * 64ULL;
+    }
+    std::vector<MillerAccumPlan> h_plan(num_products);
+    uint32_t total_acc_threads = 0;
+    for (uint32_t p = 0; p < num_products; p++) {
+        uint32_t tc = products[p].term_count;
+        uint32_t acc_cnt = 0;
+        if (tc > 0) {
+            uint64_t desired = base_acc * (uint64_t)tc;
+            if (desired > max_m) desired = max_m;
+            if (desired == 0) desired = 1;
+            acc_cnt = (uint32_t)desired;
+        }
+        h_plan[p] = MillerAccumPlan{total_acc_threads, acc_cnt};
+        total_acc_threads += acc_cnt;
+    }
+    if (total_acc_threads == 0) {
+        for (uint32_t i = 0; i < num_products; i++) out_products[i] = fp12_one();
+        return BN254_CUDA_OK;
+    }
 
     std::lock_guard<std::mutex> lock(g_pool_mutex);
     if (num_g1_vecs > 0) {
@@ -1616,13 +1699,15 @@ int32_t bn254_cuda_miller_products(
     CHECK_CUDA(g_ws.miller_g2_inf.ensure((size_t)num_g2_vecs * max_m * sizeof(uint8_t)));
     CHECK_CUDA(g_ws.miller_lines.ensure((size_t)num_g2_vecs * max_m * bytes_per_g2_elem));
     CHECK_CUDA(g_ws.miller_prods.ensure((size_t)num_products * sizeof(Bn254MillerProductDesc)));
+    CHECK_CUDA(g_ws.miller_plan.ensure((size_t)num_products * sizeof(MillerAccumPlan)));
     if (total_terms > 0) {
         CHECK_CUDA(g_ws.miller_terms.ensure((size_t)total_terms * sizeof(Bn254MillerTermDesc)));
     }
-    CHECK_CUDA(g_ws.miller_partials.ensure((size_t)num_products * num_acc_per_prod * sizeof(Fp12)));
+    CHECK_CUDA(g_ws.miller_partials.ensure((size_t)total_acc_threads * sizeof(Fp12)));
     CHECK_CUDA(g_ws.miller_acc.ensure((size_t)num_products * sizeof(Fp12)));
 
     CHECK_CUDA(cudaMemcpy(g_ws.miller_prods.ptr, products, num_products * sizeof(Bn254MillerProductDesc), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(g_ws.miller_plan.ptr, h_plan.data(), num_products * sizeof(MillerAccumPlan), cudaMemcpyHostToDevice));
     if (total_terms > 0) {
         CHECK_CUDA(cudaMemcpy(g_ws.miller_terms.ptr, terms, total_terms * sizeof(Bn254MillerTermDesc), cudaMemcpyHostToDevice));
     }
@@ -1655,7 +1740,6 @@ int32_t bn254_cuda_miller_products(
             (EllCoeff*)g_ws.miller_lines.ptr);
         CHECK_CUDA(cudaGetLastError());
 
-        uint32_t total_acc_threads = num_products * num_acc_per_prod;
         uint32_t miller_grid = (total_acc_threads + 127U) / 128U;
         miller_accumulate_kernel<<<miller_grid, 128>>>(
             (const G1Affine*)g_ws.miller_g1.ptr,
@@ -1663,15 +1747,17 @@ int32_t bn254_cuda_miller_products(
             (const EllCoeff*)g_ws.miller_lines.ptr,
             num_g2_vecs, m,
             (const Bn254MillerProductDesc*)g_ws.miller_prods.ptr,
+            (const MillerAccumPlan*)g_ws.miller_plan.ptr,
             num_products,
+            total_acc_threads,
             (const Bn254MillerTermDesc*)g_ws.miller_terms.ptr,
-            num_acc_per_prod,
             (Fp12*)g_ws.miller_partials.ptr);
         CHECK_CUDA(cudaGetLastError());
 
-        miller_reduce_kernel<<<(num_products + 127U) / 128U, 128>>>(
+        miller_reduce_kernel<<<num_products, 64>>>(
             (const Fp12*)g_ws.miller_partials.ptr,
-            num_products, num_acc_per_prod,
+            (const MillerAccumPlan*)g_ws.miller_plan.ptr,
+            num_products,
             (Fp12*)g_ws.miller_acc.ptr);
         CHECK_CUDA(cudaGetLastError());
     }
@@ -1680,9 +1766,52 @@ int32_t bn254_cuda_miller_products(
     return BN254_CUDA_OK;
 }
 
+int32_t bn254_cuda_validate_groth16_proofs(
+    const Bn254G1Affine* a,
+    const Bn254G2Affine* b,
+    const Bn254G1Affine* c,
+    uint64_t len,
+    uint64_t* first_bad_idx)
+{
+    if (!first_bad_idx) return BN254_CUDA_ERR_NULL_PTR;
+    *first_bad_idx = len;
+    if (len == 0) return BN254_CUDA_OK;
+    if (!a || !b || !c) return BN254_CUDA_ERR_NULL_PTR;
+
+    std::lock_guard<std::mutex> lock(g_pool_mutex);
+    CHECK_CUDA(g_ws.bases_a.ensure(len * sizeof(G1Affine)));
+    CHECK_CUDA(g_ws.bases_b.ensure(len * sizeof(G2Affine)));
+    CHECK_CUDA(g_ws.val_c.ensure(len * sizeof(G1Affine)));
+    CHECK_CUDA(g_ws.val_first_bad.ensure(sizeof(unsigned long long)));
+
+    unsigned long long init_val = (unsigned long long)len;
+    CHECK_CUDA(cudaMemcpy(g_ws.bases_a.ptr, a, len * sizeof(G1Affine), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(g_ws.bases_b.ptr, b, len * sizeof(G2Affine), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(g_ws.val_c.ptr, c, len * sizeof(G1Affine), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(g_ws.val_first_bad.ptr, &init_val, sizeof(unsigned long long), cudaMemcpyHostToDevice));
+
+    uint32_t grid = (uint32_t)((len + 127ULL) / 128ULL);
+    validate_groth16_proofs_kernel<<<grid, 128>>>(
+        (const G1Affine*)g_ws.bases_a.ptr,
+        (const G2Affine*)g_ws.bases_b.ptr,
+        (const G1Affine*)g_ws.val_c.ptr,
+        len,
+        (unsigned long long*)g_ws.val_first_bad.ptr);
+    CHECK_CUDA(cudaGetLastError());
+
+    unsigned long long result = init_val;
+    CHECK_CUDA(cudaMemcpy(&result, g_ws.val_first_bad.ptr, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+    *first_bad_idx = (uint64_t)result;
+    return BN254_CUDA_OK;
+}
+
 void bn254_cuda_release_workspace(void) {
     std::lock_guard<std::mutex> lock(g_pool_mutex);
     cudaDeviceSynchronize();
+    size_t vram_free = 0, vram_total = 0;
+    if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess && vram_total >= (48ULL << 30)) {
+        return;
+    }
     g_ws.release_all();
 }
 

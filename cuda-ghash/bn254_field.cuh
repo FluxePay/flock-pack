@@ -101,6 +101,44 @@ BN254_HD Fr fr_r2() {
 // ============================================================================
 
 BN254_HD void cond_sub_mod(u64 a[4], const u64 m[4]) {
+#ifdef __CUDA_ARCH__
+    u32 a0 = (u32)a[0], a1 = (u32)(a[0] >> 32);
+    u32 a2 = (u32)a[1], a3 = (u32)(a[1] >> 32);
+    u32 a4 = (u32)a[2], a5 = (u32)(a[2] >> 32);
+    u32 a6 = (u32)a[3], a7 = (u32)(a[3] >> 32);
+    u32 m0 = (u32)m[0], m1 = (u32)(m[0] >> 32);
+    u32 m2 = (u32)m[1], m3 = (u32)(m[1] >> 32);
+    u32 m4 = (u32)m[2], m5 = (u32)(m[2] >> 32);
+    u32 m6 = (u32)m[3], m7 = (u32)(m[3] >> 32);
+    u32 d0, d1, d2, d3, d4, d5, d6, d7, mask;
+    asm volatile(
+        "sub.cc.u32 %0, %9, %17;\n\t"
+        "subc.cc.u32 %1, %10, %18;\n\t"
+        "subc.cc.u32 %2, %11, %19;\n\t"
+        "subc.cc.u32 %3, %12, %20;\n\t"
+        "subc.cc.u32 %4, %13, %21;\n\t"
+        "subc.cc.u32 %5, %14, %22;\n\t"
+        "subc.cc.u32 %6, %15, %23;\n\t"
+        "subc.cc.u32 %7, %16, %24;\n\t"
+        "subc.u32 %8, 0, 0;\n\t"
+        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3),
+          "=&r"(d4), "=&r"(d5), "=&r"(d6), "=&r"(d7), "=&r"(mask)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
+          "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7));
+    u32 nmask = ~mask;
+    a0 = (d0 & nmask) | (a0 & mask);
+    a1 = (d1 & nmask) | (a1 & mask);
+    a2 = (d2 & nmask) | (a2 & mask);
+    a3 = (d3 & nmask) | (a3 & mask);
+    a4 = (d4 & nmask) | (a4 & mask);
+    a5 = (d5 & nmask) | (a5 & mask);
+    a6 = (d6 & nmask) | (a6 & mask);
+    a7 = (d7 & nmask) | (a7 & mask);
+    a[0] = (u64)a0 | ((u64)a1 << 32);
+    a[1] = (u64)a2 | ((u64)a3 << 32);
+    a[2] = (u64)a4 | ((u64)a5 << 32);
+    a[3] = (u64)a6 | ((u64)a7 << 32);
+#else
     u64 d[4];
     u64 borrow = 0;
     BN254_UNROLL
@@ -119,9 +157,39 @@ BN254_HD void cond_sub_mod(u64 a[4], const u64 m[4]) {
     for (int i = 0; i < 4; i++) {
         a[i] = (d[i] & ~mask) | (a[i] & mask);
     }
+#endif
 }
 
 BN254_HD void mod_add_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 m[4]) {
+#ifdef __CUDA_ARCH__
+    u32 a0 = (u32)a[0], a1 = (u32)(a[0] >> 32);
+    u32 a2 = (u32)a[1], a3 = (u32)(a[1] >> 32);
+    u32 a4 = (u32)a[2], a5 = (u32)(a[2] >> 32);
+    u32 a6 = (u32)a[3], a7 = (u32)(a[3] >> 32);
+    u32 b0 = (u32)b[0], b1 = (u32)(b[0] >> 32);
+    u32 b2 = (u32)b[1], b3 = (u32)(b[1] >> 32);
+    u32 b4 = (u32)b[2], b5 = (u32)(b[2] >> 32);
+    u32 b6 = (u32)b[3], b7 = (u32)(b[3] >> 32);
+    u32 s0, s1, s2, s3, s4, s5, s6, s7;
+    asm volatile(
+        "add.cc.u32 %0, %8, %16;\n\t"
+        "addc.cc.u32 %1, %9, %17;\n\t"
+        "addc.cc.u32 %2, %10, %18;\n\t"
+        "addc.cc.u32 %3, %11, %19;\n\t"
+        "addc.cc.u32 %4, %12, %20;\n\t"
+        "addc.cc.u32 %5, %13, %21;\n\t"
+        "addc.cc.u32 %6, %14, %22;\n\t"
+        "addc.u32 %7, %15, %23;\n\t"
+        : "=&r"(s0), "=&r"(s1), "=&r"(s2), "=&r"(s3),
+          "=&r"(s4), "=&r"(s5), "=&r"(s6), "=&r"(s7)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
+          "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5), "r"(b6), "r"(b7));
+    out[0] = (u64)s0 | ((u64)s1 << 32);
+    out[1] = (u64)s2 | ((u64)s3 << 32);
+    out[2] = (u64)s4 | ((u64)s5 << 32);
+    out[3] = (u64)s6 | ((u64)s7 << 32);
+    cond_sub_mod(out, m);
+#else
     u128 carry = 0;
     BN254_UNROLL
     for (int i = 0; i < 4; i++) {
@@ -130,9 +198,57 @@ BN254_HD void mod_add_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 
         carry = s >> 64;
     }
     cond_sub_mod(out, m);
+#endif
 }
 
 BN254_HD void mod_sub_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 m[4]) {
+#ifdef __CUDA_ARCH__
+    u32 a0 = (u32)a[0], a1 = (u32)(a[0] >> 32);
+    u32 a2 = (u32)a[1], a3 = (u32)(a[1] >> 32);
+    u32 a4 = (u32)a[2], a5 = (u32)(a[2] >> 32);
+    u32 a6 = (u32)a[3], a7 = (u32)(a[3] >> 32);
+    u32 b0 = (u32)b[0], b1 = (u32)(b[0] >> 32);
+    u32 b2 = (u32)b[1], b3 = (u32)(b[1] >> 32);
+    u32 b4 = (u32)b[2], b5 = (u32)(b[2] >> 32);
+    u32 b6 = (u32)b[3], b7 = (u32)(b[3] >> 32);
+    u32 d0, d1, d2, d3, d4, d5, d6, d7, mask;
+    asm volatile(
+        "sub.cc.u32 %0, %9, %17;\n\t"
+        "subc.cc.u32 %1, %10, %18;\n\t"
+        "subc.cc.u32 %2, %11, %19;\n\t"
+        "subc.cc.u32 %3, %12, %20;\n\t"
+        "subc.cc.u32 %4, %13, %21;\n\t"
+        "subc.cc.u32 %5, %14, %22;\n\t"
+        "subc.cc.u32 %6, %15, %23;\n\t"
+        "subc.cc.u32 %7, %16, %24;\n\t"
+        "subc.u32 %8, 0, 0;\n\t"
+        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3),
+          "=&r"(d4), "=&r"(d5), "=&r"(d6), "=&r"(d7), "=&r"(mask)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
+          "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5), "r"(b6), "r"(b7));
+    u32 m0 = ((u32)m[0]) & mask, m1 = ((u32)(m[0] >> 32)) & mask;
+    u32 m2 = ((u32)m[1]) & mask, m3 = ((u32)(m[1] >> 32)) & mask;
+    u32 m4 = ((u32)m[2]) & mask, m5 = ((u32)(m[2] >> 32)) & mask;
+    u32 m6 = ((u32)m[3]) & mask, m7 = ((u32)(m[3] >> 32)) & mask;
+    u32 r0, r1, r2, r3, r4, r5, r6, r7;
+    asm volatile(
+        "add.cc.u32 %0, %8, %16;\n\t"
+        "addc.cc.u32 %1, %9, %17;\n\t"
+        "addc.cc.u32 %2, %10, %18;\n\t"
+        "addc.cc.u32 %3, %11, %19;\n\t"
+        "addc.cc.u32 %4, %12, %20;\n\t"
+        "addc.cc.u32 %5, %13, %21;\n\t"
+        "addc.cc.u32 %6, %14, %22;\n\t"
+        "addc.u32 %7, %15, %23;\n\t"
+        : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+          "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
+        : "r"(d0), "r"(d1), "r"(d2), "r"(d3), "r"(d4), "r"(d5), "r"(d6), "r"(d7),
+          "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7));
+    out[0] = (u64)r0 | ((u64)r1 << 32);
+    out[1] = (u64)r2 | ((u64)r3 << 32);
+    out[2] = (u64)r4 | ((u64)r5 << 32);
+    out[3] = (u64)r6 | ((u64)r7 << 32);
+#else
     u64 d[4];
     u64 borrow = 0;
     BN254_UNROLL
@@ -154,6 +270,7 @@ BN254_HD void mod_sub_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 
         out[i] = (u64)s;
         carry = s >> 64;
     }
+#endif
 }
 
 BN254_HD void mod_neg_raw(const u64 a[4], u64 out[4], const u64 m[4]) {
@@ -161,6 +278,34 @@ BN254_HD void mod_neg_raw(const u64 a[4], u64 out[4], const u64 m[4]) {
         out[0] = out[1] = out[2] = out[3] = 0ULL;
         return;
     }
+#ifdef __CUDA_ARCH__
+    u32 a0 = (u32)a[0], a1 = (u32)(a[0] >> 32);
+    u32 a2 = (u32)a[1], a3 = (u32)(a[1] >> 32);
+    u32 a4 = (u32)a[2], a5 = (u32)(a[2] >> 32);
+    u32 a6 = (u32)a[3], a7 = (u32)(a[3] >> 32);
+    u32 m0 = (u32)m[0], m1 = (u32)(m[0] >> 32);
+    u32 m2 = (u32)m[1], m3 = (u32)(m[1] >> 32);
+    u32 m4 = (u32)m[2], m5 = (u32)(m[2] >> 32);
+    u32 m6 = (u32)m[3], m7 = (u32)(m[3] >> 32);
+    u32 r0, r1, r2, r3, r4, r5, r6, r7;
+    asm volatile(
+        "sub.cc.u32 %0, %8, %16;\n\t"
+        "subc.cc.u32 %1, %9, %17;\n\t"
+        "subc.cc.u32 %2, %10, %18;\n\t"
+        "subc.cc.u32 %3, %11, %19;\n\t"
+        "subc.cc.u32 %4, %12, %20;\n\t"
+        "subc.cc.u32 %5, %13, %21;\n\t"
+        "subc.cc.u32 %6, %14, %22;\n\t"
+        "subc.u32 %7, %15, %23;\n\t"
+        : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
+          "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
+        : "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7),
+          "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7));
+    out[0] = (u64)r0 | ((u64)r1 << 32);
+    out[1] = (u64)r2 | ((u64)r3 << 32);
+    out[2] = (u64)r4 | ((u64)r5 << 32);
+    out[3] = (u64)r6 | ((u64)r7 << 32);
+#else
     u64 borrow = 0;
     BN254_UNROLL
     for (int i = 0; i < 4; i++) {
@@ -173,10 +318,93 @@ BN254_HD void mod_neg_raw(const u64 a[4], u64 out[4], const u64 m[4]) {
         out[i] = r;
         borrow = b1 + b2;
     }
+#endif
 }
 
 // CIOS Montgomery multiplication: valid for 254-bit modulus (2*m < 2^255).
 BN254_HD void cios_mul_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 m[4], u64 inv) {
+#ifdef __CUDA_ARCH__
+    u32 a0 = (u32)a[0], a1 = (u32)(a[0] >> 32);
+    u32 a2 = (u32)a[1], a3 = (u32)(a[1] >> 32);
+    u32 a4 = (u32)a[2], a5 = (u32)(a[2] >> 32);
+    u32 a6 = (u32)a[3], a7 = (u32)(a[3] >> 32);
+    u32 b32[8] = {
+        (u32)b[0], (u32)(b[0] >> 32), (u32)b[1], (u32)(b[1] >> 32),
+        (u32)b[2], (u32)(b[2] >> 32), (u32)b[3], (u32)(b[3] >> 32)
+    };
+    u32 m0 = (u32)m[0], m1 = (u32)(m[0] >> 32);
+    u32 m2 = (u32)m[1], m3 = (u32)(m[1] >> 32);
+    u32 m4 = (u32)m[2], m5 = (u32)(m[2] >> 32);
+    u32 m6 = (u32)m[3], m7 = (u32)(m[3] >> 32);
+    u32 inv32 = (u32)inv;
+    u32 t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0, t7 = 0;
+
+    BN254_UNROLL
+    for (int i = 0; i < 8; i++) {
+        u32 bi = b32[i];
+        u32 t8 = 0, tmp = 0;
+        asm volatile(
+            "mad.lo.cc.u32 %0, %9, %17, %0;\n\t"
+            "madc.lo.cc.u32 %1, %10, %17, %1;\n\t"
+            "madc.lo.cc.u32 %2, %11, %17, %2;\n\t"
+            "madc.lo.cc.u32 %3, %12, %17, %3;\n\t"
+            "madc.lo.cc.u32 %4, %13, %17, %4;\n\t"
+            "madc.lo.cc.u32 %5, %14, %17, %5;\n\t"
+            "madc.lo.cc.u32 %6, %15, %17, %6;\n\t"
+            "madc.lo.cc.u32 %7, %16, %17, %7;\n\t"
+            "addc.u32 %8, 0, 0;\n\t"
+            "mad.hi.cc.u32 %1, %9, %17, %1;\n\t"
+            "madc.hi.cc.u32 %2, %10, %17, %2;\n\t"
+            "madc.hi.cc.u32 %3, %11, %17, %3;\n\t"
+            "madc.hi.cc.u32 %4, %12, %17, %4;\n\t"
+            "madc.hi.cc.u32 %5, %13, %17, %5;\n\t"
+            "madc.hi.cc.u32 %6, %14, %17, %6;\n\t"
+            "madc.hi.cc.u32 %7, %15, %17, %7;\n\t"
+            "madc.hi.u32 %8, %16, %17, %8;\n\t"
+            : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3),
+              "+&r"(t4), "+&r"(t5), "+&r"(t6), "+&r"(t7),
+              "=&r"(t8)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+              "r"(a4), "r"(a5), "r"(a6), "r"(a7),
+              "r"(bi));
+        u32 k = t0 * inv32;
+        asm volatile(
+            "mad.lo.cc.u32 %9, %18, %10, %0;\n\t"
+            "madc.lo.cc.u32 %1, %18, %11, %1;\n\t"
+            "madc.lo.cc.u32 %2, %18, %12, %2;\n\t"
+            "madc.lo.cc.u32 %3, %18, %13, %3;\n\t"
+            "madc.lo.cc.u32 %4, %18, %14, %4;\n\t"
+            "madc.lo.cc.u32 %5, %18, %15, %5;\n\t"
+            "madc.lo.cc.u32 %6, %18, %16, %6;\n\t"
+            "madc.lo.cc.u32 %7, %18, %17, %7;\n\t"
+            "addc.u32 %8, %8, 0;\n\t"
+            "mad.hi.cc.u32 %0, %18, %10, %1;\n\t"
+            "madc.hi.cc.u32 %1, %18, %11, %2;\n\t"
+            "madc.hi.cc.u32 %2, %18, %12, %3;\n\t"
+            "madc.hi.cc.u32 %3, %18, %13, %4;\n\t"
+            "madc.hi.cc.u32 %4, %18, %14, %5;\n\t"
+            "madc.hi.cc.u32 %5, %18, %15, %6;\n\t"
+            "madc.hi.cc.u32 %6, %18, %16, %7;\n\t"
+            "madc.hi.u32 %7, %18, %17, %8;\n\t"
+            : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3),
+              "+&r"(t4), "+&r"(t5), "+&r"(t6), "+&r"(t7),
+              "+&r"(t8), "=&r"(tmp)
+            : "r"(m0), "r"(m1), "r"(m2), "r"(m3),
+              "r"(m4), "r"(m5), "r"(m6), "r"(m7),
+              "r"(k));
+    }
+    u64 r[4] = {
+        (u64)t0 | ((u64)t1 << 32),
+        (u64)t2 | ((u64)t3 << 32),
+        (u64)t4 | ((u64)t5 << 32),
+        (u64)t6 | ((u64)t7 << 32)
+    };
+    cond_sub_mod(r, m);
+    out[0] = r[0];
+    out[1] = r[1];
+    out[2] = r[2];
+    out[3] = r[3];
+#else
     u64 r[4] = {0, 0, 0, 0};
     BN254_UNROLL
     for (int i = 0; i < 4; i++) {
@@ -203,9 +431,18 @@ BN254_HD void cios_mul_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64
     out[1] = r[1];
     out[2] = r[2];
     out[3] = r[3];
+#endif
 }
 
 // ---- Fp Operations ----
+
+BN254_HD bool fp_is_canonical(const Fp& a) {
+    Fp m = fq_mod();
+    for (int i = 3; i >= 0; i--) {
+        if (a.limbs[i] != m.limbs[i]) return a.limbs[i] < m.limbs[i];
+    }
+    return false;
+}
 
 BN254_HD bool fp_is_zero(const Fp& a) {
     return (a.limbs[0] | a.limbs[1] | a.limbs[2] | a.limbs[3]) == 0ULL;
@@ -949,6 +1186,67 @@ BN254_DEV G2Affine psi_g2(const G2Affine& q) {
 BN254_DEV G2Affine psi2_g2(const G2Affine& q) {
     if (q.infinity) return q;
     return G2Affine{fp2_mul_fp(q.x, fp_beta()), fp2_neg(q.y), 0U, 0U};
+}
+
+BN254_DEV bool g1_is_valid_point(const G1Affine& p) {
+    if (p.infinity) return true;
+    if (!fp_is_canonical(p.x) || !fp_is_canonical(p.y)) return false;
+    if (fp_is_zero(p.x) && fp_is_zero(p.y)) return false;
+    Fp x2 = fp_sqr(p.x);
+    Fp x3 = fp_mul(x2, p.x);
+    Fp three = fp_add(fp_one(), fp_dbl(fp_one()));
+    return fp_eq(fp_sqr(p.y), fp_add(x3, three));
+}
+
+BN254_DEV bool g2_jac_eq(const G2Jac& a, const G2Jac& b) {
+    bool az = fp2_is_zero(a.z);
+    bool bz = fp2_is_zero(b.z);
+    if (az || bz) return az == bz;
+    Fp2 z1z1 = fp2_sqr(a.z);
+    Fp2 z2z2 = fp2_sqr(b.z);
+    if (!fp2_eq(fp2_mul(a.x, z2z2), fp2_mul(b.x, z1z1))) return false;
+    Fp2 s1 = fp2_mul(a.y, fp2_mul(b.z, z2z2));
+    Fp2 s2 = fp2_mul(b.y, fp2_mul(a.z, z1z1));
+    return fp2_eq(s1, s2);
+}
+
+BN254_DEV bool g2_is_valid_point(const G2Affine& q) {
+    if (q.infinity) return true;
+    if (!fp_is_canonical(q.x.c0) || !fp_is_canonical(q.x.c1) ||
+        !fp_is_canonical(q.y.c0) || !fp_is_canonical(q.y.c1)) {
+        return false;
+    }
+    if (fp2_is_zero(q.x) && fp2_is_zero(q.y)) return false;
+    Fp2 x2 = fp2_sqr(q.x);
+    Fp2 x3 = fp2_mul(x2, q.x);
+    if (!fp2_eq(fp2_sqr(q.y), fp2_add(x3, g2_coeff_b()))) return false;
+
+    const int8_t u_naf[63] = {
+        1, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, -1, 0, 1, 0, 1, 0, 1, 0, 0, 1,
+        0, 0, 0, 1, 0, -1, 0, -1, 0, -1, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 1, 0, -1, 0, 0, 1, 0, 1, 0, 0,
+        0, 1};
+    G2Affine neg_q = g2_aff_neg(q);
+    G2Jac u_q = g2_aff_to_jac(q);
+    for (int i = 61; i >= 0; i--) {
+        g2_dbl_in_place(u_q);
+        int8_t d = u_naf[i];
+        if (d > 0) {
+            g2_add_mixed_in_place(u_q, q);
+        } else if (d < 0) {
+            g2_add_mixed_in_place(u_q, neg_q);
+        }
+    }
+    G2Jac p1{fp2_mul(fp2_conj(u_q.x), twist_mul_by_q_x()),
+             fp2_mul(fp2_conj(u_q.y), twist_mul_by_q_y()),
+             fp2_conj(u_q.z)};
+    G2Jac p2{fp2_mul_fp(u_q.x, fp_beta()), fp2_neg(u_q.y), u_q.z};
+    G2Jac rhs{fp2_mul_fp(p1.x, fp_beta()), fp2_neg(p1.y), p1.z};
+    g2_dbl_in_place(rhs);
+    G2Jac lhs = u_q;
+    g2_add_mixed_in_place(lhs, q);
+    g2_add_in_place(lhs, p1);
+    g2_add_in_place(lhs, p2);
+    return g2_jac_eq(lhs, rhs);
 }
 
 // ============================================================================

@@ -209,6 +209,169 @@ pub(crate) fn vk(
     })
 }
 
+#[cfg(feature = "gpu")]
+mod gpu_validate {
+    use super::*;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Bn254Fp {
+        limbs: [u64; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Bn254Fp2 {
+        c0: Bn254Fp,
+        c1: Bn254Fp,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Bn254G1Affine {
+        x: Bn254Fp,
+        y: Bn254Fp,
+        infinity: u32,
+        _pad0: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Bn254G2Affine {
+        x: Bn254Fp2,
+        y: Bn254Fp2,
+        infinity: u32,
+        _pad0: u32,
+    }
+
+    unsafe extern "C" {
+        fn bn254_cuda_validate_groth16_proofs(
+            a: *const Bn254G1Affine,
+            b: *const Bn254G2Affine,
+            c: *const Bn254G1Affine,
+            len: u64,
+            first_bad_idx: *mut u64,
+        ) -> i32;
+    }
+
+    #[inline(always)]
+    fn fq05_to_04(v: ark_bn254::Fq) -> Fq {
+        ark04_ff::Fp(ark04_ff::BigInt((v.0).0), std::marker::PhantomData)
+    }
+
+    #[inline(always)]
+    fn g1_to_ffi(p: &ark_bn254::G1Affine) -> Bn254G1Affine {
+        if p.infinity {
+            Bn254G1Affine {
+                x: Bn254Fp { limbs: [0; 4] },
+                y: Bn254Fp { limbs: [0; 4] },
+                infinity: 1,
+                _pad0: 0,
+            }
+        } else {
+            Bn254G1Affine {
+                x: Bn254Fp { limbs: (p.x.0).0 },
+                y: Bn254Fp { limbs: (p.y.0).0 },
+                infinity: 0,
+                _pad0: 0,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn g2_to_ffi(p: &ark_bn254::G2Affine) -> Bn254G2Affine {
+        if p.infinity {
+            Bn254G2Affine {
+                x: Bn254Fp2::default(),
+                y: Bn254Fp2::default(),
+                infinity: 1,
+                _pad0: 0,
+            }
+        } else {
+            Bn254G2Affine {
+                x: Bn254Fp2 {
+                    c0: Bn254Fp { limbs: (p.x.c0.0).0 },
+                    c1: Bn254Fp { limbs: (p.x.c1.0).0 },
+                },
+                y: Bn254Fp2 {
+                    c0: Bn254Fp { limbs: (p.y.c0.0).0 },
+                    c1: Bn254Fp { limbs: (p.y.c1.0).0 },
+                },
+                infinity: 0,
+                _pad0: 0,
+            }
+        }
+    }
+
+    pub(super) fn convert_validated(
+        proofs: &[crate::groth16::Proof],
+    ) -> Option<Result<Vec<ark04_groth16::Proof<Bn254>>>> {
+        if proofs.is_empty() || flock_cuda_ffi::gpu::device_count() == 0 {
+            return None;
+        }
+        debug_assert_eq!((ark_bn254::Fq::from(7u64).0).0, (Fq::from(7u64).0).0);
+        let (a_ffi, (b_ffi, c_ffi)): (Vec<_>, (Vec<_>, Vec<_>)) = rayon::join(
+            || proofs.par_iter().map(|p| g1_to_ffi(&p.a)).collect(),
+            || {
+                rayon::join(
+                    || proofs.par_iter().map(|p| g2_to_ffi(&p.b)).collect(),
+                    || proofs.par_iter().map(|p| g1_to_ffi(&p.c)).collect(),
+                )
+            },
+        );
+        let mut first_bad: u64 = proofs.len() as u64;
+        let rc = unsafe {
+            bn254_cuda_validate_groth16_proofs(
+                a_ffi.as_ptr(),
+                b_ffi.as_ptr(),
+                c_ffi.as_ptr(),
+                proofs.len() as u64,
+                &mut first_bad,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        if (first_bad as usize) < proofs.len() {
+            let bad = &proofs[first_bad as usize];
+            if let Err(e) = G1::from_value(bad.a) {
+                return Some(Err(e));
+            }
+            if let Err(e) = G2::from_value(bad.b) {
+                return Some(Err(e));
+            }
+            if let Err(e) = G1::from_value(bad.c) {
+                return Some(Err(e));
+            }
+            return Some(Err("invalid proof"));
+        }
+        let converted = proofs
+            .par_iter()
+            .map(|p| ark04_groth16::Proof {
+                a: if p.a.infinity {
+                    G1Affine::zero()
+                } else {
+                    G1Affine::new_unchecked(fq05_to_04(p.a.x), fq05_to_04(p.a.y))
+                },
+                b: if p.b.infinity {
+                    G2Affine::zero()
+                } else {
+                    G2Affine::new_unchecked(
+                        Fq2::new(fq05_to_04(p.b.x.c0), fq05_to_04(p.b.x.c1)),
+                        Fq2::new(fq05_to_04(p.b.y.c0), fq05_to_04(p.b.y.c1)),
+                    )
+                },
+                c: if p.c.infinity {
+                    G1Affine::zero()
+                } else {
+                    G1Affine::new_unchecked(fq05_to_04(p.c.x), fq05_to_04(p.c.y))
+                },
+            })
+            .collect();
+        Some(Ok(converted))
+    }
+}
+
 /// Aggregate original ordinary Flock proofs with the reused Native prover.
 pub fn aggregate(
     trust: &super::trust::TrustedBundle,
@@ -221,6 +384,23 @@ pub fn aggregate(
     let mut t = super::transcript::NativeTranscript::new(trust, publics)?;
     // Points are checked independently in parallel; the first failure in proof
     // order is reported.
+    #[cfg(feature = "gpu")]
+    let proofs = match gpu_validate::convert_validated(proofs) {
+        Some(res) => res?,
+        None => proofs
+            .par_iter()
+            .map(|p| {
+                Ok(ark04_groth16::Proof {
+                    a: g1(G1::from_value(p.a)?),
+                    b: g2(G2::from_value(p.b)?),
+                    c: g1(G1::from_value(p.c)?),
+                })
+            })
+            .collect::<Vec<Result<_>>>()
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?,
+    };
+    #[cfg(not(feature = "gpu"))]
     let proofs = proofs
         .par_iter()
         .map(|p| {

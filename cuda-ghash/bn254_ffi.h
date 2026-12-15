@@ -182,6 +182,16 @@ int32_t bn254_cuda_miller_products(
     uint32_t total_terms,
     Bn254Fp12* out_products);
 
+// Validates `len` Groth16 proofs `(a[i], b[i], c[i])` on GPU (canonical Fp,
+// on-curve G1/G2, non-zero infinity consistency, and Dai et al. G2 subgroup).
+// Writes the smallest invalid index into `*first_bad_idx`, or `len` if all pass.
+int32_t bn254_cuda_validate_groth16_proofs(
+    const Bn254G1Affine* a,
+    const Bn254G2Affine* b,
+    const Bn254G1Affine* c,
+    uint64_t len,
+    uint64_t* first_bad_idx);
+
 void bn254_cuda_release_workspace(void);
 
 #ifdef __cplusplus
