@@ -1590,17 +1590,21 @@ fn column_bitbank_reference(q: &[F128], z_row: &[F128], n_log: usize, k_cols: us
         .into_par_iter()
         .flat_map_iter(|c| {
             let mut acc = vec![F128::ZERO; 1 << LOG_PACKING];
-            for (r, w) in q[c * n_rows..(c + 1) * n_rows].iter().enumerate() {
-                let e = eq_row[r];
-                let mut lo = w.lo;
-                while lo != 0 {
-                    acc[lo.trailing_zeros() as usize] += e;
-                    lo &= lo - 1;
-                }
-                let mut hi = w.hi;
-                while hi != 0 {
-                    acc[64 + hi.trailing_zeros() as usize] += e;
-                    hi &= hi - 1;
+            let start = c.saturating_mul(n_rows);
+            let end = start.saturating_add(n_rows).min(q.len());
+            if start < end {
+                for (r, w) in q[start..end].iter().enumerate() {
+                    let e = eq_row[r];
+                    let mut lo = w.lo;
+                    while lo != 0 {
+                        acc[lo.trailing_zeros() as usize] += e;
+                        lo &= lo - 1;
+                    }
+                    let mut hi = w.hi;
+                    while hi != 0 {
+                        acc[64 + hi.trailing_zeros() as usize] += e;
+                        hi &= hi - 1;
+                    }
                 }
             }
             acc
@@ -3292,5 +3296,28 @@ mod tests {
         let policy = OpeningGrinding::per_challenge_128();
         assert_eq!(policy.claim_batch_bits_for(1), 0);
         assert_eq!(policy.claim_batch_bits_for(2), 6);
+    }
+
+    #[test]
+    fn column_bitbank_reference_clamps_live_lane_prefix() {
+        let n_log = 3;
+        let k_cols = 3; // 8 padded columns, 8 rows each = 64 dense words
+        let n_rows = 1usize << n_log;
+        let live_words = 5 * n_rows + 3; // partial 6th lane + 2 completely dead lanes
+        let z_row = vec![
+            F128::new(11, 22),
+            F128::new(33, 44),
+            F128::new(55, 66),
+        ];
+        let q_live: Vec<F128> = (0..live_words)
+            .map(|i| F128::new((i as u64).wrapping_mul(0x9E37_79B9) ^ 1, (i as u64) + 7))
+            .collect();
+        let mut q_dense = q_live.clone();
+        q_dense.resize((1usize << k_cols) * n_rows, F128::ZERO);
+
+        assert_eq!(
+            super::column_bitbank_reference(&q_live, &z_row, n_log, k_cols),
+            super::column_bitbank_reference(&q_dense, &z_row, n_log, k_cols),
+        );
     }
 }
