@@ -615,7 +615,6 @@ fn wnaf_digits(p: &BigUint, w: usize) -> Vec<(usize, i64)> {
 }
 
 /// Precompute odd multiples `{1, 3, 5, 7, 9, 11, 13, 15} * q` for `w = 5` wNAF.
-#[allow(dead_code)]
 fn odd_multiples_5(b: &mut BooleanBuilder, q: &[Expr]) -> [Vec<Expr>; 8] {
     let n = q.len();
     let shl_to = |shift: usize, len: usize| {
