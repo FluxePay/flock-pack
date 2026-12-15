@@ -673,7 +673,7 @@ static void verify_zc_and_lc_cpu(
     TEST_CHECK(lc_ni == lc.grinding_nonces.size(), "unused lc nonces");
 
     // Verify matrix_evals relation against lc_cur (product of comb(r_ab) and z(r_ab))!
-    auto lam_lc = lagrange_weights_lambda_host(6, lc_skip);
+    auto lam_lc = lagrange_weights_s_host(6, lc_skip);
     F128 w_val{0, 0};
     for (int i = 0; i < 64; i++) w_val = f128_add_hd(w_val, f128_mul_hd(lam_lc[i], lc.z_partial[i]));
     std::reverse(lc_r.begin(), lc_r.end());

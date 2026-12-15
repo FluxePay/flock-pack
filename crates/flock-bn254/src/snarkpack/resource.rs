@@ -570,8 +570,44 @@ impl EnforcedAttempt {
     }
 }
 
+#[cfg(feature = "gpu")]
+fn gpu_admission_floor(g: &Geometry) -> Result<u64> {
+    // GPU path (m >= 24, committed_words >= 2^17): host never materializes (a, b, z)
+    // generic buffers, codewords, merkle trees, or product_gkr layers; only staged
+    // dense `q` and compact copy-class wiring metadata.
+    let q = (g.committed_words as u128)
+        .checked_mul(16)
+        .ok_or("touched payload floor overflow")?;
+    let dense_q = (g.dense_words as u128)
+        .checked_mul(16)
+        .ok_or("touched payload floor overflow")?;
+    let wiring = (g.wired_cells as u128)
+        .checked_mul(4)
+        .and_then(|x| {
+            x.checked_add(
+                (g.copy_classes as u128)
+                    .checked_add(1)?
+                    .checked_mul(4)?,
+            )
+        })
+        .ok_or("touched payload floor overflow")?;
+    let bytes = dense_q
+        .checked_add(wiring)
+        .ok_or("touched payload floor overflow")?
+        .max(q);
+    u64::try_from(bytes).map_err(|_| "touched payload floor overflow".into())
+}
+
 pub(super) fn check_floor(geometry: &Geometry, cap: u64) -> Result<()> {
-    if super::allocation_floor(geometry)? > cap {
+    #[cfg(feature = "gpu")]
+    let floor = if geometry.committed_words >= (1usize << 17) {
+        gpu_admission_floor(geometry)?
+    } else {
+        super::allocation_floor(geometry)?
+    };
+    #[cfg(not(feature = "gpu"))]
+    let floor = super::allocation_floor(geometry)?;
+    if floor > cap {
         return Err("source-proved allocation floor exceeds enforced cap; policy denial".into());
     }
     Ok(())

@@ -1016,17 +1016,24 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
     blk.cd.resize(m + 1);
     blk.starts[0].resize(nb);
     for (size_t i = 0; i < nb; i++) blk.starts[0][i] = (uint32_t)i;
+    auto shr64 = [](uint64_t v, uint32_t s) -> uint64_t {
+        return (s >= 64u) ? 0ull : (v >> s);
+    };
     for (uint32_t l = 0; l <= m; l++) {
         bool has_prev = false;
+        uint64_t prev_hi_tc = 0, prev_hi_tn = 0;
         const auto& st = blk.starts[l];
         for (size_t b = 0; b < st.size(); b++) {
             uint64_t tc = bounds[st[b]].tc, tn = bounds[st[b]].tnext;
-            uint8_t tag = (uint8_t)(((tc >> l) & 1ull) | (((tn >> l) & 1ull) << 1));
-            bool same = has_prev && (bounds[st[b]].tc >> (l + 1u)) == (bounds[st[blk.starts[l + 1].back()]].tc >> (l + 1u))
-                                 && (bounds[st[b]].tnext >> (l + 1u)) == (bounds[st[blk.starts[l + 1].back()]].tnext >> (l + 1u));
+            uint8_t tag = (uint8_t)((shr64(tc, l) & 1ull) | ((shr64(tn, l) & 1ull) << 1));
+            uint64_t hi_tc = shr64(tc, l + 1u);
+            uint64_t hi_tn = shr64(tn, l + 1u);
+            bool same = has_prev && (hi_tc == prev_hi_tc) && (hi_tn == prev_hi_tn);
             if (!same) {
                 blk.starts[l + 1].push_back(st[b]);
                 blk.first_child[l].push_back((uint32_t)b);
+                prev_hi_tc = hi_tc;
+                prev_hi_tn = hi_tn;
                 has_prev = true;
             }
             blk.cd[l].push_back(tag);
@@ -1044,9 +1051,11 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
     std::vector<Spec> merged;
     auto add_spec = [&](const std::vector<F128>& zr, const std::vector<F128>& w_bounds) {
         for (auto& m_sp : merged) {
-            bool eq = true;
-            for (size_t i = 0; i < zr.size(); i++) {
-                if (m_sp.z_row[i].lo != zr[i].lo || m_sp.z_row[i].hi != zr[i].hi) { eq = false; break; }
+            bool eq = (m_sp.z_row.size() == zr.size());
+            if (eq) {
+                for (size_t i = 0; i < zr.size(); i++) {
+                    if (m_sp.z_row[i].lo != zr[i].lo || m_sp.z_row[i].hi != zr[i].hi) { eq = false; break; }
+                }
             }
             if (eq) {
                 for (size_t i = 0; i < nb; i++) m_sp.col_w[i] = f128_add_hd(m_sp.col_w[i], w_bounds[i]);
@@ -1099,7 +1108,7 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
         st.eq4s.resize(m + 1);
         for (uint32_t l = 0; l <= m; l++) {
             F128 a = (l < merged[si].z_row.size()) ? merged[si].z_row[l] : F128{0, 0};
-            F128 b = rho[l];
+            F128 b = (l < rho.size()) ? rho[l] : F128{0, 0};
             F128 a0 = f128_add_hd(f128_one(), a), a1 = a;
             F128 b0 = f128_add_hd(f128_one(), b), b1 = b;
             st.eq4s[l] = {f128_mul_hd(a0, b0), f128_mul_hd(a1, b0), f128_mul_hd(a0, b1), f128_mul_hd(a1, b1)};
@@ -1793,14 +1802,15 @@ inline int prove_open_batch_merged_union_gpu(
         std::vector<std::pair<const F128*, const F128*>> anchor_pts(n_rs);
         std::vector<std::vector<F128>> anchor_coeffs(n_rs, std::vector<F128>(128, F128{0, 0}));
 
-        // twisted_eq_at(gpow, rho, mp_point) = sum_j gpow[j] * eq(rho^{2^-j}, mp_point)
+        // twisted_eq_at(gpow, rho_inverse_powers(rho), mp_point) = sum_j gpow[j] * eq(rho^{2^-j}, mp_point)
         F128 g_at{0, 0};
         if (n_rs > 0) {
-            F128 eq_base = eq_at_hd(rho, mp_point);
-            F128 cur = eq_base;
+            std::vector<F128> rho_cur = rho;
             for (size_t j = 0; j < 128; j++) {
-                g_at = f128_add_hd(g_at, f128_mul_hd(gpow[j], cur));
-                cur = frob_inv_hd(cur, sqrt_basis.data());
+                g_at = f128_add_hd(g_at, f128_mul_hd(gpow[j], eq_at_hd(rho_cur, mp_point)));
+                for (F128& x : rho_cur) {
+                    x = frob_inv_hd(x, sqrt_basis.data());
+                }
             }
         }
         F128 e_at = (n_g > 0) ? eq_at_hd(rho, mp_point) : F128{0, 0};

@@ -338,7 +338,7 @@ inline int union_bitbank_fold_from_dense_q_gpu(
 
     for (const auto& t : tables) {
         if (t.n_t == 0 || t.used_cols == 0) continue;
-        uint64_t z_vec_off = t.slot_prefix << t.k_log;
+        uint64_t z_vec_off = (t.padded_word_start >> nu) << 7;
         uint32_t blocks_per_col = (t.n_t >= 4096ull) ? 8u : 1u;
         unsigned grid = t.used_cols * blocks_per_col;
         lc_bitbank_fold_col_kernel<0><<<grid, 128, 0, stream>>>(
@@ -413,7 +413,8 @@ inline int prove_lincheck_union_gpu(
     if (int rc = grind_or_sample(grinding.alpha_bits, alpha)) return rc;
 
     // 2. Per-type (comb_a_t, comb_b_t) on GPU and combine into `d_comb_vec`
-    auto z_skip_weights = lagrange_weights_lambda_host(K_SKIP, zc_z_skip);
+    // Match SkipPoint::Phi8(z_skip).weights(k_skip) -> lagrange_weights_naive over S = {phi8(0..63)}!
+    auto z_skip_weights = lagrange_weights_s_host(K_SKIP, zc_z_skip);
 
     // Keep split combs in host/device for matrix_evals at step 10 (total size sum(2^k_t) is small, <= ~1M F128)
     std::vector<std::vector<F128>> host_comb_a(num_tables);
@@ -479,7 +480,7 @@ inline int prove_lincheck_union_gpu(
         F128 w_t = single ? f128_one()
                           : eq_prefix_weight_host(x_inner_rest_ab + inner,
                                                   inner_rest_len - inner, tb.slot_prefix);
-        uint64_t off = single ? 0ull : (tb.slot_prefix << tb.k_log);
+        uint64_t off = single ? 0ull : ((tb.padded_word_start >> nu) << 7);
         unsigned grid = (unsigned)std::min<uint64_t>((comb_len + 255ull) / 256ull, 2048ull);
         if (grid == 0) grid = 1;
         lc_combine_and_place_kernel<0><<<grid, 256, 0, stream>>>(
@@ -492,7 +493,7 @@ inline int prove_lincheck_union_gpu(
         if (tables[t].const_pin_col >= 0) {
             F128 beta{};
             if (int rc = grind_or_sample(grinding.beta_bits, beta)) return rc;
-            uint64_t off = (tables[t].slot_prefix << tables[t].k_log) + (uint64_t)tables[t].const_pin_col;
+            uint64_t off = ((tables[t].padded_word_start >> nu) << 7) + (uint64_t)tables[t].const_pin_col;
             F128 cur_val{};
             UNION_CUDA_TRY(cudaMemcpyAsync(&cur_val, d_comb_vec.ptr + off, sizeof(F128), cudaMemcpyDeviceToHost, stream));
             UNION_CUDA_TRY(cudaStreamSynchronize(stream));
@@ -586,8 +587,8 @@ inline int prove_lincheck_union_gpu(
     if (int rc = grind_or_sample(grinding.skip_bits, r_inner_skip)) return rc;
     out_claim.r_inner_skip = r_inner_skip;
 
-    // 8. w = <lambda(r_inner_skip), z_partial>
-    auto lambda_w = lagrange_weights_lambda_host(K_SKIP, r_inner_skip);
+    // 8. w = <lambda_S(r_inner_skip), z_partial> (SkipPoint::Phi8.weights uses S = {phi8(0..63)})
+    auto lambda_w = lagrange_weights_s_host(K_SKIP, r_inner_skip);
     F128 w_val{0, 0};
     for (size_t i = 0; i < n_skip; i++) {
         w_val = f128_add_hd(w_val, f128_mul_hd(lambda_w[i], out_proof.z_partial[i]));

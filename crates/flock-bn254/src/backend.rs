@@ -4287,8 +4287,8 @@ mod gpu {
     };
     use flock_cuda_ffi::union_ffi::{
         FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FLOCK_UNION_ABI_VERSION, FlockCellSlotDesc,
-        FlockCellSlotKind, FlockF128, FlockGrindingConfig, FlockHashKind, FlockLevelSchedule,
-        FlockLiveInterval, FlockPaddingRun, FlockPcsConfig, FlockPcsProfileKind, FlockTableDesc,
+        FlockCellSlotKind, FlockF128, FlockGrindingConfig, FlockHashKind, FlockLiveInterval,
+        FlockPaddingRun, FlockPcsConfig, FlockPcsProfileKind, FlockTableDesc,
         FlockUnionCtxConfig, FlockWiringDesc, UnionGpuContext,
     };
 

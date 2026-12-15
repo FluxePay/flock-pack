@@ -796,9 +796,11 @@ mod union_tests {
         }
         fn rows(&mut self) -> Vec<Vec<F128>> {
             let n_rows = self.u64() as usize;
-            let row_len = self.u64() as usize;
             (0..n_rows)
-                .map(|_| (0..row_len).map(|_| self.f128()).collect())
+                .map(|_| {
+                    let row_len = self.u64() as usize;
+                    (0..row_len).map(|_| self.f128()).collect()
+                })
                 .collect()
         }
         fn ligerito_proof(&mut self) -> LigeritoProof {
@@ -1027,8 +1029,8 @@ mod union_tests {
     }
 
     fn union_roundtrip(nu: usize, counts: Vec<usize>, expected_dense_m: usize) {
-        let _test_guard = GPU_TEST_LOCK.lock().expect("GPU test lock poisoned");
-        let r1cs = build_block_r1cs(1);
+        let _test_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let r1cs = build_block_r1cs(3);
         let schema = vec![IoWord::input(0), IoWord::output(2)];
         let ty0 = TableType::from_block_r1cs(&r1cs).with_io_schema(schema.clone());
         let ty1 = TableType::from_block_r1cs(&r1cs).with_io_schema(schema);

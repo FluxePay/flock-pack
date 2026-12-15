@@ -428,7 +428,6 @@ impl Circuit {
 /// separately while z/a/b remain live (union.rs and prove_union). Equal lengths
 /// may alias z, so preserve the conservative max rather than adding twice.
 /// Stripes, codewords, trees, trace, scratch and allocator overhead are omitted.
-#[cfg(not(feature = "gpu"))]
 pub fn allocation_floor(g: &crate::backend::Geometry) -> Result<u64, String> {
     let generic = g
         .tables
@@ -452,59 +451,6 @@ pub fn allocation_floor(g: &crate::backend::Geometry) -> Result<u64, String> {
     } else {
         generic.max(q)
     };
-    u64::try_from(bytes).map_err(|_| "touched payload floor overflow".into())
-}
-
-#[cfg(feature = "gpu")]
-pub fn allocation_floor(g: &crate::backend::Geometry) -> Result<u64, String> {
-    if g.padded_bits < (1usize << 24) {
-        // Small proofs (m < 24) run on CPU and still require full host generic + q bounds.
-        let generic = g
-            .tables
-            .iter()
-            .filter(|t| t.kind != crate::trace::OpKind::Blake3)
-            .try_fold(0u128, |sum, t| {
-                let bytes = (t.width as u128)
-                    .checked_mul(t.rows as u128)?
-                    .checked_mul(3)?
-                    / 8;
-                sum.checked_add(bytes)
-            })
-            .ok_or("touched payload floor overflow")?;
-        let q = (g.committed_words as u128)
-            .checked_mul(16)
-            .ok_or("touched payload floor overflow")?;
-        let bytes = if g.committed_words as u128 != g.padded_bits as u128 / 128 {
-            generic
-                .checked_add(q)
-                .ok_or("touched payload floor overflow")?
-        } else {
-            generic.max(q)
-        };
-        return u64::try_from(bytes).map_err(|_| "touched payload floor overflow".into());
-    }
-    // GPU path (m >= 24): host never materializes (a, b, z) generic buffers, codewords,
-    // merkle trees, or product_gkr layers; only staged dense `q` and compact copy-class wiring.
-    let q = (g.committed_words as u128)
-        .checked_mul(16)
-        .ok_or("touched payload floor overflow")?;
-    let dense_q = (g.dense_words as u128)
-        .checked_mul(16)
-        .ok_or("touched payload floor overflow")?;
-    let wiring = (g.wired_cells as u128)
-        .checked_mul(4)
-        .and_then(|x| {
-            x.checked_add(
-                (g.copy_classes as u128)
-                    .checked_add(1)?
-                    .checked_mul(4)?,
-            )
-        })
-        .ok_or("touched payload floor overflow")?;
-    let bytes = dense_q
-        .checked_add(wiring)
-        .ok_or("touched payload floor overflow")?
-        .max(q);
     u64::try_from(bytes).map_err(|_| "touched payload floor overflow".into())
 }
 fn strict_params(g: &crate::backend::Geometry) -> Result<flock_core::pcs::PcsParams, String> {
