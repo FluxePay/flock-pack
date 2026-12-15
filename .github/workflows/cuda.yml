@@ -83,3 +83,18 @@ jobs:
         run: >
           cargo test -p flock-cuda-ffi --release --features gpu --
           --ignored gpu_roundtrip_m --nocapture
+
+      - name: FFI C-ABI / union_ffi layout tests
+        run: cargo test -p flock-cuda-ffi --release --features gpu
+
+      - name: GPU union circuit roundtrips (FastAffine m=24/26)
+        run: >
+          cargo test -p flock-cuda-ffi --release --features gpu
+          --test gpu_roundtrip -- --ignored gpu_union_roundtrip_m
+          --nocapture --test-threads=1
+
+      - name: SnarkPack GPU acceleration tests
+        run: cargo test -p snarkpack --release --features gpu
+
+      - name: flock-bn254 GPU lib tests
+        run: cargo test -p flock-bn254 --release --features gpu --lib

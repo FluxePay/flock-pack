@@ -4233,7 +4233,8 @@ impl CompiledTrace {
                 w,
                 slot_ranges,
                 slot_cursor: 0,
-                active_slot: None,
+                active_slot_idx: None,
+                active_buf: Vec::new(),
                 pack_ns: 0,
             };
             let q_in = flock_cuda_ffi::union_ffi::FlockQInput {
@@ -4298,7 +4299,8 @@ mod gpu {
         pub(super) w: &'a WitnessFiller,
         pub(super) slot_ranges: Vec<(usize, usize, usize)>,
         pub(super) slot_cursor: usize,
-        pub(super) active_slot: Option<(usize, Vec<F128>)>,
+        pub(super) active_slot_idx: Option<usize>,
+        pub(super) active_buf: Vec<F128>,
         pub(super) pack_ns: u128,
     }
 
@@ -4344,35 +4346,42 @@ mod gpu {
                     return Err(());
                 }
 
-                if state
-                    .active_slot
-                    .as_ref()
-                    .is_none_or(|(cur_t, _)| *cur_t != t_idx)
-                {
-                    state.active_slot = None;
+                let len = end - start;
+                if state.active_slot_idx != Some(t_idx) {
                     let pack_t0 = Instant::now();
-                    let len = end - start;
-                    let mut buf = vec![F128::ZERO; len];
+                    if state.active_buf.len() < len {
+                        state.active_buf.resize(len, F128::ZERO);
+                    }
                     state.templates[t_idx].fill_z_dense_into(
                         None,
                         state.w,
                         state.counts[t_idx],
-                        &mut buf,
+                        &mut state.active_buf[..len],
                     );
                     state.pack_ns += pack_t0.elapsed().as_nanos();
-                    state.active_slot = Some((t_idx, buf));
+                    state.active_slot_idx = Some(t_idx);
                 }
 
                 let take = (end - cursor).min(req_end - cursor);
-                let (_, buf) = state.active_slot.as_ref().ok_or(())?;
-                let src_slice = &buf[cursor - start..cursor - start + take];
+                let src_slice = &state.active_buf[cursor - start..cursor - start + take];
                 let dst_slice = &mut dst[cursor - off..cursor - off + take];
-                for (d, &s) in dst_slice.iter_mut().zip(src_slice) {
-                    *d = FlockF128 { lo: s.lo, hi: s.hi };
+                if take >= 65_536 {
+                    dst_slice
+                        .par_chunks_mut(8192)
+                        .zip(src_slice.par_chunks(8192))
+                        .for_each(|(d_chunk, s_chunk)| {
+                            for (d, &s) in d_chunk.iter_mut().zip(s_chunk) {
+                                *d = FlockF128 { lo: s.lo, hi: s.hi };
+                            }
+                        });
+                } else {
+                    for (d, &s) in dst_slice.iter_mut().zip(src_slice) {
+                        *d = FlockF128 { lo: s.lo, hi: s.hi };
+                    }
                 }
                 cursor += take;
                 if cursor == end {
-                    state.active_slot = None;
+                    state.active_slot_idx = None;
                 }
             }
             Ok(())

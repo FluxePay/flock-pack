@@ -129,6 +129,10 @@ test_union_subprotocols: test_union_subprotocols.cu union_prove_ffi.o fast_affin
                          blake3_challenger.hpp f128.cuh ntt_host.hpp phi8_table.cuh union_ffi.h
 	$(NVCC) $(NVCCFLAGS) -rdc=true -Xcompiler -fPIC test_union_subprotocols.cu union_prove_ffi.o fast_affine_pcs.o -o $@
 
+# BN254 MSM, GLV scale/fold, and batched multi-Miller pairing unit tests (M5).
+test_bn254_msm_pairing: test_bn254_msm_pairing.cu bn254_msm_pairing.o bn254_field.cuh bn254_ffi.h
+	$(NVCC) $(NVCCFLAGS) -rdc=true -Xcompiler -fPIC test_bn254_msm_pairing.cu bn254_msm_pairing.o -o $@
+
 # Throughput for the P3 Merkle kernel (on-device leaves, no oracle).
 bench_merkle: bench_merkle.cu merkle.cuh sha256.cuh
 	$(NVCC) $(NVCCFLAGS) bench_merkle.cu -o $@
@@ -357,7 +361,7 @@ TEST_BINS = test_f128 test_commit_ntt test_sumcheck_ab test_lincheck \
             test_transpose_induce test_eq_builders test_zerocheck_lookahead \
             test_fold_lookahead test_f256_host test_ligerito_f256 \
             test_ligerito_f256_host test_blake3_merkle test_blake3_pow \
-            test_fast_affine_pcs test_union_subprotocols
+            test_fast_affine_pcs test_union_subprotocols test_bn254_msm_pairing
 
 # FFI prover TU (linked into Rust by crates/flock-cuda-ffi's build.rs; the
 # object build here is the hosted compile leg's bit-rot check — no GPU needed).
@@ -379,8 +383,11 @@ union_prove_ffi.o: union_prove_ffi.cu zerocheck_union.cuh lincheck_union.cuh \
                    ntt_host.hpp phi8_table.cuh union_ffi.h
 	$(NVCC) $(NVCCFLAGS) -rdc=true -Xcompiler -fPIC -dc union_prove_ffi.cu -o $@
 
+bn254_msm_pairing.o: bn254_msm_pairing.cu bn254_field.cuh bn254_ffi.h
+	$(NVCC) $(NVCCFLAGS) -rdc=true -Xcompiler -fPIC -dc bn254_msm_pairing.cu -o $@
+
 .PHONY: build-tests run-tests
-build-tests: $(TEST_BINS) prove_ffi.o fast_affine_pcs.o union_prove_ffi.o
+build-tests: $(TEST_BINS) prove_ffi.o fast_affine_pcs.o union_prove_ffi.o bn254_msm_pairing.o
 
 # Every vector-validated end-to-end target: dump the oracle via the Rust
 # dump_* bin, then replay it on device. Needs a Blackwell GPU (clmad) plus
@@ -391,11 +398,11 @@ run-tests: test commit_ntt sumcheck_ab sumcheck_ab_ligerito lincheck zc_cpustyle
            zerocheck_full induce introduce_glue sumcheck_prover challenger \
            merkle_open ligerito_l0 eq_builders zerocheck_lookahead fold_lookahead \
            f256_host ligerito_f256_host ligerito_f256 blake3_merkle blake3_pow \
-           fast_affine_pcs union_subprotocols
+           fast_affine_pcs union_subprotocols bn254_msm_pairing
 
 # Self-checking equivalence tests: no Rust oracle to dump, they pin a fast path
 # to the slower reference path that the vector tests above already validate.
-.PHONY: eq_builders zerocheck_lookahead fold_lookahead blake3_merkle blake3_pow fast_affine_pcs union_subprotocols
+.PHONY: eq_builders zerocheck_lookahead fold_lookahead blake3_merkle blake3_pow fast_affine_pcs union_subprotocols bn254_msm_pairing
 eq_builders: test_eq_builders
 	./test_eq_builders
 
@@ -416,3 +423,6 @@ fast_affine_pcs: test_fast_affine_pcs
 
 union_subprotocols: test_union_subprotocols
 	./test_union_subprotocols
+
+bn254_msm_pairing: test_bn254_msm_pairing
+	./test_bn254_msm_pairing
