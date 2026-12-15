@@ -443,9 +443,7 @@ fn multi_pow_native_boundaries_and_aliases() {
         expected.populate(&mut w, oracle);
         trace.populate_wire_witness(&mut w);
         assert_eq!(out.value().read(&w), oracle, "count={count}");
-        if matches!(count, 3 | 5) {
-            assert!(trace.satisfies(&w), "honest count={count}");
-        }
+        assert!(trace.satisfies(&w), "honest count={count}");
 
         if count > 0 {
             // Wrong output fails.
@@ -583,7 +581,7 @@ fn multi_pow_odd_and_remainder_counts_and_windows() {
         expected.populate(&mut w, oracle);
         trace.populate_wire_witness(&mut w);
         assert_eq!(out.value().read(&w), oracle, "count={count}");
-        if matches!(count, 3 | 5) {
+        if count <= 7 {
             assert!(trace.satisfies(&w), "honest count={count}");
         }
 
@@ -722,7 +720,7 @@ fn multi_pow_batch_shared_exponents_and_n_2_to_64() {
         for (b_idx, (out, &oracle)) in outs.iter().zip(&oracles).enumerate() {
             assert_eq!(out.value().read(&w), oracle, "{label} batch={b_idx}");
         }
-        if count == 2 {
+        if count <= 10 {
             assert!(trace.satisfies(&w), "honest {label}");
         }
 
