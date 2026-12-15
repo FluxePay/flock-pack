@@ -3387,6 +3387,8 @@ pub struct CompiledTrace {
     pub counts: Vec<usize>,
     pub params: PcsParams,
     fixed: Vec<u64>,
+    #[cfg(feature = "gpu")]
+    gpu_ctx: std::sync::OnceLock<Mutex<flock_cuda_ffi::union_ffi::UnionGpuContext>>,
 }
 enum TileTask {
     Gate {
@@ -3954,6 +3956,8 @@ impl CompiledTrace {
             counts,
             params,
             fixed,
+            #[cfg(feature = "gpu")]
+            gpu_ctx: std::sync::OnceLock::new(),
         }
     }
     fn expanded_witness(&self, w: &WitnessFiller) -> WitnessFiller {
@@ -4024,6 +4028,13 @@ impl CompiledTrace {
             && m_bool >= 13
             && m_bool - nu >= flock_core::pcs::LOG_PACKING
             && self.circuit.dense_gate_bases(&union).is_some();
+        #[cfg(feature = "gpu")]
+        if use_streaming
+            && self.params.m >= 24
+            && self.params.profile == LigeritoProfile::FastAffine
+        {
+            return self.prove_with_timings_gpu(&union, &public, &w, prepare);
+        }
         if use_streaming {
             let _slab_scope = flock_core::scratch::enter_slab_scope();
             let prepare = prepare.elapsed();
@@ -4167,6 +4178,601 @@ impl CompiledTrace {
             &mut FsChallenger::new(DOMAIN),
         )
         .is_ok()
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl CompiledTrace {
+    fn prove_with_timings_gpu(
+        &self,
+        union: &UnionInstance<'_>,
+        public: &[F128],
+        w: &WitnessFiller,
+        prepare: Instant,
+    ) -> (Vec<u8>, ProductionTiming) {
+        let prepare = prepare.elapsed();
+        let start = Instant::now();
+
+        let ctx_mutex = self.gpu_ctx.get_or_init(|| {
+            let ctx = gpu::build_union_gpu_context(self, union)
+                .expect("failed to initialize CUDA union prover context");
+            Mutex::new(ctx)
+        });
+        let mut ctx = ctx_mutex.lock().unwrap();
+
+        let dense_words = union.dense_words();
+        let public_ffi: Vec<flock_cuda_ffi::union_ffi::FlockF128> = public
+            .iter()
+            .map(|v| flock_cuda_ffi::union_ffi::FlockF128 { lo: v.lo, hi: v.hi })
+            .collect();
+
+        let (out, pack_ns) = if dense_words == 0 {
+            let dummy = flock_cuda_ffi::union_ffi::FlockF128::default();
+            let q_in = flock_cuda_ffi::union_ffi::FlockQInput {
+                q_host: &dummy as *const _,
+                q_len: 0,
+                q_chunk_cb: None,
+                q_cb_user_data: core::ptr::null_mut(),
+            };
+            let out = unsafe { ctx.prove(&q_in, &public_ffi) }
+                .expect("CUDA union prover execution failed");
+            (out, 0u128)
+        } else {
+            let dense_slots = union.boolean_dense_slots();
+            let slot_ranges: Vec<(usize, usize, usize)> = dense_slots
+                .iter()
+                .enumerate()
+                .filter_map(|(t_idx, s)| {
+                    let len = s.used_cols * s.n_t;
+                    (len > 0).then_some((t_idx, s.dense_word_start, s.dense_word_start + len))
+                })
+                .collect();
+            let mut state = gpu::QStreamState {
+                templates: &self.templates,
+                counts: &self.counts,
+                w,
+                slot_ranges,
+                slot_cursor: 0,
+                active_slot: None,
+                pack_ns: 0,
+            };
+            let q_in = flock_cuda_ffi::union_ffi::FlockQInput {
+                q_host: core::ptr::null(),
+                q_len: dense_words as u64,
+                q_chunk_cb: Some(gpu::stream_q_chunk_cb),
+                q_cb_user_data: (&raw mut state).cast(),
+            };
+            let out = unsafe { ctx.prove(&q_in, &public_ffi) }
+                .expect("CUDA union prover execution failed");
+            let pack_ns = state.pack_ns;
+            drop(state);
+            if dense_words >= (1 << 20) {
+                purge_mimalloc();
+            }
+            (out, pack_ns)
+        };
+
+        let bytes = out.as_bytes().to_vec();
+        drop(out);
+        {
+            use bincode::Options;
+            let options = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .with_little_endian()
+                .with_limit(bytes.len() as u64)
+                .reject_trailing_bytes();
+            let _: (R1csProofCircuitMerged, Commitment) = options
+                .deserialize(&bytes)
+                .expect("GPU union prover emitted non-canonical proof encoding");
+        }
+
+        let total = start.elapsed().as_nanos();
+        (
+            bytes,
+            ProductionTiming {
+                prepare_ns: prepare.as_nanos(),
+                pack_ns,
+                prove_ns: total.saturating_sub(pack_ns),
+            },
+        )
+    }
+}
+
+#[cfg(feature = "gpu")]
+mod gpu {
+    use super::*;
+    use core::ffi::c_void;
+    use flock_core::{
+        circuit::CellSlot, merkle::HashKind, r1cs::SparseBinaryMatrix, zerocheck::K_SKIP,
+    };
+    use flock_cuda_ffi::union_ffi::{
+        FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FLOCK_UNION_ABI_VERSION, FlockCellSlotDesc,
+        FlockCellSlotKind, FlockF128, FlockGrindingConfig, FlockHashKind, FlockLevelSchedule,
+        FlockLiveInterval, FlockPaddingRun, FlockPcsConfig, FlockPcsProfileKind, FlockTableDesc,
+        FlockUnionCtxConfig, FlockWiringDesc, UnionGpuContext,
+    };
+
+    pub(super) struct QStreamState<'a> {
+        pub(super) templates: &'a [Template],
+        pub(super) counts: &'a [usize],
+        pub(super) w: &'a WitnessFiller,
+        pub(super) slot_ranges: Vec<(usize, usize, usize)>,
+        pub(super) slot_cursor: usize,
+        pub(super) active_slot: Option<(usize, Vec<F128>)>,
+        pub(super) pack_ns: u128,
+    }
+
+    pub(super) unsafe extern "C" fn stream_q_chunk_cb(
+        user_data: *mut c_void,
+        word_offset: u64,
+        word_count: u64,
+        dst_pinned: *mut FlockF128,
+    ) -> i32 {
+        if user_data.is_null() || (word_count > 0 && dst_pinned.is_null()) {
+            return -1;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), ()> {
+            let state = unsafe { &mut *user_data.cast::<QStreamState<'_>>() };
+            let off = usize::try_from(word_offset).map_err(|_| ())?;
+            let cnt = usize::try_from(word_count).map_err(|_| ())?;
+            if cnt == 0 {
+                return Ok(());
+            }
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_pinned, cnt) };
+            let req_end = off.checked_add(cnt).ok_or(())?;
+            let mut cursor = off;
+
+            while cursor < req_end {
+                let idx = if state
+                    .slot_ranges
+                    .get(state.slot_cursor)
+                    .is_some_and(|&(_, s, e)| cursor >= s && cursor < e)
+                {
+                    state.slot_cursor
+                } else {
+                    let pos = state
+                        .slot_ranges
+                        .partition_point(|&(_, _, e)| e <= cursor);
+                    if pos >= state.slot_ranges.len() {
+                        return Err(());
+                    }
+                    state.slot_cursor = pos;
+                    pos
+                };
+                let (t_idx, start, end) = state.slot_ranges[idx];
+                if cursor < start || cursor >= end {
+                    return Err(());
+                }
+
+                if state
+                    .active_slot
+                    .as_ref()
+                    .is_none_or(|(cur_t, _)| *cur_t != t_idx)
+                {
+                    state.active_slot = None;
+                    let pack_t0 = Instant::now();
+                    let len = end - start;
+                    let mut buf = vec![F128::ZERO; len];
+                    state.templates[t_idx].fill_z_dense_into(
+                        None,
+                        state.w,
+                        state.counts[t_idx],
+                        &mut buf,
+                    );
+                    state.pack_ns += pack_t0.elapsed().as_nanos();
+                    state.active_slot = Some((t_idx, buf));
+                }
+
+                let take = (end - cursor).min(req_end - cursor);
+                let (_, buf) = state.active_slot.as_ref().ok_or(())?;
+                let src_slice = &buf[cursor - start..cursor - start + take];
+                let dst_slice = &mut dst[cursor - off..cursor - off + take];
+                for (d, &s) in dst_slice.iter_mut().zip(src_slice) {
+                    *d = FlockF128 { lo: s.lo, hi: s.hi };
+                }
+                cursor += take;
+                if cursor == end {
+                    state.active_slot = None;
+                }
+            }
+            Ok(())
+        }));
+        match res {
+            Ok(Ok(())) => 0,
+            _ => -1,
+        }
+    }
+
+    fn csr_from_sparse(m: &SparseBinaryMatrix) -> (Vec<u32>, Vec<u32>) {
+        let nnz: usize = m.rows.iter().map(Vec::len).sum();
+        let mut row_ptr = Vec::with_capacity(m.num_rows + 1);
+        let mut col_idx = Vec::with_capacity(nnz);
+        row_ptr.push(0u32);
+        for row in m.rows.iter() {
+            for &c in row {
+                col_idx.push(c as u32);
+            }
+            row_ptr.push(col_idx.len() as u32);
+        }
+        assert_eq!(row_ptr.len(), m.num_rows + 1);
+        (row_ptr, col_idx)
+    }
+
+    pub(super) fn build_union_gpu_context(
+        trace: &CompiledTrace,
+        union: &UnionInstance<'_>,
+    ) -> Result<UnionGpuContext, String> {
+        let nu = trace.registry.nu();
+        let m_total = union.m_total();
+        let m_bool = union.m_bool();
+        let nb = union.num_boolean();
+        if nb == 0 || union.has_element() {
+            return Err("GPU union context supports boolean-only union circuits".into());
+        }
+
+        let dense_slots = union.boolean_dense_slots();
+        let mut csr_storage = Vec::with_capacity(nb);
+        let mut table_descs = Vec::with_capacity(nb);
+        for t in 0..nb {
+            let ty = &trace.registry.types()[t];
+            let slot = &trace.registry.slots()[t];
+            let dense_slot = &dense_slots[t];
+            let (a_row_ptr, a_col_idx) = csr_from_sparse(&ty.a_0);
+            let (b_row_ptr, b_col_idx) = csr_from_sparse(&ty.b_0);
+            let a_nnz = a_col_idx.len() as u64;
+            let b_nnz = b_col_idx.len() as u64;
+            csr_storage.push((a_row_ptr, a_col_idx, b_row_ptr, b_col_idx));
+            let (a_rp, a_ci, b_rp, b_ci) = csr_storage.last().unwrap();
+            table_descs.push(FlockTableDesc {
+                k_log: ty.k_log as u32,
+                useful_bits: ty.useful_bits as u32,
+                slot_offset_bits: slot.offset as u64,
+                n_t: trace.counts[t] as u64,
+                dense_word_start: dense_slot.dense_word_start as u64,
+                used_cols: dense_slot.used_cols as u32,
+                const_pin_col: ty.const_pin.map(|c| c as i32).unwrap_or(-1),
+                slot_prefix: slot.prefix as u64,
+                slot_prefix_bits: slot.prefix_bits as u32,
+                _pad0: 0,
+                a_num_rows: ty.a_0.num_rows as u32,
+                a_num_cols: ty.a_0.num_cols as u32,
+                a_nnz,
+                a_row_ptr: a_rp.as_ptr(),
+                a_col_idx: a_ci.as_ptr(),
+                a_csc_col_ptr: core::ptr::null(),
+                a_csc_row_idx: core::ptr::null(),
+                b_num_rows: ty.b_0.num_rows as u32,
+                b_num_cols: ty.b_0.num_cols as u32,
+                b_nnz,
+                b_row_ptr: b_rp.as_ptr(),
+                b_col_idx: b_ci.as_ptr(),
+                b_csc_col_ptr: core::ptr::null(),
+                b_csc_row_idx: core::ptr::null(),
+            });
+        }
+
+        let bool_padding_spec = union.boolean_padding_spec();
+        let mut bool_padding_runs: Vec<FlockPaddingRun> = bool_padding_spec
+            .runs()
+            .iter()
+            .map(|r| FlockPaddingRun {
+                k_log: r.k_log as u32,
+                _pad0: 0,
+                useful_bits_per_block: r.useful_bits_per_block as u64,
+                n_blocks: r.n_blocks as u64,
+            })
+            .collect();
+        if bool_padding_runs.is_empty() {
+            bool_padding_runs.push(FlockPaddingRun {
+                k_log: m_bool as u32,
+                _pad0: 0,
+                useful_bits_per_block: 0,
+                n_blocks: 1,
+            });
+        }
+
+        let union_padding_spec = union.padding_spec();
+        let union_padding_runs: Vec<FlockPaddingRun> = union_padding_spec
+            .runs()
+            .iter()
+            .map(|r| FlockPaddingRun {
+                k_log: r.k_log as u32,
+                _pad0: 0,
+                useful_bits_per_block: r.useful_bits_per_block as u64,
+                n_blocks: r.n_blocks as u64,
+            })
+            .collect();
+
+        let live_intervals: Vec<FlockLiveInterval> = bool_padding_spec
+            .useful_intervals()
+            .into_iter()
+            .map(|(start, end)| FlockLiveInterval {
+                start: start as u64,
+                end: end as u64,
+            })
+            .collect();
+
+        // Circuit wiring descriptor
+        let cells = trace.circuit.cells();
+        let mu = cells.mu();
+        let c_bits = cells.c_bits();
+        let num_cell_slots = 1usize << c_bits;
+        let num_gate_slots = cells.num_gate_slots();
+        let num_public_slots = cells.num_public_slots();
+        let num_public = trace.circuit.num_public();
+
+        let gathered_slots: Vec<u32> = trace
+            .circuit
+            .gathered_slots()
+            .into_iter()
+            .map(|i| i as u32)
+            .collect();
+        let public_col_slots: Vec<u32> = trace
+            .circuit
+            .public_columns()
+            .map(|(i, _)| i as u32)
+            .collect();
+
+        let mut is_gathered = vec![false; num_cell_slots];
+        for &iota in &gathered_slots {
+            is_gathered[iota as usize] = true;
+        }
+        let mut is_public_col = vec![false; num_cell_slots];
+        for &iota in &public_col_slots {
+            is_public_col[iota as usize] = true;
+        }
+
+        let mut cell_slots = Vec::with_capacity(num_cell_slots);
+        let mut gkr_owner_slots = vec![0u32; num_cell_slots];
+        for (iota, slot_kind) in cells.slots().iter().enumerate() {
+            let gkr_slot = trace.circuit.gkr_slot(iota);
+            gkr_owner_slots[gkr_slot] = iota as u32;
+            let desc = match *slot_kind {
+                CellSlot::Gate { ty, word } => {
+                    let live_count = trace.counts[ty].min(1usize << nu) as u64;
+                    let dense_q_base = union
+                        .dense_col_base(ty, word.word_col)
+                        .expect("gate word_col within used_cols") as u64;
+                    let padded_word_base = cells.gate_word_addr(iota, 0) as u64;
+                    let reg_slot = trace.registry.slots()[ty];
+                    let reg_ty = &trace.registry.types()[ty];
+                    FlockCellSlotDesc {
+                        kind: FlockCellSlotKind::Gate as u8,
+                        pruned: u8::from(!is_gathered[iota] && !is_public_col[iota]),
+                        is_gathered: u8::from(is_gathered[iota]),
+                        is_public_col: u8::from(is_public_col[iota]),
+                        ty_or_pub_idx: ty as u32,
+                        word_col: word.word_col as u32,
+                        gkr_slot: gkr_slot as u32,
+                        live_count,
+                        dense_q_base,
+                        padded_word_base,
+                        slot_prefix: reg_slot.prefix as u64,
+                        slot_prefix_bits: reg_slot.prefix_bits as u32,
+                        col_bits: (reg_ty.k_log - 7) as u32,
+                    }
+                }
+                CellSlot::Public { s } => {
+                    let live_count = (1usize << nu).min(num_public.saturating_sub(s << nu)) as u64;
+                    FlockCellSlotDesc {
+                        kind: FlockCellSlotKind::Public as u8,
+                        pruned: 0,
+                        is_gathered: 0,
+                        is_public_col: 0,
+                        ty_or_pub_idx: s as u32,
+                        word_col: 0,
+                        gkr_slot: gkr_slot as u32,
+                        live_count,
+                        dense_q_base: 0,
+                        padded_word_base: 0,
+                        slot_prefix: 0,
+                        slot_prefix_bits: 0,
+                        col_bits: 0,
+                    }
+                }
+                CellSlot::Pad => FlockCellSlotDesc {
+                    kind: FlockCellSlotKind::Pad as u8,
+                    pruned: 0,
+                    is_gathered: 0,
+                    is_public_col: 0,
+                    ty_or_pub_idx: 0,
+                    word_col: 0,
+                    gkr_slot: gkr_slot as u32,
+                    live_count: 0,
+                    dense_q_base: 0,
+                    padded_word_base: 0,
+                    slot_prefix: 0,
+                    slot_prefix_bits: 0,
+                    col_bits: 0,
+                },
+            };
+            cell_slots.push(desc);
+        }
+
+        let gkr_live_counts: Vec<u64> = trace
+            .circuit
+            .live_mask()
+            .counts
+            .into_iter()
+            .map(|c| c as u64)
+            .collect();
+
+        // Exclude opened public-column cells from wire classes (mirrors Circuit::with_public_columns_opened)
+        // and omit singleton classes since GPU sigma starts as identity.
+        let mut copy_class_ptr = Vec::with_capacity(trace.circuit.wires().len() + 1);
+        let mut copy_class_cells = Vec::new();
+        copy_class_ptr.push(0u32);
+        for class in trace.circuit.wires() {
+            let start = copy_class_cells.len();
+            for &cell in class {
+                let iota = cell >> nu;
+                if !is_public_col.get(iota).copied().unwrap_or(false) {
+                    copy_class_cells.push(cell as u32);
+                }
+            }
+            if copy_class_cells.len() - start <= 1 {
+                copy_class_cells.truncate(start);
+            } else {
+                copy_class_ptr.push(copy_class_cells.len() as u32);
+            }
+        }
+        let num_copy_classes = (copy_class_ptr.len() - 1) as u32;
+        let num_wired_cells = copy_class_cells.len() as u64;
+
+        let wiring = FlockWiringDesc {
+            mu: mu as u32,
+            c_bits: c_bits as u32,
+            num_cell_slots: num_cell_slots as u32,
+            num_gate_slots: num_gate_slots as u32,
+            num_public_slots: num_public_slots as u32,
+            _pad0: 0,
+            num_public_words: num_public as u64,
+            cell_slots: cell_slots.as_ptr(),
+            gkr_live_counts: gkr_live_counts.as_ptr(),
+            gkr_owner_slots: gkr_owner_slots.as_ptr(),
+            gathered_slots: gathered_slots.as_ptr(),
+            num_gathered_slots: gathered_slots.len() as u32,
+            num_public_col_slots: public_col_slots.len() as u32,
+            public_col_slots: public_col_slots.as_ptr(),
+            sigma: core::ptr::null(),
+            sigma_len: 0,
+            copy_class_ptr: copy_class_ptr.as_ptr(),
+            copy_class_cells: copy_class_cells.as_ptr(),
+            num_copy_classes,
+            _pad1: 0,
+            num_wired_cells,
+        };
+
+        // PCS config
+        let lig_cfg = trace.params.ligerito_prover_config()?;
+        let num_levels = lig_cfg.queries.len();
+        if num_levels > FLOCK_MAX_LADDERS {
+            return Err(format!(
+                "Ligerito level count {} exceeds FLOCK_MAX_LADDERS={}",
+                num_levels, FLOCK_MAX_LADDERS
+            ));
+        }
+        let mut pcs = FlockPcsConfig {
+            m: trace.params.m as u32,
+            log_inv_rate: trace.params.log_inv_rate as u32,
+            log_batch_size: trace.params.log_batch_size as u32,
+            num_lanes: trace.params.num_lanes.unwrap_or(0) as u32,
+            profile: match trace.params.profile {
+                LigeritoProfile::Fast => FlockPcsProfileKind::Fast as u32,
+                LigeritoProfile::FastAffine => FlockPcsProfileKind::FastAffine as u32,
+                LigeritoProfile::Fast100 => FlockPcsProfileKind::Fast100 as u32,
+                LigeritoProfile::Slim => FlockPcsProfileKind::Slim as u32,
+                LigeritoProfile::SlimAffine => FlockPcsProfileKind::SlimAffine as u32,
+                LigeritoProfile::Slim100 => FlockPcsProfileKind::Slim100 as u32,
+                LigeritoProfile::Secure => FlockPcsProfileKind::Secure as u32,
+            },
+            merkle_hash: match trace.params.merkle_hash {
+                HashKind::Blake3 => FlockHashKind::Blake3 as u32,
+                HashKind::Sha256 => FlockHashKind::Sha256 as u32,
+            },
+            initial_log_msg_cols: lig_cfg.initial_log_msg_cols as u32,
+            initial_log_num_interleaved: lig_cfg.initial_log_num_interleaved as u32,
+            initial_k: lig_cfg.initial_k as u32,
+            recursive_steps: lig_cfg.recursive_steps as u32,
+            num_levels: num_levels as u32,
+            _pad0: 0,
+            ..Default::default()
+        };
+        for i in 0..lig_cfg.recursive_steps {
+            pcs.recursive_log_msg_cols[i] = lig_cfg.recursive_log_msg_cols[i] as u32;
+            pcs.recursive_ks[i] = lig_cfg.recursive_ks[i] as u32;
+        }
+        for i in 0..num_levels {
+            pcs.log_inv_rates[i] = lig_cfg.log_inv_rates[i] as u32;
+            pcs.queries[i] = lig_cfg.queries[i] as u32;
+            pcs.grinding_bits[i] = lig_cfg.grinding_bits[i] as u32;
+            pcs.fold_grinding_bits[i] = lig_cfg.fold_grinding_bits[i] as u32;
+            pcs.claim_batch_grinding_bits[i] = lig_cfg.claim_batch_grinding_bits[i] as u32;
+            pcs.consistency_batch_grinding_bits[i] =
+                lig_cfg.consistency_batch_grinding_bits[i] as u32;
+            pcs.ood_samples[i] = lig_cfg.ood_samples[i] as u32;
+
+            let sched = &lig_cfg.stratified[i];
+            if sched.summand_depths.len() > FLOCK_MAX_STRATA {
+                return Err(format!(
+                    "stratified summand count {} exceeds FLOCK_MAX_STRATA={}",
+                    sched.summand_depths.len(),
+                    FLOCK_MAX_STRATA
+                ));
+            }
+            pcs.stratified[i].log_block_len = sched.log_block_len as u32;
+            pcs.stratified[i].num_summands = sched.summand_depths.len() as u32;
+            for (j, &d) in sched.summand_depths.iter().enumerate() {
+                pcs.stratified[i].summand_depths[j] = d as u32;
+            }
+        }
+
+        // Grinding schedules
+        let zc = trace.params.zerocheck_grinding();
+        let lc = trace.params.lincheck_grinding();
+        let og = trace.params.opening_grinding();
+        let gkr = trace.params.product_gkr_grinding();
+        let fold = trace.params.matrix_fold_grinding();
+        let grinding = FlockGrindingConfig {
+            zc_enabled: u8::from(zc.initial_bits(m_bool).is_some()),
+            elem_enabled: 0,
+            _pad0: [0; 2],
+            zc_initial_bits: zc.initial_bits(m_bool).unwrap_or(0),
+            zc_skip_bits: zc.skip_bits().unwrap_or(0),
+            zc_round_bits: zc.multilinear_round_bits().unwrap_or(0),
+            lc_alpha_bits: lc.alpha_bits().unwrap_or(0),
+            lc_beta_bits: lc.beta_bits().unwrap_or(0),
+            lc_round_bits: lc.multilinear_round_bits().unwrap_or(0),
+            lc_skip_bits: lc.skip_bits(K_SKIP).unwrap_or(0),
+            elem_initial_bits: 0,
+            elem_round_bits: 0,
+            elem_alpha_bits: 0,
+            open_ring_switch_bits: og.ring_switch_bits,
+            open_claim_batch_bits: og.claim_batch_bits,
+            open_merged_round_bits: og.merged_round_bits,
+            open_mp_gamma_bits: og.multipoint.gamma_bits,
+            open_mp_round_bits: og.multipoint.round_bits,
+            open_mp_anchor_round_bits: og.multipoint.anchor_round_bits,
+            gkr_fingerprint_bits: gkr.fingerprint_bits,
+            gkr_lambda_bits: gkr.lambda_bits,
+            gkr_round_bits: gkr.round_bits,
+            gkr_close_bits: gkr.close_bits,
+            fold_combination_bits: fold.combination_bits,
+            fold_round_bits: fold.round_bits,
+        };
+
+        let ctx_cfg = FlockUnionCtxConfig {
+            device_id: 0,
+            abi_version: FLOCK_UNION_ABI_VERSION,
+            max_scratch_bytes: 0,
+            nu: nu as u32,
+            m_total: m_total as u32,
+            m_bool: m_bool as u32,
+            dense_m: trace.params.m as u32,
+            dense_words: union.dense_words() as u64,
+            committed_words: union.committed_words() as u64,
+            registry_digest: trace.registry.digest(),
+            circuit_digest: trace.circuit.digest(),
+            domain: DOMAIN.as_ptr(),
+            domain_len: DOMAIN.len() as u32,
+            num_tables: table_descs.len() as u32,
+            tables: table_descs.as_ptr(),
+            zc_mcol: core::ptr::null(),
+            zc_f8mul: core::ptr::null(),
+            bool_padding_runs: bool_padding_runs.as_ptr(),
+            num_bool_padding_runs: bool_padding_runs.len() as u32,
+            num_union_padding_runs: union_padding_runs.len() as u32,
+            union_padding_runs: union_padding_runs.as_ptr(),
+            live_intervals: live_intervals.as_ptr(),
+            num_live_intervals: live_intervals.len() as u32,
+            _pad0: 0,
+            wiring,
+            pcs,
+            grinding,
+        };
+
+        // SAFETY: All host pointers in `ctx_cfg` remain alive for the entire `create` call.
+        unsafe { UnionGpuContext::create(&ctx_cfg) }.map_err(|e| e.to_string())
     }
 }
 

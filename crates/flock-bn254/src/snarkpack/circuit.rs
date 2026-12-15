@@ -181,6 +181,7 @@ pub fn trace_preflight(n: usize, attempt: &EnforcedAttempt) -> Result<(u64, u64)
 
 /// Trace/wire computation for arbitrary `l >= 0` public inputs per proof.
 /// Returns identical `(operations, variable)` to `trace_preflight` when `l <= 1`.
+#[cfg(not(feature = "gpu"))]
 pub fn trace_preflight_with_l(
     n: usize,
     l: usize,
@@ -197,6 +198,38 @@ pub fn trace_preflight_with_l(
     let variable = operations
         .div_ceil(10_000_000)
         .checked_mul(16u64 << 30)
+        .ok_or("trace planning overflow")?;
+    attempt.recheck()?;
+    if variable > attempt.cap_bytes() {
+        return Err("trace planning amount exceeds enforced cap".into());
+    }
+    Ok((operations, variable))
+}
+
+#[cfg(feature = "gpu")]
+pub fn trace_preflight_with_l(
+    n: usize,
+    l: usize,
+    attempt: &EnforcedAttempt,
+) -> Result<(u64, u64), String> {
+    let k = wire::batch(n)? as u64;
+    let extra_l = l.saturating_sub(1) as u64;
+    let operations = 4_000_000u64
+        .checked_add(2_000_000 * k)
+        .and_then(|x| x.checked_add(512u64.checked_mul(n as u64)?))
+        .and_then(|x| x.checked_add(512u64.checked_mul(n as u64)?.checked_mul(extra_l)?))
+        .and_then(|x| x.checked_add(4096u64.checked_mul(extra_l)?))
+        .ok_or("trace planning overflow")?;
+    // GPU outer prover keeps trace/witness metadata and staged dense `q` on host
+    // without host `(a, b)`, `merkle_tree`, `codeword`, or `product_gkr`:
+    // 1 GiB base + 1.5 GiB per 10M ops -> 2.5 GiB (n=1, l=1), 11.5 GiB (n=65536, l=1).
+    let variable = (1u64 << 30)
+        .checked_add(
+            operations
+                .div_ceil(10_000_000)
+                .checked_mul(1536u64 << 20)
+                .ok_or("trace planning overflow")?,
+        )
         .ok_or("trace planning overflow")?;
     attempt.recheck()?;
     if variable > attempt.cap_bytes() {
@@ -395,6 +428,7 @@ impl Circuit {
 /// separately while z/a/b remain live (union.rs and prove_union). Equal lengths
 /// may alias z, so preserve the conservative max rather than adding twice.
 /// Stripes, codewords, trees, trace, scratch and allocator overhead are omitted.
+#[cfg(not(feature = "gpu"))]
 pub fn allocation_floor(g: &crate::backend::Geometry) -> Result<u64, String> {
     let generic = g
         .tables
@@ -418,6 +452,59 @@ pub fn allocation_floor(g: &crate::backend::Geometry) -> Result<u64, String> {
     } else {
         generic.max(q)
     };
+    u64::try_from(bytes).map_err(|_| "touched payload floor overflow".into())
+}
+
+#[cfg(feature = "gpu")]
+pub fn allocation_floor(g: &crate::backend::Geometry) -> Result<u64, String> {
+    if g.padded_bits < (1usize << 24) {
+        // Small proofs (m < 24) run on CPU and still require full host generic + q bounds.
+        let generic = g
+            .tables
+            .iter()
+            .filter(|t| t.kind != crate::trace::OpKind::Blake3)
+            .try_fold(0u128, |sum, t| {
+                let bytes = (t.width as u128)
+                    .checked_mul(t.rows as u128)?
+                    .checked_mul(3)?
+                    / 8;
+                sum.checked_add(bytes)
+            })
+            .ok_or("touched payload floor overflow")?;
+        let q = (g.committed_words as u128)
+            .checked_mul(16)
+            .ok_or("touched payload floor overflow")?;
+        let bytes = if g.committed_words as u128 != g.padded_bits as u128 / 128 {
+            generic
+                .checked_add(q)
+                .ok_or("touched payload floor overflow")?
+        } else {
+            generic.max(q)
+        };
+        return u64::try_from(bytes).map_err(|_| "touched payload floor overflow".into());
+    }
+    // GPU path (m >= 24): host never materializes (a, b, z) generic buffers, codewords,
+    // merkle trees, or product_gkr layers; only staged dense `q` and compact copy-class wiring.
+    let q = (g.committed_words as u128)
+        .checked_mul(16)
+        .ok_or("touched payload floor overflow")?;
+    let dense_q = (g.dense_words as u128)
+        .checked_mul(16)
+        .ok_or("touched payload floor overflow")?;
+    let wiring = (g.wired_cells as u128)
+        .checked_mul(4)
+        .and_then(|x| {
+            x.checked_add(
+                (g.copy_classes as u128)
+                    .checked_add(1)?
+                    .checked_mul(4)?,
+            )
+        })
+        .ok_or("touched payload floor overflow")?;
+    let bytes = dense_q
+        .checked_add(wiring)
+        .ok_or("touched payload floor overflow")?
+        .max(q);
     u64::try_from(bytes).map_err(|_| "touched payload floor overflow".into())
 }
 fn strict_params(g: &crate::backend::Geometry) -> Result<flock_core::pcs::PcsParams, String> {

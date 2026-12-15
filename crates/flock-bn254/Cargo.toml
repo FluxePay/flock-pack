@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+gpu = ["flock-cuda-ffi/gpu", "snarkpack-native/gpu"]
+
 [dependencies]
 snarkpack-native = { package = "snarkpack", path = "../snarkpack-native" }
+flock-cuda-ffi = { path = "../flock-cuda-ffi", optional = true }
 ark04-bn254 = { package = "ark-bn254", version = "=0.4.0" }
 ark04-ec = { package = "ark-ec", version = "=0.4.2" }
 ark04-ff = { package = "ark-ff", version = "=0.4.2", features = ["asm"] }

@@ -589,6 +589,7 @@ impl Drop for UnionProofOutput {
 #[cfg(test)]
 mod tests {
     use core::mem::{align_of, size_of};
+    use std::ffi::c_char;
 
     use super::{
         FLOCK_ERR_MSG_LEN, FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FlockCellSlotDesc, FlockF128,
