@@ -1574,8 +1574,8 @@ mod union_tests {
 
     #[test]
     #[ignore = "needs Blackwell (sm_120) GPU and --features gpu"]
-    fn gpu_union_roundtrip_m28() {
-        // 92 * (11600 + 8800) = 1,876,800 <= 2^21 -> dense_m = 28
-        union_roundtrip(14, vec![11600, 8800], 28, false, true);
+    fn gpu_union_roundtrip_m30() {
+        // 92 * (30000 + 20000) = 4,600,000 in (2^22, 2^23] -> dense_m = 30 (log_n = 23, initial_k = 6)
+        union_roundtrip(15, vec![30000, 20000], 30, false, true);
     }
 }
