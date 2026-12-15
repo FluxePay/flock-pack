@@ -13,6 +13,9 @@
 // software multiply matches flare's clmul-based one bit-for-bit.
 #pragma once
 #include <vector>
+#if defined(__x86_64__) && defined(__PCLMUL__) && !defined(__CUDA_ARCH__)
+#include <wmmintrin.h>
+#endif
 
 inline void clmul64_hd(u64 a, u64 b, u64 &lo, u64 &hi) {
     lo = 0; hi = 0;
@@ -47,12 +50,28 @@ inline F128 ghash_reduce_hd(u64 r0, u64 r1, u64 r2, u64 r3) {
 inline F128 f128_add_hd(F128 a, F128 b) { return F128{a.lo ^ b.lo, a.hi ^ b.hi}; }
 
 inline F128 f128_mul_hd(F128 a, F128 b) {
+#if defined(__x86_64__) && defined(__PCLMUL__) && !defined(__CUDA_ARCH__)
+    __m128i va = _mm_set_epi64x((long long)a.hi, (long long)a.lo);
+    __m128i vb = _mm_set_epi64x((long long)b.hi, (long long)b.lo);
+    __m128i p0 = _mm_clmulepi64_si128(va, vb, 0x00); // a.lo * b.lo
+    __m128i p1 = _mm_clmulepi64_si128(va, vb, 0x11); // a.hi * b.hi
+    __m128i am = _mm_xor_si128(va, _mm_srli_si128(va, 8));
+    __m128i bm = _mm_xor_si128(vb, _mm_srli_si128(vb, 8));
+    __m128i pm = _mm_clmulepi64_si128(am, bm, 0x00);
+    __m128i mid = _mm_xor_si128(pm, _mm_xor_si128(p0, p1));
+    u64 r0 = (u64)_mm_cvtsi128_si64(p0);
+    u64 r1 = (u64)_mm_cvtsi128_si64(_mm_srli_si128(p0, 8)) ^ (u64)_mm_cvtsi128_si64(mid);
+    u64 r2 = (u64)_mm_cvtsi128_si64(p1) ^ (u64)_mm_cvtsi128_si64(_mm_srli_si128(mid, 8));
+    u64 r3 = (u64)_mm_cvtsi128_si64(_mm_srli_si128(p1, 8));
+    return ghash_reduce_hd(r0, r1, r2, r3);
+#else
     u64 ll_lo, ll_hi, lh_lo, lh_hi, hl_lo, hl_hi, hh_lo, hh_hi;
     clmul64_hd(a.lo, b.lo, ll_lo, ll_hi);
     clmul64_hd(a.lo, b.hi, lh_lo, lh_hi);
     clmul64_hd(a.hi, b.lo, hl_lo, hl_hi);
     clmul64_hd(a.hi, b.hi, hh_lo, hh_hi);
     return ghash_reduce_hd(ll_lo, ll_hi ^ lh_lo ^ hl_lo, hh_lo ^ lh_hi ^ hl_hi, hh_hi);
+#endif
 }
 
 // Multiplicative inverse via Fermat: a^(2^128 - 2). The exponent has bits 1..127

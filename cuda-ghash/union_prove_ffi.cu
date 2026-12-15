@@ -509,6 +509,35 @@ int32_t flock_cuda_union_ctx_create(
             if (src.a_nnz > 0) cudaMemcpyAsync(tb.a_csc_row_idx.ptr, src.a_csc_row_idx, (size_t)src.a_nnz * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
             dst.d_a_csc_col_ptr = tb.a_csc_col_ptr.ptr;
             dst.d_a_csc_row_idx = tb.a_csc_row_idx.ptr;
+        } else if (src.a_num_cols > 0) {
+            std::vector<uint32_t> col_ptr(src.a_num_cols + 1u, 0u);
+            for (uint32_t r = 0; r < src.a_num_rows; r++) {
+                uint32_t p0 = src.a_row_ptr[r], p1 = src.a_row_ptr[r + 1u];
+                for (uint32_t k = p0; k < p1; k++) {
+                    uint32_t c = src.a_col_idx[k];
+                    if (c < src.a_num_cols) col_ptr[c + 1u]++;
+                }
+            }
+            for (uint32_t c = 0; c < src.a_num_cols; c++) col_ptr[c + 1u] += col_ptr[c];
+            uint32_t csc_nnz = col_ptr[src.a_num_cols];
+            std::vector<uint32_t> row_idx(csc_nnz, 0u);
+            std::vector<uint32_t> cursor = col_ptr;
+            for (uint32_t r = 0; r < src.a_num_rows; r++) {
+                uint32_t p0 = src.a_row_ptr[r], p1 = src.a_row_ptr[r + 1u];
+                for (uint32_t k = p0; k < p1; k++) {
+                    uint32_t c = src.a_col_idx[k];
+                    if (c < src.a_num_cols) row_idx[cursor[c]++] = r;
+                }
+            }
+            if (tb.a_csc_col_ptr.allocate(ctx->alloc, src.a_num_cols + 1u) ||
+                tb.a_csc_row_idx.allocate(ctx->alloc, std::max<uint64_t>(1, csc_nnz))) {
+                flock_cuda_union_ctx_free(ctx);
+                return FLOCK_CUDA_ERR_OOM;
+            }
+            cudaMemcpyAsync(tb.a_csc_col_ptr.ptr, col_ptr.data(), (size_t)(src.a_num_cols + 1u) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+            if (csc_nnz > 0) cudaMemcpyAsync(tb.a_csc_row_idx.ptr, row_idx.data(), (size_t)csc_nnz * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+            dst.d_a_csc_col_ptr = tb.a_csc_col_ptr.ptr;
+            dst.d_a_csc_row_idx = tb.a_csc_row_idx.ptr;
         }
 
         dst.b_num_rows = src.b_num_rows;
@@ -534,6 +563,35 @@ int32_t flock_cuda_union_ctx_create(
             }
             cudaMemcpyAsync(tb.b_csc_col_ptr.ptr, src.b_csc_col_ptr, (size_t)(src.b_num_cols + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
             if (src.b_nnz > 0) cudaMemcpyAsync(tb.b_csc_row_idx.ptr, src.b_csc_row_idx, (size_t)src.b_nnz * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+            dst.d_b_csc_col_ptr = tb.b_csc_col_ptr.ptr;
+            dst.d_b_csc_row_idx = tb.b_csc_row_idx.ptr;
+        } else if (src.b_num_cols > 0) {
+            std::vector<uint32_t> col_ptr(src.b_num_cols + 1u, 0u);
+            for (uint32_t r = 0; r < src.b_num_rows; r++) {
+                uint32_t p0 = src.b_row_ptr[r], p1 = src.b_row_ptr[r + 1u];
+                for (uint32_t k = p0; k < p1; k++) {
+                    uint32_t c = src.b_col_idx[k];
+                    if (c < src.b_num_cols) col_ptr[c + 1u]++;
+                }
+            }
+            for (uint32_t c = 0; c < src.b_num_cols; c++) col_ptr[c + 1u] += col_ptr[c];
+            uint32_t csc_nnz = col_ptr[src.b_num_cols];
+            std::vector<uint32_t> row_idx(csc_nnz, 0u);
+            std::vector<uint32_t> cursor = col_ptr;
+            for (uint32_t r = 0; r < src.b_num_rows; r++) {
+                uint32_t p0 = src.b_row_ptr[r], p1 = src.b_row_ptr[r + 1u];
+                for (uint32_t k = p0; k < p1; k++) {
+                    uint32_t c = src.b_col_idx[k];
+                    if (c < src.b_num_cols) row_idx[cursor[c]++] = r;
+                }
+            }
+            if (tb.b_csc_col_ptr.allocate(ctx->alloc, src.b_num_cols + 1u) ||
+                tb.b_csc_row_idx.allocate(ctx->alloc, std::max<uint64_t>(1, csc_nnz))) {
+                flock_cuda_union_ctx_free(ctx);
+                return FLOCK_CUDA_ERR_OOM;
+            }
+            cudaMemcpyAsync(tb.b_csc_col_ptr.ptr, col_ptr.data(), (size_t)(src.b_num_cols + 1u) * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
+            if (csc_nnz > 0) cudaMemcpyAsync(tb.b_csc_row_idx.ptr, row_idx.data(), (size_t)csc_nnz * sizeof(uint32_t), cudaMemcpyHostToDevice, ctx->stream);
             dst.d_b_csc_col_ptr = tb.b_csc_col_ptr.ptr;
             dst.d_b_csc_row_idx = tb.b_csc_row_idx.ptr;
         }

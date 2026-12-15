@@ -798,6 +798,171 @@ __global__ void zc_eval_ab_shiftmask_2d_kernel(
     d_b_tile[dst_idx] = F128{r2, r3};
 }
 
+// Compact dense-table evaluator for `(A_0 * z, B_0 * z)`: writes columns `[c0, c0 + n_cols_chunk)`
+// directly to `d_a_out[out_base + (c - c0) * n_t + row]` with zero dead padding and zero memset.
+template <int Tag = 0>
+__global__ void zc_eval_ab_shiftmask_dense_kernel(
+    const uint64_t* __restrict__ d_q_u64,
+    uint64_t dense_word_start,
+    uint64_t n_t,
+    uint32_t c0,
+    uint32_t n_cols_chunk,
+    uint64_t out_base,
+    const uint32_t* __restrict__ d_col_group_ptr,
+    const AbHalfGroup* __restrict__ d_groups,
+    const AbShiftOp* __restrict__ d_ops,
+    F128* __restrict__ d_a_out,
+    F128* __restrict__ d_b_out)
+{
+    uint32_t c_rel = blockIdx.y;
+    uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c_rel >= n_cols_chunk || row >= n_t) return;
+    uint32_t c = c0 + c_rel;
+
+    uint64_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+    uint32_t g_begin = __ldg(&d_col_group_ptr[c]);
+    uint32_t g_end = __ldg(&d_col_group_ptr[c + 1]);
+
+    for (uint32_t gi = g_begin; gi < g_end; gi++) {
+        uint4 gval = __ldg(reinterpret_cast<const uint4*>(d_groups + gi));
+        uint32_t half_id = gval.x;
+        uint32_t op_begin = gval.y;
+        uint32_t op_end = gval.z;
+
+        uint64_t w = __ldg(d_q_u64 + ((dense_word_start + (uint64_t)(half_id >> 1) * n_t + row) << 1) + (half_id & 1u));
+        for (uint32_t oi = op_begin; oi < op_end; oi++) {
+            ulonglong2 oval = __ldg(reinterpret_cast<const ulonglong2*>(d_ops + oi));
+            uint64_t src_mask = oval.x;
+            int32_t sh = (int32_t)(oval.y & 0xffffffffull);
+            uint32_t dst_reg = (uint32_t)(oval.y >> 32);
+
+            uint64_t m = w & src_mask;
+            uint64_t contrib = (sh >= 0) ? (m << sh) : (m >> (-sh));
+            if (dst_reg == 0u) r0 ^= contrib;
+            else if (dst_reg == 1u) r1 ^= contrib;
+            else if (dst_reg == 2u) r2 ^= contrib;
+            else r3 ^= contrib;
+        }
+    }
+
+    uint64_t dst_idx = out_base + (uint64_t)c_rel * n_t + row;
+    d_a_out[dst_idx] = F128{r0, r1};
+    d_b_out[dst_idx] = F128{r2, r3};
+}
+
+template <int Tag = 0>
+__global__ void zc_eval_ab_csr_dense_kernel(
+    const uint64_t* __restrict__ d_q_u64,
+    uint64_t dense_word_start,
+    uint64_t n_t,
+    uint32_t used_cols,
+    uint32_t c0,
+    uint32_t n_cols_chunk,
+    uint64_t out_base,
+    uint32_t a_num_rows,
+    const uint32_t* __restrict__ a_row_ptr,
+    const uint32_t* __restrict__ a_col_idx,
+    uint32_t b_num_rows,
+    const uint32_t* __restrict__ b_row_ptr,
+    const uint32_t* __restrict__ b_col_idx,
+    F128* __restrict__ d_a_out,
+    F128* __restrict__ d_b_out)
+{
+    uint32_t c_rel = blockIdx.y;
+    uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c_rel >= n_cols_chunk || row >= n_t) return;
+    uint32_t c = c0 + c_rel;
+
+    uint32_t base_bit = c << 7;
+    uint64_t cached_half = ~0ull;
+    uint64_t cached_word = 0ull;
+
+    uint64_t a_lo = 0, a_hi = 0;
+    for (uint32_t b = 0; b < 128u; b++) {
+        uint32_t mrow = base_bit + b;
+        uint32_t parity = 0;
+        if (mrow < a_num_rows) {
+            uint32_t p0 = __ldg(&a_row_ptr[mrow]);
+            uint32_t p1 = __ldg(&a_row_ptr[mrow + 1]);
+            for (uint32_t k = p0; k < p1; k++) {
+                uint32_t col = __ldg(&a_col_idx[k]);
+                uint32_t cw = col >> 7;
+                if (cw < used_cols) {
+                    uint64_t half_id = col >> 6;
+                    if (half_id != cached_half) {
+                        cached_half = half_id;
+                        cached_word = __ldg(d_q_u64 + ((dense_word_start + (uint64_t)cw * n_t + row) << 1) + (half_id & 1ull));
+                    }
+                    parity ^= (uint32_t)((cached_word >> (col & 63u)) & 1ull);
+                }
+            }
+        }
+        if (parity & 1u) {
+            if (b < 64u) a_lo |= (1ull << b);
+            else a_hi |= (1ull << (b - 64u));
+        }
+    }
+
+    uint64_t b_lo = 0, b_hi = 0;
+    for (uint32_t b = 0; b < 128u; b++) {
+        uint32_t mrow = base_bit + b;
+        uint32_t parity = 0;
+        if (mrow < b_num_rows) {
+            uint32_t p0 = __ldg(&b_row_ptr[mrow]);
+            uint32_t p1 = __ldg(&b_row_ptr[mrow + 1]);
+            for (uint32_t k = p0; k < p1; k++) {
+                uint32_t col = __ldg(&b_col_idx[k]);
+                uint32_t cw = col >> 7;
+                if (cw < used_cols) {
+                    uint64_t half_id = col >> 6;
+                    if (half_id != cached_half) {
+                        cached_half = half_id;
+                        cached_word = __ldg(d_q_u64 + ((dense_word_start + (uint64_t)cw * n_t + row) << 1) + (half_id & 1ull));
+                    }
+                    parity ^= (uint32_t)((cached_word >> (col & 63u)) & 1ull);
+                }
+            }
+        }
+        if (parity & 1u) {
+            if (b < 64u) b_lo |= (1ull << b);
+            else b_hi |= (1ull << (b - 64u));
+        }
+    }
+
+    uint64_t dst_idx = out_base + (uint64_t)c_rel * n_t + row;
+    d_a_out[dst_idx] = F128{a_lo, a_hi};
+    d_b_out[dst_idx] = F128{b_lo, b_hi};
+}
+
+inline int eval_ab_dense_chunk_gpu(
+    const F128* d_q,
+    const UnionTableDevice& t,
+    uint32_t c0,
+    uint32_t n_cols_chunk,
+    uint64_t out_base,
+    F128* d_a_out,
+    F128* d_b_out,
+    cudaStream_t stream)
+{
+    if (t.n_t == 0 || n_cols_chunk == 0) return 0;
+    const uint64_t* d_q_u64 = reinterpret_cast<const uint64_t*>(d_q);
+    unsigned tpb = (t.n_t >= 4096ull) ? 256u : 64u;
+    dim3 grid((unsigned)((t.n_t + tpb - 1ull) / tpb), n_cols_chunk);
+    if (t.d_ab_col_group_ptr && t.d_ab_groups && t.d_ab_ops) {
+        zc_eval_ab_shiftmask_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+            d_q_u64, t.dense_word_start, t.n_t, c0, n_cols_chunk, out_base,
+            t.d_ab_col_group_ptr, t.d_ab_groups, t.d_ab_ops, d_a_out, d_b_out);
+    } else {
+        zc_eval_ab_csr_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+            d_q_u64, t.dense_word_start, t.n_t, t.used_cols, c0, n_cols_chunk, out_base,
+            t.a_num_rows, t.d_a_row_ptr, t.d_a_col_idx,
+            t.b_num_rows, t.d_b_row_ptr, t.d_b_col_idx,
+            d_a_out, d_b_out);
+    }
+    UNION_CUDA_TRY(cudaGetLastError());
+    return 0;
+}
+
 // Evaluates `(A_0 * z, B_0 * z)` into a BatchMajor tile `[word_start, word_start + tile_words)`.
 inline int eval_ab_tile_from_q_gpu(
     const F128* d_q,
@@ -976,6 +1141,127 @@ __global__ void zc_round1_ab_tile_kernel(
     atomicXor((unsigned long long*)&d_raw_ab[lane + 32].hi, pab1.hi);
 }
 
+// Compact dense-table Round 1 AB kernel: mirrors `zc_round1_c_extract_kernel`,
+// reading `(d_a_dense, d_b_dense)` directly for columns `[c0, c0 + n_cols_chunk)`
+// with zero dead padded windows.
+template <int W = 4>
+__global__ void zc_round1_ab_dense_kernel(
+    const F128* __restrict__ d_a_dense,
+    const F128* __restrict__ d_b_dense,
+    uint64_t dense_base,
+    uint64_t padded_word_start,
+    uint64_t n_t,
+    uint32_t c0,
+    uint32_t n_cols_chunk,
+    uint32_t nu,
+    const uint8_t* __restrict__ d_b_med_counts,
+    uint64_t within_outer_mask,
+    const F128* __restrict__ d_eq_lo_scaled,
+    const F128* __restrict__ d_eq_hi,
+    uint32_t n_lo_bits,
+    const uint64_t* __restrict__ d_t0,
+    const uint8_t* __restrict__ d_f8mul,
+    const F128* __restrict__ d_phi,
+    F128* __restrict__ d_raw_ab)
+{
+    __shared__ uint64_t s_t0[256 * 8];
+    __shared__ F128 s_phi[256];
+    __shared__ uint64_t s_scol[W * 16];
+    __shared__ uint64_t s_wbuf[W * 128];
+
+    for (int i = threadIdx.x; i < 256 * 8; i += blockDim.x) s_t0[i] = d_t0[i];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
+    __syncthreads();
+
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    uint64_t* scol = s_scol + wid * 16;
+    uint64_t* wbuf = s_wbuf + wid * 128;
+
+    uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
+    int wlo = lane >> 3, whi = wlo + 4, sh = (lane & 7) * 8;
+    F128 pab0{0, 0}, pab1{0, 0};
+
+    uint64_t wins_per_col = (n_t + 63ull) / 64ull;
+    uint64_t total_col_wins = (uint64_t)n_cols_chunk * wins_per_col;
+    uint64_t total_warps = (uint64_t)gridDim.x * W;
+    uint64_t warp_id = (uint64_t)blockIdx.x * W + wid;
+
+    for (uint64_t idx = warp_id; idx < total_col_wins; idx += total_warps) {
+        uint64_t c_rel = idx / wins_per_col;
+        uint64_t rw = idx - c_rel * wins_per_col;
+        uint64_t col = (uint64_t)c0 + c_rel;
+        uint64_t row_base = rw * 64ull;
+        uint64_t word_base = padded_word_start + (col << nu) + row_base;
+        uint64_t x_outer = word_base >> 6;
+        uint8_t n_b_med = d_b_med_counts[x_outer & within_outer_mask];
+        if (n_b_med == 0) continue;
+
+        F128 eq_o = ghash_mul_karatsuba(
+            d_eq_lo_scaled[x_outer & lo_mask],
+            d_eq_hi[x_outer >> n_lo_bits]);
+
+        F128 chunk0{0, 0}, chunk1{0, 0};
+        uint64_t q_base = dense_base + c_rel * n_t + row_base;
+
+        for (int j = (int)n_b_med - 1; j >= 0; j--) {
+            uint64_t w_off = (uint64_t)j * 4ull;
+            if (lane < 16) {
+                uint64_t w_idx = w_off + (uint64_t)((lane & 7) >> 1);
+                if (row_base + w_idx < n_t) {
+                    const F128* src_p = (lane < 8) ? d_a_dense : d_b_dense;
+                    F128 w = src_p[q_base + w_idx];
+                    scol[lane] = (lane & 1) ? w.hi : w.lo;
+                } else {
+                    scol[lane] = 0ull;
+                }
+            }
+            __syncwarp();
+
+#pragma unroll
+            for (int r = 0; r < 4; r++) {
+                int bld = lane + 32 * r;
+                int cl = bld / 16;
+                int win = bld - cl * 16;
+                int wt = win >> 3;
+                int wcol = win & 7;
+                uint64_t src = scol[wt * 8 + cl];
+                uint64_t word = 0;
+#pragma unroll
+                for (int b = 0; b < 8; b++) {
+                    word ^= s_t0[((src >> (8 * b)) & 0xffu) * 8 + (wcol ^ b)];
+                }
+                wbuf[cl * 16 + win] = word;
+            }
+            __syncwarp();
+
+            uint16_t acc0 = 0, acc1 = 0;
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const uint64_t* wc = wbuf + k * 16;
+                uint8_t aL = (uint8_t)(wc[wlo] >> sh);
+                uint8_t aH = (uint8_t)(wc[whi] >> sh);
+                uint8_t bL = (uint8_t)(wc[8 + wlo] >> sh);
+                uint8_t bH = (uint8_t)(wc[8 + whi] >> sh);
+                uint8_t p0 = (aL && bL) ? d_f8mul[(int)aL * 256 + bL] : 0;
+                uint8_t p1 = (aH && bH) ? d_f8mul[(int)aH * 256 + bH] : 0;
+                acc0 ^= (uint16_t)p0 << k;
+                acc1 ^= (uint16_t)p1 << k;
+            }
+            chunk0 = f128_add(zc_mul_gamma(chunk0), s_phi[zc_gf8_reduce_u16(acc0)]);
+            chunk1 = f128_add(zc_mul_gamma(chunk1), s_phi[zc_gf8_reduce_u16(acc1)]);
+            __syncwarp();
+        }
+        pab0 = f128_add(pab0, ghash_mul_karatsuba(eq_o, chunk0));
+        pab1 = f128_add(pab1, ghash_mul_karatsuba(eq_o, chunk1));
+    }
+
+    atomicXor((unsigned long long*)&d_raw_ab[lane].lo, pab0.lo);
+    atomicXor((unsigned long long*)&d_raw_ab[lane].hi, pab0.hi);
+    atomicXor((unsigned long long*)&d_raw_ab[lane + 32].lo, pab1.lo);
+    atomicXor((unsigned long long*)&d_raw_ab[lane + 32].hi, pab1.hi);
+}
+
 // Processes C-side two-bank extract directly from `d_q` using `BooleanDenseSlotDev`.
 // One warp per `(slot s, used_col c, row_outer)` window `[x_outer]`, 32 lanes handle `{lane, lane + 32}`.
 template <int W = 4>
@@ -1086,6 +1372,281 @@ __device__ __forceinline__ F128 zc_fold_row_lut8(
         acc.hi ^= v.hi;
     }
     return acc;
+}
+
+__device__ __forceinline__ F128 zc_fold_u64_lut8(
+    const F128* __restrict__ table, uint64_t w)
+{
+    F128 acc{0, 0};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        F128 v = table[j * 256 + ((w >> (8 * j)) & 0xffu)];
+        acc.lo ^= v.lo;
+        acc.hi ^= v.hi;
+    }
+    return acc;
+}
+
+// Compact dense-table Pass 1 kernel (Round 2 + deferred Round 3): reads `(d_a_dense, d_b_dense)`
+// directly for columns `[c0, c0 + n_cols_chunk)` with O(1) indexing and zero binary search.
+template <int Tag = 0>
+__global__ void zc_pass1_round23_dense_kernel(
+    const F128* __restrict__ d_a_dense,
+    const F128* __restrict__ d_b_dense,
+    uint64_t dense_base,
+    uint64_t padded_word_start,
+    uint64_t n_t,
+    uint32_t c0,
+    uint32_t n_cols_chunk,
+    uint32_t nu,
+    const F128* __restrict__ d_fold_tab,
+    const F128* __restrict__ d_eq_lo,
+    const F128* __restrict__ d_eq_hi,
+    uint32_t n_lo_bits,
+    F128 kappa,
+    F128* __restrict__ d_out_p1,
+    F128* __restrict__ d_out_pinf,
+    F128* __restrict__ d_out_w6)
+{
+    __shared__ F128 s_tab[8 * 256];
+    __shared__ F128 s_red[128];
+    for (int i = threadIdx.x; i < 8 * 256; i += blockDim.x) {
+        s_tab[i] = d_fold_tab[i];
+    }
+    __syncthreads();
+
+    uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
+    F256 p1_e{}, pi_e{}, p1_o{}, pi_o{}, w0{}, w1{}, w2{}, w3{};
+
+    uint64_t groups_per_col = (n_t + 1ull) >> 1;
+    uint64_t total_groups = (uint64_t)n_cols_chunk * groups_per_col;
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+
+    for (uint64_t idx = tid; idx < total_groups; idx += stride) {
+        uint64_t c_rel = idx / groups_per_col;
+        uint64_t gu = idx - c_rel * groups_per_col;
+        uint64_t col = (uint64_t)c0 + c_rel;
+        uint64_t u = ((padded_word_start + (col << nu)) >> 1) + gu;
+        uint64_t po = 2ull * u + 1ull;
+        uint64_t row0 = 2ull * gu;
+        uint64_t row1 = row0 + 1ull;
+        uint64_t q_base = dense_base + c_rel * n_t;
+
+        F128 wa0 = d_a_dense[q_base + row0];
+        F128 wb0 = d_b_dense[q_base + row0];
+        F128 a0 = zc_fold_u64_lut8(s_tab, wa0.lo);
+        F128 a1 = zc_fold_u64_lut8(s_tab, wa0.hi);
+        F128 b0 = zc_fold_u64_lut8(s_tab, wb0.lo);
+        F128 b1 = zc_fold_u64_lut8(s_tab, wb0.hi);
+
+        bool od_ok = (row1 < n_t);
+        F128 a2{0, 0}, a3{0, 0}, b2{0, 0}, b3{0, 0};
+        if (od_ok) {
+            F128 wa1 = d_a_dense[q_base + row1];
+            F128 wb1 = d_b_dense[q_base + row1];
+            a2 = zc_fold_u64_lut8(s_tab, wa1.lo);
+            a3 = zc_fold_u64_lut8(s_tab, wa1.hi);
+            b2 = zc_fold_u64_lut8(s_tab, wb1.lo);
+            b3 = zc_fold_u64_lut8(s_tab, wb1.hi);
+        }
+
+        F128 wt = ghash_mul_karatsuba(d_eq_lo[po & lo_mask], d_eq_hi[po >> n_lo_bits]);
+        F128 a0w = ghash_mul_karatsuba(wt, a0);
+        F128 a1w = ghash_mul_karatsuba(wt, a1);
+        F128 a2w = ghash_mul_karatsuba(wt, a2);
+        F128 a3w = ghash_mul_karatsuba(wt, a3);
+
+        f256_xor(p1_e, mul_unreduced_karatsuba(a1w, b1));
+        f256_xor(pi_e, mul_unreduced_karatsuba(f128_add(a0w, a1w), f128_add(b0, b1)));
+        if (od_ok) {
+            f256_xor(p1_o, mul_unreduced_karatsuba(a3w, b3));
+            f256_xor(pi_o, mul_unreduced_karatsuba(f128_add(a2w, a3w), f128_add(b2, b3)));
+            f256_xor(w0, mul_unreduced_karatsuba(a2w, b2));
+        }
+        F128 e_aw = f128_add(a0w, a2w), e_b = f128_add(b0, b2);
+        F128 o_aw = f128_add(a1w, a3w), o_b = f128_add(b1, b3);
+        f256_xor(w1, mul_unreduced_karatsuba(e_aw, e_b));
+        f256_xor(w2, mul_unreduced_karatsuba(o_aw, o_b));
+        f256_xor(w3, mul_unreduced_karatsuba(f128_add(e_aw, o_aw), f128_add(e_b, o_b)));
+    }
+
+    int tx = threadIdx.x;
+    F128 vals[8] = {
+        f256_reduce(p1_e), f256_reduce(pi_e),
+        f256_reduce(p1_o), f256_reduce(pi_o),
+        f256_reduce(w0), f256_reduce(w1), f256_reduce(w2), f256_reduce(w3)
+    };
+    F128 acc8[8]{};
+    for (int k = 0; k < 8; k++) {
+        __syncthreads();
+        s_red[tx] = vals[k];
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (tx < s) s_red[tx] = f128_add(s_red[tx], s_red[tx + s]);
+            __syncthreads();
+        }
+        if (tx == 0) acc8[k] = s_red[0];
+    }
+    if (tx == 0) {
+        F128 pe1 = acc8[0], pei = acc8[1];
+        F128 po1 = acc8[2], poi = acc8[3];
+        F128 m1 = f128_add(ghash_mul_karatsuba(kappa, pe1), po1);
+        F128 mi = f128_add(ghash_mul_karatsuba(kappa, pei), poi);
+        atomicXor((unsigned long long*)&d_out_p1->lo, m1.lo);
+        atomicXor((unsigned long long*)&d_out_p1->hi, m1.hi);
+        atomicXor((unsigned long long*)&d_out_pinf->lo, mi.lo);
+        atomicXor((unsigned long long*)&d_out_pinf->hi, mi.hi);
+
+        for (int k = 0; k < 6; k++) {
+            atomicXor((unsigned long long*)&d_out_w6[k].lo, acc8[2 + k].lo);
+            atomicXor((unsigned long long*)&d_out_w6[k].hi, acc8[2 + k].hi);
+        }
+    }
+}
+
+// Compact dense-table Pass 2 kernel (4->1 fold + Round 4 message): reads `(d_a_dense, d_b_dense)`
+// directly with O(1) `d_col_dst_base[c_rel]` output indexing and zero binary search.
+template <int Tag = 0>
+__global__ void zc_pass2_fold4_dense_kernel(
+    const F128* __restrict__ d_a_dense,
+    const F128* __restrict__ d_b_dense,
+    uint64_t dense_base,
+    uint64_t padded_word_start,
+    uint64_t n_t,
+    uint32_t c0,
+    uint32_t n_cols_chunk,
+    uint32_t nu,
+    const uint64_t* __restrict__ d_col_dst_base,
+    const F128* __restrict__ d_fold_tab,
+    F128 l0, F128 l1, F128 l2, F128 l3,
+    const F128* __restrict__ d_eq_lo,
+    const F128* __restrict__ d_eq_hi,
+    uint32_t n_lo_bits,
+    F128* __restrict__ d_a_out,
+    F128* __restrict__ d_b_out,
+    F128* __restrict__ d_m4_1,
+    F128* __restrict__ d_m4_inf)
+{
+    __shared__ F128 s_tab[8 * 256];
+    __shared__ F128 s_m1[128];
+    __shared__ F128 s_mi[128];
+    for (int i = threadIdx.x; i < 8 * 256; i += blockDim.x) {
+        s_tab[i] = d_fold_tab[i];
+    }
+    __syncthreads();
+
+    uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
+    uint64_t pairs_per_col = (n_t + 3ull) >> 2;
+    uint64_t total_pairs = (uint64_t)n_cols_chunk * pairs_per_col;
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    F256 m1_acc{}, mi_acc{};
+
+    auto fold_grp = [&](uint64_t q_base, uint64_t r0, F128& out_a, F128& out_b) {
+        if (r0 >= n_t) {
+            out_a = F128{0, 0};
+            out_b = F128{0, 0};
+            return;
+        }
+        F128 wa0 = d_a_dense[q_base + r0];
+        F128 wb0 = d_b_dense[q_base + r0];
+        F128 a0 = zc_fold_u64_lut8(s_tab, wa0.lo);
+        F128 a1 = zc_fold_u64_lut8(s_tab, wa0.hi);
+        F128 b0 = zc_fold_u64_lut8(s_tab, wb0.lo);
+        F128 b1 = zc_fold_u64_lut8(s_tab, wb0.hi);
+        F128 sa = f128_add(ghash_mul_karatsuba(l0, a0), ghash_mul_karatsuba(l1, a1));
+        F128 sb = f128_add(ghash_mul_karatsuba(l0, b0), ghash_mul_karatsuba(l1, b1));
+        if (r0 + 1ull < n_t) {
+            F128 wa1 = d_a_dense[q_base + r0 + 1ull];
+            F128 wb1 = d_b_dense[q_base + r0 + 1ull];
+            F128 a2 = zc_fold_u64_lut8(s_tab, wa1.lo);
+            F128 a3 = zc_fold_u64_lut8(s_tab, wa1.hi);
+            F128 b2 = zc_fold_u64_lut8(s_tab, wb1.lo);
+            F128 b3 = zc_fold_u64_lut8(s_tab, wb1.hi);
+            sa = f128_add(sa, f128_add(ghash_mul_karatsuba(l2, a2), ghash_mul_karatsuba(l3, a3)));
+            sb = f128_add(sb, f128_add(ghash_mul_karatsuba(l2, b2), ghash_mul_karatsuba(l3, b3)));
+        }
+        out_a = sa;
+        out_b = sb;
+    };
+
+    for (uint64_t idx = tid; idx < total_pairs; idx += stride) {
+        uint64_t c_rel = idx / pairs_per_col;
+        uint64_t kp = idx - c_rel * pairs_per_col;
+        uint64_t col = (uint64_t)c0 + c_rel;
+        uint64_t p = ((padded_word_start + (col << nu)) >> 2) + kp;
+        uint64_t q_base = dense_base + c_rel * n_t;
+        uint64_t r0 = 4ull * kp;
+
+        F128 ae, be, ao, bo;
+        fold_grp(q_base, r0, ae, be);
+        fold_grp(q_base, r0 + 2ull, ao, bo);
+
+        uint64_t dst_slot = d_col_dst_base[c_rel] + 2ull * kp;
+        d_a_out[dst_slot] = ae;
+        d_a_out[dst_slot + 1] = ao;
+        d_b_out[dst_slot] = be;
+        d_b_out[dst_slot + 1] = bo;
+
+        F128 ew = ghash_mul_karatsuba(d_eq_lo[p & lo_mask], d_eq_hi[p >> n_lo_bits]);
+        f256_xor(m1_acc, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(ao, bo)));
+        f256_xor(mi_acc, mul_unreduced_karatsuba(
+                             ew, ghash_mul_karatsuba(f128_add(ae, ao), f128_add(be, bo))));
+    }
+
+    int tx = threadIdx.x;
+    s_m1[tx] = f256_reduce(m1_acc);
+    s_mi[tx] = f256_reduce(mi_acc);
+    __syncthreads();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tx < s) {
+            s_m1[tx] = f128_add(s_m1[tx], s_m1[tx + s]);
+            s_mi[tx] = f128_add(s_mi[tx], s_mi[tx + s]);
+        }
+        __syncthreads();
+    }
+    if (tx == 0) {
+        atomicXor((unsigned long long*)&d_m4_1->lo, s_m1[0].lo);
+        atomicXor((unsigned long long*)&d_m4_1->hi, s_m1[0].hi);
+        atomicXor((unsigned long long*)&d_m4_inf->lo, s_mi[0].lo);
+        atomicXor((unsigned long long*)&d_m4_inf->hi, s_mi[0].hi);
+    }
+}
+
+// Compact dense-table Round 2 fold kernel (fallback when `!use_2pass`).
+template <int Tag = 0>
+__global__ void zc_round2_fold_dense_kernel(
+    const F128* __restrict__ d_a_dense,
+    const F128* __restrict__ d_b_dense,
+    uint64_t dense_base,
+    uint64_t n_t,
+    uint32_t n_cols_chunk,
+    const uint64_t* __restrict__ d_col_dst_base,
+    const F128* __restrict__ d_fold_tab,
+    F128* __restrict__ d_a_out,
+    F128* __restrict__ d_b_out)
+{
+    __shared__ F128 s_tab[8 * 256];
+    for (int i = threadIdx.x; i < 8 * 256; i += blockDim.x) {
+        s_tab[i] = d_fold_tab[i];
+    }
+    __syncthreads();
+
+    uint64_t total_words = (uint64_t)n_cols_chunk * n_t;
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t idx = tid; idx < total_words; idx += stride) {
+        uint64_t c_rel = idx / n_t;
+        uint64_t row = idx - c_rel * n_t;
+        F128 wa = d_a_dense[dense_base + idx];
+        F128 wb = d_b_dense[dense_base + idx];
+        uint64_t dst = d_col_dst_base[c_rel] + 2ull * row;
+        d_a_out[dst] = zc_fold_u64_lut8(s_tab, wa.lo);
+        d_a_out[dst + 1] = zc_fold_u64_lut8(s_tab, wa.hi);
+        d_b_out[dst] = zc_fold_u64_lut8(s_tab, wb.lo);
+        d_b_out[dst + 1] = zc_fold_u64_lut8(s_tab, wb.hi);
+    }
 }
 
 // Pass 1 streaming kernel: processes a tile `[group_tile_start, group_tile_start + num_groups_in_tile)`
@@ -1848,54 +2409,124 @@ inline int prove_zerocheck_union_gpu(
             zc_tabs.d_phi.ptr, d_raw_c0.ptr, d_raw_c1.ptr);
     }
 
-    // 4. Round 1 AB-side: cache full `(A_0, B_0)` once on >= 40 GiB VRAM GPUs (or when small)
-    // to avoid evaluating `(A_0, B_0)` 3x across Round 1 + Pass 1 + Pass 2; otherwise stream
-    // large 512 MiB tiles cleanly within 32 GiB VRAM.
+    // 4. Round 1 AB-side: compact dense-table layout eliminates all dead padded words
+    // and memsets. On >= 48 GiB GPUs (or small circuits), cache compact `(d_a_dense, d_b_dense)`
+    // ONCE across Round 1 + Pass 1 + Pass 2; on 32 GiB GPUs, stream dense column chunks
+    // (`<= 512 MiB`) using the same zero-padding kernels.
     uint64_t total_bool_words = 1ull << (m_bool - 7);
-    size_t vram_free = 0, vram_total = 0;
-    bool allow_full_cache = false;
-    if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess) {
-        uint64_t full_ab_bytes = 2ull * total_bool_words * sizeof(F128);
-        allow_full_cache = (full_ab_bytes <= (256ull << 20)) ||
-                           (vram_total >= (40ull << 30) && full_ab_bytes + (8ull << 30) <= vram_total);
+    bool use_dense_tables = (nu >= 6u);
+    uint64_t dense_alloc_words = 0ull;
+    uint64_t max_col_n_t = 0ull;
+    for (const auto& t : tables) {
+        if (t.n_t == 0 || t.used_cols == 0) continue;
+        if ((t.padded_word_start & 63ull) != 0ull || t.n_t > (1ull << nu)) {
+            use_dense_tables = false;
+            break;
+        }
+        uint64_t end_w = t.dense_word_start + (uint64_t)t.used_cols * t.n_t;
+        if (end_w > dense_alloc_words) dense_alloc_words = end_w;
+        if (t.n_t > max_col_n_t) max_col_n_t = t.n_t;
     }
-    uint64_t tile_words = allow_full_cache
-                              ? total_bool_words
-                              : std::min<uint64_t>(1ull << 24, total_bool_words);
-    if (tile_words < 64) tile_words = total_bool_words;
-    const bool full_ab_cached = (tile_words == total_bool_words);
+    if (dense_alloc_words == 0ull) use_dense_tables = false;
+
+    size_t vram_free = 0, vram_total = 0;
+    bool dense_ab_cached = false;
+    bool full_ab_cached = false;
+    uint64_t tile_words = 0ull;
+    if (use_dense_tables) {
+        if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess) {
+            uint64_t dense_ab_bytes = 2ull * dense_alloc_words * sizeof(F128);
+            dense_ab_cached = (dense_ab_bytes <= (256ull << 20)) ||
+                              (vram_total >= (48ull << 30) && dense_ab_bytes + (24ull << 30) <= vram_total);
+        }
+        tile_words = dense_ab_cached
+                         ? dense_alloc_words
+                         : std::min<uint64_t>(dense_alloc_words,
+                                              std::max<uint64_t>(1ull << 24, max_col_n_t));
+    } else {
+        bool allow_full_cache = false;
+        if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess) {
+            uint64_t full_ab_bytes = 2ull * total_bool_words * sizeof(F128);
+            allow_full_cache = (full_ab_bytes <= (256ull << 20)) ||
+                               (vram_total >= (48ull << 30) && full_ab_bytes + (24ull << 30) <= vram_total);
+        }
+        tile_words = allow_full_cache
+                         ? total_bool_words
+                         : std::min<uint64_t>(1ull << 24, total_bool_words);
+        if (tile_words < 64) tile_words = total_bool_words;
+        full_ab_cached = (tile_words == total_bool_words);
+    }
 
     DevBuf<F128> d_a_tile(alloc), d_b_tile(alloc);
     if (int rc = d_a_tile.allocate(alloc, tile_words)) return rc;
     if (int rc = d_b_tile.allocate(alloc, tile_words)) return rc;
 
-    for (uint64_t w_start = 0; w_start < total_bool_words; w_start += tile_words) {
-        uint64_t cur_words = std::min<uint64_t>(tile_words, total_bool_words - w_start);
-        // Check if any window in this tile overlaps any boolean table
-        bool any_active = false;
-        uint64_t w_end = w_start + cur_words;
-        for (const auto& t : tables) {
-            uint64_t se = t.padded_word_start + ((uint64_t)t.used_cols << nu);
-            if (!(se <= w_start || t.padded_word_start >= w_end)) { any_active = true; break; }
-        }
-        if (!any_active) continue;
-
-        if (int rc = eval_ab_tile_from_q_gpu(
-                d_q, tables, nu, w_start, cur_words, d_a_tile.ptr, d_b_tile.ptr, stream)) {
-            return rc;
-        }
-
-        uint64_t win_start = w_start >> 6;
-        uint64_t num_wins = (cur_words + 63ull) >> 6;
+    if (use_dense_tables) {
         const int W = 4;
-        unsigned grid = (unsigned)std::min<uint64_t>((num_wins + W - 1) / W, 2048ull);
-        if (grid == 0) grid = 1;
-        zc_round1_ab_tile_kernel<W><<<grid, W * 32, 0, stream>>>(
-            reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
-            reinterpret_cast<const uint8_t*>(d_b_tile.ptr),
-            d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
-            zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr,
-            win_start, num_wins, d_raw_ab.ptr);
+        for (const auto& t : tables) {
+            if (t.n_t == 0 || t.used_cols == 0) continue;
+            if (dense_ab_cached) {
+                if (int rc = eval_ab_dense_chunk_gpu(
+                        d_q, t, 0u, t.used_cols, t.dense_word_start,
+                        d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                    return rc;
+                }
+                uint64_t wins = (uint64_t)t.used_cols * ((t.n_t + 63ull) / 64ull);
+                unsigned grid = (unsigned)std::min<uint64_t>((wins + W - 1) / W, 2048ull);
+                if (grid == 0) grid = 1;
+                zc_round1_ab_dense_kernel<W><<<grid, W * 32, 0, stream>>>(
+                    d_a_tile.ptr, d_b_tile.ptr, t.dense_word_start, t.padded_word_start,
+                    t.n_t, 0u, t.used_cols, nu,
+                    d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
+                    zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr, d_raw_ab.ptr);
+            } else {
+                uint32_t chunk_cols = (uint32_t)std::max<uint64_t>(1ull, tile_words / t.n_t);
+                for (uint32_t c0 = 0; c0 < t.used_cols; c0 += chunk_cols) {
+                    uint32_t n_cc = std::min<uint32_t>(chunk_cols, t.used_cols - c0);
+                    if (int rc = eval_ab_dense_chunk_gpu(
+                            d_q, t, c0, n_cc, 0ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                        return rc;
+                    }
+                    uint64_t wins = (uint64_t)n_cc * ((t.n_t + 63ull) / 64ull);
+                    unsigned grid = (unsigned)std::min<uint64_t>((wins + W - 1) / W, 2048ull);
+                    if (grid == 0) grid = 1;
+                    zc_round1_ab_dense_kernel<W><<<grid, W * 32, 0, stream>>>(
+                        d_a_tile.ptr, d_b_tile.ptr, 0ull, t.padded_word_start,
+                        t.n_t, c0, n_cc, nu,
+                        d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
+                        zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr, d_raw_ab.ptr);
+                }
+            }
+        }
+    } else {
+        for (uint64_t w_start = 0; w_start < total_bool_words; w_start += tile_words) {
+            uint64_t cur_words = std::min<uint64_t>(tile_words, total_bool_words - w_start);
+            // Check if any window in this tile overlaps any boolean table
+            bool any_active = false;
+            uint64_t w_end = w_start + cur_words;
+            for (const auto& t : tables) {
+                uint64_t se = t.padded_word_start + ((uint64_t)t.used_cols << nu);
+                if (!(se <= w_start || t.padded_word_start >= w_end)) { any_active = true; break; }
+            }
+            if (!any_active) continue;
+
+            if (int rc = eval_ab_tile_from_q_gpu(
+                    d_q, tables, nu, w_start, cur_words, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                return rc;
+            }
+
+            uint64_t win_start = w_start >> 6;
+            uint64_t num_wins = (cur_words + 63ull) >> 6;
+            const int W = 4;
+            unsigned grid = (unsigned)std::min<uint64_t>((num_wins + W - 1) / W, 2048ull);
+            if (grid == 0) grid = 1;
+            zc_round1_ab_tile_kernel<W><<<grid, W * 32, 0, stream>>>(
+                reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
+                reinterpret_cast<const uint8_t*>(d_b_tile.ptr),
+                d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
+                zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr,
+                win_start, num_wins, d_raw_ab.ptr);
+        }
     }
 
     std::vector<F128> h_raw_ab(64), h_raw_c0(64), h_raw_c1(64);
@@ -2021,7 +2652,41 @@ inline int prove_zerocheck_union_gpu(
         F128 r1_inv = f128_inv_host(r1);
         F128 kappa = f128_mul_hd(f128_add_hd(f128_one(), r1), r1_inv);
 
-        if (full_ab_cached) {
+        if (use_dense_tables) {
+            for (const auto& t : tables) {
+                if (t.n_t == 0 || t.used_cols == 0) continue;
+                uint64_t g_per_col = (t.n_t + 1ull) >> 1;
+                if (dense_ab_cached) {
+                    uint64_t ng = (uint64_t)t.used_cols * g_per_col;
+                    unsigned tpb = 128u;
+                    unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 2048ull);
+                    if (grid == 0) grid = 1;
+                    zc_pass1_round23_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+                        d_a_tile.ptr, d_b_tile.ptr, t.dense_word_start, t.padded_word_start,
+                        t.n_t, 0u, t.used_cols, nu,
+                        d_fold_tab.ptr, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b, kappa,
+                        d_m1.ptr, d_mi.ptr, d_w6.ptr);
+                } else {
+                    uint32_t chunk_cols = (uint32_t)std::max<uint64_t>(1ull, tile_words / t.n_t);
+                    for (uint32_t c0 = 0; c0 < t.used_cols; c0 += chunk_cols) {
+                        uint32_t n_cc = std::min<uint32_t>(chunk_cols, t.used_cols - c0);
+                        if (int rc = eval_ab_dense_chunk_gpu(
+                                d_q, t, c0, n_cc, 0ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                            return rc;
+                        }
+                        uint64_t ng = (uint64_t)n_cc * g_per_col;
+                        unsigned tpb = 128u;
+                        unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 2048ull);
+                        if (grid == 0) grid = 1;
+                        zc_pass1_round23_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+                            d_a_tile.ptr, d_b_tile.ptr, 0ull, t.padded_word_start,
+                            t.n_t, c0, n_cc, nu,
+                            d_fold_tab.ptr, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b, kappa,
+                            d_m1.ptr, d_mi.ptr, d_w6.ptr);
+                    }
+                }
+            }
+        } else if (full_ab_cached) {
             uint64_t ng = groups.intervals.empty() ? 0ull : groups.intervals.back().end;
             if (ng > 0) {
                 unsigned tpb = 128u;
@@ -2155,7 +2820,86 @@ inline int prove_zerocheck_union_gpu(
         F128 lam2 = f128_mul_hd(op1, rho2);
         F128 lam3 = f128_mul_hd(rho1, rho2);
 
-        if (full_ab_cached) {
+        bool pass2_dense_ok = use_dense_tables;
+        std::vector<uint64_t> h_col_dst_all;
+        std::vector<size_t> t_col_dst_off(tables.size(), 0);
+        uint64_t total_dense_slots_p2 = 0ull;
+        if (pass2_dense_ok) {
+            for (size_t ti = 0; ti < tables.size(); ti++) {
+                const auto& t = tables[ti];
+                t_col_dst_off[ti] = h_col_dst_all.size();
+                if (t.n_t == 0 || t.used_cols == 0) continue;
+                uint64_t pairs_per_col = (t.n_t + 3ull) >> 2;
+                for (uint32_t c = 0; c < t.used_cols; c++) {
+                    uint64_t p_s = (t.padded_word_start + ((uint64_t)c << nu)) >> 2;
+                    uint64_t p_e = p_s + pairs_per_col;
+                    size_t lo = 0, hi = pair_cover.size();
+                    while (lo < hi) {
+                        size_t mid = lo + ((hi - lo) >> 1);
+                        if (pair_cover[mid].end <= p_s) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    if (lo >= pair_cover.size() || pair_cover[lo].start > p_s || pair_cover[lo].end < p_e) {
+                        pass2_dense_ok = false;
+                        break;
+                    }
+                    h_col_dst_all.push_back(cur_layout.offs[lo] + 2ull * (p_s - pair_cover[lo].start));
+                    total_dense_slots_p2 += 2ull * pairs_per_col;
+                }
+                if (!pass2_dense_ok) break;
+            }
+        }
+
+        if (pass2_dense_ok) {
+            if (total_dense_slots_p2 < cur_layout.len && cur_layout.len > 0) {
+                UNION_CUDA_TRY(cudaMemsetAsync(d_a_cur.ptr, 0, cur_layout.len * sizeof(F128), stream));
+                UNION_CUDA_TRY(cudaMemsetAsync(d_b_cur.ptr, 0, cur_layout.len * sizeof(F128), stream));
+            }
+            DevBuf<uint64_t> d_col_dst_all(alloc);
+            if (!h_col_dst_all.empty()) {
+                if (int rc = d_col_dst_all.allocate(alloc, h_col_dst_all.size())) return rc;
+                UNION_CUDA_TRY(cudaMemcpyAsync(d_col_dst_all.ptr, h_col_dst_all.data(),
+                    h_col_dst_all.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            }
+            for (size_t ti = 0; ti < tables.size(); ti++) {
+                const auto& t = tables[ti];
+                if (t.n_t == 0 || t.used_cols == 0) continue;
+                uint64_t pairs_per_col = (t.n_t + 3ull) >> 2;
+                const uint64_t* t_dst = d_col_dst_all.ptr + t_col_dst_off[ti];
+                if (dense_ab_cached) {
+                    uint64_t np = (uint64_t)t.used_cols * pairs_per_col;
+                    unsigned tpb = 128u;
+                    unsigned grid = (unsigned)std::min<uint64_t>((np + tpb - 1) / tpb, 2048ull);
+                    if (grid == 0) grid = 1;
+                    zc_pass2_fold4_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+                        d_a_tile.ptr, d_b_tile.ptr, t.dense_word_start, t.padded_word_start,
+                        t.n_t, 0u, t.used_cols, nu, t_dst,
+                        d_fold_tab.ptr, lam0, lam1, lam2, lam3,
+                        dq_lo.ptr, dq_hi.ptr, (uint32_t)q_lo_b,
+                        d_a_cur.ptr, d_b_cur.ptr, dm4_1.ptr, dm4_i.ptr);
+                } else {
+                    uint32_t chunk_cols = (uint32_t)std::max<uint64_t>(1ull, tile_words / t.n_t);
+                    for (uint32_t c0 = 0; c0 < t.used_cols; c0 += chunk_cols) {
+                        uint32_t n_cc = std::min<uint32_t>(chunk_cols, t.used_cols - c0);
+                        if (int rc = eval_ab_dense_chunk_gpu(
+                                d_q, t, c0, n_cc, 0ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                            return rc;
+                        }
+                        uint64_t np = (uint64_t)n_cc * pairs_per_col;
+                        unsigned tpb = 128u;
+                        unsigned grid = (unsigned)std::min<uint64_t>((np + tpb - 1) / tpb, 2048ull);
+                        if (grid == 0) grid = 1;
+                        zc_pass2_fold4_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+                            d_a_tile.ptr, d_b_tile.ptr, 0ull, t.padded_word_start,
+                            t.n_t, c0, n_cc, nu, t_dst + c0,
+                            d_fold_tab.ptr, lam0, lam1, lam2, lam3,
+                            dq_lo.ptr, dq_hi.ptr, (uint32_t)q_lo_b,
+                            d_a_cur.ptr, d_b_cur.ptr, dm4_1.ptr, dm4_i.ptr);
+                    }
+                }
+            }
+            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+        } else if (full_ab_cached) {
             if (!pair_cover.empty()) {
                 uint64_t g_start = 0ull;
                 uint64_t g_cur_end = 2ull * pair_cover.back().end;
@@ -2248,7 +2992,77 @@ inline int prove_zerocheck_union_gpu(
         UNION_CUDA_TRY(cudaMemcpyAsync(d_soffs.ptr, cur_layout.offs.data(), cur_layout.offs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
 
         // Stream elements: 1 word = 2 elems (`k_skip=6` -> 8 bytes/elem)
-        if (full_ab_cached) {
+        bool r2_dense_ok = use_dense_tables;
+        std::vector<uint64_t> h_r2_col_dst;
+        std::vector<size_t> t_r2_col_off(tables.size(), 0);
+        uint64_t total_r2_elems = 0ull;
+        if (r2_dense_ok) {
+            for (size_t ti = 0; ti < tables.size(); ti++) {
+                const auto& t = tables[ti];
+                t_r2_col_off[ti] = h_r2_col_dst.size();
+                if (t.n_t == 0 || t.used_cols == 0) continue;
+                for (uint32_t c = 0; c < t.used_cols; c++) {
+                    uint64_t y_s = 2ull * (t.padded_word_start + ((uint64_t)c << nu));
+                    uint64_t y_e = y_s + 2ull * t.n_t;
+                    size_t lo = 0, hi = cur_layout.intervals.size();
+                    while (lo < hi) {
+                        size_t mid = lo + ((hi - lo) >> 1);
+                        if (cur_layout.intervals[mid].end <= y_s) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    if (lo >= cur_layout.intervals.size() || cur_layout.intervals[lo].start > y_s || cur_layout.intervals[lo].end < y_e) {
+                        r2_dense_ok = false;
+                        break;
+                    }
+                    h_r2_col_dst.push_back(cur_layout.offs[lo] + (y_s - cur_layout.intervals[lo].start));
+                    total_r2_elems += 2ull * t.n_t;
+                }
+                if (!r2_dense_ok) break;
+            }
+        }
+        if (r2_dense_ok) {
+            if (total_r2_elems < cur_layout.len && cur_layout.len > 0) {
+                UNION_CUDA_TRY(cudaMemsetAsync(d_a_cur.ptr, 0, cur_layout.len * sizeof(F128), stream));
+                UNION_CUDA_TRY(cudaMemsetAsync(d_b_cur.ptr, 0, cur_layout.len * sizeof(F128), stream));
+            }
+            DevBuf<uint64_t> d_r2_col_dst(alloc);
+            if (!h_r2_col_dst.empty()) {
+                if (int rc = d_r2_col_dst.allocate(alloc, h_r2_col_dst.size())) return rc;
+                UNION_CUDA_TRY(cudaMemcpyAsync(d_r2_col_dst.ptr, h_r2_col_dst.data(),
+                    h_r2_col_dst.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            }
+            for (size_t ti = 0; ti < tables.size(); ti++) {
+                const auto& t = tables[ti];
+                if (t.n_t == 0 || t.used_cols == 0) continue;
+                const uint64_t* t_dst = d_r2_col_dst.ptr + t_r2_col_off[ti];
+                if (dense_ab_cached) {
+                    uint64_t nw = (uint64_t)t.used_cols * t.n_t;
+                    unsigned tpb = 256u;
+                    unsigned grid = (unsigned)std::min<uint64_t>((nw + tpb - 1) / tpb, 2048ull);
+                    if (grid == 0) grid = 1;
+                    zc_round2_fold_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+                        d_a_tile.ptr, d_b_tile.ptr, t.dense_word_start, t.n_t, t.used_cols,
+                        t_dst, d_fold_tab.ptr, d_a_cur.ptr, d_b_cur.ptr);
+                } else {
+                    uint32_t chunk_cols = (uint32_t)std::max<uint64_t>(1ull, tile_words / t.n_t);
+                    for (uint32_t c0 = 0; c0 < t.used_cols; c0 += chunk_cols) {
+                        uint32_t n_cc = std::min<uint32_t>(chunk_cols, t.used_cols - c0);
+                        if (int rc = eval_ab_dense_chunk_gpu(
+                                d_q, t, c0, n_cc, 0ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                            return rc;
+                        }
+                        uint64_t nw = (uint64_t)n_cc * t.n_t;
+                        unsigned tpb = 256u;
+                        unsigned grid = (unsigned)std::min<uint64_t>((nw + tpb - 1) / tpb, 2048ull);
+                        if (grid == 0) grid = 1;
+                        zc_round2_fold_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+                            d_a_tile.ptr, d_b_tile.ptr, 0ull, t.n_t, n_cc,
+                            t_dst + c0, d_fold_tab.ptr, d_a_cur.ptr, d_b_cur.ptr);
+                    }
+                }
+            }
+            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+        } else if (full_ab_cached) {
             if (!cur_layout.intervals.empty()) {
                 uint64_t cnt_e = cur_layout.intervals.back().end;
                 unsigned tpb = 256u;

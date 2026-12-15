@@ -117,11 +117,16 @@ fn main() {
                         .and_then(|m| m.modified())
                         .is_ok_and(|om| om >= needed_mtime);
                     if !up_to_date {
+                        let xcomp = if cfg!(target_arch = "x86_64") {
+                            "-fPIC,-mpclmul"
+                        } else {
+                            "-fPIC"
+                        };
                         let status = Command::new(&nvcc)
                             .args(["-O3", "-std=c++17", "-lineinfo"])
                             .args(["-gencode", "arch=compute_120,code=sm_120"])
                             .arg("-rdc=true")
-                            .args(["-Xcompiler", "-fPIC"])
+                            .args(["-Xcompiler", xcomp])
                             .arg("-dc")
                             .arg(&src)
                             .arg("-o")

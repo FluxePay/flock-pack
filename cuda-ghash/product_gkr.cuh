@@ -1204,8 +1204,12 @@ inline int prove_wiring_union_gpu(
 
     // 4. Build V_{mu-1} directly from d_q + d_sigma, then V_{mu-2} .. V_0
     // Stack indexing: layers_l[d] = layer `mu - d`, for d = 1 .. mu (skip d=0 V_mu!)
+    // Keep layer metadata DevBufs alive until the single sync at top_lhs/top_rhs so
+    // all mu-1 tree-build kernels execute back-to-back without per-layer host syncs.
     std::vector<GVecGpu> layers_l(mu + 1);
     std::vector<GVecGpu> layers_r(mu + 1);
+    std::vector<DevBuf<uint64_t>> tree_meta_bufs;
+    tree_meta_bufs.reserve(mu * 3 + 2);
     {
         uint32_t gh = ng / 2;
         layers_l[1].rows = rows_per_slot;
@@ -1223,7 +1227,8 @@ inline int prove_wiring_union_gpu(
         if (layers_l[1].total > 0) {
             if (int rc = layers_l[1].d_buf.allocate(alloc, layers_l[1].total)) return rc;
             if (int rc = layers_r[1].d_buf.allocate(alloc, layers_r[1].total)) return rc;
-            DevBuf<uint64_t> d_offs1(alloc);
+            tree_meta_bufs.emplace_back(alloc);
+            auto& d_offs1 = tree_meta_bufs.back();
             if (int rc = d_offs1.allocate(alloc, gh + 1)) return rc;
             UNION_CUDA_TRY(cudaMemcpyAsync(d_offs1.ptr, layers_l[1].offsets.data(), (gh + 1) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
             unsigned grid = (unsigned)std::min<uint64_t>((layers_l[1].total + 255) / 256, 2048);
@@ -1232,7 +1237,6 @@ inline int prove_wiring_union_gpu(
                 d_q, d_public, d_sigma, d_gkr_slots.ptr, nu, gh,
                 d_offs1.ptr, layers_l[1].total, alpha, beta,
                 layers_l[1].d_buf.ptr, layers_r[1].d_buf.ptr);
-            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
         }
     }
 
@@ -1252,7 +1256,13 @@ inline int prove_wiring_union_gpu(
             if (nl.total > 0) {
                 if (int rc = nl.d_buf.allocate(alloc, nl.total)) return rc;
                 if (int rc = nr.d_buf.allocate(alloc, nr.total)) return rc;
-                DevBuf<uint64_t> dli(alloc), doi(alloc), doo(alloc);
+                tree_meta_bufs.emplace_back(alloc);
+                tree_meta_bufs.emplace_back(alloc);
+                tree_meta_bufs.emplace_back(alloc);
+                size_t nb = tree_meta_bufs.size();
+                auto& dli = tree_meta_bufs[nb - 3];
+                auto& doi = tree_meta_bufs[nb - 2];
+                auto& doo = tree_meta_bufs[nb - 1];
                 if (int rc = dli.allocate(alloc, pl.lens.size())) return rc;
                 if (int rc = doi.allocate(alloc, pl.offsets.size())) return rc;
                 if (int rc = doo.allocate(alloc, nl.offsets.size())) return rc;
@@ -1264,7 +1274,6 @@ inline int prove_wiring_union_gpu(
                 gkr_build_prev_pair_multi_kernel<0><<<grid, 256, 0, stream>>>(
                     pl.d_buf.ptr, pr_v.d_buf.ptr, dli.ptr, doi.ptr, gh,
                     doo.ptr, nl.total, nl.d_buf.ptr, nr.d_buf.ptr);
-                UNION_CUDA_TRY(cudaStreamSynchronize(stream));
             }
         } else {
             uint64_t h = pl.rows / 2ull;
@@ -1282,19 +1291,20 @@ inline int prove_wiring_union_gpu(
                 if (grid == 0) grid = 1;
                 gkr_build_prev_pair_single_kernel<0><<<grid, 256, 0, stream>>>(
                     pl.d_buf.ptr, pr_v.d_buf.ptr, h, len, lp, nl.d_buf.ptr, nr.d_buf.ptr);
-                UNION_CUDA_TRY(cudaStreamSynchronize(stream));
             }
         }
     }
 
-    F128 top_lhs = (layers_l[mu].lens[0] > 0) ? ([&]() {
-        F128 v{}; cudaMemcpyAsync(&v, layers_l[mu].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream); return v;
-    })() : f128_one();
-    F128 top_rhs = (layers_r[mu].lens[0] > 0) ? ([&]() {
-        F128 v{}; cudaMemcpyAsync(&v, layers_r[mu].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream); return v;
-    })() : f128_one();
+    F128 top_lhs = f128_one();
+    F128 top_rhs = f128_one();
+    if (layers_l[mu].lens[0] > 0) {
+        UNION_CUDA_TRY(cudaMemcpyAsync(&top_lhs, layers_l[mu].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+    }
+    if (layers_r[mu].lens[0] > 0) {
+        UNION_CUDA_TRY(cudaMemcpyAsync(&top_rhs, layers_r[mu].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+    }
+    UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+    tree_meta_bufs.clear();
     layers_l[mu].reset();
     layers_r[mu].reset();
 
@@ -1349,7 +1359,7 @@ inline int prove_wiring_union_gpu(
                     }
                     uint64_t max_tot = std::max(std::max(vs[0]->total, vs[1]->total),
                                                 std::max(vs[2]->total, vs[3]->total));
-                    if (max_tot <= 8192ull) {
+                    if (max_tot <= 32768ull) {
                         for (int m = 0; m < 4; m++) {
                             hcur[m].rows = vs[m]->rows;
                             hcur[m].lens = vs[m]->lens;
@@ -1527,7 +1537,7 @@ inline int prove_wiring_union_gpu(
                 if (!on_host_last) {
                     uint64_t max_tot = std::max(std::max(cur[0].total, cur[1].total),
                                                 std::max(cur[2].total, cur[3].total));
-                    if (max_tot <= 8192ull) {
+                    if (max_tot <= 32768ull) {
                         for (int m = 0; m < 4; m++) {
                             hcur_last[m].rows = cur[m].rows;
                             hcur_last[m].lens = cur[m].lens;

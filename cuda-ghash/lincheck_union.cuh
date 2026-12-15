@@ -581,6 +581,8 @@ inline int prove_lincheck_union_gpu(
         UNION_CUDA_TRY(cudaMemcpyAsync(&einf, d_einf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
         UNION_CUDA_TRY(cudaStreamSynchronize(stream));
 
+        bool lc_on_host = false;
+        std::vector<F128> h_comb, h_z;
         for (uint32_t round = 0; round < inner_rest_len; round++) {
             challenger.observe_f128(blake3_ch::ChF128{e1.lo, e1.hi});
             challenger.observe_f128(blake3_ch::ChF128{einf.lo, einf.hi});
@@ -589,7 +591,35 @@ inline int prove_lincheck_union_gpu(
             out_proof.rounds.push_back({e1, einf});
             r_rounds.push_back(rr);
 
-            if (round + 1 < inner_rest_len) {
+            if (!lc_on_host && cur_len <= 8192ull) {
+                h_comb.resize(cur_len);
+                h_z.resize(cur_len);
+                UNION_CUDA_TRY(cudaMemcpyAsync(h_comb.data(), d_comb_vec.ptr, cur_len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(h_z.data(), d_z_vec.ptr, cur_len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                lc_on_host = true;
+            }
+
+            if (lc_on_host) {
+                uint64_t half = cur_len >> 1;
+                for (uint64_t i = 0; i < half; i++) {
+                    h_comb[i] = f128_add_hd(h_comb[i], f128_mul_hd(rr, f128_add_hd(h_comb[i], h_comb[i + half])));
+                    h_z[i] = f128_add_hd(h_z[i], f128_mul_hd(rr, f128_add_hd(h_z[i], h_z[i + half])));
+                }
+                cur_len = half;
+                if (round + 1 < inner_rest_len) {
+                    uint64_t q = cur_len >> 1;
+                    F128 s1{0, 0}, si{0, 0};
+                    for (uint64_t i = 0; i < q; i++) {
+                        F128 c0 = h_comb[i], c1 = h_comb[i + q];
+                        F128 z0 = h_z[i], z1 = h_z[i + q];
+                        s1 = f128_add_hd(s1, f128_mul_hd(c1, z1));
+                        si = f128_add_hd(si, f128_mul_hd(f128_add_hd(c0, c1), f128_add_hd(z0, z1)));
+                    }
+                    e1 = s1;
+                    einf = si;
+                }
+            } else if (round + 1 < inner_rest_len) {
                 uint64_t quarter = cur_len / 4ull;
                 UNION_CUDA_TRY(cudaMemsetAsync(d_e1.ptr, 0, sizeof(F128), stream));
                 UNION_CUDA_TRY(cudaMemsetAsync(d_einf.ptr, 0, sizeof(F128), stream));
@@ -611,13 +641,19 @@ inline int prove_lincheck_union_gpu(
                 cur_len >>= 1;
             }
         }
+        if (lc_on_host) {
+            size_t n_skip_copy = std::min<size_t>(1ull << K_SKIP, cur_len);
+            out_proof.z_partial.assign(h_z.begin(), h_z.begin() + n_skip_copy);
+        }
     }
 
     // 6. z_partial (len 64)
     size_t n_skip = 1ull << K_SKIP;
-    out_proof.z_partial.resize(n_skip);
-    UNION_CUDA_TRY(cudaMemcpyAsync(out_proof.z_partial.data(), d_z_vec.ptr, n_skip * sizeof(F128), cudaMemcpyDeviceToHost, stream));
-    UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+    if (out_proof.z_partial.size() != n_skip) {
+        out_proof.z_partial.resize(n_skip);
+        UNION_CUDA_TRY(cudaMemcpyAsync(out_proof.z_partial.data(), d_z_vec.ptr, n_skip * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+        UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+    }
     d_comb_vec.reset();
     d_z_vec.reset();
 
