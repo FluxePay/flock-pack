@@ -45,9 +45,9 @@ fn joint_gt_structural_cost() {
     println!("EXACT_GT_FQ_PRODUCTS baseline={baseline} candidate={candidate}");
     // Fused rows charge three integer products; Fp6 products are five Fp2 rows.
     // Exact-wire interning shares the Frobenius images and squares that admission
-    // already emitted. The old 7098 snapshot counted the separately cached base-field graph.
-    assert_eq!((baseline, candidate), (20325, 13254), "actual variable-product inventory including lost sharing");
-    assert_eq!(baseline - candidate, 7071, "actual joint emission saving");
+    // already emitted (with w=4 wNAF Gt::checked and constant-Frobenius tables).
+    assert_eq!((baseline, candidate), (19431, 12456), "actual variable-product inventory including lost sharing");
+    assert_eq!(baseline - candidate, 6975, "actual joint emission saving");
 }
 
 #[test]
