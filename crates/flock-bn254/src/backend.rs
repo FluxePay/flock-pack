@@ -3388,7 +3388,7 @@ pub struct CompiledTrace {
     pub params: PcsParams,
     fixed: Vec<u64>,
     #[cfg(feature = "gpu")]
-    gpu_ctx: std::sync::OnceLock<Mutex<flock_cuda_ffi::union_ffi::UnionGpuContext>>,
+    gpu_ctx: std::sync::OnceLock<Mutex<(flock_cuda_ffi::union_ffi::UnionGpuContext, Vec<F128>)>>,
 }
 enum TileTask {
     Gate {
@@ -4201,9 +4201,10 @@ impl CompiledTrace {
         let ctx_mutex = self.gpu_ctx.get_or_init(|| {
             let ctx = gpu::build_union_gpu_context(self, union)
                 .expect("failed to initialize CUDA union prover context");
-            Mutex::new(ctx)
+            Mutex::new((ctx, Vec::new()))
         });
-        let mut ctx = ctx_mutex.lock().unwrap();
+        let mut guard = ctx_mutex.lock().unwrap();
+        let (ctx, active_buf) = &mut *guard;
 
         let dense_words = union.dense_words();
         let public_ffi: Vec<flock_cuda_ffi::union_ffi::FlockF128> = public
@@ -4239,7 +4240,7 @@ impl CompiledTrace {
                 slot_ranges,
                 slot_cursor: 0,
                 active_slot_idx: None,
-                active_buf: Vec::new(),
+                active_buf,
                 pack_ns: 0,
             };
             let q_in = flock_cuda_ffi::union_ffi::FlockQInput {
@@ -4252,9 +4253,6 @@ impl CompiledTrace {
                 .expect("CUDA union prover execution failed");
             let pack_ns = state.pack_ns;
             drop(state);
-            if dense_words >= (1 << 20) {
-                purge_mimalloc();
-            }
             (out, pack_ns)
         };
 
@@ -4305,7 +4303,7 @@ mod gpu {
         pub(super) slot_ranges: Vec<(usize, usize, usize)>,
         pub(super) slot_cursor: usize,
         pub(super) active_slot_idx: Option<usize>,
-        pub(super) active_buf: Vec<F128>,
+        pub(super) active_buf: &'a mut Vec<F128>,
         pub(super) pack_ns: u128,
     }
 
@@ -4370,18 +4368,29 @@ mod gpu {
                 let take = (end - cursor).min(req_end - cursor);
                 let src_slice = &state.active_buf[cursor - start..cursor - start + take];
                 let dst_slice = &mut dst[cursor - off..cursor - off + take];
-                if take >= 65_536 {
+                const _: () = {
+                    assert!(core::mem::size_of::<F128>() == core::mem::size_of::<FlockF128>());
+                    assert!(core::mem::offset_of!(F128, lo) == core::mem::offset_of!(FlockF128, lo));
+                    assert!(core::mem::offset_of!(F128, hi) == core::mem::offset_of!(FlockF128, hi));
+                };
+                if take >= 131_072 {
                     dst_slice
-                        .par_chunks_mut(8192)
-                        .zip(src_slice.par_chunks(8192))
-                        .for_each(|(d_chunk, s_chunk)| {
-                            for (d, &s) in d_chunk.iter_mut().zip(s_chunk) {
-                                *d = FlockF128 { lo: s.lo, hi: s.hi };
-                            }
+                        .par_chunks_mut(32_768)
+                        .zip(src_slice.par_chunks(32_768))
+                        .for_each(|(d_chunk, s_chunk)| unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                s_chunk.as_ptr().cast::<FlockF128>(),
+                                d_chunk.as_mut_ptr(),
+                                d_chunk.len(),
+                            );
                         });
                 } else {
-                    for (d, &s) in dst_slice.iter_mut().zip(src_slice) {
-                        *d = FlockF128 { lo: s.lo, hi: s.hi };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            src_slice.as_ptr().cast::<FlockF128>(),
+                            dst_slice.as_mut_ptr(),
+                            take,
+                        );
                     }
                 }
                 cursor += take;

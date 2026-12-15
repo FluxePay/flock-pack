@@ -723,6 +723,159 @@ struct WiringProofOut {
     std::vector<F128> gather;
 };
 
+// Batched dot product kernel for ALL gather + public_col slots in ONE launch!
+// Grid: blockIdx.y = slot index s in [0, num_slots), blockIdx.x = chunk within slot (blocks_per_slot).
+template <int Tag = 0>
+__global__ void gkr_batched_dot_product_kernel(
+    const F128* __restrict__ d_q,
+    const F128* __restrict__ d_eq_row,
+    const uint64_t* __restrict__ d_q_bases,
+    const uint64_t* __restrict__ d_lives,
+    uint32_t num_slots,
+    F128* __restrict__ d_out)
+{
+    __shared__ F128 s_acc[256];
+    uint32_t s = blockIdx.y;
+    if (s >= num_slots) return;
+    uint64_t live = d_lives[s];
+    if (live == 0ull) return;
+    const F128* col = d_q + d_q_bases[s];
+
+    F256 acc{};
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t i = tid; i < live; i += stride) {
+        ulonglong2 qv = __ldg(reinterpret_cast<const ulonglong2*>(col + i));
+        ulonglong2 ev = __ldg(reinterpret_cast<const ulonglong2*>(d_eq_row + i));
+        f256_xor(acc, mul_unreduced_karatsuba(F128{qv.x, qv.y}, F128{ev.x, ev.y}));
+    }
+    int tx = threadIdx.x;
+    s_acc[tx] = f256_reduce(acc);
+    __syncthreads();
+    for (int step = 128; step > 0; step >>= 1) {
+        if (tx < step) s_acc[tx] = f128_add(s_acc[tx], s_acc[tx + step]);
+        __syncthreads();
+    }
+    if (tx == 0) {
+        if (gridDim.x == 1u) {
+            d_out[s] = s_acc[0];
+        } else {
+            atomicXor((unsigned long long*)&d_out[s].lo, s_acc[0].lo);
+            atomicXor((unsigned long long*)&d_out[s].hi, s_acc[0].hi);
+        }
+    }
+}
+
+struct GVecHost {
+    std::vector<F128> buf;
+    std::vector<uint64_t> lens;
+    std::vector<uint64_t> offsets;
+    uint64_t rows = 0;
+    uint64_t total = 0;
+
+    inline F128 load(size_t g, uint64_t r) const {
+        return (r < lens[g]) ? buf[offsets[g] + r] : f128_one();
+    }
+    inline F128 val0(size_t g) const {
+        return (lens[g] > 0) ? buf[offsets[g]] : f128_one();
+    }
+};
+
+inline std::pair<F128, F128> compute_gvec_message_host(
+    const GVecHost vs[4],
+    F128 lambda,
+    const std::vector<F128>& pt)
+{
+    uint64_t rows = vs[0].rows;
+    size_t ng = vs[0].lens.size();
+    F128 one_plus_lam = f128_add_hd(f128_one(), lambda);
+    size_t n_hi = 0, n_lo = 0;
+    split_eq_lengths(pt.size(), 16, n_hi, n_lo);
+    auto eq_lo = build_eq_table_hd(pt.data(), n_lo);
+    auto eq_hi = build_eq_table_hd(pt.data() + n_lo, n_hi);
+
+    if (rows >= 2) {
+        std::vector<F128> plo(eq_lo.size() + 1, F128{0, 0}), phi(eq_hi.size() + 1, F128{0, 0});
+        for (size_t i = 0; i < eq_lo.size(); i++) plo[i + 1] = f128_add_hd(plo[i], eq_lo[i]);
+        for (size_t i = 0; i < eq_hi.size(); i++) phi[i + 1] = f128_add_hd(phi[i], eq_hi[i]);
+        uint64_t pr = rows / 2ull;
+        F128 tail_mass{0, 0}, ol{0, 0}, il{0, 0}, oor{0, 0}, ir{0, 0};
+        for (size_t g = 0; g < ng; g++) {
+            uint64_t lmax = std::max<uint64_t>(std::max<uint64_t>(vs[0].lens[g], vs[1].lens[g]),
+                                               std::max<uint64_t>(vs[2].lens[g], vs[3].lens[g]));
+            uint64_t lp = std::min<uint64_t>((lmax + 1ull) / 2ull, pr);
+            tail_mass = f128_add_hd(tail_mass, range_eq_sum_hd(eq_lo, eq_hi, plo, phi, g * pr + lp, (g + 1) * pr));
+            for (uint64_t p = 0; p < lp; p++) {
+                uint64_t x = g * pr + p;
+                F128 ew = f128_mul_hd(eq_lo[x % eq_lo.size()], eq_hi[x / eq_lo.size()]);
+                F128 a0 = vs[0].load(g, 2 * p), a1 = vs[0].load(g, 2 * p + 1);
+                F128 b0 = vs[1].load(g, 2 * p), b1 = vs[1].load(g, 2 * p + 1);
+                F128 c0 = vs[2].load(g, 2 * p), c1 = vs[2].load(g, 2 * p + 1);
+                F128 d0 = vs[3].load(g, 2 * p), d1 = vs[3].load(g, 2 * p + 1);
+                ol = f128_add_hd(ol, f128_mul_hd(ew, f128_mul_hd(a1, b1)));
+                il = f128_add_hd(il, f128_mul_hd(ew, f128_mul_hd(f128_add_hd(a0, a1), f128_add_hd(b0, b1))));
+                oor = f128_add_hd(oor, f128_mul_hd(ew, f128_mul_hd(c1, d1)));
+                ir = f128_add_hd(ir, f128_mul_hd(ew, f128_mul_hd(f128_add_hd(c0, c1), f128_add_hd(d0, d1))));
+            }
+        }
+        return {f128_add_hd(f128_add_hd(ol, f128_mul_hd(lambda, oor)), f128_mul_hd(one_plus_lam, tail_mass)),
+                f128_add_hd(il, f128_mul_hd(lambda, ir))};
+    } else {
+        F128 ol{0, 0}, il{0, 0}, oor{0, 0}, ir{0, 0};
+        for (size_t x = 0; x < ng / 2; x++) {
+            F128 a0 = vs[0].val0(2 * x), a1 = vs[0].val0(2 * x + 1);
+            F128 b0 = vs[1].val0(2 * x), b1 = vs[1].val0(2 * x + 1);
+            F128 c0 = vs[2].val0(2 * x), c1 = vs[2].val0(2 * x + 1);
+            F128 d0 = vs[3].val0(2 * x), d1 = vs[3].val0(2 * x + 1);
+            F128 ew = f128_mul_hd(eq_lo[x % eq_lo.size()], eq_hi[x / eq_lo.size()]);
+            ol = f128_add_hd(ol, f128_mul_hd(ew, f128_mul_hd(a1, b1)));
+            il = f128_add_hd(il, f128_mul_hd(ew, f128_mul_hd(f128_add_hd(a0, a1), f128_add_hd(b0, b1))));
+            oor = f128_add_hd(oor, f128_mul_hd(ew, f128_mul_hd(c1, d1)));
+            ir = f128_add_hd(ir, f128_mul_hd(ew, f128_mul_hd(f128_add_hd(c0, c1), f128_add_hd(d0, d1))));
+        }
+        return {f128_add_hd(ol, f128_mul_hd(lambda, oor)),
+                f128_add_hd(il, f128_mul_hd(lambda, ir))};
+    }
+}
+
+inline GVecHost fold_gvec_host(const GVecHost& v, F128 rho) {
+    GVecHost out;
+    size_t ng = v.lens.size();
+    if (v.rows >= 2) {
+        out.rows = v.rows / 2ull;
+        out.lens.resize(ng);
+        for (size_t g = 0; g < ng; g++) out.lens[g] = (v.lens[g] + 1ull) / 2ull;
+        out.offsets = prefix_offsets_u64(out.lens);
+        out.total = out.offsets.back();
+        out.buf.resize(out.total);
+        for (size_t g = 0; g < ng; g++) {
+            uint64_t ol = out.lens[g];
+            uint64_t ooff = out.offsets[g];
+            for (uint64_t p = 0; p < ol; p++) {
+                F128 a = v.load(g, 2 * p), b = v.load(g, 2 * p + 1);
+                out.buf[ooff + p] = f128_add_hd(a, f128_mul_hd(rho, f128_add_hd(a, b)));
+            }
+        }
+    } else {
+        size_t gh = ng / 2;
+        out.rows = 1;
+        out.lens.resize(gh);
+        out.buf.reserve(gh);
+        for (size_t j = 0; j < gh; j++) {
+            if (v.lens[2 * j] == 0 && v.lens[2 * j + 1] == 0) {
+                out.lens[j] = 0;
+            } else {
+                F128 a = v.val0(2 * j), b = v.val0(2 * j + 1);
+                out.buf.push_back(f128_add_hd(a, f128_mul_hd(rho, f128_add_hd(a, b))));
+                out.lens[j] = 1;
+            }
+        }
+        out.offsets = prefix_offsets_u64(out.lens);
+        out.total = out.offsets.back();
+    }
+    return out;
+}
+
 // ---- Helper to compute gv_message on GPU or host for small arrays ----------
 
 inline int compute_gview_message(
@@ -1175,40 +1328,79 @@ inline int prove_wiring_union_gpu(
 
             GVecGpu cur[4];
             bool has_cur = false;
+            bool on_host = false;
+            GVecHost hcur[4];
 
             for (uint32_t i = 0; i < k; i++) {
-                const GViewGpu* vs[4];
-                GViewGpu cv[4];
-                if (!has_cur) {
-                    vs[0] = &l0v; vs[1] = &l1v; vs[2] = &r0v; vs[3] = &r1v;
-                } else {
-                    for (int m = 0; m < 4; m++) {
-                        cv[m].d_buf = cur[m].d_buf.ptr;
-                        cv[m].lens = cur[m].lens;
-                        cv[m].offsets = cur[m].offsets;
-                        cv[m].rows = cur[m].rows;
-                        cv[m].total = cur[m].total;
-                        vs[m] = &cv[m];
+                if (!on_host) {
+                    const GViewGpu* vs[4];
+                    GViewGpu cv[4];
+                    if (!has_cur) {
+                        vs[0] = &l0v; vs[1] = &l1v; vs[2] = &r0v; vs[3] = &r1v;
+                    } else {
+                        for (int m = 0; m < 4; m++) {
+                            cv[m].d_buf = cur[m].d_buf.ptr;
+                            cv[m].lens = cur[m].lens;
+                            cv[m].offsets = cur[m].offsets;
+                            cv[m].rows = cur[m].rows;
+                            cv[m].total = cur[m].total;
+                            vs[m] = &cv[m];
+                        }
+                    }
+                    uint64_t max_tot = std::max(std::max(vs[0]->total, vs[1]->total),
+                                                std::max(vs[2]->total, vs[3]->total));
+                    if (max_tot <= 8192ull) {
+                        for (int m = 0; m < 4; m++) {
+                            hcur[m].rows = vs[m]->rows;
+                            hcur[m].lens = vs[m]->lens;
+                            hcur[m].offsets = vs[m]->offsets;
+                            hcur[m].total = vs[m]->total;
+                            hcur[m].buf.resize(vs[m]->total);
+                            if (vs[m]->total > 0) {
+                                UNION_CUDA_TRY(cudaMemcpyAsync(hcur[m].buf.data(), vs[m]->d_buf,
+                                    vs[m]->total * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                            }
+                        }
+                        UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                        for (int m = 0; m < 4; m++) cur[m].reset();
+                        on_host = true;
+                    } else {
+                        std::vector<F128> eq_pt(r_pt.begin() + i + 1, r_pt.begin() + k);
+                        std::pair<F128, F128> msg{};
+                        if (int rc = compute_gview_message(vs, lambda, eq_pt, msg, alloc, stream)) return rc;
+                        ch.observe_f128(blake3_ch::ChF128{msg.first.lo, msg.first.hi});
+                        ch.observe_f128(blake3_ch::ChF128{msg.second.lo, msg.second.hi});
+                        F128 rho{};
+                        if (int rc = grind_sample_bits(grinding.round_bits, rho)) return rc;
+                        lp.rounds.push_back(msg);
+                        r_prime.push_back(rho);
+
+                        GVecGpu nxt[4];
+                        for (int m = 0; m < 4; m++) {
+                            if (int rc = fold_gview_gpu(*vs[m], rho, nxt[m], alloc, stream)) return rc;
+                        }
+                        for (int m = 0; m < 4; m++) cur[m] = std::move(nxt[m]);
+                        has_cur = true;
+                        continue;
                     }
                 }
+                // Host fast-path for all remaining small rounds of layer k!
                 std::vector<F128> eq_pt(r_pt.begin() + i + 1, r_pt.begin() + k);
-                std::pair<F128, F128> msg{};
-                if (int rc = compute_gview_message(vs, lambda, eq_pt, msg, alloc, stream)) return rc;
+                std::pair<F128, F128> msg = compute_gvec_message_host(hcur, lambda, eq_pt);
                 ch.observe_f128(blake3_ch::ChF128{msg.first.lo, msg.first.hi});
                 ch.observe_f128(blake3_ch::ChF128{msg.second.lo, msg.second.hi});
                 F128 rho{};
                 if (int rc = grind_sample_bits(grinding.round_bits, rho)) return rc;
                 lp.rounds.push_back(msg);
                 r_prime.push_back(rho);
-
-                GVecGpu nxt[4];
-                for (int m = 0; m < 4; m++) {
-                    if (int rc = fold_gview_gpu(*vs[m], rho, nxt[m], alloc, stream)) return rc;
-                }
-                for (int m = 0; m < 4; m++) cur[m] = std::move(nxt[m]);
-                has_cur = true;
+                for (int m = 0; m < 4; m++) hcur[m] = fold_gvec_host(hcur[m], rho);
             }
-            if (!has_cur) {
+            if (on_host) {
+                lp.vl0 = hcur[0].val0(0);
+                lp.vl1 = hcur[1].val0(0);
+                lp.vr0 = hcur[2].val0(0);
+                lp.vr1 = hcur[3].val0(0);
+            } else if (!has_cur) {
                 lp.vl0 = read_gview_val0(l0v, stream);
                 lp.vl1 = read_gview_val0(l1v, stream);
                 lp.vr0 = read_gview_val0(r0v, stream);
@@ -1328,39 +1520,79 @@ inline int prove_wiring_union_gpu(
                 UNION_CUDA_TRY(cudaStreamSynchronize(stream));
             }
 
-            // Remaining rounds i = 1 .. k - 1 of layer k = mu - 1
+            // Remaining rounds i = 1 .. k - 1 of layer k = mu - 1 (pull to host once max_tot <= 8192)
+            bool on_host_last = false;
+            GVecHost hcur_last[4];
             for (uint32_t i = 1; i < k; i++) {
-                GViewGpu cv[4];
-                const GViewGpu* vs[4];
-                for (int m = 0; m < 4; m++) {
-                    cv[m].d_buf = cur[m].d_buf.ptr;
-                    cv[m].lens = cur[m].lens;
-                    cv[m].offsets = cur[m].offsets;
-                    cv[m].rows = cur[m].rows;
-                    cv[m].total = cur[m].total;
-                    vs[m] = &cv[m];
+                if (!on_host_last) {
+                    uint64_t max_tot = std::max(std::max(cur[0].total, cur[1].total),
+                                                std::max(cur[2].total, cur[3].total));
+                    if (max_tot <= 8192ull) {
+                        for (int m = 0; m < 4; m++) {
+                            hcur_last[m].rows = cur[m].rows;
+                            hcur_last[m].lens = cur[m].lens;
+                            hcur_last[m].offsets = cur[m].offsets;
+                            hcur_last[m].total = cur[m].total;
+                            hcur_last[m].buf.resize(cur[m].total);
+                            if (cur[m].total > 0) {
+                                UNION_CUDA_TRY(cudaMemcpyAsync(hcur_last[m].buf.data(), cur[m].d_buf.ptr,
+                                    cur[m].total * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                            }
+                        }
+                        UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                        for (int m = 0; m < 4; m++) cur[m].reset();
+                        on_host_last = true;
+                    } else {
+                        GViewGpu cv[4];
+                        const GViewGpu* vs[4];
+                        for (int m = 0; m < 4; m++) {
+                            cv[m].d_buf = cur[m].d_buf.ptr;
+                            cv[m].lens = cur[m].lens;
+                            cv[m].offsets = cur[m].offsets;
+                            cv[m].rows = cur[m].rows;
+                            cv[m].total = cur[m].total;
+                            vs[m] = &cv[m];
+                        }
+                        std::vector<F128> eq_pt(r_pt.begin() + i + 1, r_pt.begin() + k);
+                        std::pair<F128, F128> msg{};
+                        if (int rc = compute_gview_message(vs, lambda, eq_pt, msg, alloc, stream)) return rc;
+                        ch.observe_f128(blake3_ch::ChF128{msg.first.lo, msg.first.hi});
+                        ch.observe_f128(blake3_ch::ChF128{msg.second.lo, msg.second.hi});
+                        F128 rho{};
+                        if (int rc = grind_sample_bits(grinding.round_bits, rho)) return rc;
+                        lp.rounds.push_back(msg);
+                        r_prime.push_back(rho);
+
+                        GVecGpu nxt[4];
+                        for (int m = 0; m < 4; m++) {
+                            if (int rc = fold_gview_gpu(*vs[m], rho, nxt[m], alloc, stream)) return rc;
+                        }
+                        for (int m = 0; m < 4; m++) cur[m] = std::move(nxt[m]);
+                        continue;
+                    }
                 }
                 std::vector<F128> eq_pt(r_pt.begin() + i + 1, r_pt.begin() + k);
-                std::pair<F128, F128> msg{};
-                if (int rc = compute_gview_message(vs, lambda, eq_pt, msg, alloc, stream)) return rc;
+                std::pair<F128, F128> msg = compute_gvec_message_host(hcur_last, lambda, eq_pt);
                 ch.observe_f128(blake3_ch::ChF128{msg.first.lo, msg.first.hi});
                 ch.observe_f128(blake3_ch::ChF128{msg.second.lo, msg.second.hi});
                 F128 rho{};
                 if (int rc = grind_sample_bits(grinding.round_bits, rho)) return rc;
                 lp.rounds.push_back(msg);
                 r_prime.push_back(rho);
-
-                GVecGpu nxt[4];
-                for (int m = 0; m < 4; m++) {
-                    if (int rc = fold_gview_gpu(*vs[m], rho, nxt[m], alloc, stream)) return rc;
-                }
-                for (int m = 0; m < 4; m++) cur[m] = std::move(nxt[m]);
+                for (int m = 0; m < 4; m++) hcur_last[m] = fold_gvec_host(hcur_last[m], rho);
             }
-            lp.vl0 = (cur[0].lens[0] > 0) ? ([&](){ F128 v{}; cudaMemcpyAsync(&v, cur[0].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream); cudaStreamSynchronize(stream); return v; })() : f128_one();
-            lp.vl1 = (cur[1].lens[0] > 0) ? ([&](){ F128 v{}; cudaMemcpyAsync(&v, cur[1].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream); cudaStreamSynchronize(stream); return v; })() : f128_one();
-            lp.vr0 = (cur[2].lens[0] > 0) ? ([&](){ F128 v{}; cudaMemcpyAsync(&v, cur[2].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream); cudaStreamSynchronize(stream); return v; })() : f128_one();
-            lp.vr1 = (cur[3].lens[0] > 0) ? ([&](){ F128 v{}; cudaMemcpyAsync(&v, cur[3].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream); cudaStreamSynchronize(stream); return v; })() : f128_one();
-            for (int m = 0; m < 4; m++) cur[m].reset();
+            if (on_host_last) {
+                lp.vl0 = hcur_last[0].val0(0);
+                lp.vl1 = hcur_last[1].val0(0);
+                lp.vr0 = hcur_last[2].val0(0);
+                lp.vr1 = hcur_last[3].val0(0);
+            } else {
+                lp.vl0 = (cur[0].lens[0] > 0) ? ([&](){ F128 v{}; cudaMemcpyAsync(&v, cur[0].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream); cudaStreamSynchronize(stream); return v; })() : f128_one();
+                lp.vl1 = (cur[1].lens[0] > 0) ? ([&](){ F128 v{}; cudaMemcpyAsync(&v, cur[1].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream); cudaStreamSynchronize(stream); return v; })() : f128_one();
+                lp.vr0 = (cur[2].lens[0] > 0) ? ([&](){ F128 v{}; cudaMemcpyAsync(&v, cur[2].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream); cudaStreamSynchronize(stream); return v; })() : f128_one();
+                lp.vr1 = (cur[3].lens[0] > 0) ? ([&](){ F128 v{}; cudaMemcpyAsync(&v, cur[3].d_buf.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream); cudaStreamSynchronize(stream); return v; })() : f128_one();
+                for (int m = 0; m < 4; m++) cur[m].reset();
+            }
         }
 
         ch.observe_f128(blake3_ch::ChF128{lp.vl0.lo, lp.vl0.hi});
@@ -1431,43 +1663,67 @@ inline int prove_wiring_union_gpu(
     d_sigma_owned.reset();
     d_gkr_slots.reset();
 
-    // 7. Gather + public_columns dot products over eq(r_pt[0..nu])
-    DevBuf<F128> d_eq_row(alloc), d_dot(alloc);
-    if (int rc = d_eq_row.allocate(alloc, rows_per_slot)) return rc;
-    if (int rc = d_dot.allocate(alloc, 1)) return rc;
-    if (int rc = fast_affine::fa_build_eq_device(d_eq_row.ptr, r_pt.data(), (int)nu, stream)) return rc;
+    // 7. Gather + public_columns dot products over eq(r_pt[0..nu]) in ONE batched GPU launch!
+    uint32_t total_gather_slots = wiring.num_gathered_slots + wiring.num_public_col_slots;
+    if (total_gather_slots > 0) {
+        DevBuf<F128> d_eq_row(alloc), d_dots(alloc);
+        DevBuf<uint64_t> d_qbases(alloc), d_lives(alloc);
+        if (int rc = d_eq_row.allocate(alloc, rows_per_slot)) return rc;
+        if (int rc = d_dots.allocate(alloc, total_gather_slots)) return rc;
+        if (int rc = d_qbases.allocate(alloc, total_gather_slots)) return rc;
+        if (int rc = d_lives.allocate(alloc, total_gather_slots)) return rc;
+        if (int rc = fast_affine::fa_build_eq_device(d_eq_row.ptr, r_pt.data(), (int)nu, stream)) return rc;
 
-    auto run_gather_slot = [&](uint32_t iota, bool push_to_gather) -> int {
-        const auto& cs = wiring.cell_slots[iota];
-        uint64_t live = std::min<uint64_t>(cs.live_count, rows_per_slot);
-        F128 val{0, 0};
-        if (live > 0) {
-            UNION_CUDA_TRY(cudaMemsetAsync(d_dot.ptr, 0, sizeof(F128), stream));
-            unsigned grid = (unsigned)std::min<uint64_t>((live + 255) / 256, 1024);
-            gkr_dot_product_kernel<0><<<grid, 256, 0, stream>>>(
-                d_q + cs.dense_q_base, d_eq_row.ptr, live, d_dot.ptr);
-            UNION_CUDA_TRY(cudaMemcpyAsync(&val, d_dot.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
-            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+        std::vector<uint64_t> h_qbases(total_gather_slots), h_lives(total_gather_slots);
+        std::vector<uint32_t> h_iotas(total_gather_slots);
+        uint64_t max_live = 0;
+        for (uint32_t i = 0; i < wiring.num_gathered_slots; i++) {
+            uint32_t iota = wiring.gathered_slots[i];
+            h_iotas[i] = iota;
+            h_qbases[i] = wiring.cell_slots[iota].dense_q_base;
+            h_lives[i] = std::min<uint64_t>(wiring.cell_slots[iota].live_count, rows_per_slot);
+            if (h_lives[i] > max_live) max_live = h_lives[i];
         }
-        if (push_to_gather) out_proof.gather.push_back(val);
-
-        PackedDirectClaimOut pd;
-        pd.value = val;
-        pd.point.resize(nu + col_bits_total);
-        for (uint32_t j = 0; j < nu; j++) pd.point[j] = r_pt[j];
-        uint64_t col_addr = cs.padded_word_base >> nu;
-        for (uint32_t j = 0; j < col_bits_total; j++) {
-            pd.point[nu + j] = ((col_addr >> j) & 1ull) ? f128_one() : F128{0, 0};
+        for (uint32_t i = 0; i < wiring.num_public_col_slots; i++) {
+            uint32_t idx = wiring.num_gathered_slots + i;
+            uint32_t iota = wiring.public_col_slots[i];
+            h_iotas[idx] = iota;
+            h_qbases[idx] = wiring.cell_slots[iota].dense_q_base;
+            h_lives[idx] = std::min<uint64_t>(wiring.cell_slots[iota].live_count, rows_per_slot);
+            if (h_lives[idx] > max_live) max_live = h_lives[idx];
         }
-        out_claims.push_back(std::move(pd));
-        return 0;
-    };
 
-    for (uint32_t i = 0; i < wiring.num_gathered_slots; i++) {
-        if (int rc = run_gather_slot(wiring.gathered_slots[i], true)) return rc;
-    }
-    for (uint32_t i = 0; i < wiring.num_public_col_slots; i++) {
-        if (int rc = run_gather_slot(wiring.public_col_slots[i], false)) return rc;
+        UNION_CUDA_TRY(cudaMemsetAsync(d_dots.ptr, 0, total_gather_slots * sizeof(F128), stream));
+        UNION_CUDA_TRY(cudaMemcpyAsync(d_qbases.ptr, h_qbases.data(), total_gather_slots * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        UNION_CUDA_TRY(cudaMemcpyAsync(d_lives.ptr, h_lives.data(), total_gather_slots * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+
+        if (max_live > 0) {
+            unsigned b_per_slot = (unsigned)std::min<uint64_t>(std::max<uint64_t>(1ull, (max_live + 4095ull) / 4096ull), 64ull);
+            dim3 grid(b_per_slot, total_gather_slots);
+            gkr_batched_dot_product_kernel<0><<<grid, 256, 0, stream>>>(
+                d_q, d_eq_row.ptr, d_qbases.ptr, d_lives.ptr, total_gather_slots, d_dots.ptr);
+        }
+
+        std::vector<F128> h_dots(total_gather_slots, F128{0, 0});
+        UNION_CUDA_TRY(cudaMemcpyAsync(h_dots.data(), d_dots.ptr, total_gather_slots * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+        UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+
+        out_proof.gather.reserve(wiring.num_gathered_slots);
+        out_claims.reserve(total_gather_slots);
+        for (uint32_t idx = 0; idx < total_gather_slots; idx++) {
+            F128 val = h_dots[idx];
+            if (idx < wiring.num_gathered_slots) out_proof.gather.push_back(val);
+            const auto& cs = wiring.cell_slots[h_iotas[idx]];
+            PackedDirectClaimOut pd;
+            pd.value = val;
+            pd.point.resize(nu + col_bits_total);
+            for (uint32_t j = 0; j < nu; j++) pd.point[j] = r_pt[j];
+            uint64_t col_addr = cs.padded_word_base >> nu;
+            for (uint32_t j = 0; j < col_bits_total; j++) {
+                pd.point[nu + j] = ((col_addr >> j) & 1ull) ? f128_one() : F128{0, 0};
+            }
+            out_claims.push_back(std::move(pd));
+        }
     }
 
     return 0;

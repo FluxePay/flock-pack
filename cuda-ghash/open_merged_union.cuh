@@ -163,6 +163,20 @@ inline std::vector<F128> tensor_algebra_transpose_hd(const std::vector<F128>& s_
     return u;
 }
 
+inline std::vector<F128> build_fold_nibble_table_hd(const std::vector<F128>& eq_r_dp) {
+    // 32 nibbles * 16 entries = 512 F128 = 8 KiB (fits cleanly in __shared__ memory!)
+    std::vector<F128> tab(32 * 16, F128{0, 0});
+    for (size_t k = 0; k < 32; k++) {
+        for (size_t v = 1; v < 16; v++) {
+            size_t lb = v & (~v + 1);
+            tab[k * 16 + v] = f128_add_hd(
+                tab[k * 16 + (v ^ lb)],
+                eq_r_dp[k * 4 + __builtin_ctz((unsigned)lb)]);
+        }
+    }
+    return tab;
+}
+
 inline std::vector<F128> build_fold_byte_table_hd(const std::vector<F128>& eq_r_dp) {
     std::vector<F128> tab(16 * 256, F128{0, 0});
     for (size_t k = 0; k < 16; k++) {
@@ -422,7 +436,59 @@ __device__ __forceinline__ F128 om_eval_virtual_w_at_col_row(
     return acc;
 }
 
+__device__ __forceinline__ F128 om_fold_one_slot_nib(F128 elem, const F128* __restrict__ s_nib) {
+    F128 acc{0, 0};
+    uint64_t lo = elem.lo;
+    uint64_t hi = elem.hi;
+#pragma unroll
+    for (int k = 0; k < 16; k++) {
+        uint32_t n0 = (uint32_t)(lo & 0xfull);
+        uint32_t n1 = (uint32_t)(hi & 0xfull);
+        lo >>= 4;
+        hi >>= 4;
+        F128 v0 = s_nib[k * 16 + n0];
+        F128 v1 = s_nib[(16 + k) * 16 + n1];
+        acc.lo ^= v0.lo ^ v1.lo;
+        acc.hi ^= v0.hi ^ v1.hi;
+    }
+    return acc;
+}
+
+__device__ __forceinline__ F128 om_eval_virtual_w_smem(
+    uint32_t col,
+    uint64_t row,
+    uint32_t n_rs,
+    const F128* __restrict__ d_rs_eq_row, uint64_t rs_row_stride,
+    const F128* __restrict__ d_rs_eq_col, uint64_t rs_col_stride,
+    const F128* __restrict__ s_rs_nib, // n_rs * 512 in shared memory (when n_rs <= 4)
+    const F128* __restrict__ d_rs_tab, // fallback global 16*256 table
+    uint32_t n_g,
+    const F128* __restrict__ d_g_eq_row, uint64_t g_row_stride,
+    const F128* __restrict__ d_g_cols,   uint64_t g_col_stride)
+{
+    F128 acc{0, 0};
+    for (uint32_t i = 0; i < n_rs; i++) {
+        F128 x = ghash_mul_karatsuba(
+            om_ldg_f128(d_rs_eq_row + i * rs_row_stride + row),
+            om_ldg_f128(d_rs_eq_col + i * rs_col_stride + col));
+        F128 v = (n_rs <= 4u)
+                     ? om_fold_one_slot_nib(x, s_rs_nib + i * 512u)
+                     : om_fold_one_slot(x, d_rs_tab + i * 4096ull);
+        acc.lo ^= v.lo;
+        acc.hi ^= v.hi;
+    }
+    for (uint32_t g = 0; g < n_g; g++) {
+        F128 v = ghash_mul_karatsuba(
+            om_ldg_f128(d_g_eq_row + g * g_row_stride + row),
+            om_ldg_f128(d_g_cols + g * g_col_stride + col));
+        acc.lo ^= v.lo;
+        acc.hi ^= v.hi;
+    }
+    return acc;
+}
+
 // Merged Sumcheck Round 0: compute `(u0 = sum_j q[2j] * W(2j), u2 = sum_j (q0+q1)*(W0+W1))`
+// Uses warp-cooperative column lookup (1 binary search per 32 lanes) + 8 KiB/claim SMEM nibble LUT.
 template <int Tag = 0>
 __global__ void om_merged_round0_kernel(
     const F128* __restrict__ d_q,
@@ -433,6 +499,7 @@ __global__ void om_merged_round0_kernel(
     uint32_t n_rs,
     const F128* __restrict__ d_rs_eq_row, uint64_t rs_row_stride,
     const F128* __restrict__ d_rs_eq_col, uint64_t rs_col_stride,
+    const F128* __restrict__ d_rs_nib,
     const F128* __restrict__ d_rs_tab,
     uint32_t n_g,
     const F128* __restrict__ d_g_eq_row, uint64_t g_row_stride,
@@ -440,27 +507,62 @@ __global__ void om_merged_round0_kernel(
     F128* __restrict__ d_u0,
     F128* __restrict__ d_u2)
 {
+    __shared__ F128 s_rs_nib[4 * 512];
     __shared__ F128 s0[256], s2[256];
-    uint64_t n_pairs = (area + 1ull) >> 1;
-    F256 a0{}, a2{};
-    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
-    for (uint64_t j = tid; j < n_pairs; j += stride) {
-        uint64_t e0 = 2ull * j, e1 = e0 + 1ull;
-        F128 q0 = (e0 < q_len) ? om_ldg_f128(d_q + e0) : F128{0, 0};
-        F128 q1 = (e1 < q_len) ? om_ldg_f128(d_q + e1) : F128{0, 0};
-        F128 w0{0, 0}, w1{0, 0};
-        if (e0 < area) {
-            uint32_t col = 0; uint64_t row = 0, col_end = 0;
-            om_find_col_row_with_end(e0, d_col_ps, n_cols, col, row, col_end);
-            w0 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
-            if (e1 < area) {
-                om_advance_col_row(e1, d_col_ps, n_cols, col, row, col_end);
-                w1 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
-            }
+    if (n_rs > 0 && n_rs <= 4u) {
+        uint32_t total_nib = n_rs * 512u;
+        for (uint32_t idx = threadIdx.x; idx < total_nib; idx += blockDim.x) {
+            s_rs_nib[idx] = d_rs_nib[idx];
         }
-        f256_xor(a0, mul_unreduced_karatsuba(q0, w0));
-        f256_xor(a2, mul_unreduced_karatsuba(f128_add(q0, q1), f128_add(w0, w1)));
+    }
+    __syncthreads();
+
+    uint64_t n_pairs = (area + 1ull) >> 1;
+    uint32_t lane = threadIdx.x & 31u;
+    uint64_t warp_id = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint64_t total_warps = ((uint64_t)gridDim.x * blockDim.x) >> 5;
+    uint64_t n_wchunks = (n_pairs + 31ull) >> 5;
+
+    F256 a0{}, a2{};
+    for (uint64_t wc = warp_id; wc < n_wchunks; wc += total_warps) {
+        uint64_t j_base = wc * 32ull;
+        uint64_t e_base = 2ull * j_base;
+        uint64_t e_last = e_base + 63ull;
+        uint32_t col0 = 0; uint64_t row0 = 0, col_end0 = 0;
+        if (lane == 0u && e_base < area) {
+            om_find_col_row_with_end(e_base, d_col_ps, n_cols, col0, row0, col_end0);
+        }
+        col0 = __shfl_sync(0xffffffffu, col0, 0);
+        row0 = __shfl_sync(0xffffffffu, row0, 0);
+        col_end0 = __shfl_sync(0xffffffffu, col_end0, 0);
+        bool single_col = (e_last < col_end0);
+
+        uint64_t j = j_base + lane;
+        if (j < n_pairs) {
+            uint64_t e0 = 2ull * j, e1 = e0 + 1ull;
+            F128 q0 = (e0 < q_len) ? om_ldg_f128(d_q + e0) : F128{0, 0};
+            F128 q1 = (e1 < q_len) ? om_ldg_f128(d_q + e1) : F128{0, 0};
+            F128 w0{0, 0}, w1{0, 0};
+            if (e0 < area) {
+                if (single_col) {
+                    uint64_t r0 = row0 + (uint64_t)(2u * lane);
+                    w0 = om_eval_virtual_w_smem(col0, r0, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (e1 < area) {
+                        w1 = om_eval_virtual_w_smem(col0, r0 + 1ull, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    }
+                } else {
+                    uint32_t col = 0; uint64_t row = 0, col_end = 0;
+                    om_find_col_row_with_end(e0, d_col_ps, n_cols, col, row, col_end);
+                    w0 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (e1 < area) {
+                        om_advance_col_row(e1, d_col_ps, n_cols, col, row, col_end);
+                        w1 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    }
+                }
+            }
+            f256_xor(a0, mul_unreduced_karatsuba(q0, w0));
+            f256_xor(a2, mul_unreduced_karatsuba(f128_add(q0, q1), f128_add(w0, w1)));
+        }
     }
     int tx = threadIdx.x;
     s0[tx] = f256_reduce(a0);
@@ -491,6 +593,7 @@ __global__ void om_merged_fold0_and_round1_kernel(
     uint32_t n_rs,
     const F128* __restrict__ d_rs_eq_row, uint64_t rs_row_stride,
     const F128* __restrict__ d_rs_eq_col, uint64_t rs_col_stride,
+    const F128* __restrict__ d_rs_nib,
     const F128* __restrict__ d_rs_tab,
     uint32_t n_g,
     const F128* __restrict__ d_g_eq_row, uint64_t g_row_stride,
@@ -500,47 +603,84 @@ __global__ void om_merged_fold0_and_round1_kernel(
     F128* __restrict__ d_g1,
     F128* __restrict__ d_ginf)
 {
+    __shared__ F128 s_rs_nib[4 * 512];
     __shared__ F128 s1[256], si[256];
-    uint64_t n_quads = (q1_live_len + 1ull) >> 1;
-    F256 a1{}, ai{};
-    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
-    for (uint64_t k = tid; k < n_quads; k += stride) {
-        uint64_t j0 = 2ull * k, j1 = j0 + 1ull;
-        auto eval_q_pair = [&](uint64_t j) -> F128 {
-            if (j >= q1_live_len) return F128{0, 0};
-            F128 q0 = (2ull * j < q_len) ? om_ldg_f128(d_q + 2ull * j) : F128{0, 0};
-            F128 q1 = (2ull * j + 1ull < q_len) ? om_ldg_f128(d_q + 2ull * j + 1ull) : F128{0, 0};
-            return f128_add(q0, ghash_mul_karatsuba(r0, f128_add(q0, q1)));
-        };
-        F128 qq0 = eval_q_pair(j0), qq1 = eval_q_pair(j1);
-        if (j0 < q1_live_len) d_q1[j0] = qq0;
-        if (j1 < q1_live_len) d_q1[j1] = qq1;
-
-        uint64_t base_e = 4ull * k;
-        F128 ww0{0, 0}, ww1{0, 0};
-        if (base_e < area) {
-            uint32_t col = 0; uint64_t row = 0, col_end = 0;
-            om_find_col_row_with_end(base_e, d_col_ps, n_cols, col, row, col_end);
-            F128 w0 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
-            F128 w1{0, 0}, w2{0, 0}, w3{0, 0};
-            if (base_e + 1ull < area) {
-                om_advance_col_row(base_e + 1ull, d_col_ps, n_cols, col, row, col_end);
-                w1 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
-            }
-            ww0 = f128_add(w0, ghash_mul_karatsuba(r0, f128_add(w0, w1)));
-            if (base_e + 2ull < area) {
-                om_advance_col_row(base_e + 2ull, d_col_ps, n_cols, col, row, col_end);
-                w2 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
-                if (base_e + 3ull < area) {
-                    om_advance_col_row(base_e + 3ull, d_col_ps, n_cols, col, row, col_end);
-                    w3 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
-                }
-                ww1 = f128_add(w2, ghash_mul_karatsuba(r0, f128_add(w2, w3)));
-            }
+    if (n_rs > 0 && n_rs <= 4u) {
+        uint32_t total_nib = n_rs * 512u;
+        for (uint32_t idx = threadIdx.x; idx < total_nib; idx += blockDim.x) {
+            s_rs_nib[idx] = d_rs_nib[idx];
         }
-        f256_xor(a1, mul_unreduced_karatsuba(qq1, ww1));
-        f256_xor(ai, mul_unreduced_karatsuba(f128_add(qq0, qq1), f128_add(ww0, ww1)));
+    }
+    __syncthreads();
+
+    uint64_t n_quads = (q1_live_len + 1ull) >> 1;
+    uint32_t lane = threadIdx.x & 31u;
+    uint64_t warp_id = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint64_t total_warps = ((uint64_t)gridDim.x * blockDim.x) >> 5;
+    uint64_t n_wchunks = (n_quads + 31ull) >> 5;
+
+    F256 a1{}, ai{};
+    for (uint64_t wc = warp_id; wc < n_wchunks; wc += total_warps) {
+        uint64_t k_base = wc * 32ull;
+        uint64_t e_base = 4ull * k_base;
+        uint64_t e_last = e_base + 127ull;
+        uint32_t col0 = 0; uint64_t row0 = 0, col_end0 = 0;
+        if (lane == 0u && e_base < area) {
+            om_find_col_row_with_end(e_base, d_col_ps, n_cols, col0, row0, col_end0);
+        }
+        col0 = __shfl_sync(0xffffffffu, col0, 0);
+        row0 = __shfl_sync(0xffffffffu, row0, 0);
+        col_end0 = __shfl_sync(0xffffffffu, col_end0, 0);
+        bool single_col = (e_last < col_end0);
+
+        uint64_t k = k_base + lane;
+        if (k < n_quads) {
+            uint64_t j0 = 2ull * k, j1 = j0 + 1ull;
+            auto eval_q_pair = [&](uint64_t j) -> F128 {
+                if (j >= q1_live_len) return F128{0, 0};
+                F128 q0 = (2ull * j < q_len) ? om_ldg_f128(d_q + 2ull * j) : F128{0, 0};
+                F128 q1 = (2ull * j + 1ull < q_len) ? om_ldg_f128(d_q + 2ull * j + 1ull) : F128{0, 0};
+                return f128_add(q0, ghash_mul_karatsuba(r0, f128_add(q0, q1)));
+            };
+            F128 qq0 = eval_q_pair(j0), qq1 = eval_q_pair(j1);
+            if (j0 < q1_live_len) d_q1[j0] = qq0;
+            if (j1 < q1_live_len) d_q1[j1] = qq1;
+
+            uint64_t base_e = 4ull * k;
+            F128 ww0{0, 0}, ww1{0, 0};
+            if (base_e < area) {
+                F128 w0{0, 0}, w1{0, 0}, w2{0, 0}, w3{0, 0};
+                if (single_col) {
+                    uint64_t rr = row0 + (uint64_t)(4u * lane);
+                    w0 = om_eval_virtual_w_smem(col0, rr, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (base_e + 1ull < area) w1 = om_eval_virtual_w_smem(col0, rr + 1ull, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (base_e + 2ull < area) w2 = om_eval_virtual_w_smem(col0, rr + 2ull, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (base_e + 3ull < area) w3 = om_eval_virtual_w_smem(col0, rr + 3ull, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                } else {
+                    uint32_t col = 0; uint64_t row = 0, col_end = 0;
+                    om_find_col_row_with_end(base_e, d_col_ps, n_cols, col, row, col_end);
+                    w0 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (base_e + 1ull < area) {
+                        om_advance_col_row(base_e + 1ull, d_col_ps, n_cols, col, row, col_end);
+                        w1 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    }
+                    if (base_e + 2ull < area) {
+                        om_advance_col_row(base_e + 2ull, d_col_ps, n_cols, col, row, col_end);
+                        w2 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                        if (base_e + 3ull < area) {
+                            om_advance_col_row(base_e + 3ull, d_col_ps, n_cols, col, row, col_end);
+                            w3 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                        }
+                    }
+                }
+                ww0 = f128_add(w0, ghash_mul_karatsuba(r0, f128_add(w0, w1)));
+                if (base_e + 2ull < area) {
+                    ww1 = f128_add(w2, ghash_mul_karatsuba(r0, f128_add(w2, w3)));
+                }
+            }
+            f256_xor(a1, mul_unreduced_karatsuba(qq1, ww1));
+            f256_xor(ai, mul_unreduced_karatsuba(f128_add(qq0, qq1), f128_add(ww0, ww1)));
+        }
     }
     int tx = threadIdx.x;
     s1[tx] = f256_reduce(a1);
@@ -571,6 +711,7 @@ __global__ void om_merged_fold1_and_round2_kernel(
     uint32_t n_rs,
     const F128* __restrict__ d_rs_eq_row, uint64_t rs_row_stride,
     const F128* __restrict__ d_rs_eq_col, uint64_t rs_col_stride,
+    const F128* __restrict__ d_rs_nib,
     const F128* __restrict__ d_rs_tab,
     uint32_t n_g,
     const F128* __restrict__ d_g_eq_row, uint64_t g_row_stride,
@@ -582,49 +723,85 @@ __global__ void om_merged_fold1_and_round2_kernel(
     F128* __restrict__ d_g1,
     F128* __restrict__ d_ginf)
 {
+    __shared__ F128 s_rs_nib[4 * 512];
     __shared__ F128 s1[256], si[256];
+    if (n_rs > 0 && n_rs <= 4u) {
+        uint32_t total_nib = n_rs * 512u;
+        for (uint32_t idx = threadIdx.x; idx < total_nib; idx += blockDim.x) {
+            s_rs_nib[idx] = d_rs_nib[idx];
+        }
+    }
+    __syncthreads();
+
     uint64_t n_pairs = (q2_live_len + 1ull) >> 1;
+    uint32_t lane = threadIdx.x & 31u;
+    uint64_t warp_id = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint64_t total_warps = ((uint64_t)gridDim.x * blockDim.x) >> 5;
+    uint64_t n_wchunks = (n_pairs + 31ull) >> 5;
+
     F256 a1{}, ai{};
-    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
-    for (uint64_t p = tid; p < n_pairs; p += stride) {
-        uint64_t k0 = 2ull * p, k1 = k0 + 1ull;
-        auto fold_q1 = [&](uint64_t k) -> F128 {
-            if (k >= q2_live_len) return F128{0, 0};
-            F128 a = (2ull * k < q1_len) ? d_q1[2ull * k] : F128{0, 0};
-            F128 b = (2ull * k + 1ull < q1_len) ? d_q1[2ull * k + 1ull] : F128{0, 0};
-            return f128_add(a, ghash_mul_karatsuba(r1, f128_add(a, b)));
-        };
-        auto fold_w2 = [&](uint64_t k) -> F128 {
-            uint64_t base_e = 4ull * k;
-            if (base_e >= area) return F128{0, 0};
-            uint32_t col = 0; uint64_t row = 0, col_end = 0;
-            om_find_col_row_with_end(base_e, d_col_ps, n_cols, col, row, col_end);
-            F128 w00 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
-            F128 w01{0, 0}, w10{0, 0}, w11{0, 0};
-            if (base_e + 1ull < area) {
-                om_advance_col_row(base_e + 1ull, d_col_ps, n_cols, col, row, col_end);
-                w01 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
-            }
-            if (base_e + 2ull < area) {
-                om_advance_col_row(base_e + 2ull, d_col_ps, n_cols, col, row, col_end);
-                w10 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
-                if (base_e + 3ull < area) {
-                    om_advance_col_row(base_e + 3ull, d_col_ps, n_cols, col, row, col_end);
-                    w11 = om_eval_virtual_w_at_col_row(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+    for (uint64_t wc = warp_id; wc < n_wchunks; wc += total_warps) {
+        uint64_t p_base = wc * 32ull;
+        uint64_t e_base = 8ull * p_base;
+        uint64_t e_last = e_base + 255ull;
+        uint32_t col0 = 0; uint64_t row0 = 0, col_end0 = 0;
+        if (lane == 0u && e_base < area) {
+            om_find_col_row_with_end(e_base, d_col_ps, n_cols, col0, row0, col_end0);
+        }
+        col0 = __shfl_sync(0xffffffffu, col0, 0);
+        row0 = __shfl_sync(0xffffffffu, row0, 0);
+        col_end0 = __shfl_sync(0xffffffffu, col_end0, 0);
+        bool single_col = (e_last < col_end0);
+
+        uint64_t p = p_base + lane;
+        if (p < n_pairs) {
+            uint64_t k0 = 2ull * p, k1 = k0 + 1ull;
+            auto fold_q1 = [&](uint64_t k) -> F128 {
+                if (k >= q2_live_len) return F128{0, 0};
+                F128 a = (2ull * k < q1_len) ? d_q1[2ull * k] : F128{0, 0};
+                F128 b = (2ull * k + 1ull < q1_len) ? d_q1[2ull * k + 1ull] : F128{0, 0};
+                return f128_add(a, ghash_mul_karatsuba(r1, f128_add(a, b)));
+            };
+            auto fold_w2 = [&](uint64_t k, uint64_t lane_e_off) -> F128 {
+                uint64_t base_e = 4ull * k;
+                if (base_e >= area) return F128{0, 0};
+                F128 w00{0, 0}, w01{0, 0}, w10{0, 0}, w11{0, 0};
+                if (single_col) {
+                    uint64_t rr = row0 + lane_e_off;
+                    w00 = om_eval_virtual_w_smem(col0, rr, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (base_e + 1ull < area) w01 = om_eval_virtual_w_smem(col0, rr + 1ull, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (base_e + 2ull < area) w10 = om_eval_virtual_w_smem(col0, rr + 2ull, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (base_e + 3ull < area) w11 = om_eval_virtual_w_smem(col0, rr + 3ull, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                } else {
+                    uint32_t col = 0; uint64_t row = 0, col_end = 0;
+                    om_find_col_row_with_end(base_e, d_col_ps, n_cols, col, row, col_end);
+                    w00 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    if (base_e + 1ull < area) {
+                        om_advance_col_row(base_e + 1ull, d_col_ps, n_cols, col, row, col_end);
+                        w01 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                    }
+                    if (base_e + 2ull < area) {
+                        om_advance_col_row(base_e + 2ull, d_col_ps, n_cols, col, row, col_end);
+                        w10 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                        if (base_e + 3ull < area) {
+                            om_advance_col_row(base_e + 3ull, d_col_ps, n_cols, col, row, col_end);
+                            w11 = om_eval_virtual_w_smem(col, row, n_rs, d_rs_eq_row, rs_row_stride, d_rs_eq_col, rs_col_stride, s_rs_nib, d_rs_tab, n_g, d_g_eq_row, g_row_stride, d_g_cols, g_col_stride);
+                        }
+                    }
                 }
+                F128 u0 = f128_add(w00, ghash_mul_karatsuba(r0, f128_add(w00, w01)));
+                F128 u1 = f128_add(w10, ghash_mul_karatsuba(r0, f128_add(w10, w11)));
+                return f128_add(u0, ghash_mul_karatsuba(r1, f128_add(u0, u1)));
+            };
+            F128 qq0 = fold_q1(k0), qq1 = fold_q1(k1);
+            F128 ww0 = fold_w2(k0, (uint64_t)(8u * lane));
+            F128 ww1 = fold_w2(k1, (uint64_t)(8u * lane + 4u));
+            if (k0 < q2_live_len) { d_q2[k0] = qq0; d_w2[k0] = ww0; }
+            if (k1 < q2_live_len) { d_q2[k1] = qq1; d_w2[k1] = ww1; }
+            if (emit_msg) {
+                f256_xor(a1, mul_unreduced_karatsuba(qq1, ww1));
+                f256_xor(ai, mul_unreduced_karatsuba(f128_add(qq0, qq1), f128_add(ww0, ww1)));
             }
-            F128 u0 = f128_add(w00, ghash_mul_karatsuba(r0, f128_add(w00, w01)));
-            F128 u1 = f128_add(w10, ghash_mul_karatsuba(r0, f128_add(w10, w11)));
-            return f128_add(u0, ghash_mul_karatsuba(r1, f128_add(u0, u1)));
-        };
-        F128 qq0 = fold_q1(k0), qq1 = fold_q1(k1);
-        F128 ww0 = fold_w2(k0), ww1 = fold_w2(k1);
-        if (k0 < q2_live_len) { d_q2[k0] = qq0; d_w2[k0] = ww0; }
-        if (k1 < q2_live_len) { d_q2[k1] = qq1; d_w2[k1] = ww1; }
-        if (emit_msg) {
-            f256_xor(a1, mul_unreduced_karatsuba(qq1, ww1));
-            f256_xor(ai, mul_unreduced_karatsuba(f128_add(qq0, qq1), f128_add(ww0, ww1)));
         }
     }
     if (emit_msg) {
@@ -699,175 +876,116 @@ __global__ void om_fold_and_round_oop_kernel(
     }
 }
 
-// Precompute transposed Frobenius-inverse table `d_eq_frob_T[idx * 128 + j] = frob^{-j}(d_eq[idx])`
+// Exact O(m * nb) branching-program DP kernel for multipoint dual values:
+// Computes `sum_b w[claim][b] * g_hat(z_row[claim], z_idx[thread], tc[b], tn[b])`
+// across all `128 * n_rs + n_g` dual statements in parallel (~0.5 ms total, vs 64B ops!).
+struct OmDpTrans {
+    uint8_t i0, o0, i1, o1;
+};
+
 template <int Tag = 0>
-__global__ void om_build_frob_table_kernel(
-    const F128* __restrict__ d_eq,
-    uint64_t len,
-    const F128* __restrict__ d_sqrt_basis,
-    F128* __restrict__ d_eq_frob_T)
+__global__ void om_mp_dual_dp_kernel(
+    uint32_t num_tasks,
+    uint32_t m,
+    uint32_t nu,
+    uint32_t nb,
+    const uint64_t* __restrict__ d_tc,
+    const uint64_t* __restrict__ d_tn,
+    const F128* __restrict__ d_z_rows,    // num_tasks * nu (or indexed by task_claim)
+    const uint32_t* __restrict__ d_task_w_idx, // maps task -> weight row in d_weights
+    const F128* __restrict__ d_weights,   // n_weight_rows * nb
+    const F128* __restrict__ d_z_idx,     // num_tasks * m
+    F128* __restrict__ d_out)             // num_tasks
 {
-    __shared__ F128 s_sqrt[128];
-    for (int i = threadIdx.x; i < 128; i += blockDim.x) s_sqrt[i] = d_sqrt_basis[i];
-    __syncthreads();
-    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= len) return;
-    F128 v = d_eq[idx];
-    F128* dst = d_eq_frob_T + idx * 128ull;
-    for (int j = 0; j < 128; j++) {
-        dst[j] = v;
-        if (j + 1 < 128) v = om_frob_inv(v, s_sqrt);
-    }
-}
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= num_tasks) return;
 
-// Warp-coalesced single-pass group values (`n_g` groups)
-template <int Tag = 0>
-__global__ void om_mp_dual_group_values_kernel(
-    uint64_t area,
-    const uint64_t* __restrict__ d_col_ps,
-    uint32_t n_cols,
-    const F128* __restrict__ d_eq_lo,
-    const F128* __restrict__ d_eq_hi,
-    uint32_t n_lo_bits,
-    uint32_t n_g,
-    const F128* __restrict__ d_g_eq_row, uint64_t g_row_stride,
-    const F128* __restrict__ d_g_cols,   uint64_t g_col_stride,
-    F128* __restrict__ d_g_vals)
-{
-    __shared__ F128 s_acc[256];
-    uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
-    uint32_t lane = threadIdx.x & 31u;
-    uint64_t warp_id = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    uint64_t total_warps = ((uint64_t)gridDim.x * blockDim.x) >> 5;
-    uint64_t n_wchunks = (area + 31ull) >> 5;
+    // Build width-4 branching-program sparse transitions in registers (16 bytes)
+    OmDpTrans sp[4][4];
+#pragma unroll
+    for (int cd = 0; cd < 4; cd++) {
+        int c = cd & 1, d = (cd >> 1) & 1;
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+            int carry = s & 1, cmp = (s >> 1) & 1;
+            int sum0 = carry + c;
+            int b0 = sum0 & 1;
+            int nc0 = sum0 >> 1;
+            int ncmp0 = (b0 == d) ? cmp : d;
+            sp[cd][s].i0 = (uint8_t)(2 * b0);
+            sp[cd][s].o0 = (uint8_t)(nc0 + (ncmp0 << 1));
 
-    for (uint32_t g_base = 0; g_base < n_g; g_base += 4u) {
-        uint32_t rem_g = n_g - g_base;
-        uint32_t g_cnt = (rem_g < 4u) ? rem_g : 4u;
-        F256 acc[4]{};
-        for (uint64_t wc = warp_id; wc < n_wchunks; wc += total_warps) {
-            uint64_t e0 = wc * 32ull;
-            uint64_t e_end = (area < e0 + 32ull) ? area : (e0 + 32ull);
-            uint32_t col0 = 0; uint64_t row0 = 0, col_end0 = 0;
-            if (lane == 0u) om_find_col_row_with_end(e0, d_col_ps, n_cols, col0, row0, col_end0);
-            col0 = __shfl_sync(0xffffffffu, col0, 0);
-            row0 = __shfl_sync(0xffffffffu, row0, 0);
-            col_end0 = __shfl_sync(0xffffffffu, col_end0, 0);
-
-            uint64_t e = e0 + lane;
-            if (e < e_end) {
-                uint32_t col = col0;
-                uint64_t row = row0 + lane;
-                if (e_end > col_end0) {
-                    uint64_t dummy_end = 0;
-                    om_find_col_row_with_end(e, d_col_ps, n_cols, col, row, dummy_end);
-                }
-                F128 eq = ghash_mul_karatsuba(om_ldg_f128(d_eq_lo + (e & lo_mask)),
-                                              om_ldg_f128(d_eq_hi + (e >> n_lo_bits)));
-                for (uint32_t gg = 0; gg < g_cnt; gg++) {
-                    F128 w = ghash_mul_karatsuba(
-                        om_ldg_f128(d_g_eq_row + (g_base + gg) * g_row_stride + row),
-                        om_ldg_f128(d_g_cols + (g_base + gg) * g_col_stride + col));
-                    f256_xor(acc[gg], mul_unreduced_karatsuba(w, eq));
-                }
-            }
-        }
-        int tx = threadIdx.x;
-        for (uint32_t gg = 0; gg < g_cnt; gg++) {
-            s_acc[tx] = f256_reduce(acc[gg]);
-            __syncthreads();
-            for (int s = 128; s > 0; s >>= 1) {
-                if (tx < s) s_acc[tx] = f128_add(s_acc[tx], s_acc[tx + s]);
-                __syncthreads();
-            }
-            if (tx == 0) {
-                atomicXor((unsigned long long*)&d_g_vals[g_base + gg].lo, s_acc[0].lo);
-                atomicXor((unsigned long long*)&d_g_vals[g_base + gg].hi, s_acc[0].hi);
-            }
-            __syncthreads();
+            int sum1 = 1 + carry + c;
+            int b1 = sum1 & 1;
+            int nc1 = sum1 >> 1;
+            int ncmp1 = (b1 == d) ? cmp : d;
+            sp[cd][s].i1 = (uint8_t)(1 + 2 * b1);
+            sp[cd][s].o1 = (uint8_t)(nc1 + (ncmp1 << 1));
         }
     }
-}
 
-// Single-pass 128-twist RS dual values (`blockDim.x = 128`, thread `j` = twist index, coalesced `d_eq_*_frob_T`)
-template <int Tag = 0>
-__global__ void om_mp_dual_rs_values_kernel(
-    uint64_t area,
-    const uint64_t* __restrict__ d_col_ps,
-    uint32_t n_cols,
-    const F128* __restrict__ d_eq_lo_frob_T,
-    const F128* __restrict__ d_eq_hi_frob_T,
-    uint32_t n_lo_bits,
-    uint32_t n_rs,
-    const F128* __restrict__ d_rs_eq_row, uint64_t rs_row_stride,
-    const F128* __restrict__ d_rs_eq_col, uint64_t rs_col_stride,
-    F128* __restrict__ d_rs_vals) // n_rs * 128
-{
-    __shared__ uint32_t s_lo[128];
-    __shared__ uint32_t s_hi[128];
-    __shared__ F128 s_w[2][128];
-    __shared__ uint32_t s_col0;
-    __shared__ uint64_t s_row0, s_col_end0;
+    // Precompute eq4s[0..m] for this task's (z_row, z_idx)
+    F128 eq4s[48][4]; // m <= 44
+    uint32_t w_idx = d_task_w_idx[tid];
+    const F128* zr = d_z_rows + (uint64_t)w_idx * nu;
+    const F128* zi = d_z_idx + (uint64_t)tid * m;
+    for (uint32_t l = 0; l <= m; l++) {
+        F128 a = (l < nu) ? zr[l] : F128{0, 0};
+        F128 b = (l < m) ? zi[l] : F128{0, 0};
+        F128 a0 = f128_add(F128{1, 0}, a);
+        F128 b0 = f128_add(F128{1, 0}, b);
+        eq4s[l][0] = ghash_mul_karatsuba(a0, b0);
+        eq4s[l][1] = ghash_mul_karatsuba(a, b0);
+        eq4s[l][2] = ghash_mul_karatsuba(a0, b);
+        eq4s[l][3] = ghash_mul_karatsuba(a, b);
+    }
 
-    uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
-    uint64_t n_chunks = (area + 127ull) >> 7;
-    uint32_t tx = threadIdx.x; // also twist index `j` in 0..127
+    F128 sfx[49][4];
+#pragma unroll
+    for (int s = 0; s < 4; s++) sfx[m + 1][s] = F128{0, 0};
+    sfx[m + 1][2] = F128{1, 0}; // STATE_SUCCESS
 
-    for (uint32_t rs_base = 0; rs_base < n_rs; rs_base += 2u) {
-        uint32_t rem_rs = n_rs - rs_base;
-        uint32_t rs_cnt = (rem_rs < 2u) ? rem_rs : 2u;
-        F256 acc0{}, acc1{};
-
-        for (uint64_t cid = blockIdx.x; cid < n_chunks; cid += gridDim.x) {
-            uint64_t e0 = cid * 128ull;
-            uint64_t e_end = (area < e0 + 128ull) ? area : (e0 + 128ull);
-            uint32_t cnt = (uint32_t)(e_end - e0);
-
-            if (tx == 0u) om_find_col_row_with_end(e0, d_col_ps, n_cols, s_col0, s_row0, s_col_end0);
-            __syncthreads();
-
-            if (tx < cnt) {
-                uint64_t e = e0 + tx;
-                s_lo[tx] = (uint32_t)(e & lo_mask);
-                s_hi[tx] = (uint32_t)(e >> n_lo_bits);
-                uint32_t col = s_col0;
-                uint64_t row = s_row0 + tx;
-                if (e_end > s_col_end0) {
-                    uint64_t dummy_end = 0;
-                    om_find_col_row_with_end(e, d_col_ps, n_cols, col, row, dummy_end);
-                }
-                for (uint32_t i = 0; i < rs_cnt; i++) {
-                    s_w[i][tx] = ghash_mul_karatsuba(
-                        om_ldg_f128(d_rs_eq_row + (rs_base + i) * rs_row_stride + row),
-                        om_ldg_f128(d_rs_eq_col + (rs_base + i) * rs_col_stride + col));
-                }
+    const F128* w_row = d_weights + (uint64_t)w_idx * nb;
+    F256 acc{};
+    uint64_t prev_tc = 0, prev_tn = 0;
+    for (uint32_t b = 0; b < nb; b++) {
+        uint64_t tc = __ldg(&d_tc[b]);
+        uint64_t tn = __ldg(&d_tn[b]);
+        bool do_refresh = true;
+        uint32_t top = m;
+        if (b > 0) {
+            uint64_t diff = (tc ^ prev_tc) | (tn ^ prev_tn);
+            if (diff == 0ull) {
+                do_refresh = false;
+            } else {
+                uint32_t msb = 63u - (uint32_t)__clzll((long long)diff);
+                top = (msb < m) ? msb : m;
             }
-            __syncthreads();
-
-            for (uint32_t r = 0; r < cnt; r++) {
-                F128 eq_lo_v = om_ldg_f128(d_eq_lo_frob_T + (uint64_t)s_lo[r] * 128ull + tx);
-                F128 eq_hi_v = om_ldg_f128(d_eq_hi_frob_T + (uint64_t)s_hi[r] * 128ull + tx);
-                F128 eq_j = ghash_mul_karatsuba(eq_lo_v, eq_hi_v);
-                f256_xor(acc0, mul_unreduced_karatsuba(s_w[0][r], eq_j));
-                if (rs_cnt > 1u) {
-                    f256_xor(acc1, mul_unreduced_karatsuba(s_w[1][r], eq_j));
-                }
-            }
-            __syncthreads();
         }
-
-        F128 v0 = f256_reduce(acc0);
-        atomicXor((unsigned long long*)&d_rs_vals[rs_base * 128u + tx].lo, v0.lo);
-        atomicXor((unsigned long long*)&d_rs_vals[rs_base * 128u + tx].hi, v0.hi);
-        if (rs_cnt > 1u) {
-            F128 v1 = f256_reduce(acc1);
-            atomicXor((unsigned long long*)&d_rs_vals[(rs_base + 1u) * 128u + tx].lo, v1.lo);
-            atomicXor((unsigned long long*)&d_rs_vals[(rs_base + 1u) * 128u + tx].hi, v1.hi);
+        if (do_refresh) {
+            for (int l = (int)top; l >= 0; l--) {
+                uint32_t cd = (uint32_t)(((tc >> l) & 1ull) | (((tn >> l) & 1ull) << 1));
+#pragma unroll
+                for (int s = 0; s < 4; s++) {
+                    OmDpTrans tr = sp[cd][s];
+                    F128 v0 = ghash_mul_karatsuba(eq4s[l][tr.i0], sfx[l + 1][tr.o0]);
+                    F128 v1 = ghash_mul_karatsuba(eq4s[l][tr.i1], sfx[l + 1][tr.o1]);
+                    sfx[l][s] = f128_add(v0, v1);
+                }
+            }
+            prev_tc = tc;
+            prev_tn = tn;
+        }
+        F128 wb = om_ldg_f128(w_row + b);
+        if (wb.lo != 0ull || wb.hi != 0ull) {
+            f256_xor(acc, mul_unreduced_karatsuba(wb, sfx[0][0]));
         }
     }
+    d_out[tid] = f256_reduce(acc);
 }
 
 // Multipoint Round 0 message + Round 0 fold directly from virtual weights!
+// Uses warp-cooperative column lookup + 8 KiB shared-memory partner nibble LUT.
 template <int Tag = 0>
 __global__ void om_mp_round0_and_fold_kernel(
     bool emit_msg_only,
@@ -877,7 +995,7 @@ __global__ void om_mp_round0_and_fold_kernel(
     const F128* __restrict__ d_eq_lo,
     const F128* __restrict__ d_eq_hi,
     uint32_t n_lo_bits,
-    const F128* __restrict__ d_partner_tab, // 16 * 256
+    const F128* __restrict__ d_partner_nib, // 32 * 16 = 512
     F128 partner_scale_g,
     uint32_t n_rs,
     const F128* __restrict__ d_rs_scales, // gpow[128*i]
@@ -893,18 +1011,29 @@ __global__ void om_mp_round0_and_fold_kernel(
     F128* __restrict__ d_g1,
     F128* __restrict__ d_ginf)
 {
+    __shared__ F128 s_pnib[512];
     __shared__ F128 s1[256], si[256];
+    if (emit_msg_only && n_rs > 0) {
+        for (uint32_t idx = threadIdx.x; idx < 512u; idx += blockDim.x) {
+            s_pnib[idx] = d_partner_nib[idx];
+        }
+    }
+    __syncthreads();
+
     uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
     uint64_t half_area = (area + 1ull) >> 1;
+    uint32_t lane = threadIdx.x & 31u;
+    uint64_t warp_id = ((uint64_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint64_t total_warps = ((uint64_t)gridDim.x * blockDim.x) >> 5;
+    uint64_t n_wchunks = (half_area + 31ull) >> 5;
     F256 a1{}, ai{};
-    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
 
     auto eval_ab = [&](uint64_t e, uint32_t col, uint64_t row, F128& out_a, F128& out_b, F128& out_eq) {
-        // Partner eq(rho, e) is defined over all of [0, 2^dense_log), even when e >= area (odd area).
-        out_eq = ghash_mul_karatsuba(
-            om_ldg_f128(d_eq_lo + (e & lo_mask)),
-            om_ldg_f128(d_eq_hi + (e >> n_lo_bits)));
+        if (emit_msg_only) {
+            out_eq = ghash_mul_karatsuba(
+                om_ldg_f128(d_eq_lo + (e & lo_mask)),
+                om_ldg_f128(d_eq_hi + (e >> n_lo_bits)));
+        }
         if (e >= area) {
             out_a = F128{0, 0}; out_b = F128{0, 0};
             return;
@@ -929,35 +1058,52 @@ __global__ void om_mp_round0_and_fold_kernel(
         out_b = vb;
     };
 
-    for (uint64_t j = tid; j < half_area; j += stride) {
-        uint64_t e0 = 2ull * j, e1 = e0 + 1ull;
-        uint32_t col = 0; uint64_t row = 0, col_end = 0;
-        F128 a0, b0, eq0, a1_v, b1_v, eq1;
-        if (e0 < area) {
-            om_find_col_row_with_end(e0, d_col_ps, n_cols, col, row, col_end);
+    for (uint64_t wc = warp_id; wc < n_wchunks; wc += total_warps) {
+        uint64_t j_base = wc * 32ull;
+        uint64_t e_base = 2ull * j_base;
+        uint64_t e_last = e_base + 63ull;
+        uint32_t col0 = 0; uint64_t row0 = 0, col_end0 = 0;
+        if (lane == 0u && e_base < area) {
+            om_find_col_row_with_end(e_base, d_col_ps, n_cols, col0, row0, col_end0);
         }
-        eval_ab(e0, col, row, a0, b0, eq0);
-        if (e1 < area) {
-            om_advance_col_row(e1, d_col_ps, n_cols, col, row, col_end);
-        }
-        eval_ab(e1, col, row, a1_v, b1_v, eq1);
+        col0 = __shfl_sync(0xffffffffu, col0, 0);
+        row0 = __shfl_sync(0xffffffffu, row0, 0);
+        col_end0 = __shfl_sync(0xffffffffu, col_end0, 0);
+        bool single_col = (e_last < col_end0);
 
-        if (emit_msg_only) {
-            if (n_rs > 0) {
-                F128 g0 = om_fold_one_slot(eq0, d_partner_tab);
-                F128 g1 = om_fold_one_slot(eq1, d_partner_tab);
-                f256_xor(a1, mul_unreduced_karatsuba(a1_v, g1));
-                f256_xor(ai, mul_unreduced_karatsuba(f128_add(a0, a1_v), f128_add(g0, g1)));
+        uint64_t j = j_base + lane;
+        if (j < half_area) {
+            uint64_t e0 = 2ull * j, e1 = e0 + 1ull;
+            F128 a0, b0, eq0, a1_v, b1_v, eq1;
+            if (single_col) {
+                uint64_t rr = row0 + (uint64_t)(2u * lane);
+                eval_ab(e0, col0, rr, a0, b0, eq0);
+                eval_ab(e1, col0, rr + 1ull, a1_v, b1_v, eq1);
+            } else {
+                uint32_t col = 0; uint64_t row = 0, col_end = 0;
+                if (e0 < area) om_find_col_row_with_end(e0, d_col_ps, n_cols, col, row, col_end);
+                eval_ab(e0, col, row, a0, b0, eq0);
+                if (e1 < area) om_advance_col_row(e1, d_col_ps, n_cols, col, row, col_end);
+                eval_ab(e1, col, row, a1_v, b1_v, eq1);
             }
-            if (n_g > 0) {
-                F128 e0 = ghash_mul_karatsuba(partner_scale_g, eq0);
-                F128 e1 = ghash_mul_karatsuba(partner_scale_g, eq1);
-                f256_xor(a1, mul_unreduced_karatsuba(b1_v, e1));
-                f256_xor(ai, mul_unreduced_karatsuba(f128_add(b0, b1_v), f128_add(e0, e1)));
+
+            if (emit_msg_only) {
+                if (n_rs > 0) {
+                    F128 g0 = om_fold_one_slot_nib(eq0, s_pnib);
+                    F128 g1 = om_fold_one_slot_nib(eq1, s_pnib);
+                    f256_xor(a1, mul_unreduced_karatsuba(a1_v, g1));
+                    f256_xor(ai, mul_unreduced_karatsuba(f128_add(a0, a1_v), f128_add(g0, g1)));
+                }
+                if (n_g > 0) {
+                    F128 e0v = ghash_mul_karatsuba(partner_scale_g, eq0);
+                    F128 e1v = ghash_mul_karatsuba(partner_scale_g, eq1);
+                    f256_xor(a1, mul_unreduced_karatsuba(b1_v, e1v));
+                    f256_xor(ai, mul_unreduced_karatsuba(f128_add(b0, b1_v), f128_add(e0v, e1v)));
+                }
+            } else {
+                if (n_rs > 0) d_a_out[j] = f128_add(a0, ghash_mul_karatsuba(r0, f128_add(a0, a1_v)));
+                if (n_g > 0)  d_b_out[j] = f128_add(b0, ghash_mul_karatsuba(r0, f128_add(b0, b1_v)));
             }
-        } else {
-            if (n_rs > 0) d_a_out[j] = f128_add(a0, ghash_mul_karatsuba(r0, f128_add(a0, a1_v)));
-            if (n_g > 0)  d_b_out[j] = f128_add(b0, ghash_mul_karatsuba(r0, f128_add(b0, b1_v)));
         }
     }
 
@@ -995,12 +1141,20 @@ __global__ void om_mp_fold_and_msg_kernel(
     const F128* __restrict__ d_eq_lo,
     const F128* __restrict__ d_eq_hi,
     uint32_t n_lo_bits,
-    const F128* __restrict__ d_partner_tab,
+    const F128* __restrict__ d_partner_nib,
     F128 partner_scale_g,
     F128* __restrict__ d_g1,
     F128* __restrict__ d_ginf)
 {
+    __shared__ F128 s_pnib[512];
     __shared__ F128 s1[256], si[256];
+    if (emit_msg && n_rs > 0) {
+        for (uint32_t idx = threadIdx.x; idx < 512u; idx += blockDim.x) {
+            s_pnib[idx] = d_partner_nib[idx];
+        }
+    }
+    __syncthreads();
+
     uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
     uint64_t cur_len = do_fold ? ((in_len + 1ull) >> 1) : in_len;
     uint64_t n_pairs = (cur_len + 1ull) >> 1;
@@ -1018,6 +1172,12 @@ __global__ void om_mp_fold_and_msg_kernel(
             return f128_add(x0, ghash_mul_karatsuba(r_prev, f128_add(x0, x1)));
         };
 
+        F128 eq0{}, eq1{};
+        if (emit_msg) {
+            eq0 = ghash_mul_karatsuba(om_ldg_f128(d_eq_lo + (u0 & lo_mask)), om_ldg_f128(d_eq_hi + (u0 >> n_lo_bits)));
+            eq1 = ghash_mul_karatsuba(om_ldg_f128(d_eq_lo + (u1 & lo_mask)), om_ldg_f128(d_eq_hi + (u1 >> n_lo_bits)));
+        }
+
         if (n_rs > 0) {
             F128 a0 = get_val(d_a_in, u0), a1_v = get_val(d_a_in, u1);
             if (do_fold) {
@@ -1025,10 +1185,8 @@ __global__ void om_mp_fold_and_msg_kernel(
                 if (u1 < cur_len) d_a_out[u1] = a1_v;
             }
             if (emit_msg) {
-                F128 eq0 = ghash_mul_karatsuba(d_eq_lo[u0 & lo_mask], d_eq_hi[u0 >> n_lo_bits]);
-                F128 eq1 = ghash_mul_karatsuba(d_eq_lo[u1 & lo_mask], d_eq_hi[u1 >> n_lo_bits]);
-                F128 g0 = om_fold_one_slot(eq0, d_partner_tab);
-                F128 g1 = om_fold_one_slot(eq1, d_partner_tab);
+                F128 g0 = om_fold_one_slot_nib(eq0, s_pnib);
+                F128 g1 = om_fold_one_slot_nib(eq1, s_pnib);
                 f256_xor(a1, mul_unreduced_karatsuba(a1_v, g1));
                 f256_xor(ai, mul_unreduced_karatsuba(f128_add(a0, a1_v), f128_add(g0, g1)));
             }
@@ -1040,8 +1198,6 @@ __global__ void om_mp_fold_and_msg_kernel(
                 if (u1 < cur_len) d_b_out[u1] = b1_v;
             }
             if (emit_msg) {
-                F128 eq0 = ghash_mul_karatsuba(d_eq_lo[u0 & lo_mask], d_eq_hi[u0 >> n_lo_bits]);
-                F128 eq1 = ghash_mul_karatsuba(d_eq_lo[u1 & lo_mask], d_eq_hi[u1 >> n_lo_bits]);
                 F128 e0 = ghash_mul_karatsuba(partner_scale_g, eq0);
                 F128 e1 = ghash_mul_karatsuba(partner_scale_g, eq1);
                 f256_xor(a1, mul_unreduced_karatsuba(b1_v, e1));
@@ -1452,6 +1608,7 @@ inline int prove_open_batch_merged_union_gpu(
         F128 sumcheck_claim{0, 0};
         std::vector<F128> eq_r_dp;
         std::vector<F128> table_16x256;
+        std::vector<F128> table_32x16;
     };
     std::vector<RsWork> rs_work(n_rs);
     out_proof.ring_switches.resize(n_rs);
@@ -1511,6 +1668,7 @@ inline int prove_open_batch_merged_union_gpu(
         std::vector<F128> scaled(128);
         for (size_t b = 0; b < 128; b++) scaled[b] = f128_mul_hd(gammas[i], rs_work[i].eq_r_dp[b]);
         rs_work[i].table_16x256 = build_fold_byte_table_hd(scaled);
+        rs_work[i].table_32x16 = build_fold_nibble_table_hd(scaled);
         coeffs[i] = linearized_coefficients_hd(rs_work[i].table_16x256.data(), moore_inv.data());
     }
     for (size_t i = 0; i < n_pd; i++) {
@@ -1524,7 +1682,7 @@ inline int prove_open_batch_merged_union_gpu(
     uint64_t row_stride = 1ull << nu;
     uint64_t col_stride = 1ull << params.k;
     DevBuf<uint64_t> d_col_ps(alloc);
-    DevBuf<F128> d_rs_row(alloc), d_rs_col(alloc), d_rs_tab(alloc);
+    DevBuf<F128> d_rs_row(alloc), d_rs_col(alloc), d_rs_tab(alloc), d_rs_nib(alloc);
     DevBuf<F128> d_g_row(alloc), d_g_col(alloc);
     if (int rc = d_col_ps.allocate(alloc, params.col_prefix_sums.size())) return rc;
     UNION_CUDA_TRY(cudaMemcpyAsync(d_col_ps.ptr, params.col_prefix_sums.data(),
@@ -1534,11 +1692,14 @@ inline int prove_open_batch_merged_union_gpu(
         if (int rc = d_rs_row.allocate(alloc, n_rs * row_stride)) return rc;
         if (int rc = d_rs_col.allocate(alloc, n_rs * col_stride)) return rc;
         if (int rc = d_rs_tab.allocate(alloc, n_rs * 4096ull)) return rc;
+        if (int rc = d_rs_nib.allocate(alloc, n_rs * 512ull)) return rc;
         for (size_t i = 0; i < n_rs; i++) {
             if (int rc = fast_affine::fa_build_eq_device(d_rs_row.ptr + i * row_stride, x_outers[i].data() + 1, (int)nu, stream)) return rc;
             if (int rc = fast_affine::fa_build_eq_device(d_rs_col.ptr + i * col_stride, x_outers[i].data() + 1 + nu, (int)params.k, stream)) return rc;
             UNION_CUDA_TRY(cudaMemcpyAsync(d_rs_tab.ptr + i * 4096ull, rs_work[i].table_16x256.data(),
                 4096ull * sizeof(F128), cudaMemcpyHostToDevice, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_rs_nib.ptr + i * 512ull, rs_work[i].table_32x16.data(),
+                512ull * sizeof(F128), cudaMemcpyHostToDevice, stream));
         }
     }
     if (n_g > 0) {
@@ -1587,7 +1748,7 @@ inline int prove_open_batch_merged_union_gpu(
         if (g0 == 0) g0 = 1;
         om_merged_round0_kernel<0><<<g0, 256, 0, stream>>>(
             d_q, q_len, area, d_col_ps.ptr, n_cols, (uint32_t)n_rs,
-            d_rs_row.ptr, row_stride, d_rs_col.ptr, col_stride, d_rs_tab.ptr,
+            d_rs_row.ptr, row_stride, d_rs_col.ptr, col_stride, d_rs_nib.ptr, d_rs_tab.ptr,
             n_g, d_g_row.ptr, row_stride, d_g_col.ptr, col_stride,
             dm1.ptr, dmi.ptr);
         F128 u0{}, u2{};
@@ -1615,7 +1776,7 @@ inline int prove_open_batch_merged_union_gpu(
         if (g1k == 0) g1k = 1;
         om_merged_fold0_and_round1_kernel<0><<<g1k, 256, 0, stream>>>(
             d_q, q_len, area, r0, d_col_ps.ptr, n_cols, (uint32_t)n_rs,
-            d_rs_row.ptr, row_stride, d_rs_col.ptr, col_stride, d_rs_tab.ptr,
+            d_rs_row.ptr, row_stride, d_rs_col.ptr, col_stride, d_rs_nib.ptr, d_rs_tab.ptr,
             n_g, d_g_row.ptr, row_stride, d_g_col.ptr, col_stride,
             d_q1.ptr, q1_len, dm1.ptr, dmi.ptr);
         F128 g1_1{}, gi_1{};
@@ -1650,7 +1811,7 @@ inline int prove_open_batch_merged_union_gpu(
         if (g2k == 0) g2k = 1;
         om_merged_fold1_and_round2_kernel<0><<<g2k, 256, 0, stream>>>(
             d_q1.ptr, q1_len, area, r0, r1, d_col_ps.ptr, n_cols, (uint32_t)n_rs,
-            d_rs_row.ptr, row_stride, d_rs_col.ptr, col_stride, d_rs_tab.ptr,
+            d_rs_row.ptr, row_stride, d_rs_col.ptr, col_stride, d_rs_nib.ptr, d_rs_tab.ptr,
             n_g, d_g_row.ptr, row_stride, d_g_col.ptr, col_stride,
             d_q_cur.ptr, d_w_cur.ptr, cur_len, emit_r2, dm1.ptr, dmi.ptr);
         UNION_CUDA_TRY(cudaStreamSynchronize(stream));
@@ -1670,7 +1831,9 @@ inline int prove_open_batch_merged_union_gpu(
             UNION_CUDA_TRY(cudaStreamSynchronize(stream));
         }
 
-        // Rounds 2 .. dense_log - 1
+        // Rounds 2 .. dense_log - 1 (pull to host once cur_len <= 4096)
+        bool on_host = false;
+        std::vector<F128> hq_cur, hw_cur;
         for (uint32_t round = 2u; round < dense_log; round++) {
             challenger.observe_f128(blake3_ch::ChF128{g1_cur.lo, g1_cur.hi});
             challenger.observe_f128(blake3_ch::ChF128{gi_cur.lo, gi_cur.hi});
@@ -1682,39 +1845,87 @@ inline int prove_open_batch_merged_union_gpu(
             uint64_t nxt_len = (cur_len + 1ull) >> 1;
             if (nxt_len < 1ull) nxt_len = 1ull;
             bool emit_nxt = (round + 1u < dense_log);
-            DevBuf<F128> d_q_nxt(alloc), d_w_nxt(alloc);
-            if (int rc = d_q_nxt.allocate(alloc, nxt_len)) return rc;
-            if (int rc = d_w_nxt.allocate(alloc, nxt_len)) return rc;
-            if (emit_nxt) {
-                UNION_CUDA_TRY(cudaMemsetAsync(dm1.ptr, 0, sizeof(F128), stream));
-                UNION_CUDA_TRY(cudaMemsetAsync(dmi.ptr, 0, sizeof(F128), stream));
-            }
-            unsigned gk = (unsigned)std::min<uint64_t>((((nxt_len + 1ull) >> 1) + 255) / 256, 4096);
-            if (gk == 0) gk = 1;
-            om_fold_and_round_oop_kernel<0><<<gk, 256, 0, stream>>>(
-                d_q_cur.ptr, d_w_cur.ptr, cur_len, nxt_len, r_cur, emit_nxt,
-                d_q_nxt.ptr, d_w_nxt.ptr, dm1.ptr, dmi.ptr);
-            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-            d_q_cur = std::move(d_q_nxt);
-            d_w_cur = std::move(d_w_nxt);
-            cur_len = nxt_len;
 
-            if ((dense_log - 1u - round) == pcs_cfg.initial_k && seeded_stats.empty()) {
-                seeded_stats.assign(live_lanes, F128{0, 0});
-                size_t copy_n = std::min<size_t>(live_lanes, cur_len);
-                UNION_CUDA_TRY(cudaMemcpyAsync(seeded_stats.data(), d_q_cur.ptr, copy_n * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+            if (!on_host && cur_len <= 4096ull) {
+                hq_cur.resize(cur_len);
+                hw_cur.resize(cur_len);
+                UNION_CUDA_TRY(cudaMemcpyAsync(hq_cur.data(), d_q_cur.ptr, cur_len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(hw_cur.data(), d_w_cur.ptr, cur_len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
                 UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                d_q_cur.reset();
+                d_w_cur.reset();
+                on_host = true;
             }
-            if (emit_nxt) {
-                UNION_CUDA_TRY(cudaMemcpyAsync(&g1_cur, dm1.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
-                UNION_CUDA_TRY(cudaMemcpyAsync(&gi_cur, dmi.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+
+            if (on_host) {
+                std::vector<F128> hq_nxt(nxt_len, F128{0, 0}), hw_nxt(nxt_len, F128{0, 0});
+                for (uint64_t j = 0; j < nxt_len; j++) {
+                    F128 q0 = (2ull * j < cur_len) ? hq_cur[2ull * j] : F128{0, 0};
+                    F128 q1 = (2ull * j + 1ull < cur_len) ? hq_cur[2ull * j + 1ull] : F128{0, 0};
+                    F128 w0 = (2ull * j < cur_len) ? hw_cur[2ull * j] : F128{0, 0};
+                    F128 w1 = (2ull * j + 1ull < cur_len) ? hw_cur[2ull * j + 1ull] : F128{0, 0};
+                    hq_nxt[j] = f128_add_hd(q0, f128_mul_hd(r_cur, f128_add_hd(q0, q1)));
+                    hw_nxt[j] = f128_add_hd(w0, f128_mul_hd(r_cur, f128_add_hd(w0, w1)));
+                }
+                hq_cur = std::move(hq_nxt);
+                hw_cur = std::move(hw_nxt);
+                cur_len = nxt_len;
+
+                if ((dense_log - 1u - round) == pcs_cfg.initial_k && seeded_stats.empty()) {
+                    seeded_stats.assign(live_lanes, F128{0, 0});
+                    size_t copy_n = std::min<size_t>(live_lanes, cur_len);
+                    for (size_t i = 0; i < copy_n; i++) seeded_stats[i] = hq_cur[i];
+                }
+                if (emit_nxt) {
+                    F128 s1{0, 0}, si{0, 0};
+                    uint64_t np = (cur_len + 1ull) >> 1;
+                    for (uint64_t p = 0; p < np; p++) {
+                        F128 q0 = hq_cur[2ull * p];
+                        F128 q1 = (2ull * p + 1ull < cur_len) ? hq_cur[2ull * p + 1ull] : F128{0, 0};
+                        F128 w0 = hw_cur[2ull * p];
+                        F128 w1 = (2ull * p + 1ull < cur_len) ? hw_cur[2ull * p + 1ull] : F128{0, 0};
+                        s1 = f128_add_hd(s1, f128_mul_hd(q1, w1));
+                        si = f128_add_hd(si, f128_mul_hd(f128_add_hd(q0, q1), f128_add_hd(w0, w1)));
+                    }
+                    g1_cur = s1;
+                    gi_cur = si;
+                }
+            } else {
+                DevBuf<F128> d_q_nxt(alloc), d_w_nxt(alloc);
+                if (int rc = d_q_nxt.allocate(alloc, nxt_len)) return rc;
+                if (int rc = d_w_nxt.allocate(alloc, nxt_len)) return rc;
+                if (emit_nxt) {
+                    UNION_CUDA_TRY(cudaMemsetAsync(dm1.ptr, 0, sizeof(F128), stream));
+                    UNION_CUDA_TRY(cudaMemsetAsync(dmi.ptr, 0, sizeof(F128), stream));
+                }
+                unsigned gk = (unsigned)std::min<uint64_t>((((nxt_len + 1ull) >> 1) + 255) / 256, 4096);
+                if (gk == 0) gk = 1;
+                om_fold_and_round_oop_kernel<0><<<gk, 256, 0, stream>>>(
+                    d_q_cur.ptr, d_w_cur.ptr, cur_len, nxt_len, r_cur, emit_nxt,
+                    d_q_nxt.ptr, d_w_nxt.ptr, dm1.ptr, dmi.ptr);
+                if ((dense_log - 1u - round) == pcs_cfg.initial_k && seeded_stats.empty()) {
+                    seeded_stats.assign(live_lanes, F128{0, 0});
+                    size_t copy_n = std::min<size_t>(live_lanes, nxt_len);
+                    UNION_CUDA_TRY(cudaMemcpyAsync(seeded_stats.data(), d_q_nxt.ptr, copy_n * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                }
+                if (emit_nxt) {
+                    UNION_CUDA_TRY(cudaMemcpyAsync(&g1_cur, dm1.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                    UNION_CUDA_TRY(cudaMemcpyAsync(&gi_cur, dmi.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                }
                 UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                d_q_cur = std::move(d_q_nxt);
+                d_w_cur = std::move(d_w_nxt);
+                cur_len = nxt_len;
             }
         }
-        UNION_CUDA_TRY(cudaMemcpyAsync(&q_eval, d_q_cur.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
-        UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-        d_q_cur.reset();
-        d_w_cur.reset();
+        if (on_host) {
+            q_eval = hq_cur[0];
+        } else {
+            UNION_CUDA_TRY(cudaMemcpyAsync(&q_eval, d_q_cur.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+            d_q_cur.reset();
+            d_w_cur.reset();
+        }
     } else {
         // Tiny dense_log < 2 corner case
         return (int)FLOCK_CUDA_ERR_UNSUPPORTED_CONFIG;
@@ -1730,70 +1941,115 @@ inline int prove_open_batch_merged_union_gpu(
         for (size_t i = 0; i < n_rs; i++) mp.values[i].assign(128, F128{0, 0});
         mp.group_values.assign(n_g, F128{0, 0});
 
+        // Compute all 128 * n_rs + n_g dual values via exact O(m * nb) branching-program DP on GPU
+        // (replaces the 64B-op brute-force 2^m scan; ~0.5 ms total).
         size_t hi_b = 0, lo_b = 0;
         split_eq_lengths(dense_log, 15, hi_b, lo_b);
-        DevBuf<F128> d_eq_lo(alloc), d_eq_hi(alloc), d_sqrt(alloc);
-        DevBuf<F128> d_rs_vals(alloc), d_g_vals(alloc);
+        DevBuf<F128> d_eq_lo(alloc), d_eq_hi(alloc);
         if (int rc = d_eq_lo.allocate(alloc, 1ull << lo_b)) return rc;
         if (int rc = d_eq_hi.allocate(alloc, 1ull << hi_b)) return rc;
-        if (int rc = d_sqrt.allocate(alloc, 128)) return rc;
-        if (int rc = d_rs_vals.allocate(alloc, std::max<size_t>(1, n_rs * 128))) return rc;
-        if (int rc = d_g_vals.allocate(alloc, std::max<uint32_t>(1u, n_g))) return rc;
-
         if (int rc = fast_affine::fa_build_eq_device(d_eq_lo.ptr, rho.data(), (int)lo_b, stream)) return rc;
         if (int rc = fast_affine::fa_build_eq_device(d_eq_hi.ptr, rho.data() + lo_b, (int)hi_b, stream)) return rc;
-        UNION_CUDA_TRY(cudaMemcpyAsync(d_sqrt.ptr, sqrt_basis.data(), 128 * sizeof(F128), cudaMemcpyHostToDevice, stream));
-        UNION_CUDA_TRY(cudaMemsetAsync(d_rs_vals.ptr, 0, std::max<size_t>(1, n_rs * 128) * sizeof(F128), stream));
-        UNION_CUDA_TRY(cudaMemsetAsync(d_g_vals.ptr, 0, std::max<uint32_t>(1u, n_g) * sizeof(F128), stream));
 
-        if (n_g > 0 && area > 0) {
-            uint64_t n_wchunks = (area + 31ull) >> 5;
-            unsigned g_grp = (unsigned)std::min<uint64_t>((n_wchunks + 7ull) >> 3, 2048ull);
-            if (g_grp == 0) g_grp = 1;
-            om_mp_dual_group_values_kernel<0><<<g_grp, 256, 0, stream>>>(
-                area, d_col_ps.ptr, n_cols, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b,
-                n_g, d_g_row.ptr, row_stride, d_g_col.ptr, col_stride, d_g_vals.ptr);
-        }
-
-        DevBuf<F128> d_eq_lo_frob(alloc), d_eq_hi_frob(alloc);
-        if (n_rs > 0 && area > 0) {
-            uint64_t lo_len = 1ull << lo_b;
-            uint64_t hi_len = 1ull << hi_b;
-            if (int rc = d_eq_lo_frob.allocate(alloc, lo_len * 128ull)) return rc;
-            if (int rc = d_eq_hi_frob.allocate(alloc, hi_len * 128ull)) return rc;
-            unsigned g_lo_f = (unsigned)((lo_len + 255ull) >> 8);
-            unsigned g_hi_f = (unsigned)((hi_len + 255ull) >> 8);
-            if (g_lo_f == 0) g_lo_f = 1;
-            if (g_hi_f == 0) g_hi_f = 1;
-            om_build_frob_table_kernel<0><<<g_lo_f, 256, 0, stream>>>(d_eq_lo.ptr, lo_len, d_sqrt.ptr, d_eq_lo_frob.ptr);
-            om_build_frob_table_kernel<0><<<g_hi_f, 256, 0, stream>>>(d_eq_hi.ptr, hi_len, d_sqrt.ptr, d_eq_hi_frob.ptr);
-
-            uint64_t n_chunks = (area + 127ull) >> 7;
-            unsigned g_rs = (unsigned)std::min<uint64_t>(n_chunks, 1024ull);
-            if (g_rs == 0) g_rs = 1;
-            om_mp_dual_rs_values_kernel<0><<<g_rs, 128, 0, stream>>>(
-                area, d_col_ps.ptr, n_cols, d_eq_lo_frob.ptr, d_eq_hi_frob.ptr, (uint32_t)lo_b,
-                (uint32_t)n_rs, d_rs_row.ptr, row_stride, d_rs_col.ptr, col_stride, d_rs_vals.ptr);
-        }
-
-        if (n_rs > 0) {
-            std::vector<F128> tmp(n_rs * 128);
-            UNION_CUDA_TRY(cudaMemcpyAsync(tmp.data(), d_rs_vals.ptr, n_rs * 128 * sizeof(F128), cudaMemcpyDeviceToHost, stream));
-            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-            for (size_t i = 0; i < n_rs; i++) {
-                mp.values[i].assign(tmp.begin() + i * 128, tmp.begin() + (i + 1) * 128);
+        uint32_t total_dp_tasks = (uint32_t)(n_rs * 128ull + n_g);
+        if (total_dp_tasks > 0 && area > 0) {
+            struct DpBound { uint64_t tc, tn; uint32_t run; };
+            std::vector<DpBound> bounds;
+            bounds.reserve(n_cols);
+            for (uint32_t y = 0; y < n_cols; y++) {
+                uint64_t tc = params.col_prefix_sums[y], tn = params.col_prefix_sums[y + 1];
+                if (!bounds.empty() && bounds.back().tc == tc && bounds.back().tn == tn) bounds.back().run++;
+                else bounds.push_back(DpBound{tc, tn, 1u});
             }
-        }
-        if (n_g > 0) {
-            UNION_CUDA_TRY(cudaMemcpyAsync(mp.group_values.data(), d_g_vals.ptr, n_g * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+            uint32_t nb = (uint32_t)bounds.size();
+            std::vector<uint64_t> h_tc(nb), h_tn(nb);
+            for (uint32_t b = 0; b < nb; b++) { h_tc[b] = bounds[b].tc; h_tn[b] = bounds[b].tn; }
+
+            uint32_t n_wrows = (uint32_t)(n_rs + n_g);
+            std::vector<F128> h_z_rows((size_t)n_wrows * nu, F128{0, 0});
+            std::vector<F128> h_weights((size_t)n_wrows * nb, F128{0, 0});
+            for (size_t i = 0; i < n_rs; i++) {
+                std::memcpy(h_z_rows.data() + i * nu, x_outers[i].data() + 1, nu * sizeof(F128));
+                auto eq_col = build_eq_table_hd(x_outers[i].data() + 1 + nu, params.k);
+                size_t y = 0;
+                for (uint32_t b = 0; b < nb; b++) {
+                    F128 s{0, 0};
+                    for (uint32_t r = 0; r < bounds[b].run; r++) s = f128_add_hd(s, eq_col[y++]);
+                    h_weights[i * nb + b] = s;
+                }
+            }
+            for (uint32_t g = 0; g < n_g; g++) {
+                size_t row_id = n_rs + g;
+                std::memcpy(h_z_rows.data() + row_id * nu, pd_groups[g].z_row.data(), nu * sizeof(F128));
+                size_t y = 0;
+                for (uint32_t b = 0; b < nb; b++) {
+                    F128 s{0, 0};
+                    for (uint32_t r = 0; r < bounds[b].run; r++) s = f128_add_hd(s, pd_groups[g].cols[y++]);
+                    h_weights[row_id * nb + b] = s;
+                }
+            }
+
+            // Build rho_pows[0..127] on host (128 * dense_log F128, < 0.05 ms)
+            std::vector<F128> h_rho_pows(128ull * dense_log);
+            std::vector<F128> r_cur = rho;
+            for (size_t j = 0; j < 128; j++) {
+                std::memcpy(h_rho_pows.data() + j * dense_log, r_cur.data(), dense_log * sizeof(F128));
+                if (j + 1 < 128) {
+                    for (F128& x : r_cur) x = frob_inv_hd(x, sqrt_basis.data());
+                }
+            }
+
+            std::vector<uint32_t> h_task_w(total_dp_tasks);
+            std::vector<F128> h_z_idx((size_t)total_dp_tasks * dense_log);
+            for (size_t i = 0; i < n_rs; i++) {
+                for (size_t j = 0; j < 128; j++) {
+                    size_t t = i * 128 + j;
+                    h_task_w[t] = (uint32_t)i;
+                    std::memcpy(h_z_idx.data() + t * dense_log, h_rho_pows.data() + j * dense_log, dense_log * sizeof(F128));
+                }
+            }
+            for (uint32_t g = 0; g < n_g; g++) {
+                size_t t = n_rs * 128 + g;
+                h_task_w[t] = (uint32_t)(n_rs + g);
+                std::memcpy(h_z_idx.data() + t * dense_log, rho.data(), dense_log * sizeof(F128));
+            }
+
+            DevBuf<uint64_t> d_tc(alloc), d_tn(alloc);
+            DevBuf<uint32_t> d_tw(alloc);
+            DevBuf<F128> d_zr(alloc), d_wt(alloc), d_zi(alloc), d_dp_out(alloc);
+            if (int rc = d_tc.allocate(alloc, nb)) return rc;
+            if (int rc = d_tn.allocate(alloc, nb)) return rc;
+            if (int rc = d_tw.allocate(alloc, total_dp_tasks)) return rc;
+            if (int rc = d_zr.allocate(alloc, h_z_rows.size())) return rc;
+            if (int rc = d_wt.allocate(alloc, h_weights.size())) return rc;
+            if (int rc = d_zi.allocate(alloc, h_z_idx.size())) return rc;
+            if (int rc = d_dp_out.allocate(alloc, total_dp_tasks)) return rc;
+
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_tc.ptr, h_tc.data(), nb * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_tn.ptr, h_tn.data(), nb * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_tw.ptr, h_task_w.data(), total_dp_tasks * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_zr.ptr, h_z_rows.data(), h_z_rows.size() * sizeof(F128), cudaMemcpyHostToDevice, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_wt.ptr, h_weights.data(), h_weights.size() * sizeof(F128), cudaMemcpyHostToDevice, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_zi.ptr, h_z_idx.data(), h_z_idx.size() * sizeof(F128), cudaMemcpyHostToDevice, stream));
+
+            unsigned dp_grid = (total_dp_tasks + 127u) / 128u;
+            om_mp_dual_dp_kernel<0><<<dp_grid, 128, 0, stream>>>(
+                total_dp_tasks, dense_log, nu, nb,
+                d_tc.ptr, d_tn.ptr, d_zr.ptr, d_tw.ptr, d_wt.ptr, d_zi.ptr, d_dp_out.ptr);
+
+            std::vector<F128> h_dp_out(total_dp_tasks);
+            UNION_CUDA_TRY(cudaMemcpyAsync(h_dp_out.data(), d_dp_out.ptr, total_dp_tasks * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+
+            for (size_t i = 0; i < n_rs; i++) {
+                mp.values[i].assign(h_dp_out.begin() + i * 128, h_dp_out.begin() + (i + 1) * 128);
+            }
+            for (uint32_t g = 0; g < n_g; g++) {
+                mp.group_values[g] = h_dp_out[n_rs * 128 + g];
+            }
+        } else {
             UNION_CUDA_TRY(cudaStreamSynchronize(stream));
         }
-        if (n_rs == 0 && n_g == 0) UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-        d_eq_lo_frob.reset();
-        d_eq_hi_frob.reset();
-        d_rs_vals.reset();
-        d_g_vals.reset();
-        d_sqrt.reset();
 
         ch_a.observe_label("flock-multipoint-twisted-v1");
         for (const auto& vs : mp.values) {
@@ -1822,10 +2078,10 @@ inline int prove_open_batch_merged_union_gpu(
             }
         }
 
-        // Build Partner::twisted images + linear_byte_tables (if n_rs > 0)
-        // inv_frob_basis[j][b] = bit_basis(b)^{2^-j}
+        // Build Partner::twisted images + 4-bit nibble table (8 KiB for SMEM) + byte table (host)
         std::vector<F128> images(128, F128{0, 0});
         std::vector<F128> partner_tab(4096, F128{0, 0});
+        std::vector<F128> partner_nib(512, F128{0, 0});
         auto rebuild_partner_tab = [&]() {
             std::fill(partner_tab.begin(), partner_tab.end(), F128{0, 0});
             for (int k = 0; k < 16; k++) {
@@ -1836,6 +2092,7 @@ inline int prove_open_batch_merged_union_gpu(
                         images[k * 8 + __builtin_ctz((unsigned)lb)]);
                 }
             }
+            partner_nib = build_fold_nibble_table_hd(images);
         };
         if (n_rs > 0) {
             for (size_t b = 0; b < 128; b++) {
@@ -1849,14 +2106,14 @@ inline int prove_open_batch_merged_union_gpu(
         }
         F128 partner_scale_g = f128_one();
 
-        DevBuf<F128> d_partner_tab(alloc), d_rs_scales(alloc), d_g_scales(alloc);
-        if (int rc = d_partner_tab.allocate(alloc, 4096)) return rc;
+        DevBuf<F128> d_partner_nib(alloc), d_rs_scales(alloc), d_g_scales(alloc);
+        if (int rc = d_partner_nib.allocate(alloc, 512)) return rc;
         if (n_rs > 0) {
             if (int rc = d_rs_scales.allocate(alloc, n_rs)) return rc;
             std::vector<F128> hs(n_rs);
             for (size_t i = 0; i < n_rs; i++) hs[i] = gpow[128 * i];
             UNION_CUDA_TRY(cudaMemcpyAsync(d_rs_scales.ptr, hs.data(), n_rs * sizeof(F128), cudaMemcpyHostToDevice, stream));
-            UNION_CUDA_TRY(cudaMemcpyAsync(d_partner_tab.ptr, partner_tab.data(), 4096 * sizeof(F128), cudaMemcpyHostToDevice, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_partner_nib.ptr, partner_nib.data(), 512 * sizeof(F128), cudaMemcpyHostToDevice, stream));
         }
         if (n_g > 0) {
             if (int rc = d_g_scales.allocate(alloc, n_g)) return rc;
@@ -1876,7 +2133,7 @@ inline int prove_open_batch_merged_union_gpu(
         if (g0_mp == 0) g0_mp = 1;
         om_mp_round0_and_fold_kernel<0><<<g0_mp, 256, 0, stream>>>(
             true, area, d_col_ps.ptr, n_cols, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b,
-            d_partner_tab.ptr, partner_scale_g,
+            d_partner_nib.ptr, partner_scale_g,
             (uint32_t)n_rs, d_rs_scales.ptr, d_rs_row.ptr, row_stride, d_rs_col.ptr, col_stride,
             n_g, d_g_scales.ptr, d_g_row.ptr, row_stride, d_g_col.ptr, col_stride,
             F128{0, 0}, nullptr, nullptr, dm1.ptr, dmi.ptr);
@@ -1890,6 +2147,8 @@ inline int prove_open_batch_merged_union_gpu(
         mp_point.reserve(dense_log);
         uint64_t cur_mp_len = half_area;
         DevBuf<F128> d_a_mp(alloc), d_b_mp(alloc);
+        bool mp_on_host = false;
+        std::vector<F128> ha_mp, hb_mp;
 
         for (uint32_t i = 0; i < dense_log; i++) {
             ch_a.observe_f128(blake3_ch::ChF128{g1_mp.lo, g1_mp.hi});
@@ -1920,31 +2179,30 @@ inline int prove_open_batch_merged_union_gpu(
                 }
                 images = std::move(nxt);
                 rebuild_partner_tab();
-                UNION_CUDA_TRY(cudaMemcpyAsync(d_partner_tab.ptr, partner_tab.data(), 4096 * sizeof(F128), cudaMemcpyHostToDevice, stream));
+                if (!mp_on_host) {
+                    UNION_CUDA_TRY(cudaMemcpyAsync(d_partner_nib.ptr, partner_nib.data(), 512 * sizeof(F128), cudaMemcpyHostToDevice, stream));
+                }
             }
             if (n_g > 0) {
                 partner_scale_g = f128_mul_hd(partner_scale_g, f128_add_hd(f128_add_hd(f128_one(), rho[i]), r));
             }
 
-            // Build next SplitEq(&rho[i + 1..])
             uint32_t rem = dense_log - (i + 1u);
             split_eq_lengths(rem, 15, hi_b, lo_b);
-            if (int rc = fast_affine::fa_build_eq_device(d_eq_lo.ptr, rho.data() + i + 1u, (int)lo_b, stream)) return rc;
-            if (int rc = fast_affine::fa_build_eq_device(d_eq_hi.ptr, rho.data() + i + 1u + lo_b, (int)hi_b, stream)) return rc;
 
             if (i == 0u) {
-                // Fold Round 0 directly from virtual weights into half-size d_a_mp, d_b_mp, then emit Round 1 msg
+                if (int rc = fast_affine::fa_build_eq_device(d_eq_lo.ptr, rho.data() + i + 1u, (int)lo_b, stream)) return rc;
+                if (int rc = fast_affine::fa_build_eq_device(d_eq_hi.ptr, rho.data() + i + 1u + lo_b, (int)hi_b, stream)) return rc;
                 if (n_rs > 0) { if (int rc = d_a_mp.allocate(alloc, cur_mp_len)) return rc; }
                 if (n_g > 0)  { if (int rc = d_b_mp.allocate(alloc, cur_mp_len)) return rc; }
                 om_mp_round0_and_fold_kernel<0><<<g0_mp, 256, 0, stream>>>(
                     false, area, d_col_ps.ptr, n_cols, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b,
-                    d_partner_tab.ptr, partner_scale_g,
+                    d_partner_nib.ptr, partner_scale_g,
                     (uint32_t)n_rs, d_rs_scales.ptr, d_rs_row.ptr, row_stride, d_rs_col.ptr, col_stride,
                     n_g, d_g_scales.ptr, d_g_row.ptr, row_stride, d_g_col.ptr, col_stride,
                     r, d_a_mp.ptr, d_b_mp.ptr, nullptr, nullptr);
 
-                // Free virtual weight eq buffers before Round 1+
-                d_rs_row.reset(); d_rs_col.reset(); d_rs_tab.reset(); d_rs_scales.reset();
+                d_rs_row.reset(); d_rs_col.reset(); d_rs_tab.reset(); d_rs_nib.reset(); d_rs_scales.reset();
                 d_g_row.reset(); d_g_col.reset(); d_g_scales.reset(); d_col_ps.reset();
 
                 UNION_CUDA_TRY(cudaMemsetAsync(dm1.ptr, 0, sizeof(F128), stream));
@@ -1954,33 +2212,98 @@ inline int prove_open_batch_merged_union_gpu(
                 om_mp_fold_and_msg_kernel<0><<<gm, 256, 0, stream>>>(
                     d_a_mp.ptr, d_b_mp.ptr, cur_mp_len, false, F128{0, 0}, nullptr, nullptr,
                     true, (uint32_t)n_rs, n_g, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b,
-                    d_partner_tab.ptr, partner_scale_g, dm1.ptr, dmi.ptr);
+                    d_partner_nib.ptr, partner_scale_g, dm1.ptr, dmi.ptr);
+                UNION_CUDA_TRY(cudaMemcpyAsync(&g1_mp, dm1.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(&gi_mp, dmi.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                UNION_CUDA_TRY(cudaStreamSynchronize(stream));
             } else {
                 uint64_t nxt_len = (cur_mp_len + 1ull) >> 1;
                 if (nxt_len < 1ull) nxt_len = 1ull;
-                DevBuf<F128> d_a_nxt(alloc), d_b_nxt(alloc);
-                if (n_rs > 0) { if (int rc = d_a_nxt.allocate(alloc, nxt_len)) return rc; }
-                if (n_g > 0)  { if (int rc = d_b_nxt.allocate(alloc, nxt_len)) return rc; }
-                UNION_CUDA_TRY(cudaMemsetAsync(dm1.ptr, 0, sizeof(F128), stream));
-                UNION_CUDA_TRY(cudaMemsetAsync(dmi.ptr, 0, sizeof(F128), stream));
-                unsigned gm = (unsigned)std::min<uint64_t>((((nxt_len + 1ull) >> 1) + 255) / 256, 4096);
-                if (gm == 0) gm = 1;
-                om_mp_fold_and_msg_kernel<0><<<gm, 256, 0, stream>>>(
-                    d_a_mp.ptr, d_b_mp.ptr, cur_mp_len, true, r, d_a_nxt.ptr, d_b_nxt.ptr,
-                    true, (uint32_t)n_rs, n_g, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b,
-                    d_partner_tab.ptr, partner_scale_g, dm1.ptr, dmi.ptr);
-                d_a_mp = std::move(d_a_nxt);
-                d_b_mp = std::move(d_b_nxt);
-                cur_mp_len = nxt_len;
+
+                if (!mp_on_host && cur_mp_len <= 4096ull) {
+                    if (n_rs > 0) {
+                        ha_mp.resize(cur_mp_len);
+                        UNION_CUDA_TRY(cudaMemcpyAsync(ha_mp.data(), d_a_mp.ptr, cur_mp_len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                    }
+                    if (n_g > 0) {
+                        hb_mp.resize(cur_mp_len);
+                        UNION_CUDA_TRY(cudaMemcpyAsync(hb_mp.data(), d_b_mp.ptr, cur_mp_len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                    }
+                    UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                    d_a_mp.reset(); d_b_mp.reset();
+                    mp_on_host = true;
+                }
+
+                if (mp_on_host) {
+                    auto heq = build_eq_table_hd(rho.data() + i + 1u, rem);
+                    if (n_rs > 0) {
+                        std::vector<F128> na(nxt_len, F128{0, 0});
+                        for (uint64_t u = 0; u < nxt_len; u++) {
+                            F128 x0 = ha_mp[2ull * u];
+                            F128 x1 = (2ull * u + 1ull < cur_mp_len) ? ha_mp[2ull * u + 1ull] : F128{0, 0};
+                            na[u] = f128_add_hd(x0, f128_mul_hd(r, f128_add_hd(x0, x1)));
+                        }
+                        ha_mp = std::move(na);
+                    }
+                    if (n_g > 0) {
+                        std::vector<F128> nb_v(nxt_len, F128{0, 0});
+                        for (uint64_t u = 0; u < nxt_len; u++) {
+                            F128 x0 = hb_mp[2ull * u];
+                            F128 x1 = (2ull * u + 1ull < cur_mp_len) ? hb_mp[2ull * u + 1ull] : F128{0, 0};
+                            nb_v[u] = f128_add_hd(x0, f128_mul_hd(r, f128_add_hd(x0, x1)));
+                        }
+                        hb_mp = std::move(nb_v);
+                    }
+                    cur_mp_len = nxt_len;
+                    uint64_t np = (cur_mp_len + 1ull) >> 1;
+                    F128 s1{0, 0}, si{0, 0};
+                    for (uint64_t p = 0; p < np; p++) {
+                        uint64_t u0 = 2ull * p, u1 = u0 + 1ull;
+                        F128 eq0 = heq[u0], eq1 = heq[u1];
+                        if (n_rs > 0) {
+                            F128 a0 = ha_mp[u0], a1_v = (u1 < cur_mp_len) ? ha_mp[u1] : F128{0, 0};
+                            F128 g0 = fold_one_slot_hd(eq0, partner_tab.data());
+                            F128 g1 = fold_one_slot_hd(eq1, partner_tab.data());
+                            s1 = f128_add_hd(s1, f128_mul_hd(a1_v, g1));
+                            si = f128_add_hd(si, f128_mul_hd(f128_add_hd(a0, a1_v), f128_add_hd(g0, g1)));
+                        }
+                        if (n_g > 0) {
+                            F128 b0 = hb_mp[u0], b1_v = (u1 < cur_mp_len) ? hb_mp[u1] : F128{0, 0};
+                            F128 e0 = f128_mul_hd(partner_scale_g, eq0);
+                            F128 e1 = f128_mul_hd(partner_scale_g, eq1);
+                            s1 = f128_add_hd(s1, f128_mul_hd(b1_v, e1));
+                            si = f128_add_hd(si, f128_mul_hd(f128_add_hd(b0, b1_v), f128_add_hd(e0, e1)));
+                        }
+                    }
+                    g1_mp = s1;
+                    gi_mp = si;
+                } else {
+                    if (int rc = fast_affine::fa_build_eq_device(d_eq_lo.ptr, rho.data() + i + 1u, (int)lo_b, stream)) return rc;
+                    if (int rc = fast_affine::fa_build_eq_device(d_eq_hi.ptr, rho.data() + i + 1u + lo_b, (int)hi_b, stream)) return rc;
+                    DevBuf<F128> d_a_nxt(alloc), d_b_nxt(alloc);
+                    if (n_rs > 0) { if (int rc = d_a_nxt.allocate(alloc, nxt_len)) return rc; }
+                    if (n_g > 0)  { if (int rc = d_b_nxt.allocate(alloc, nxt_len)) return rc; }
+                    UNION_CUDA_TRY(cudaMemsetAsync(dm1.ptr, 0, sizeof(F128), stream));
+                    UNION_CUDA_TRY(cudaMemsetAsync(dmi.ptr, 0, sizeof(F128), stream));
+                    unsigned gm = (unsigned)std::min<uint64_t>((((nxt_len + 1ull) >> 1) + 255) / 256, 4096);
+                    if (gm == 0) gm = 1;
+                    om_mp_fold_and_msg_kernel<0><<<gm, 256, 0, stream>>>(
+                        d_a_mp.ptr, d_b_mp.ptr, cur_mp_len, true, r, d_a_nxt.ptr, d_b_nxt.ptr,
+                        true, (uint32_t)n_rs, n_g, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b,
+                        d_partner_nib.ptr, partner_scale_g, dm1.ptr, dmi.ptr);
+                    UNION_CUDA_TRY(cudaMemcpyAsync(&g1_mp, dm1.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                    UNION_CUDA_TRY(cudaMemcpyAsync(&gi_mp, dmi.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                    UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                    d_a_mp = std::move(d_a_nxt);
+                    d_b_mp = std::move(d_b_nxt);
+                    cur_mp_len = nxt_len;
+                }
             }
-            UNION_CUDA_TRY(cudaMemcpyAsync(&g1_mp, dm1.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
-            UNION_CUDA_TRY(cudaMemcpyAsync(&gi_mp, dmi.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
-            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
         }
 
         d_a_mp.reset(); d_b_mp.reset();
         d_eq_lo.reset(); d_eq_hi.reset();
-        d_partner_tab.reset(); dm1.reset(); dmi.reset();
+        d_partner_nib.reset(); dm1.reset(); dmi.reset();
 
         // Anchor Frobenius Assist at mp_point
         std::vector<std::pair<const F128*, const F128*>> anchor_pts(n_rs);

@@ -71,25 +71,74 @@ fn main() {
     });
     let ar = var("AR").unwrap_or_else(|_| "ar".to_string());
 
-    let mut objs = Vec::with_capacity(existing_tus.len());
-    for tu in &existing_tus {
-        let src = cuda_dir.join(tu);
-        let stem = src.file_stem().unwrap().to_str().unwrap();
-        let obj = out_dir.join(format!("{stem}.o"));
-        let status = Command::new(&nvcc)
-            .args(["-O3", "-std=c++17", "-lineinfo"])
-            .args(["-gencode", "arch=compute_120,code=sm_120"])
-            .arg("-rdc=true")
-            .args(["-Xcompiler", "-fPIC"])
-            .arg("-dc")
-            .arg(&src)
-            .arg("-o")
-            .arg(&obj)
-            .status()
-            .expect("failed to spawn nvcc -dc");
-        assert!(status.success(), "nvcc -dc failed on {}", src.display());
-        objs.push(obj);
+    // Compute latest mtime of headers relevant to each TU so incremental rebuilds
+    // skip unchanged `.o` files, and compile dirty TUs in parallel across CPU cores.
+    let mut latest_bn254_hdr = std::time::UNIX_EPOCH;
+    let mut latest_union_hdr = std::time::UNIX_EPOCH;
+    for entry in read_dir(&cuda_dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.extension()
+            .is_some_and(|e| e == "cuh" || e == "hpp" || e == "h")
+        {
+            if let Ok(mt) = p.metadata().and_then(|m| m.modified()) {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.starts_with("bn254_") {
+                    if mt > latest_bn254_hdr {
+                        latest_bn254_hdr = mt;
+                    }
+                } else if mt > latest_union_hdr {
+                    latest_union_hdr = mt;
+                }
+            }
+        }
     }
+
+    let objs: Vec<PathBuf> = std::thread::scope(|scope| {
+        let handles: Vec<_> = existing_tus
+            .iter()
+            .map(|&tu| {
+                let src = cuda_dir.join(tu);
+                let stem = src.file_stem().unwrap().to_str().unwrap().to_string();
+                let obj = out_dir.join(format!("{stem}.o"));
+                let nvcc = nvcc.clone();
+                let hdr_mtime = if tu.starts_with("bn254_") {
+                    latest_bn254_hdr
+                } else {
+                    latest_union_hdr
+                };
+                scope.spawn(move || {
+                    let src_mtime = src
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::now());
+                    let needed_mtime = src_mtime.max(hdr_mtime);
+                    let up_to_date = obj
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|om| om >= needed_mtime);
+                    if !up_to_date {
+                        let status = Command::new(&nvcc)
+                            .args(["-O3", "-std=c++17", "-lineinfo"])
+                            .args(["-gencode", "arch=compute_120,code=sm_120"])
+                            .arg("-rdc=true")
+                            .args(["-Xcompiler", "-fPIC"])
+                            .arg("-dc")
+                            .arg(&src)
+                            .arg("-o")
+                            .arg(&obj)
+                            .status()
+                            .expect("failed to spawn nvcc -dc");
+                        assert!(status.success(), "nvcc -dc failed on {}", src.display());
+                    }
+                    obj
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("nvcc worker thread panicked"))
+            .collect()
+    });
 
     let dlink_obj = out_dir.join("flock_cuda_dlink.o");
     let mut dlink_cmd = Command::new(&nvcc);

@@ -101,6 +101,19 @@ struct DevBuf {
 
 // ---- Resident Table & Padding Structures ------------------------------------
 
+struct alignas(16) AbHalfGroup {
+    uint32_t half_id;
+    uint32_t op_begin;
+    uint32_t op_end;
+    uint32_t _pad;
+};
+
+struct alignas(16) AbShiftOp {
+    uint64_t src_mask;
+    int32_t shift;    // dst_bit - src_bit in [-63, +63]
+    uint32_t dst_reg; // 0=a_lo, 1=a_hi, 2=b_lo, 3=b_hi
+};
+
 struct UnionTableDevice {
     uint32_t k_log = 0;
     uint32_t useful_bits = 0;
@@ -127,6 +140,11 @@ struct UnionTableDevice {
     const uint32_t* d_b_col_idx = nullptr;
     const uint32_t* d_b_csc_col_ptr = nullptr;
     const uint32_t* d_b_csc_row_idx = nullptr;
+
+    // Optional precompiled word-level shift-mask schedule for (A_0 * z, B_0 * z)
+    const uint32_t* d_ab_col_group_ptr = nullptr; // len used_cols + 1
+    const AbHalfGroup* d_ab_groups = nullptr;
+    const AbShiftOp* d_ab_ops = nullptr;
 };
 
 struct BooleanDenseSlotDev {
@@ -718,6 +736,68 @@ __global__ void zc_eval_ab_table_2d_kernel(
     d_b_tile[dst_idx] = F128{b_lo, b_hi};
 }
 
+// Fast word-level shift-mask evaluator for `(A_0 * z, B_0 * z)`.
+// Loads each distinct input `uint64_t` half-word from `d_q` EXACTLY ONCE per output column `c`,
+// coalesced across 32 consecutive rows per warp, and scatters all matching bit lanes via
+// masked shift + XOR (up to 64 constraints per 3 instructions, zero warp divergence).
+template <int Tag = 0>
+__global__ void zc_eval_ab_shiftmask_2d_kernel(
+    const uint64_t* __restrict__ d_q_u64,
+    uint64_t dense_word_start,
+    uint64_t padded_word_start,
+    uint64_t n_t,
+    uint32_t nu,
+    uint32_t c0,
+    uint32_t c1,
+    uint64_t row_begin,
+    uint64_t row_end,
+    uint64_t ov_start,
+    uint64_t ov_end,
+    uint64_t tile_word_start,
+    const uint32_t* __restrict__ d_col_group_ptr,
+    const AbHalfGroup* __restrict__ d_groups,
+    const AbShiftOp* __restrict__ d_ops,
+    F128* __restrict__ d_a_tile,
+    F128* __restrict__ d_b_tile)
+{
+    uint32_t c = c0 + blockIdx.y;
+    uint64_t row = row_begin + (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c > c1 || row >= row_end) return;
+
+    uint64_t gword = padded_word_start + ((uint64_t)c << nu) + row;
+    if (gword < ov_start || gword >= ov_end) return;
+
+    uint64_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+    uint32_t g_begin = __ldg(&d_col_group_ptr[c]);
+    uint32_t g_end = __ldg(&d_col_group_ptr[c + 1]);
+
+    for (uint32_t gi = g_begin; gi < g_end; gi++) {
+        uint4 gval = __ldg(reinterpret_cast<const uint4*>(d_groups + gi));
+        uint32_t half_id = gval.x;
+        uint32_t op_begin = gval.y;
+        uint32_t op_end = gval.z;
+
+        uint64_t w = __ldg(d_q_u64 + ((dense_word_start + (uint64_t)(half_id >> 1) * n_t + row) << 1) + (half_id & 1u));
+        for (uint32_t oi = op_begin; oi < op_end; oi++) {
+            ulonglong2 oval = __ldg(reinterpret_cast<const ulonglong2*>(d_ops + oi));
+            uint64_t src_mask = oval.x;
+            int32_t sh = (int32_t)(oval.y & 0xffffffffull);
+            uint32_t dst_reg = (uint32_t)(oval.y >> 32);
+
+            uint64_t m = w & src_mask;
+            uint64_t contrib = (sh >= 0) ? (m << sh) : (m >> (-sh));
+            if (dst_reg == 0u) r0 ^= contrib;
+            else if (dst_reg == 1u) r1 ^= contrib;
+            else if (dst_reg == 2u) r2 ^= contrib;
+            else r3 ^= contrib;
+        }
+    }
+
+    uint64_t dst_idx = gword - tile_word_start;
+    d_a_tile[dst_idx] = F128{r0, r1};
+    d_b_tile[dst_idx] = F128{r2, r3};
+}
+
 // Evaluates `(A_0 * z, B_0 * z)` into a BatchMajor tile `[word_start, word_start + tile_words)`.
 inline int eval_ab_tile_from_q_gpu(
     const F128* d_q,
@@ -756,14 +836,22 @@ inline int eval_ab_tile_from_q_gpu(
         }
 
         uint64_t row_span = r1_excl - r0;
-        unsigned tpb = (row_span >= 4096ull) ? 128u : 64u;
+        unsigned tpb = (row_span >= 4096ull) ? 256u : 64u;
         dim3 grid((unsigned)((row_span + tpb - 1) / tpb), c1 - c0 + 1u);
-        zc_eval_ab_table_2d_kernel<0><<<grid, tpb, 0, stream>>>(
-            d_q_u64, t.dense_word_start, t.padded_word_start, t.n_t, t.used_cols, nu,
-            c0, c1, r0, r1_excl, ov_start, ov_end, word_start,
-            t.a_num_rows, t.d_a_row_ptr, t.d_a_col_idx,
-            t.b_num_rows, t.d_b_row_ptr, t.d_b_col_idx,
-            d_a_tile, d_b_tile);
+        if (t.d_ab_col_group_ptr && t.d_ab_groups && t.d_ab_ops) {
+            zc_eval_ab_shiftmask_2d_kernel<0><<<grid, tpb, 0, stream>>>(
+                d_q_u64, t.dense_word_start, t.padded_word_start, t.n_t, nu,
+                c0, c1, r0, r1_excl, ov_start, ov_end, word_start,
+                t.d_ab_col_group_ptr, t.d_ab_groups, t.d_ab_ops,
+                d_a_tile, d_b_tile);
+        } else {
+            zc_eval_ab_table_2d_kernel<0><<<grid, tpb, 0, stream>>>(
+                d_q_u64, t.dense_word_start, t.padded_word_start, t.n_t, t.used_cols, nu,
+                c0, c1, r0, r1_excl, ov_start, ov_end, word_start,
+                t.a_num_rows, t.d_a_row_ptr, t.d_a_col_idx,
+                t.b_num_rows, t.d_b_row_ptr, t.d_b_col_idx,
+                d_a_tile, d_b_tile);
+        }
     }
     UNION_CUDA_TRY(cudaGetLastError());
     return 0;
@@ -1760,9 +1848,20 @@ inline int prove_zerocheck_union_gpu(
             zc_tabs.d_phi.ptr, d_raw_c0.ptr, d_raw_c1.ptr);
     }
 
-    // 4. Round 1 AB-side streamed BatchMajor tiles (or full cached if <= 4M words = 128 MiB)
+    // 4. Round 1 AB-side: cache full `(A_0, B_0)` once on >= 40 GiB VRAM GPUs (or when small)
+    // to avoid evaluating `(A_0, B_0)` 3x across Round 1 + Pass 1 + Pass 2; otherwise stream
+    // large 512 MiB tiles cleanly within 32 GiB VRAM.
     uint64_t total_bool_words = 1ull << (m_bool - 7);
-    uint64_t tile_words = std::min<uint64_t>(1ull << 22, total_bool_words); // 4M words = 64 MiB * 2 = 128 MiB
+    size_t vram_free = 0, vram_total = 0;
+    bool allow_full_cache = false;
+    if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess) {
+        uint64_t full_ab_bytes = 2ull * total_bool_words * sizeof(F128);
+        allow_full_cache = (full_ab_bytes <= (256ull << 20)) ||
+                           (vram_total >= (40ull << 30) && full_ab_bytes + (8ull << 30) <= vram_total);
+    }
+    uint64_t tile_words = allow_full_cache
+                              ? total_bool_words
+                              : std::min<uint64_t>(1ull << 24, total_bool_words);
     if (tile_words < 64) tile_words = total_bool_words;
     const bool full_ab_cached = (tile_words == total_bool_words);
 

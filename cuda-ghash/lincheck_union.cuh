@@ -83,8 +83,10 @@ inline std::vector<F128> build_quirky_eq_table_hd(
 // ---- GPU Kernels for Lincheck ----------------------------------------------
 
 // Direct bit-bank fold from resident `d_q` against `d_eq_outer[0..2^nu)`.
-// One block handles one `(used_col)` of table `t`, 128 threads (or 256) accumulate
-// the 128 bit positions `b = 0..127` across all rows `0..n_t - 1`.
+// Coalesced shared-memory tiled implementation: 128 threads cooperatively load 128
+// consecutive rows of `col_ptr` and `d_eq_outer` into `__shared__` memory (100% coalesced
+// 16-byte loads, zero redundant global reads), then thread `b = threadIdx.x` accumulates
+// bit position `b` branchlessly across the shared tile.
 template <int Tag = 0>
 __global__ void lc_bitbank_fold_col_kernel(
     const F128* __restrict__ d_q,
@@ -93,44 +95,59 @@ __global__ void lc_bitbank_fold_col_kernel(
     uint64_t n_t,
     uint32_t used_cols,
     uint32_t useful_bits,
+    uint32_t blocks_per_col,
     uint64_t z_vec_off,
     F128* __restrict__ d_z_vec)
 {
-    // Grid: blockIdx.x = col in 0..used_cols-1, blockDim.x = 128 (bit b in 0..127)
-    //Wait: if n_t is large (65536), multiple blocks per column via atomicXor makes it 20x faster!
-    // Grid: blockIdx.x = col * blocks_per_col + sub, blockDim.x = 128 (threadIdx.x = bit b in 0..127).
-    uint32_t blocks_per_col = gridDim.x / used_cols;
-    if (blocks_per_col == 0) blocks_per_col = 1;
+    __shared__ F128 s_q[128];
+    __shared__ F128 s_eq[128];
+
     uint32_t col = blockIdx.x / blocks_per_col;
     uint32_t sub = blockIdx.x - col * blocks_per_col;
     if (col >= used_cols) return;
 
-    uint32_t b = threadIdx.x;
-    uint64_t global_bit = (uint64_t)col * 128ull + b;
-    if (global_bit >= useful_bits) return;
+    uint32_t tx = threadIdx.x; // 0..127 (both tile loader and bit position `b`)
+    uint64_t global_bit = (uint64_t)col * 128ull + tx;
+    bool active_bit = (global_bit < useful_bits);
 
     const F128* col_ptr = d_q + dense_word_start + (uint64_t)col * n_t;
     F128 acc{0, 0};
-    if (b < 64u) {
-        uint64_t mask = 1ull << b;
-        for (uint64_t r = sub; r < n_t; r += blocks_per_col) {
-            if (col_ptr[r].lo & mask) {
-                F128 e = d_eq_outer[r];
-                acc.lo ^= e.lo;
-                acc.hi ^= e.hi;
+
+    uint64_t num_tiles = (n_t + 127ull) >> 7;
+    uint32_t shift = tx & 63u;
+    bool is_hi = (tx >= 64u);
+
+    for (uint64_t tile = sub; tile < num_tiles; tile += blocks_per_col) {
+        uint64_t base = tile << 7;
+        uint64_t r = base + tx;
+        if (r < n_t) {
+            ulonglong2 qv = __ldg(reinterpret_cast<const ulonglong2*>(col_ptr + r));
+            ulonglong2 ev = __ldg(reinterpret_cast<const ulonglong2*>(d_eq_outer + r));
+            s_q[tx] = F128{qv.x, qv.y};
+            s_eq[tx] = F128{ev.x, ev.y};
+        }
+        __syncthreads();
+
+        uint32_t cnt = (uint32_t)min((unsigned long long)128ull, (unsigned long long)(n_t - base));
+        if (active_bit) {
+            if (!is_hi) {
+                for (uint32_t k = 0; k < cnt; k++) {
+                    uint64_t mask = 0ull - ((s_q[k].lo >> shift) & 1ull);
+                    acc.lo ^= s_eq[k].lo & mask;
+                    acc.hi ^= s_eq[k].hi & mask;
+                }
+            } else {
+                for (uint32_t k = 0; k < cnt; k++) {
+                    uint64_t mask = 0ull - ((s_q[k].hi >> shift) & 1ull);
+                    acc.lo ^= s_eq[k].lo & mask;
+                    acc.hi ^= s_eq[k].hi & mask;
+                }
             }
         }
-    } else {
-        uint64_t mask = 1ull << (b - 64u);
-        for (uint64_t r = sub; r < n_t; r += blocks_per_col) {
-            if (col_ptr[r].hi & mask) {
-                F128 e = d_eq_outer[r];
-                acc.lo ^= e.lo;
-                acc.hi ^= e.hi;
-            }
-        }
+        __syncthreads();
     }
 
+    if (!active_bit) return;
     F128* dst = &d_z_vec[z_vec_off + global_bit];
     if (blocks_per_col == 1u) {
         *dst = acc;
@@ -138,6 +155,21 @@ __global__ void lc_bitbank_fold_col_kernel(
         atomicXor((unsigned long long*)&dst->lo, acc.lo);
         atomicXor((unsigned long long*)&dst->hi, acc.hi);
     }
+}
+
+template <int Tag = 0>
+__global__ void lc_add_const_pins_kernel(
+    const uint64_t* __restrict__ d_offs,
+    const F128* __restrict__ d_betas,
+    uint32_t n_pins,
+    F128* __restrict__ d_comb_vec)
+{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pins) return;
+    uint64_t off = d_offs[i];
+    F128 v = d_comb_vec[off];
+    F128 b = d_betas[i];
+    d_comb_vec[off] = F128{v.lo ^ b.lo, v.hi ^ b.hi};
 }
 
 // Compute CSC comb vector on GPU (zero atomics): `comb[c] = sum_{r in col[c]} eq_inner[r]`
@@ -339,11 +371,14 @@ inline int union_bitbank_fold_from_dense_q_gpu(
     for (const auto& t : tables) {
         if (t.n_t == 0 || t.used_cols == 0) continue;
         uint64_t z_vec_off = (t.padded_word_start >> nu) << 7;
-        uint32_t blocks_per_col = (t.n_t >= 4096ull) ? 8u : 1u;
+        uint32_t num_tiles = (uint32_t)((t.n_t + 127ull) >> 7);
+        uint32_t blocks_per_col = std::min<uint32_t>(
+            std::max<uint32_t>(1u, num_tiles / 8u), 32u);
+        if (blocks_per_col > num_tiles) blocks_per_col = std::max<uint32_t>(1u, num_tiles);
         unsigned grid = t.used_cols * blocks_per_col;
         lc_bitbank_fold_col_kernel<0><<<grid, 128, 0, stream>>>(
             d_q, d_eq_outer.ptr, t.dense_word_start, t.n_t,
-            t.used_cols, t.useful_bits, z_vec_off, d_z_vec_out);
+            t.used_cols, t.useful_bits, blocks_per_col, z_vec_off, d_z_vec_out);
     }
     UNION_CUDA_TRY(cudaGetLastError());
     UNION_CUDA_TRY(cudaStreamSynchronize(stream));
@@ -488,17 +523,29 @@ inline int prove_lincheck_union_gpu(
     }
     UNION_CUDA_TRY(cudaStreamSynchronize(stream));
 
-    // 2b. Const-wire pins (per table in slot order)
-    for (size_t t = 0; t < num_tables; t++) {
-        if (tables[t].const_pin_col >= 0) {
-            F128 beta{};
-            if (int rc = grind_or_sample(grinding.beta_bits, beta)) return rc;
-            uint64_t off = ((tables[t].padded_word_start >> nu) << 7) + (uint64_t)tables[t].const_pin_col;
-            F128 cur_val{};
-            UNION_CUDA_TRY(cudaMemcpyAsync(&cur_val, d_comb_vec.ptr + off, sizeof(F128), cudaMemcpyDeviceToHost, stream));
-            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-            cur_val = f128_add_hd(cur_val, beta);
-            UNION_CUDA_TRY(cudaMemcpyAsync(d_comb_vec.ptr + off, &cur_val, sizeof(F128), cudaMemcpyHostToDevice, stream));
+    // 2b. Const-wire pins (per table in slot order, batched into 1 kernel launch)
+    {
+        std::vector<uint64_t> pin_offs;
+        std::vector<F128> pin_betas;
+        for (size_t t = 0; t < num_tables; t++) {
+            if (tables[t].const_pin_col >= 0) {
+                F128 beta{};
+                if (int rc = grind_or_sample(grinding.beta_bits, beta)) return rc;
+                uint64_t off = ((tables[t].padded_word_start >> nu) << 7) + (uint64_t)tables[t].const_pin_col;
+                pin_offs.push_back(off);
+                pin_betas.push_back(beta);
+            }
+        }
+        if (!pin_offs.empty()) {
+            DevBuf<uint64_t> d_po(alloc);
+            DevBuf<F128> d_pb(alloc);
+            if (int rc = d_po.allocate(alloc, pin_offs.size())) return rc;
+            if (int rc = d_pb.allocate(alloc, pin_betas.size())) return rc;
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_po.ptr, pin_offs.data(), pin_offs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_pb.ptr, pin_betas.data(), pin_betas.size() * sizeof(F128), cudaMemcpyHostToDevice, stream));
+            unsigned pgrid = (unsigned)((pin_offs.size() + 63) / 64);
+            lc_add_const_pins_kernel<0><<<pgrid, 64, 0, stream>>>(
+                d_po.ptr, d_pb.ptr, (uint32_t)pin_offs.size(), d_comb_vec.ptr);
             UNION_CUDA_TRY(cudaStreamSynchronize(stream));
         }
     }
