@@ -88,7 +88,7 @@ use crate::{
     challenger::{Challenger, grinding_target_for_degree, pow_target_for_bits},
     field::{F128, f128_slice::fold_pairs},
     fold_min_len,
-    scratch::{give_f128, take_f128},
+    scratch::{SlabBuf, give_f128, slab_take_f128},
     sumcheck_round_min_len,
     zerocheck::univariate_skip::{SplitEqGhash, build_eq},
 };
@@ -245,20 +245,19 @@ fn tp(t: &mut Instant, label: &str) {
 }
 
 /// Bind the low variable at `ρ`: `u[x] ← u[2x] + (u[2x] + u[2x+1])·ρ`, halving `u`.
-fn fold_in_place(u: &mut Vec<F128>, rho: F128) {
+fn fold_in_place(u: &mut SlabBuf<F128>, rho: F128) {
     let half = u.len() / 2;
     match fold_min_len(half) {
         Some(min_len) => {
             const CH: usize = 1 << 14;
-            let mut out = take_f128(half);
+            let mut out = slab_take_f128(half);
             out.par_chunks_mut(CH)
                 .enumerate()
                 .with_min_len(min_len.div_ceil(CH).max(1))
                 .for_each(|(ci, oc)| {
                     fold_pairs(u, ci * CH, oc, rho);
                 });
-            let old = replace(u, out);
-            give_f128(old);
+            let _old = replace(u, out);
         }
         None => {
             for x in 0..half {
@@ -272,11 +271,11 @@ fn fold_in_place(u: &mut Vec<F128>, rho: F128) {
 
 /// Bind the low variable of a **borrowed** slice at `ρ`, returning the folded
 /// half — the fold *is* the copy (no separate clone of a layer half).
-fn fold_borrowed(src: &[F128], rho: F128) -> Vec<F128> {
+fn fold_borrowed(src: &[F128], rho: F128) -> SlabBuf<F128> {
     let half = src.len() / 2;
     // Pooled: every slot is written below, so the recycled buffer's stale
     // contents are overwritten.
-    let mut out = take_f128(half);
+    let mut out = slab_take_f128(half);
     match fold_min_len(half) {
         Some(min_len) => {
             const CH: usize = 1 << 14;
@@ -956,7 +955,7 @@ fn gv_message_bulk_block(
 /// When `rows == 1`, a group IS one entry and `lens[g] ∈ {0, 1}` encodes
 /// ones-vs-real.
 struct GVec {
-    buf: Vec<F128>,
+    buf: SlabBuf<F128>,
     lens: Vec<usize>,
     offsets: Vec<usize>,
     rows: usize,
@@ -1169,21 +1168,21 @@ fn gv_build_prev_pair(l: &GVec, r: &GVec) -> (GVec, GVec) {
         if total == 0 {
             return (
                 GVec {
-                    buf: Vec::new(),
+                    buf: SlabBuf::empty(),
                     lens: lens.clone(),
                     offsets: offsets.clone(),
                     rows,
                 },
                 GVec {
-                    buf: Vec::new(),
+                    buf: SlabBuf::empty(),
                     lens,
                     offsets,
                     rows,
                 },
             );
         }
-        let mut l_buf = take_f128(total);
-        let mut r_buf = take_f128(total);
+        let mut l_buf = slab_take_f128(total);
+        let mut r_buf = slab_take_f128(total);
         if total >= par_threshold() {
             l_buf[..total]
                 .par_chunks_mut(GKR_PAR_CHUNK)
@@ -1219,21 +1218,21 @@ fn gv_build_prev_pair(l: &GVec, r: &GVec) -> (GVec, GVec) {
         if lp == 0 {
             return (
                 GVec {
-                    buf: Vec::new(),
+                    buf: SlabBuf::empty(),
                     lens: lens.clone(),
                     offsets: offsets.clone(),
                     rows: h,
                 },
                 GVec {
-                    buf: Vec::new(),
+                    buf: SlabBuf::empty(),
                     lens,
                     offsets,
                     rows: h,
                 },
             );
         }
-        let mut l_buf = take_f128(lp);
-        let mut r_buf = take_f128(lp);
+        let mut l_buf = slab_take_f128(lp);
+        let mut r_buf = slab_take_f128(lp);
         if over > 0 {
             if over >= par_threshold() {
                 l_buf[..over]
@@ -1323,11 +1322,11 @@ fn gv_fold4(vs: [&GView<'_>; 4], rho: F128) -> [GVec; 4] {
         from_fn(|j| vs[j].lens().iter().map(|l| l.div_ceil(2)).collect());
     let offsets_out: [Vec<usize>; 4] = from_fn(|j| prefix_offsets(&lens_out[j]));
     let totals: [usize; 4] = from_fn(|j| offsets_out[j][ng]);
-    let mut bufs: [Vec<F128>; 4] = from_fn(|j| {
+    let mut bufs: [SlabBuf<F128>; 4] = from_fn(|j| {
         if totals[j] == 0 {
-            Vec::new()
+            SlabBuf::empty()
         } else {
-            take_f128(totals[j])
+            slab_take_f128(totals[j])
         }
     });
     let work: usize = totals.iter().sum();
@@ -1392,13 +1391,13 @@ fn gv_fold(v: &GView<'_>, rho: F128) -> GVec {
         let total = offsets[ng];
         if total == 0 {
             return GVec {
-                buf: Vec::new(),
+                buf: SlabBuf::empty(),
                 lens,
                 offsets,
                 rows,
             };
         }
-        let mut buf = take_f128(total);
+        let mut buf = slab_take_f128(total);
         if total >= par_threshold() {
             buf[..total]
                 .par_chunks_mut(GKR_PAR_CHUNK)
@@ -1430,7 +1429,7 @@ fn gv_fold(v: &GView<'_>, rho: F128) -> GVec {
         }
         let offsets = prefix_offsets(&lens);
         GVec {
-            buf,
+            buf: SlabBuf::from_vec(buf),
             lens,
             offsets,
             rows: 1,
@@ -1770,11 +1769,11 @@ fn gv_fold4_and_message(
         from_fn(|j| vs[j].lens().iter().map(|l| l.div_ceil(2)).collect());
     let offsets_out: [Vec<usize>; 4] = from_fn(|j| prefix_offsets(&lens_out[j]));
     let totals: [usize; 4] = from_fn(|j| offsets_out[j][ng]);
-    let mut bufs: [Vec<F128>; 4] = from_fn(|j| {
+    let mut bufs: [SlabBuf<F128>; 4] = from_fn(|j| {
         if totals[j] == 0 {
-            Vec::new()
+            SlabBuf::empty()
         } else {
-            take_f128(totals[j])
+            slab_take_f128(totals[j])
         }
     });
 
@@ -2339,7 +2338,7 @@ pub(crate) fn forge_masked_batched_for_tests<C: Challenger, S: SigmaIndex>(
                 pending = fold_and_message(
                     [l0s, l1s, r0s, r1s],
                     rho,
-                    [d0, d1, d2, d3].map(|d| d.as_mut_slice()),
+                    [d0, d1, d2, d3].map(|d| &mut **d),
                     lambda,
                     eq_next.as_ref(),
                 );
@@ -2355,7 +2354,7 @@ pub(crate) fn forge_masked_batched_for_tests<C: Challenger, S: SigmaIndex>(
                 pending = fold_and_message(
                     src,
                     rho,
-                    [d0, d1, d2, d3].map(|d| d.as_mut_slice()),
+                    [d0, d1, d2, d3].map(|d| &mut **d),
                     lambda,
                     eq_next.as_ref(),
                 );
@@ -2528,9 +2527,9 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
     // Compact leaves: allocate and write only the `live_total` live cells;
     // tails are implicit 1s. Single flat chunk dispatch, zero nested Rayon.
     let (mut lhs_buf, mut rhs_buf) = if live_total == 0 {
-        (Vec::new(), Vec::new())
+        (SlabBuf::empty(), SlabBuf::empty())
     } else {
-        (take_f128(live_total), take_f128(live_total))
+        (slab_take_f128(live_total), slab_take_f128(live_total))
     };
     if live_total > 0 {
         if live_total >= par_threshold() {
@@ -2597,12 +2596,7 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
     let top_r = r_layers.pop().unwrap();
     let top_lhs = top_l.val(0);
     let top_rhs = top_r.val(0);
-    if !top_l.buf.is_empty() {
-        give_f128(top_l.buf);
-    }
-    if !top_r.buf.is_empty() {
-        give_f128(top_r.buf);
-    }
+    drop((top_l, top_r));
     ch.observe_f128(top_lhs);
     ch.observe_f128(top_rhs);
     tp(&mut t, "  build-layers(grouped)");
@@ -2727,13 +2721,7 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
                     ],
                 }
             };
-            if let Some(old) = cur.take() {
-                for v in old {
-                    if !v.buf.is_empty() {
-                        give_f128(v.buf);
-                    }
-                }
-            }
+            drop(cur.take());
             cur = Some(next);
             d_fold += t_ph.elapsed();
         }
@@ -2741,21 +2729,10 @@ fn prove_batched_grouped<C: Challenger, S: SigmaIndex>(
             None => (l0v.val(0), l1v.val(0), r0v.val(0), r1v.val(0)),
             Some([a, b, c, d]) => (a.val(0), b.val(0), c.val(0), d.val(0)),
         };
-        if let Some(old) = cur.take() {
-            for v in old {
-                if !v.buf.is_empty() {
-                    give_f128(v.buf);
-                }
-            }
-        }
+        drop(cur.take());
         // Release this layer's buffers immediately so subsequent layers reuse them warm.
         drop((l0v, l1v, r0v, r1v));
-        if !layer_l.buf.is_empty() {
-            give_f128(layer_l.buf);
-        }
-        if !layer_r.buf.is_empty() {
-            give_f128(layer_r.buf);
-        }
+        drop((layer_l, layer_r));
         for v in [vl0, vl1, vr0, vr1] {
             ch.observe_f128(v);
         }
@@ -2945,8 +2922,8 @@ fn prove_batched_impl<C: Challenger, S: SigmaIndex>(
     // round. Pages are faulted at most once per prove — and across proves the
     // scratch pool hands the same resident buffers straight back.
     let cap = 1usize << mu.saturating_sub(2);
-    let mut cur: [Vec<F128>; 4] = from_fn(|_| take_f128(cap));
-    let mut nxt: [Vec<F128>; 4] = from_fn(|_| take_f128(cap));
+    let mut cur: [SlabBuf<F128>; 4] = from_fn(|_| slab_take_f128(cap));
+    let mut nxt: [SlabBuf<F128>; 4] = from_fn(|_| slab_take_f128(cap));
     for k in 0..mu {
         let lambda = grind_sample(ch, &mut grinding_nonces, grinding.lambda_bits);
         let h = 1usize << k;
@@ -2994,7 +2971,7 @@ fn prove_batched_impl<C: Challenger, S: SigmaIndex>(
                 pending = fold_and_message(
                     [l0s, l1s, r0s, r1s],
                     rho,
-                    [d0, d1, d2, d3].map(|d| d.as_mut_slice()),
+                    [d0, d1, d2, d3].map(|d| &mut **d),
                     lambda,
                     eq_next.as_ref(),
                 );
@@ -3010,7 +2987,7 @@ fn prove_batched_impl<C: Challenger, S: SigmaIndex>(
                 pending = fold_and_message(
                     src,
                     rho,
-                    [d0, d1, d2, d3].map(|d| d.as_mut_slice()),
+                    [d0, d1, d2, d3].map(|d| &mut **d),
                     lambda,
                     eq_next.as_ref(),
                 );
@@ -3092,10 +3069,8 @@ fn prove_batched_impl<C: Challenger, S: SigmaIndex>(
         }
     };
     observe_evals(ch, &[f_eval, g_eval, s_sigma_eval]);
-    // Hand the ping-pong buffers back so the next prove reuses resident pages.
-    for u in cur.into_iter().chain(nxt) {
-        give_f128(u);
-    }
+    // Release the ping-pong buffers back to the slab/pool immediately.
+    drop((cur, nxt));
     tp(&mut t, "evals");
 
     let proof = ProductGkrBatchedProof {

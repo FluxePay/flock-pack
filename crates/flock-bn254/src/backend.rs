@@ -3388,6 +3388,19 @@ pub struct CompiledTrace {
     pub params: PcsParams,
     fixed: Vec<u64>,
 }
+enum TileTask {
+    Gate {
+        t_idx: usize,
+        first: usize,
+        count: usize,
+    },
+    Hash {
+        t_idx: usize,
+        first: usize,
+        count: usize,
+    },
+}
+
 struct CompiledTraceAbStream<'a> {
     templates: &'a [Template],
     w: &'a WitnessFiller,
@@ -3409,14 +3422,38 @@ impl AbTileStream for CompiledTraceAbStream<'_> {
         Merge: Fn(S, S) -> S + Sync + Send,
     {
         let threads = rayon::current_num_threads().max(1);
-        let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+        let mut tasks: Vec<TileTask> = Vec::new();
         let mut max_regs = 0usize;
         for (idx, (t, slot)) in self.templates.iter().zip(self.dense_slots).enumerate() {
-            if matches!(t.source, Source::Hash) || slot.n_t == 0 {
+            if slot.n_t == 0 {
+                continue;
+            }
+            let live_rows = slot.n_t;
+            if matches!(t.source, Source::Hash) {
+                // Every task's `first` MUST be a multiple of 64 so `word_start % 64 == 0`.
+                let chunk = if threads == 1 {
+                    live_rows
+                } else if live_rows >= threads * ROWS {
+                    (live_rows / (threads * 4)).next_multiple_of(64).max(ROWS)
+                } else {
+                    live_rows
+                        .div_ceil(threads)
+                        .next_multiple_of(64)
+                        .clamp(64, ROWS)
+                };
+                let mut first = 0usize;
+                while first < live_rows {
+                    let task_live = (live_rows - first).min(chunk);
+                    tasks.push(TileTask::Hash {
+                        t_idx: idx,
+                        first,
+                        count: task_live,
+                    });
+                    first += task_live;
+                }
                 continue;
             }
             max_regs = max_regs.max(t.program.num_regs);
-            let live_rows = slot.n_t;
             // Every task's `first` MUST be a multiple of 64 (hence `word_start % 64 == 0`),
             // and when `live_rows >= threads * ROWS`, chunks are multiples of `ROWS = 256`.
             let chunk = if threads == 1 {
@@ -3429,36 +3466,79 @@ impl AbTileStream for CompiledTraceAbStream<'_> {
             let mut first = 0usize;
             while first < live_rows {
                 let task_live = (live_rows - first).min(chunk);
-                tasks.push((idx, first, task_live));
+                tasks.push(TileTask::Gate {
+                    t_idx: idx,
+                    first,
+                    count: task_live,
+                });
                 first += task_live;
             }
         }
 
-        const MAX_BATCH_BLOCKS: usize = 16;
+        const MAX_BATCH_BLOCKS: usize = 4;
         let has_avx2 = cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2");
         let max_batch_regs = max_regs * MAX_BATCH_BLOCKS;
-        let mut acc = if tasks.is_empty() {
-            init_state()
-        } else {
-            tasks
-                .into_par_iter()
-                .fold(
-                    || {
-                        (
-                            init_state(),
-                            vec![Plane::ZERO; max_batch_regs],
-                            vec![F128::ZERO; MAX_BATCH_BLOCKS * ROWS],
-                            vec![F128::ZERO; MAX_BATCH_BLOCKS * ROWS],
-                        )
-                    },
-                    |(mut state, mut regs_batch, mut a_tile, mut b_tile),
-                     (t_idx, first, count)| {
+        if tasks.is_empty() {
+            return init_state();
+        }
+        tasks
+            .into_par_iter()
+            .fold(
+                || {
+                    (
+                        init_state(),
+                        vec![Plane::ZERO; max_batch_regs],
+                        vec![F128::ZERO; MAX_BATCH_BLOCKS * ROWS],
+                        vec![F128::ZERO; MAX_BATCH_BLOCKS * ROWS],
+                    )
+                },
+                |(mut state, mut regs_batch, mut a_tile, mut b_tile), task| match task {
+                    TileTask::Hash {
+                        t_idx,
+                        first,
+                        count,
+                    } => {
+                        let t = &self.templates[t_idx];
+                        let slot = &self.dense_slots[t_idx];
+                        let s_hash = hash::stream_ab_tiles_indexed(
+                            count,
+                            self.nu,
+                            slot.padded_word_start + first,
+                            |local_idx| {
+                                let op = t
+                                    .op_at(None, first + local_idx)
+                                    .expect("hash op in bounds");
+                                let n_in = op.inputs_len();
+                                if n_in <= 32 {
+                                    let mut stack_in = [0u64; 32];
+                                    for (j, slot) in stack_in[..n_in].iter_mut().enumerate() {
+                                        *slot = op.input(self.w, j);
+                                    }
+                                    transcript::compression(&stack_in[..n_in])
+                                } else {
+                                    let inputs =
+                                        (0..n_in).map(|j| op.input(self.w, j)).collect::<Vec<_>>();
+                                    transcript::compression(&inputs)
+                                }
+                            },
+                            &init_state,
+                            &on_tile,
+                            &merge,
+                        );
+                        state = merge(state, s_hash);
+                        (state, regs_batch, a_tile, b_tile)
+                    }
+                    TileTask::Gate {
+                        t_idx,
+                        first,
+                        count,
+                    } => {
                         let t = &self.templates[t_idx];
                         let slot = &self.dense_slots[t_idx];
                         let real_used_words = slot.used_cols;
                         let gates = t.gates_len;
                         let num_regs = t.program.num_regs;
-                        let batch_blocks = (16384 / num_regs.max(1)).clamp(1, MAX_BATCH_BLOCKS);
+                        let batch_blocks = (8192 / num_regs.max(1)).clamp(1, MAX_BATCH_BLOCKS);
                         let batch_stride = batch_blocks * ROWS;
                         for batch_start in (0..count).step_by(batch_stride) {
                             let batch_live = (count - batch_start).min(batch_stride);
@@ -3644,41 +3724,11 @@ impl AbTileStream for CompiledTraceAbStream<'_> {
                             }
                         }
                         (state, regs_batch, a_tile, b_tile)
-                    },
-                )
-                .map(|(s, _, _, _)| s)
-                .reduce(&init_state, &merge)
-        };
-
-        for (t, slot) in self.templates.iter().zip(self.dense_slots) {
-            if !matches!(t.source, Source::Hash) || slot.n_t == 0 {
-                continue;
-            }
-            let s_hash = hash::stream_ab_tiles_indexed(
-                slot.n_t,
-                self.nu,
-                slot.padded_word_start,
-                |idx| {
-                    let op = t.op_at(None, idx).expect("hash op in bounds");
-                    let n_in = op.inputs_len();
-                    if n_in <= 32 {
-                        let mut stack_in = [0u64; 32];
-                        for (j, slot) in stack_in[..n_in].iter_mut().enumerate() {
-                            *slot = op.input(self.w, j);
-                        }
-                        transcript::compression(&stack_in[..n_in])
-                    } else {
-                        let inputs = (0..n_in).map(|j| op.input(self.w, j)).collect::<Vec<_>>();
-                        transcript::compression(&inputs)
                     }
                 },
-                &init_state,
-                &on_tile,
-                &merge,
-            );
-            acc = merge(acc, s_hash);
-        }
-        acc
+            )
+            .map(|(s, _, _, _)| s)
+            .reduce(&init_state, &merge)
     }
 }
 
