@@ -9,6 +9,7 @@ use ark_std::Zero;
 use flock_cuda_ffi as _;
 use rayon::prelude::*;
 use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) const GPU_PAIRING_THRESHOLD: usize = 64;
 pub(crate) const GPU_MSM_THRESHOLD: usize = 256;
@@ -421,6 +422,181 @@ fn check_ffi(rc: i32) -> Result<(), Error> {
     }
 }
 
+const STATIC_CACHE_MIN_LEN: usize = 1024;
+
+#[derive(PartialEq, Eq)]
+struct G1PairKey {
+    ptr_a: usize,
+    ptr_b: usize,
+    len: usize,
+    samples_a: [G1Affine; 8],
+    samples_b: [G1Affine; 8],
+}
+
+#[derive(PartialEq, Eq)]
+struct G2PairKey {
+    ptr_a: usize,
+    ptr_b: usize,
+    len: usize,
+    samples_a: [G2Affine; 8],
+    samples_b: [G2Affine; 8],
+}
+
+fn sample8<T: Copy>(s: &[T]) -> [T; 8] {
+    let n = s.len();
+    std::array::from_fn(|k| s[(k * (n - 1)) / 7])
+}
+
+fn cached_g1_pair(
+    a: &[G1Affine],
+    b: &[G1Affine],
+) -> (Arc<Vec<Bn254G1Affine>>, Arc<Vec<Bn254G1Affine>>) {
+    let n = a.len();
+    if n < STATIC_CACHE_MIN_LEN {
+        let (fa, fb) = rayon::join(|| convert_g1_slice(a), || convert_g1_slice(b));
+        return (Arc::new(fa), Arc::new(fb));
+    }
+    let key = G1PairKey {
+        ptr_a: a.as_ptr() as usize,
+        ptr_b: b.as_ptr() as usize,
+        len: n,
+        samples_a: sample8(a),
+        samples_b: sample8(b),
+    };
+    static CACHE: OnceLock<Mutex<Option<(G1PairKey, Arc<Vec<Bn254G1Affine>>, Arc<Vec<Bn254G1Affine>>)>>> =
+        OnceLock::new();
+    let mu = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = mu.lock() {
+        if let Some((k, va, vb)) = guard.as_ref() {
+            if *k == key {
+                return (Arc::clone(va), Arc::clone(vb));
+            }
+        }
+    }
+    let (fa, fb) = rayon::join(|| convert_g1_slice(a), || convert_g1_slice(b));
+    let va = Arc::new(fa);
+    let vb = Arc::new(fb);
+    if let Ok(mut guard) = mu.lock() {
+        *guard = Some((key, Arc::clone(&va), Arc::clone(&vb)));
+    }
+    (va, vb)
+}
+
+fn cached_g2_pair(
+    a: &[G2Affine],
+    b: &[G2Affine],
+) -> (Arc<Vec<Bn254G2Affine>>, Arc<Vec<Bn254G2Affine>>) {
+    let n = a.len();
+    if n < STATIC_CACHE_MIN_LEN {
+        let (fa, fb) = rayon::join(|| convert_g2_slice(a), || convert_g2_slice(b));
+        return (Arc::new(fa), Arc::new(fb));
+    }
+    let key = G2PairKey {
+        ptr_a: a.as_ptr() as usize,
+        ptr_b: b.as_ptr() as usize,
+        len: n,
+        samples_a: sample8(a),
+        samples_b: sample8(b),
+    };
+    static CACHE: OnceLock<Mutex<Option<(G2PairKey, Arc<Vec<Bn254G2Affine>>, Arc<Vec<Bn254G2Affine>>)>>> =
+        OnceLock::new();
+    let mu = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = mu.lock() {
+        if let Some((k, va, vb)) = guard.as_ref() {
+            if *k == key {
+                return (Arc::clone(va), Arc::clone(vb));
+            }
+        }
+    }
+    let (fa, fb) = rayon::join(|| convert_g2_slice(a), || convert_g2_slice(b));
+    let va = Arc::new(fa);
+    let vb = Arc::new(fb);
+    if let Ok(mut guard) = mu.lock() {
+        *guard = Some((key, Arc::clone(&va), Arc::clone(&vb)));
+    }
+    (va, vb)
+}
+
+fn cached_session_srs(
+    v1: &[G2Affine],
+    v2: &[G2Affine],
+    w1: &[G1Affine],
+    w2: &[G1Affine],
+) -> (
+    Arc<Vec<Bn254G2Affine>>,
+    Arc<Vec<Bn254G2Affine>>,
+    Arc<Vec<Bn254G1Affine>>,
+    Arc<Vec<Bn254G1Affine>>,
+) {
+    let n = v1.len();
+    if n < STATIC_CACHE_MIN_LEN {
+        let ((fv1, fv2), (fw1, fw2)) = rayon::join(
+            || rayon::join(|| convert_g2_slice(v1), || convert_g2_slice(v2)),
+            || rayon::join(|| convert_g1_slice(w1), || convert_g1_slice(w2)),
+        );
+        return (Arc::new(fv1), Arc::new(fv2), Arc::new(fw1), Arc::new(fw2));
+    }
+    let kv = G2PairKey {
+        ptr_a: v1.as_ptr() as usize,
+        ptr_b: v2.as_ptr() as usize,
+        len: n,
+        samples_a: sample8(v1),
+        samples_b: sample8(v2),
+    };
+    let kw = G1PairKey {
+        ptr_a: w1.as_ptr() as usize,
+        ptr_b: w2.as_ptr() as usize,
+        len: n,
+        samples_a: sample8(w1),
+        samples_b: sample8(w2),
+    };
+    #[allow(clippy::type_complexity)]
+    static CACHE: OnceLock<
+        Mutex<
+            Option<(
+                G2PairKey,
+                G1PairKey,
+                Arc<Vec<Bn254G2Affine>>,
+                Arc<Vec<Bn254G2Affine>>,
+                Arc<Vec<Bn254G1Affine>>,
+                Arc<Vec<Bn254G1Affine>>,
+            )>,
+        >,
+    > = OnceLock::new();
+    let mu = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = mu.lock() {
+        if let Some((ckv, ckw, cv1, cv2, cw1, cw2)) = guard.as_ref() {
+            if *ckv == kv && *ckw == kw {
+                return (
+                    Arc::clone(cv1),
+                    Arc::clone(cv2),
+                    Arc::clone(cw1),
+                    Arc::clone(cw2),
+                );
+            }
+        }
+    }
+    let ((fv1, fv2), (fw1, fw2)) = rayon::join(
+        || rayon::join(|| convert_g2_slice(v1), || convert_g2_slice(v2)),
+        || rayon::join(|| convert_g1_slice(w1), || convert_g1_slice(w2)),
+    );
+    let av1 = Arc::new(fv1);
+    let av2 = Arc::new(fv2);
+    let aw1 = Arc::new(fw1);
+    let aw2 = Arc::new(fw2);
+    if let Ok(mut guard) = mu.lock() {
+        *guard = Some((
+            kv,
+            kw,
+            Arc::clone(&av1),
+            Arc::clone(&av2),
+            Arc::clone(&aw1),
+            Arc::clone(&aw2),
+        ));
+    }
+    (av1, av2, aw1, aw2)
+}
+
 pub(crate) struct WorkspaceGuard(pub(crate) bool);
 
 impl Drop for WorkspaceGuard {
@@ -488,19 +664,14 @@ impl GipaSession {
         {
             return Err(Error::InvalidIPVectorLength);
         }
-        let ((ffi_a, (ffi_b, ffi_c)), ((ffi_v1, ffi_v2), (ffi_w1, ffi_w2))) = rayon::join(
+        let ((ffi_a, (ffi_b, ffi_c)), (ffi_v1, ffi_v2, ffi_w1, ffi_w2)) = rayon::join(
             || {
                 rayon::join(
                     || convert_g1_slice(a),
                     || rayon::join(|| convert_g2_slice(b), || convert_g1_slice(c)),
                 )
             },
-            || {
-                rayon::join(
-                    || rayon::join(|| convert_g2_slice(v1), || convert_g2_slice(v2)),
-                    || rayon::join(|| convert_g1_slice(w1), || convert_g1_slice(w2)),
-                )
-            },
+            || cached_session_srs(v1, v2, w1, w2),
         );
         let mut first_bad: u64 = n as u64;
         let mut raw: *mut Bn254GipaSession = std::ptr::null_mut();
@@ -674,14 +845,9 @@ pub(crate) fn msm_g1_pair(
     if n == 0 {
         return Ok((G1Projective::zero(), G1Projective::zero()));
     }
-    let (ffi_a, (ffi_b, ffi_s)) = rayon::join(
-        || convert_g1_slice(&bases_a[..n]),
-        || {
-            rayon::join(
-                || convert_g1_slice(&bases_b[..n]),
-                || convert_fr_slice(&scalars[..n]),
-            )
-        },
+    let ((ffi_a, ffi_b), ffi_s) = rayon::join(
+        || cached_g1_pair(&bases_a[..n], &bases_b[..n]),
+        || convert_fr_slice(&scalars[..n]),
     );
     let mut out_a = Bn254G1Projective::default();
     let mut out_b = Bn254G1Projective::default();
@@ -732,14 +898,9 @@ pub(crate) fn msm_g2_pair(
     if n == 0 {
         return Ok((G2Projective::zero(), G2Projective::zero()));
     }
-    let (ffi_a, (ffi_b, ffi_s)) = rayon::join(
-        || convert_g2_slice(&bases_a[..n]),
-        || {
-            rayon::join(
-                || convert_g2_slice(&bases_b[..n]),
-                || convert_fr_slice(&scalars[..n]),
-            )
-        },
+    let ((ffi_a, ffi_b), ffi_s) = rayon::join(
+        || cached_g2_pair(&bases_a[..n], &bases_b[..n]),
+        || convert_fr_slice(&scalars[..n]),
     );
     let mut out_a = Bn254G2Projective::default();
     let mut out_b = Bn254G2Projective::default();

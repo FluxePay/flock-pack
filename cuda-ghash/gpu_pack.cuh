@@ -5,9 +5,14 @@
 // Evaluates compact straight-line boolean GatePrograms directly on the GPU
 // using 32-row bit-sliced `uint32_t` planes per thread (1,024 rows per warp),
 // 16-byte aligned PackedGate16 descriptors, 4-way unrolled source XORs, and
-// warp-ballot input/output bit-matrix transposes for 100% coalesced `F128`
-// writes into `d_q` (and optionally `(d_a, d_b)` in the same pass when
-// `WRITE_AB == true` so zerocheck skips `eval_ab` completely).
+// warp-ballot input/output bit-matrix transposes writing directly into `d_q`
+// (and optionally `(d_a, d_b)` in the same pass when `WRITE_AB == true` so
+// zerocheck skips `eval_ab` completely).
+//
+// Streaming each 32-gate quarter (`q = 0..3`) straight into L2-hot `uint32_t`
+// lanes eliminates `s_q_z/a/b[3][32][32]` (36 KiB SMEM), cutting WRITE_AB SMEM
+// from 49,536 B -> 12,672 B (4x higher SM occupancy + full co-scheduling across
+// pack_streams + 288 extra registers fitting in SMEM).
 // ============================================================================
 
 #include <cuda_runtime.h>
@@ -46,15 +51,15 @@ struct GpuPackProgramDev {
 };
 
 // Dynamic SMEM base sizes (excluding optional `s_regs[num_regs][32]`):
-//   WRITE_AB == false: s_planes_z[32][33] + s_q_z[3][32][32] = 16,512 B (q==3 written directly)
-//   WRITE_AB == true : 3 * s_planes[32][33] + 3 * s_q[3][32][32] = 49,536 B (2 blocks/SM on Blackwell 101 KiB)
-static constexpr uint32_t GPACK_SMEM_U32S    = 32u * 33u + 3u * 32u * 32u;          // 4,128 u32s
-static constexpr uint32_t GPACK_SMEM_BYTES   = GPACK_SMEM_U32S * sizeof(uint32_t);  // 16,512 B
-static constexpr uint32_t GPACK_AB_SMEM_U32S = 3u * GPACK_SMEM_U32S;                // 12,384 u32s
-static constexpr uint32_t GPACK_AB_SMEM_BYTES = GPACK_AB_SMEM_U32S * sizeof(uint32_t); // 49,536 B
+//   WRITE_AB == false: s_planes_z[32][33]            =  4,224 B
+//   WRITE_AB == true : 3 * s_planes[32][33]          = 12,672 B (8 blocks/SM on Blackwell 101 KiB)
+static constexpr uint32_t GPACK_SMEM_U32S     = 32u * 33u;                          // 1,056 u32s
+static constexpr uint32_t GPACK_SMEM_BYTES    = GPACK_SMEM_U32S * sizeof(uint32_t); // 4,224 B
+static constexpr uint32_t GPACK_AB_SMEM_U32S  = 3u * GPACK_SMEM_U32S;               // 3,168 u32s
+static constexpr uint32_t GPACK_AB_SMEM_BYTES = GPACK_AB_SMEM_U32S * sizeof(uint32_t); // 12,672 B
 
 template <bool USE_SMEM_REGS, bool WRITE_AB>
-__global__ void __launch_bounds__(32, WRITE_AB ? 2 : 4) gpu_pack_bitslice_warp_kernel(
+__global__ void __launch_bounds__(32, 8) gpu_pack_bitslice_warp_kernel(
     const PackedGate16* __restrict__ d_gates,
     const uint16_t* __restrict__ d_sources,
     const uint32_t* __restrict__ d_inputs,
@@ -70,17 +75,11 @@ __global__ void __launch_bounds__(32, WRITE_AB ? 2 : 4) gpu_pack_bitslice_warp_k
 {
     extern __shared__ uint32_t smem[];
     uint32_t (*s_planes_z)[33] = reinterpret_cast<uint32_t (*)[33]>(smem);
-    uint32_t (*s_q_z)[32][32]  = reinterpret_cast<uint32_t (*)[32][32]>(smem + 32u * 33u);
-
     uint32_t (*s_planes_a)[33] = nullptr;
-    uint32_t (*s_q_a)[32][32]  = nullptr;
     uint32_t (*s_planes_b)[33] = nullptr;
-    uint32_t (*s_q_b)[32][32]  = nullptr;
     if constexpr (WRITE_AB) {
         s_planes_a = reinterpret_cast<uint32_t (*)[33]>(smem + GPACK_SMEM_U32S);
-        s_q_a      = reinterpret_cast<uint32_t (*)[32][32]>(smem + GPACK_SMEM_U32S + 32u * 33u);
         s_planes_b = reinterpret_cast<uint32_t (*)[33]>(smem + 2u * GPACK_SMEM_U32S);
-        s_q_b      = reinterpret_cast<uint32_t (*)[32][32]>(smem + 2u * GPACK_SMEM_U32S + 32u * 33u);
     }
 
     uint32_t* __restrict__ regs = USE_SMEM_REGS
@@ -166,9 +165,9 @@ __global__ void __launch_bounds__(32, WRITE_AB ? 2 : 4) gpu_pack_bitslice_warp_k
         for (uint32_t word = 0u; word < real_used_words; ++word) {
             const uint32_t w_gate_base = word << 7;
             const uint64_t word_off = (uint64_t)word * (uint64_t)n_t + tile_row_base;
-            F128* __restrict__ word_dst_q = d_q_slot + word_off;
-            F128* __restrict__ word_dst_a = WRITE_AB ? (d_a_slot + word_off) : nullptr;
-            F128* __restrict__ word_dst_b = WRITE_AB ? (d_b_slot + word_off) : nullptr;
+            uint32_t* __restrict__ word_dst_q = reinterpret_cast<uint32_t*>(d_q_slot + word_off);
+            uint32_t* __restrict__ word_dst_a = WRITE_AB ? reinterpret_cast<uint32_t*>(d_a_slot + word_off) : nullptr;
+            uint32_t* __restrict__ word_dst_b = WRITE_AB ? reinterpret_cast<uint32_t*>(d_b_slot + word_off) : nullptr;
 
             for (uint32_t q = 0u; q < 4u; ++q) {
                 const uint32_t q_gate_base = w_gate_base + (q << 5);
@@ -243,40 +242,19 @@ __global__ void __launch_bounds__(32, WRITE_AB ? 2 : 4) gpu_pack_bitslice_warp_k
                 }
                 __syncwarp();
 
-                // Transpose 32 gates x 32 rows per active lane via warp ballot.
-                // Store q=0..2 in SMEM and write coalesced F128s directly on q==3.
-                if (q < 3u) {
-                    for (uint32_t k = 0u; k < active_lanes; ++k) {
-                        s_q_z[q][k][lane] = transpose_plane32(s_planes_z[lane][k]);
+                // Transpose 32 gates x 32 rows per active lane and write quarter `q` directly
+                // into L2-hot F128 u32 slots (`[q0, q1, q2, q3]`).
+                for (uint32_t k = 0u; k < active_lanes; ++k) {
+                    const uint32_t my_z = transpose_plane32(s_planes_z[lane][k]);
+                    const uint32_t my_a = WRITE_AB ? transpose_plane32(s_planes_a[lane][k]) : 0u;
+                    const uint32_t my_b = WRITE_AB ? transpose_plane32(s_planes_b[lane][k]) : 0u;
+                    const uint32_t local_row = (k << 5) + lane;
+                    if (tile_row_base + local_row < n_t) {
+                        const uint32_t dst_idx = (local_row << 2) | q;
+                        word_dst_q[dst_idx] = my_z;
                         if constexpr (WRITE_AB) {
-                            s_q_a[q][k][lane] = transpose_plane32(s_planes_a[lane][k]);
-                            s_q_b[q][k][lane] = transpose_plane32(s_planes_b[lane][k]);
-                        }
-                    }
-                } else {
-                    for (uint32_t k = 0u; k < active_lanes; ++k) {
-                        const uint32_t my_z = transpose_plane32(s_planes_z[lane][k]);
-                        const uint32_t my_a = WRITE_AB ? transpose_plane32(s_planes_a[lane][k]) : 0u;
-                        const uint32_t my_b = WRITE_AB ? transpose_plane32(s_planes_b[lane][k]) : 0u;
-                        const uint32_t local_row = (k << 5) + lane;
-                        if (tile_row_base + local_row < n_t) {
-                            const uint64_t lo_z =
-                                ((uint64_t)s_q_z[1][k][lane] << 32) | (uint64_t)s_q_z[0][k][lane];
-                            const uint64_t hi_z =
-                                ((uint64_t)my_z << 32) | (uint64_t)s_q_z[2][k][lane];
-                            word_dst_q[local_row] = F128{lo_z, hi_z};
-                            if constexpr (WRITE_AB) {
-                                const uint64_t lo_a =
-                                    ((uint64_t)s_q_a[1][k][lane] << 32) | (uint64_t)s_q_a[0][k][lane];
-                                const uint64_t hi_a =
-                                    ((uint64_t)my_a << 32) | (uint64_t)s_q_a[2][k][lane];
-                                word_dst_a[local_row] = F128{lo_a, hi_a};
-                                const uint64_t lo_b =
-                                    ((uint64_t)s_q_b[1][k][lane] << 32) | (uint64_t)s_q_b[0][k][lane];
-                                const uint64_t hi_b =
-                                    ((uint64_t)my_b << 32) | (uint64_t)s_q_b[2][k][lane];
-                                word_dst_b[local_row] = F128{lo_b, hi_b};
-                            }
+                            word_dst_a[dst_idx] = my_a;
+                            word_dst_b[dst_idx] = my_b;
                         }
                     }
                 }

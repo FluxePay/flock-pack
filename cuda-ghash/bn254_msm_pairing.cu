@@ -1968,15 +1968,18 @@ int32_t launch_g1_msm_pair_dev(
     uint64_t len,
     uint32_t scalars_are_mont,
     G1Jac* d_out_a,
-    G1Jac* d_out_b)
+    G1Jac* d_out_b,
+    bool bases_already_expanded = false)
 {
     Bn254Workspace& ws = slot->ws;
     cudaStream_t st = slot->stream;
     uint64_t m = 2ULL * len;
     uint32_t total_buckets = (uint32_t)G1_MSM_WINDOWS * MSM_BUCKETS;
 
-    CHECK_CUDA_SLOT(slot, ws.expanded.ensure(m * sizeof(G1Affine)));
-    CHECK_CUDA_SLOT(slot, ws.expanded_b.ensure(m * sizeof(G1Affine)));
+    if (!bases_already_expanded) {
+        CHECK_CUDA_SLOT(slot, ws.expanded.ensure(m * sizeof(G1Affine)));
+        CHECK_CUDA_SLOT(slot, ws.expanded_b.ensure(m * sizeof(G1Affine)));
+    }
     CHECK_CUDA_SLOT(slot, ws.buckets.ensure(total_buckets * sizeof(G1Jac)));
     CHECK_CUDA_SLOT(slot, ws.buckets_b.ensure(total_buckets * sizeof(G1Jac)));
     CHECK_CUDA_SLOT(slot, ws.chunk_sum.ensure((size_t)G1_MSM_WINDOWS * MSM_REDUCE_CHUNKS * sizeof(G1Jac)));
@@ -1989,16 +1992,22 @@ int32_t launch_g1_msm_pair_dev(
     int32_t rc = launch_g1_msm_digits(slot, d_scalars, len, scalars_are_mont);
     if (rc != BN254_CUDA_OK) return rc;
 
-    uint32_t grid_n = (uint32_t)((len + 255ULL) / 256ULL);
-    g1_msm_expand_kernel<<<grid_n, 256, 0, st>>>(d_bases_a, len, (G1Affine*)ws.expanded.ptr);
-    CHECK_CUDA_SLOT(slot, cudaGetLastError());
-    g1_msm_expand_kernel<<<grid_n, 256, 0, st>>>(d_bases_b, len, (G1Affine*)ws.expanded_b.ptr);
-    CHECK_CUDA_SLOT(slot, cudaGetLastError());
+    const G1Affine* exp_a = d_bases_a;
+    const G1Affine* exp_b = d_bases_b;
+    if (!bases_already_expanded) {
+        uint32_t grid_n = (uint32_t)((len + 255ULL) / 256ULL);
+        g1_msm_expand_kernel<<<grid_n, 256, 0, st>>>(d_bases_a, len, (G1Affine*)ws.expanded.ptr);
+        CHECK_CUDA_SLOT(slot, cudaGetLastError());
+        g1_msm_expand_kernel<<<grid_n, 256, 0, st>>>(d_bases_b, len, (G1Affine*)ws.expanded_b.ptr);
+        CHECK_CUDA_SLOT(slot, cudaGetLastError());
+        exp_a = (const G1Affine*)ws.expanded.ptr;
+        exp_b = (const G1Affine*)ws.expanded_b.ptr;
+    }
 
     uint32_t grid_b = (total_buckets + 31U) / 32U;
     g1_accumulate_buckets_pair_kernel<<<grid_b, 128, 0, st>>>(
-        (const G1Affine*)ws.expanded.ptr,
-        (const G1Affine*)ws.expanded_b.ptr,
+        exp_a,
+        exp_b,
         (const uint32_t*)ws.offsets.ptr,
         (const uint32_t*)ws.sorted.ptr,
         total_buckets,
@@ -2100,15 +2109,18 @@ int32_t launch_g2_msm_pair_dev(
     uint64_t len,
     uint32_t scalars_are_mont,
     G2Jac* d_out_a,
-    G2Jac* d_out_b)
+    G2Jac* d_out_b,
+    bool bases_already_expanded = false)
 {
     Bn254Workspace& ws = slot->ws;
     cudaStream_t st = slot->stream;
     uint64_t m = 4ULL * len;
     uint32_t total_buckets = (uint32_t)G2_MSM_WINDOWS * MSM_BUCKETS;
 
-    CHECK_CUDA_SLOT(slot, ws.expanded.ensure(m * sizeof(G2Affine)));
-    CHECK_CUDA_SLOT(slot, ws.expanded_b.ensure(m * sizeof(G2Affine)));
+    if (!bases_already_expanded) {
+        CHECK_CUDA_SLOT(slot, ws.expanded.ensure(m * sizeof(G2Affine)));
+        CHECK_CUDA_SLOT(slot, ws.expanded_b.ensure(m * sizeof(G2Affine)));
+    }
     CHECK_CUDA_SLOT(slot, ws.buckets.ensure(total_buckets * sizeof(G2Jac)));
     CHECK_CUDA_SLOT(slot, ws.buckets_b.ensure(total_buckets * sizeof(G2Jac)));
     CHECK_CUDA_SLOT(slot, ws.chunk_sum.ensure((size_t)G2_MSM_WINDOWS * MSM_REDUCE_CHUNKS * sizeof(G2Jac)));
@@ -2121,16 +2133,22 @@ int32_t launch_g2_msm_pair_dev(
     int32_t rc = launch_g2_msm_digits(slot, d_scalars, len, scalars_are_mont);
     if (rc != BN254_CUDA_OK) return rc;
 
-    uint32_t grid_n = (uint32_t)((len + 255ULL) / 256ULL);
-    g2_msm_expand_kernel<<<grid_n, 256, 0, st>>>(d_bases_a, len, (G2Affine*)ws.expanded.ptr);
-    CHECK_CUDA_SLOT(slot, cudaGetLastError());
-    g2_msm_expand_kernel<<<grid_n, 256, 0, st>>>(d_bases_b, len, (G2Affine*)ws.expanded_b.ptr);
-    CHECK_CUDA_SLOT(slot, cudaGetLastError());
+    const G2Affine* exp_a = d_bases_a;
+    const G2Affine* exp_b = d_bases_b;
+    if (!bases_already_expanded) {
+        uint32_t grid_n = (uint32_t)((len + 255ULL) / 256ULL);
+        g2_msm_expand_kernel<<<grid_n, 256, 0, st>>>(d_bases_a, len, (G2Affine*)ws.expanded.ptr);
+        CHECK_CUDA_SLOT(slot, cudaGetLastError());
+        g2_msm_expand_kernel<<<grid_n, 256, 0, st>>>(d_bases_b, len, (G2Affine*)ws.expanded_b.ptr);
+        CHECK_CUDA_SLOT(slot, cudaGetLastError());
+        exp_a = (const G2Affine*)ws.expanded.ptr;
+        exp_b = (const G2Affine*)ws.expanded_b.ptr;
+    }
 
     uint32_t grid_b = (total_buckets + 15U) / 16U;
     g2_accumulate_buckets_pair_kernel<<<grid_b, 64, 0, st>>>(
-        (const G2Affine*)ws.expanded.ptr,
-        (const G2Affine*)ws.expanded_b.ptr,
+        exp_a,
+        exp_b,
         (const uint32_t*)ws.offsets.ptr,
         (const uint32_t*)ws.sorted.ptr,
         total_buckets,
@@ -2378,6 +2396,59 @@ struct Bn254GipaSession {
     }
 };
 
+// ---- Static SRS & Reusable Session Caches ----------------------------------
+namespace {
+
+static constexpr uint64_t SRS_CACHE_MIN_LEN = 1024ULL;
+
+template <typename T>
+static void fill_sample8(const T* p, uint64_t len, T out[8]) {
+    for (int k = 0; k < 8; ++k) {
+        out[k] = p[(uint64_t)k * (len - 1ULL) / 7ULL];
+    }
+}
+
+template <typename T>
+static bool eq_sample8(const T a[8], const T b[8]) {
+    return std::memcmp(a, b, 8 * sizeof(T)) == 0;
+}
+
+struct GipaSrsCache {
+    uint64_t n = 0;
+    const void* ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+    G2Affine s_v1[8]{}, s_v2[8]{};
+    G1Affine s_w1[8]{}, s_w2[8]{};
+    BufSlot v1, v2, w1, w2;
+    bool valid = false;
+};
+
+struct KzgG1PairCache {
+    std::mutex mu;
+    uint64_t len = 0;
+    const void* ptr_a = nullptr;
+    const void* ptr_b = nullptr;
+    G1Affine sa[8]{}, sb[8]{};
+    BufSlot exp_a, exp_b;
+    bool valid = false;
+};
+
+struct KzgG2PairCache {
+    std::mutex mu;
+    uint64_t len = 0;
+    const void* ptr_a = nullptr;
+    const void* ptr_b = nullptr;
+    G2Affine sa[8]{}, sb[8]{};
+    BufSlot exp_a, exp_b;
+    bool valid = false;
+};
+
+static Bn254GipaSession* g_recycled_session = nullptr;
+static GipaSrsCache g_gipa_srs_cache;
+static KzgG1PairCache g_kzg_g1_cache;
+static KzgG2PairCache g_kzg_g2_cache;
+
+} // namespace
+
 // ============================================================================
 // Extern "C" FFI Implementation
 // ============================================================================
@@ -2460,12 +2531,68 @@ int32_t bn254_cuda_g1_msm_pair(
 
     size_t sz_b = (size_t)len * sizeof(G1Affine);
     size_t sz_s = (size_t)len * sizeof(Fr);
-    CHECK_CUDA_SLOT(slot, ws.bases_a.ensure(sz_b));
-    CHECK_CUDA_SLOT(slot, ws.bases_b.ensure(sz_b));
     CHECK_CUDA_SLOT(slot, ws.scalars.ensure(sz_s));
     CHECK_CUDA_SLOT(slot, ws.out_pt.ensure(sizeof(G1Jac)));
     CHECK_CUDA_SLOT(slot, ws.out_pt_b.ensure(sizeof(G1Jac)));
 
+    int32_t rc = BN254_CUDA_OK;
+    if (len >= SRS_CACHE_MIN_LEN) {
+        std::lock_guard<std::mutex> cache_lock(g_kzg_g1_cache.mu);
+        G1Affine sa[8], sb[8];
+        fill_sample8(bases_a, len, sa);
+        fill_sample8(bases_b, len, sb);
+        bool hit = g_kzg_g1_cache.valid && g_kzg_g1_cache.len == len &&
+                   g_kzg_g1_cache.ptr_a == bases_a && g_kzg_g1_cache.ptr_b == bases_b &&
+                   eq_sample8(g_kzg_g1_cache.sa, sa) && eq_sample8(g_kzg_g1_cache.sb, sb);
+        if (!hit) {
+            CHECK_CUDA_SLOT(slot, ws.bases_a.ensure(sz_b));
+            CHECK_CUDA_SLOT(slot, ws.bases_b.ensure(sz_b));
+            CHECK_CUDA_SLOT(slot, g_kzg_g1_cache.exp_a.ensure(2ULL * sz_b));
+            CHECK_CUDA_SLOT(slot, g_kzg_g1_cache.exp_b.ensure(2ULL * sz_b));
+            if (2 * sz_b + sz_s <= MAX_PINNED_STAGE && slot->stage_h2d.ensure(2 * sz_b + sz_s) == cudaSuccess) {
+                uint8_t* p = (uint8_t*)slot->stage_h2d.ptr;
+                std::memcpy(p, bases_a, sz_b);
+                std::memcpy(p + sz_b, bases_b, sz_b);
+                std::memcpy(p + 2 * sz_b, scalars, sz_s);
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.bases_a.ptr, p, sz_b, cudaMemcpyHostToDevice, st));
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.bases_b.ptr, p + sz_b, sz_b, cudaMemcpyHostToDevice, st));
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.scalars.ptr, p + 2 * sz_b, sz_s, cudaMemcpyHostToDevice, st));
+            } else {
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.bases_a.ptr, bases_a, sz_b, cudaMemcpyHostToDevice, st));
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.bases_b.ptr, bases_b, sz_b, cudaMemcpyHostToDevice, st));
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.scalars.ptr, scalars, sz_s, cudaMemcpyHostToDevice, st));
+            }
+            uint32_t grid_n = (uint32_t)((len + 255ULL) / 256ULL);
+            g1_msm_expand_kernel<<<grid_n, 256, 0, st>>>((const G1Affine*)ws.bases_a.ptr, len, (G1Affine*)g_kzg_g1_cache.exp_a.ptr);
+            CHECK_CUDA_SLOT(slot, cudaGetLastError());
+            g1_msm_expand_kernel<<<grid_n, 256, 0, st>>>((const G1Affine*)ws.bases_b.ptr, len, (G1Affine*)g_kzg_g1_cache.exp_b.ptr);
+            CHECK_CUDA_SLOT(slot, cudaGetLastError());
+            g_kzg_g1_cache.len = len;
+            g_kzg_g1_cache.ptr_a = bases_a;
+            g_kzg_g1_cache.ptr_b = bases_b;
+            std::memcpy(g_kzg_g1_cache.sa, sa, sizeof(sa));
+            std::memcpy(g_kzg_g1_cache.sb, sb, sizeof(sb));
+            g_kzg_g1_cache.valid = true;
+        } else {
+            CHECK_CUDA_SLOT(slot, copy_h2d_staged(ws.scalars.ptr, scalars, sz_s, slot->stage_h2d, st));
+        }
+        rc = launch_g1_msm_pair_dev(
+            slot, (const G1Affine*)g_kzg_g1_cache.exp_a.ptr, (const G1Affine*)g_kzg_g1_cache.exp_b.ptr,
+            (const Fr*)ws.scalars.ptr, len, scalars_are_mont,
+            (G1Jac*)ws.out_pt.ptr, (G1Jac*)ws.out_pt_b.ptr, true);
+        if (rc != BN254_CUDA_OK) return rc;
+        CHECK_CUDA_SLOT(slot, slot->stage_d2h.ensure(2 * sizeof(G1Jac)));
+        uint8_t* d2h = (uint8_t*)slot->stage_d2h.ptr;
+        CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(d2h, ws.out_pt.ptr, sizeof(G1Jac), cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(d2h + sizeof(G1Jac), ws.out_pt_b.ptr, sizeof(G1Jac), cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA_SLOT(slot, cudaStreamSynchronize(st));
+        std::memcpy(out_a, d2h, sizeof(G1Jac));
+        std::memcpy(out_b, d2h + sizeof(G1Jac), sizeof(G1Jac));
+        return BN254_CUDA_OK;
+    }
+
+    CHECK_CUDA_SLOT(slot, ws.bases_a.ensure(sz_b));
+    CHECK_CUDA_SLOT(slot, ws.bases_b.ensure(sz_b));
     if (2 * sz_b + sz_s <= MAX_PINNED_STAGE && slot->stage_h2d.ensure(2 * sz_b + sz_s) == cudaSuccess) {
         uint8_t* p = (uint8_t*)slot->stage_h2d.ptr;
         std::memcpy(p, bases_a, sz_b);
@@ -2480,7 +2607,7 @@ int32_t bn254_cuda_g1_msm_pair(
         CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.scalars.ptr, scalars, sz_s, cudaMemcpyHostToDevice, st));
     }
 
-    int32_t rc = launch_g1_msm_pair_dev(
+    rc = launch_g1_msm_pair_dev(
         slot, (const G1Affine*)ws.bases_a.ptr, (const G1Affine*)ws.bases_b.ptr,
         (const Fr*)ws.scalars.ptr, len, scalars_are_mont,
         (G1Jac*)ws.out_pt.ptr, (G1Jac*)ws.out_pt_b.ptr);
@@ -2570,12 +2697,68 @@ int32_t bn254_cuda_g2_msm_pair(
 
     size_t sz_b = (size_t)len * sizeof(G2Affine);
     size_t sz_s = (size_t)len * sizeof(Fr);
-    CHECK_CUDA_SLOT(slot, ws.bases_a.ensure(sz_b));
-    CHECK_CUDA_SLOT(slot, ws.bases_b.ensure(sz_b));
     CHECK_CUDA_SLOT(slot, ws.scalars.ensure(sz_s));
     CHECK_CUDA_SLOT(slot, ws.out_pt.ensure(sizeof(G2Jac)));
     CHECK_CUDA_SLOT(slot, ws.out_pt_b.ensure(sizeof(G2Jac)));
 
+    int32_t rc = BN254_CUDA_OK;
+    if (len >= SRS_CACHE_MIN_LEN) {
+        std::lock_guard<std::mutex> cache_lock(g_kzg_g2_cache.mu);
+        G2Affine sa[8], sb[8];
+        fill_sample8(bases_a, len, sa);
+        fill_sample8(bases_b, len, sb);
+        bool hit = g_kzg_g2_cache.valid && g_kzg_g2_cache.len == len &&
+                   g_kzg_g2_cache.ptr_a == bases_a && g_kzg_g2_cache.ptr_b == bases_b &&
+                   eq_sample8(g_kzg_g2_cache.sa, sa) && eq_sample8(g_kzg_g2_cache.sb, sb);
+        if (!hit) {
+            CHECK_CUDA_SLOT(slot, ws.bases_a.ensure(sz_b));
+            CHECK_CUDA_SLOT(slot, ws.bases_b.ensure(sz_b));
+            CHECK_CUDA_SLOT(slot, g_kzg_g2_cache.exp_a.ensure(4ULL * sz_b));
+            CHECK_CUDA_SLOT(slot, g_kzg_g2_cache.exp_b.ensure(4ULL * sz_b));
+            if (2 * sz_b + sz_s <= MAX_PINNED_STAGE && slot->stage_h2d.ensure(2 * sz_b + sz_s) == cudaSuccess) {
+                uint8_t* p = (uint8_t*)slot->stage_h2d.ptr;
+                std::memcpy(p, bases_a, sz_b);
+                std::memcpy(p + sz_b, bases_b, sz_b);
+                std::memcpy(p + 2 * sz_b, scalars, sz_s);
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.bases_a.ptr, p, sz_b, cudaMemcpyHostToDevice, st));
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.bases_b.ptr, p + sz_b, sz_b, cudaMemcpyHostToDevice, st));
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.scalars.ptr, p + 2 * sz_b, sz_s, cudaMemcpyHostToDevice, st));
+            } else {
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.bases_a.ptr, bases_a, sz_b, cudaMemcpyHostToDevice, st));
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.bases_b.ptr, bases_b, sz_b, cudaMemcpyHostToDevice, st));
+                CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.scalars.ptr, scalars, sz_s, cudaMemcpyHostToDevice, st));
+            }
+            uint32_t grid_n = (uint32_t)((len + 255ULL) / 256ULL);
+            g2_msm_expand_kernel<<<grid_n, 256, 0, st>>>((const G2Affine*)ws.bases_a.ptr, len, (G2Affine*)g_kzg_g2_cache.exp_a.ptr);
+            CHECK_CUDA_SLOT(slot, cudaGetLastError());
+            g2_msm_expand_kernel<<<grid_n, 256, 0, st>>>((const G2Affine*)ws.bases_b.ptr, len, (G2Affine*)g_kzg_g2_cache.exp_b.ptr);
+            CHECK_CUDA_SLOT(slot, cudaGetLastError());
+            g_kzg_g2_cache.len = len;
+            g_kzg_g2_cache.ptr_a = bases_a;
+            g_kzg_g2_cache.ptr_b = bases_b;
+            std::memcpy(g_kzg_g2_cache.sa, sa, sizeof(sa));
+            std::memcpy(g_kzg_g2_cache.sb, sb, sizeof(sb));
+            g_kzg_g2_cache.valid = true;
+        } else {
+            CHECK_CUDA_SLOT(slot, copy_h2d_staged(ws.scalars.ptr, scalars, sz_s, slot->stage_h2d, st));
+        }
+        rc = launch_g2_msm_pair_dev(
+            slot, (const G2Affine*)g_kzg_g2_cache.exp_a.ptr, (const G2Affine*)g_kzg_g2_cache.exp_b.ptr,
+            (const Fr*)ws.scalars.ptr, len, scalars_are_mont,
+            (G2Jac*)ws.out_pt.ptr, (G2Jac*)ws.out_pt_b.ptr, true);
+        if (rc != BN254_CUDA_OK) return rc;
+        CHECK_CUDA_SLOT(slot, slot->stage_d2h.ensure(2 * sizeof(G2Jac)));
+        uint8_t* d2h = (uint8_t*)slot->stage_d2h.ptr;
+        CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(d2h, ws.out_pt.ptr, sizeof(G2Jac), cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(d2h + sizeof(G2Jac), ws.out_pt_b.ptr, sizeof(G2Jac), cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA_SLOT(slot, cudaStreamSynchronize(st));
+        std::memcpy(out_a, d2h, sizeof(G2Jac));
+        std::memcpy(out_b, d2h + sizeof(G2Jac), sizeof(G2Jac));
+        return BN254_CUDA_OK;
+    }
+
+    CHECK_CUDA_SLOT(slot, ws.bases_a.ensure(sz_b));
+    CHECK_CUDA_SLOT(slot, ws.bases_b.ensure(sz_b));
     if (2 * sz_b + sz_s <= MAX_PINNED_STAGE && slot->stage_h2d.ensure(2 * sz_b + sz_s) == cudaSuccess) {
         uint8_t* p = (uint8_t*)slot->stage_h2d.ptr;
         std::memcpy(p, bases_a, sz_b);
@@ -2590,7 +2773,7 @@ int32_t bn254_cuda_g2_msm_pair(
         CHECK_CUDA_SLOT(slot, cudaMemcpyAsync(ws.scalars.ptr, scalars, sz_s, cudaMemcpyHostToDevice, st));
     }
 
-    int32_t rc = launch_g2_msm_pair_dev(
+    rc = launch_g2_msm_pair_dev(
         slot, (const G2Affine*)ws.bases_a.ptr, (const G2Affine*)ws.bases_b.ptr,
         (const Fr*)ws.scalars.ptr, len, scalars_are_mont,
         (G2Jac*)ws.out_pt.ptr, (G2Jac*)ws.out_pt_b.ptr);
@@ -3089,7 +3272,13 @@ int32_t bn254_cuda_session_create(
     CHECK_CUDA_SLOT(s0, s0->ensure_stream());
     CHECK_CUDA_SLOT(s1, s1->ensure_stream());
 
-    Bn254GipaSession* sess = new Bn254GipaSession();
+    Bn254GipaSession* sess = nullptr;
+    if (g_recycled_session != nullptr) {
+        sess = g_recycled_session;
+        g_recycled_session = nullptr;
+    } else {
+        sess = new Bn254GipaSession();
+    }
     sess->n = n;
     sess->cur_len = n;
     uint64_t half = n / 2;
@@ -3160,27 +3349,66 @@ int32_t bn254_cuda_session_create(
         if ((err = cudaMemcpyAsync(s0->stage_d2h.ptr, s0->ws.val_first_bad.ptr, sizeof(unsigned long long), cudaMemcpyDeviceToHost, s0->stream)) != cudaSuccess) return cleanup_err(err);
     }
 
-    // Stream 1: concurrently upload SRS (v1, v2, w1, w2).
-    size_t srs_bytes = 2 * sz_g2_n + 2 * sz_g1_n;
-    if (srs_bytes <= MAX_PINNED_STAGE && s1->stage_h2d.ensure(srs_bytes) == cudaSuccess) {
-        uint8_t* p = (uint8_t*)s1->stage_h2d.ptr;
-        size_t o = 0;
-        std::memcpy(p + o, v1, sz_g2_n);
-        if ((err = cudaMemcpyAsync(sess->v1.ptr, p + o, sz_g2_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
-        o += sz_g2_n;
-        std::memcpy(p + o, v2, sz_g2_n);
-        if ((err = cudaMemcpyAsync(sess->v2.ptr, p + o, sz_g2_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
-        o += sz_g2_n;
-        std::memcpy(p + o, w1, sz_g1_n);
-        if ((err = cudaMemcpyAsync(sess->w1.ptr, p + o, sz_g1_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
-        o += sz_g1_n;
-        std::memcpy(p + o, w2, sz_g1_n);
-        if ((err = cudaMemcpyAsync(sess->w2.ptr, p + o, sz_g1_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+    // Stream 1: concurrently populate SRS (v1, v2, w1, w2) from device cache (D2D) or H2D.
+    bool srs_hit = false;
+    G2Affine sv1[8], sv2[8];
+    G1Affine sw1[8], sw2[8];
+    if (n >= SRS_CACHE_MIN_LEN) {
+        fill_sample8(v1, n, sv1);
+        fill_sample8(v2, n, sv2);
+        fill_sample8(w1, n, sw1);
+        fill_sample8(w2, n, sw2);
+        srs_hit = g_gipa_srs_cache.valid && g_gipa_srs_cache.n == n &&
+                  g_gipa_srs_cache.ptrs[0] == v1 && g_gipa_srs_cache.ptrs[1] == v2 &&
+                  g_gipa_srs_cache.ptrs[2] == w1 && g_gipa_srs_cache.ptrs[3] == w2 &&
+                  eq_sample8(g_gipa_srs_cache.s_v1, sv1) && eq_sample8(g_gipa_srs_cache.s_v2, sv2) &&
+                  eq_sample8(g_gipa_srs_cache.s_w1, sw1) && eq_sample8(g_gipa_srs_cache.s_w2, sw2);
+    }
+    if (srs_hit) {
+        if ((err = cudaMemcpyAsync(sess->v1.ptr, g_gipa_srs_cache.v1.ptr, sz_g2_n, cudaMemcpyDeviceToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+        if ((err = cudaMemcpyAsync(sess->v2.ptr, g_gipa_srs_cache.v2.ptr, sz_g2_n, cudaMemcpyDeviceToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+        if ((err = cudaMemcpyAsync(sess->w1.ptr, g_gipa_srs_cache.w1.ptr, sz_g1_n, cudaMemcpyDeviceToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+        if ((err = cudaMemcpyAsync(sess->w2.ptr, g_gipa_srs_cache.w2.ptr, sz_g1_n, cudaMemcpyDeviceToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
     } else {
-        if ((err = cudaMemcpyAsync(sess->v1.ptr, v1, sz_g2_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
-        if ((err = cudaMemcpyAsync(sess->v2.ptr, v2, sz_g2_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
-        if ((err = cudaMemcpyAsync(sess->w1.ptr, w1, sz_g1_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
-        if ((err = cudaMemcpyAsync(sess->w2.ptr, w2, sz_g1_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+        size_t srs_bytes = 2 * sz_g2_n + 2 * sz_g1_n;
+        if (srs_bytes <= MAX_PINNED_STAGE && s1->stage_h2d.ensure(srs_bytes) == cudaSuccess) {
+            uint8_t* p = (uint8_t*)s1->stage_h2d.ptr;
+            size_t o = 0;
+            std::memcpy(p + o, v1, sz_g2_n);
+            if ((err = cudaMemcpyAsync(sess->v1.ptr, p + o, sz_g2_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+            o += sz_g2_n;
+            std::memcpy(p + o, v2, sz_g2_n);
+            if ((err = cudaMemcpyAsync(sess->v2.ptr, p + o, sz_g2_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+            o += sz_g2_n;
+            std::memcpy(p + o, w1, sz_g1_n);
+            if ((err = cudaMemcpyAsync(sess->w1.ptr, p + o, sz_g1_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+            o += sz_g1_n;
+            std::memcpy(p + o, w2, sz_g1_n);
+            if ((err = cudaMemcpyAsync(sess->w2.ptr, p + o, sz_g1_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+        } else {
+            if ((err = cudaMemcpyAsync(sess->v1.ptr, v1, sz_g2_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+            if ((err = cudaMemcpyAsync(sess->v2.ptr, v2, sz_g2_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+            if ((err = cudaMemcpyAsync(sess->w1.ptr, w1, sz_g1_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+            if ((err = cudaMemcpyAsync(sess->w2.ptr, w2, sz_g1_n, cudaMemcpyHostToDevice, s1->stream)) != cudaSuccess) return cleanup_err(err);
+        }
+        if (n >= SRS_CACHE_MIN_LEN &&
+            g_gipa_srs_cache.v1.ensure(sz_g2_n) == cudaSuccess &&
+            g_gipa_srs_cache.v2.ensure(sz_g2_n) == cudaSuccess &&
+            g_gipa_srs_cache.w1.ensure(sz_g1_n) == cudaSuccess &&
+            g_gipa_srs_cache.w2.ensure(sz_g1_n) == cudaSuccess) {
+            cudaMemcpyAsync(g_gipa_srs_cache.v1.ptr, sess->v1.ptr, sz_g2_n, cudaMemcpyDeviceToDevice, s1->stream);
+            cudaMemcpyAsync(g_gipa_srs_cache.v2.ptr, sess->v2.ptr, sz_g2_n, cudaMemcpyDeviceToDevice, s1->stream);
+            cudaMemcpyAsync(g_gipa_srs_cache.w1.ptr, sess->w1.ptr, sz_g1_n, cudaMemcpyDeviceToDevice, s1->stream);
+            cudaMemcpyAsync(g_gipa_srs_cache.w2.ptr, sess->w2.ptr, sz_g1_n, cudaMemcpyDeviceToDevice, s1->stream);
+            g_gipa_srs_cache.n = n;
+            g_gipa_srs_cache.ptrs[0] = v1; g_gipa_srs_cache.ptrs[1] = v2;
+            g_gipa_srs_cache.ptrs[2] = w1; g_gipa_srs_cache.ptrs[3] = w2;
+            std::memcpy(g_gipa_srs_cache.s_v1, sv1, sizeof(sv1));
+            std::memcpy(g_gipa_srs_cache.s_v2, sv2, sizeof(sv2));
+            std::memcpy(g_gipa_srs_cache.s_w1, sw1, sizeof(sw1));
+            std::memcpy(g_gipa_srs_cache.s_w2, sw2, sizeof(sw2));
+            g_gipa_srs_cache.valid = true;
+        }
     }
 
     if ((err = cudaStreamSynchronize(s0->stream)) != cudaSuccess) return cleanup_err(err);
@@ -3610,8 +3838,12 @@ void bn254_cuda_session_destroy(Bn254GipaSession* session) {
     std::scoped_lock<std::mutex, std::mutex> lock(g_slots[0].mu, g_slots[1].mu);
     if (g_slots[0].stream) cudaStreamSynchronize(g_slots[0].stream);
     if (g_slots[1].stream) cudaStreamSynchronize(g_slots[1].stream);
-    session->release_all();
-    delete session;
+    if (g_recycled_session == nullptr) {
+        g_recycled_session = session;
+    } else {
+        session->release_all();
+        delete session;
+    }
 }
 
 void bn254_cuda_release_workspace(void) {
@@ -3619,6 +3851,11 @@ void bn254_cuda_release_workspace(void) {
     cudaDeviceSynchronize();
     if (get_device_caps().vram_total >= (48ULL << 30)) {
         return;
+    }
+    if (g_recycled_session != nullptr) {
+        g_recycled_session->release_all();
+        delete g_recycled_session;
+        g_recycled_session = nullptr;
     }
     g_slots[0].release_all();
     g_slots[1].release_all();

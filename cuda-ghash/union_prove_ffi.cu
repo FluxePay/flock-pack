@@ -1349,9 +1349,14 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
 
     const uint64_t ab_bytes = 2ull * q_len * sizeof(F128);
     const bool smem_ok_ab = (ctx->max_smem_optin >= (int)flock_union::GPACK_AB_SMEM_BYTES);
-    const bool precompute_full_ab = smem_ok_ab && (q_len > 0) && (ctx->nu >= 6u) &&
-        ((ab_bytes <= (256ull << 20)) ||
-         (ctx->vram_total >= (48ull << 30) && ab_bytes + (24ull << 30) <= ctx->vram_total));
+    size_t cur_vram_free = 0, cur_vram_total = 0;
+    const bool has_mem_info = (cudaMemGetInfo(&cur_vram_free, &cur_vram_total) == cudaSuccess);
+    // d_q is already allocated; leave >= 4.5 GiB VRAM headroom for L0 commit + ZC quarter-level arrays
+    // (d_a_pre/d_b_pre are freed immediately after zerocheck, before wiring and open).
+    const bool vram_fits_ab = (ab_bytes <= (256ull << 20)) ||
+        (ctx->vram_total >= (48ull << 30) && ab_bytes + (24ull << 30) <= ctx->vram_total) ||
+        (has_mem_info && cur_vram_free >= ab_bytes + (4608ull << 20));
+    const bool precompute_full_ab = smem_ok_ab && (q_len > 0) && (ctx->nu >= 6u) && vram_fits_ab;
 
     struct GpuPackJob {
         uint32_t t;
