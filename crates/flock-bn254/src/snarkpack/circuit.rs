@@ -314,60 +314,20 @@ impl Circuit {
         let l = trust.l();
         let mut weighted_publics = Vec::with_capacity(l);
         // Proof-major flat packing: [u_{0,0}, ..., u_{0,L-1}, ..., u_{N-1,0}, ..., u_{N-1,L-1}].
-        // Blocked parallel Horner preserves exact sum_{i=0}^{n-1} rho^i * u_{i,j} while cutting
-        // SSA dependency depth by 32x for parallel witness population.
-        const HORNER_BLOCKS: usize = 32;
-        if n >= HORNER_BLOCKS * 2 && n % HORNER_BLOCKS == 0 {
-            let chunk = n / HORNER_BLOCKS;
-            let mut rho_chunk = rho.clone();
-            let mut step = 1usize;
-            while step < chunk {
-                rho_chunk = f.mul(&b, &rho_chunk, &rho_chunk);
-                step <<= 1;
+        // Horner preserves the caller's original proof order for each column j in 0..L.
+        for j in 0..l {
+            let mut acc = constant(&b, 0);
+            for i in (0..n).rev() {
+                let start = 4 * (i * l + j);
+                acc = f.add(
+                    &b,
+                    &f.mul(&b, &acc, &rho),
+                    &BigUint {
+                        limbs: publics.limbs[start..start + 4].to_vec(),
+                    },
+                );
             }
-            debug_assert_eq!(step, chunk);
-            for j in 0..l {
-                let mut partials = Vec::with_capacity(HORNER_BLOCKS);
-                for blk in 0..HORNER_BLOCKS {
-                    let base = blk * chunk;
-                    let mut acc = BigUint {
-                        limbs: publics.limbs[4 * ((base + chunk - 1) * l + j)
-                            ..4 * ((base + chunk - 1) * l + j) + 4]
-                            .to_vec(),
-                    };
-                    for i in (base..base + chunk - 1).rev() {
-                        let start = 4 * (i * l + j);
-                        acc = f.add(
-                            &b,
-                            &f.mul(&b, &acc, &rho),
-                            &BigUint {
-                                limbs: publics.limbs[start..start + 4].to_vec(),
-                            },
-                        );
-                    }
-                    partials.push(acc);
-                }
-                let mut acc = partials.pop().unwrap();
-                for part in partials.into_iter().rev() {
-                    acc = f.add(&b, &f.mul(&b, &acc, &rho_chunk), &part);
-                }
-                weighted_publics.push(acc);
-            }
-        } else {
-            for j in 0..l {
-                let mut acc = constant(&b, 0);
-                for i in (0..n).rev() {
-                    let start = 4 * (i * l + j);
-                    acc = f.add(
-                        &b,
-                        &f.mul(&b, &acc, &rho),
-                        &BigUint {
-                            limbs: publics.limbs[start..start + 4].to_vec(),
-                        },
-                    );
-                }
-                weighted_publics.push(acc);
-            }
+            weighted_publics.push(acc);
         }
         let initial = Fold {
             gt: [

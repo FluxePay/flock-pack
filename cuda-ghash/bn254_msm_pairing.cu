@@ -2230,6 +2230,15 @@ int32_t launch_miller_products_device(
         if (base_acc < 64ULL) base_acc = 64ULL;
     }
 
+    // Cap accumulators so each thread amortizes the 63 Fp12 squarings across >= 4 pairs
+    // whenever `max_m >= 16` (eliminating 1-pair/thread squaring bloat in mid-size GIPA rounds).
+    uint64_t max_acc_cap = (max_m >= 64ULL) ? (max_m >> 3) : ((max_m >= 16ULL) ? (max_m >> 2) : max_m);
+    if (max_acc_cap < 1ULL) max_acc_cap = 1ULL;
+    // Keep enough threads on huge GPUs when max_m is large.
+    if (max_m >= 1024ULL && active_terms > 0 && active_terms * max_acc_cap < target_threads / 2ULL) {
+        max_acc_cap = std::min<uint64_t>(max_m >> 2, (target_threads / 2ULL + active_terms - 1ULL) / active_terms);
+    }
+
     bool max_m_pow2 = (max_m & (max_m - 1ULL)) == 0ULL;
     std::vector<MillerAccumPlan> h_plan(num_products);
     uint32_t total_acc_threads = 0;
@@ -2239,10 +2248,11 @@ int32_t launch_miller_products_device(
         uint32_t acc_cnt = 0;
         if (tc > 0) {
             uint64_t desired = base_acc * (uint64_t)tc;
+            if (desired > max_acc_cap) desired = max_acc_cap;
             if (max_m_pow2) {
-                desired = nearest_pow2_clamped(desired, max_m);
+                desired = nearest_pow2_clamped(desired, max_acc_cap);
             } else {
-                if (desired > max_m) desired = max_m;
+                if (desired > max_acc_cap) desired = max_acc_cap;
                 if (desired == 0) desired = 1;
             }
             acc_cnt = (uint32_t)desired;

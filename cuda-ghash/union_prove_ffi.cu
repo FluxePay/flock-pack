@@ -1048,6 +1048,9 @@ static int32_t prove_union_with_d_q(
     if (d_b_pre) d_b_pre->reset();
     if (d_host_a_all) d_host_a_all->reset();
     if (d_host_b_all) d_host_b_all->reset();
+    if (ctx->vram_total < (40ull << 30)) {
+        ctx->arena.release_transient_cache();
+    }
     auto t2_zc_end = std::chrono::steady_clock::now();
     out->zerocheck_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t2_zc_end - t2_start).count();
 

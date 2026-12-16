@@ -114,15 +114,19 @@ __global__ void __launch_bounds__(32, 8) gpu_pack_bitslice_warp_kernel(
     };
 
     auto transpose_plane32 = [&](uint32_t v) __attribute__((always_inline)) -> uint32_t {
-        uint32_t my_word = 0u;
         #pragma unroll
-        for (uint32_t r = 0u; r < 32u; ++r) {
-            const uint32_t b = __ballot_sync(0xFFFFFFFFu, (v >> r) & 1u);
-            if (lane == r) {
-                my_word = b;
-            }
+        for (int stage = 0; stage < 5; ++stage) {
+            constexpr uint32_t MASKS[5] = {
+                0x0000FFFFu, 0x00FF00FFu, 0x0F0F0F0Fu, 0x33333333u, 0x55555555u
+            };
+            const uint32_t s = 16u >> stage;
+            const uint32_t m = MASKS[stage];
+            const uint32_t p = __shfl_xor_sync(0xFFFFFFFFu, v, (int)s);
+            v = ((lane & s) != 0u)
+                ? (((p >> s) & m) | (v & ~m))
+                : ((v & m) | ((p & m) << s));
         }
-        return my_word;
+        return v;
     };
 
     for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
@@ -143,13 +147,7 @@ __global__ void __launch_bounds__(32, 8) gpu_pack_bitslice_warp_kernel(
                 const uint32_t in_word = (row < n_t)
                     ? __ldg(d_inputs + (uint64_t)row * (uint64_t)input_u32s + w)
                     : 0u;
-                #pragma unroll
-                for (uint32_t b = 0u; b < 32u; ++b) {
-                    const uint32_t plane = __ballot_sync(0xFFFFFFFFu, (in_word >> b) & 1u);
-                    if (lane == k) {
-                        s_planes_z[b][k] = plane;
-                    }
-                }
+                s_planes_z[lane][k] = transpose_plane32(in_word);
             }
             __syncwarp();
             for (uint32_t b = 0u; b < r_cnt; ++b) {
