@@ -245,8 +245,8 @@ inline std::vector<F128> build_eq_table_hd(const F128* pts, size_t n) {
         size_t half = (size_t)1 << j;
         for (size_t i = 0; i < half; i++) {
             F128 v = out[i];
-            out[i] = f128_mul_hd(v, rp1);
-            out[i + half] = f128_mul_hd(v, r);
+            out[i] = fast_affine::fa_mul_host(v, rp1);
+            out[i + half] = fast_affine::fa_mul_host(v, r);
         }
     }
     return out;
@@ -800,6 +800,7 @@ __global__ void zc_eval_ab_shiftmask_2d_kernel(
 
 // Compact dense-table evaluator for `(A_0 * z, B_0 * z)`: writes columns `[c0, c0 + n_cols_chunk)`
 // directly to `d_a_out[out_base + (c - c0) * n_t + row]` with zero dead padding and zero memset.
+// Processes 2 coalesced rows per thread to amortize block-uniform `d_groups`/`d_ops` loads & shift decoding.
 template <int Tag = 0>
 __global__ void zc_eval_ab_shiftmask_dense_kernel(
     const uint64_t* __restrict__ d_q_u64,
@@ -815,11 +816,14 @@ __global__ void zc_eval_ab_shiftmask_dense_kernel(
     F128* __restrict__ d_b_out)
 {
     uint32_t c_rel = blockIdx.y;
-    uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (c_rel >= n_cols_chunk || row >= n_t) return;
+    uint64_t row0 = (uint64_t)blockIdx.x * (2ull * (uint64_t)blockDim.x) + (uint64_t)threadIdx.x;
+    if (c_rel >= n_cols_chunk || row0 >= n_t) return;
+    uint64_t row1 = row0 + (uint64_t)blockDim.x;
+    bool has_r1 = (row1 < n_t);
     uint32_t c = c0 + c_rel;
 
-    uint64_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+    uint64_t r0_0 = 0, r1_0 = 0, r2_0 = 0, r3_0 = 0;
+    uint64_t r0_1 = 0, r1_1 = 0, r2_1 = 0, r3_1 = 0;
     uint32_t g_begin = __ldg(&d_col_group_ptr[c]);
     uint32_t g_end = __ldg(&d_col_group_ptr[c + 1]);
 
@@ -829,25 +833,34 @@ __global__ void zc_eval_ab_shiftmask_dense_kernel(
         uint32_t op_begin = gval.y;
         uint32_t op_end = gval.z;
 
-        uint64_t w = __ldg(d_q_u64 + ((dense_word_start + (uint64_t)(half_id >> 1) * n_t + row) << 1) + (half_id & 1u));
+        uint64_t col_base = dense_word_start + (uint64_t)(half_id >> 1) * n_t;
+        uint32_t half_bit = half_id & 1u;
+        uint64_t w0 = __ldg(d_q_u64 + ((col_base + row0) << 1) + half_bit);
+        uint64_t w1 = has_r1 ? __ldg(d_q_u64 + ((col_base + row1) << 1) + half_bit) : 0ull;
         for (uint32_t oi = op_begin; oi < op_end; oi++) {
             ulonglong2 oval = __ldg(reinterpret_cast<const ulonglong2*>(d_ops + oi));
             uint64_t src_mask = oval.x;
             int32_t sh = (int32_t)(oval.y & 0xffffffffull);
             uint32_t dst_reg = (uint32_t)(oval.y >> 32);
 
-            uint64_t m = w & src_mask;
-            uint64_t contrib = (sh >= 0) ? (m << sh) : (m >> (-sh));
-            if (dst_reg == 0u) r0 ^= contrib;
-            else if (dst_reg == 1u) r1 ^= contrib;
-            else if (dst_reg == 2u) r2 ^= contrib;
-            else r3 ^= contrib;
+            uint64_t m0 = w0 & src_mask;
+            uint64_t m1 = w1 & src_mask;
+            uint64_t c0v = (sh >= 0) ? (m0 << sh) : (m0 >> (-sh));
+            uint64_t c1v = (sh >= 0) ? (m1 << sh) : (m1 >> (-sh));
+            if (dst_reg == 0u) { r0_0 ^= c0v; r0_1 ^= c1v; }
+            else if (dst_reg == 1u) { r1_0 ^= c0v; r1_1 ^= c1v; }
+            else if (dst_reg == 2u) { r2_0 ^= c0v; r2_1 ^= c1v; }
+            else { r3_0 ^= c0v; r3_1 ^= c1v; }
         }
     }
 
-    uint64_t dst_idx = out_base + (uint64_t)c_rel * n_t + row;
-    d_a_out[dst_idx] = F128{r0, r1};
-    d_b_out[dst_idx] = F128{r2, r3};
+    uint64_t dst_base = out_base + (uint64_t)c_rel * n_t;
+    d_a_out[dst_base + row0] = F128{r0_0, r1_0};
+    d_b_out[dst_base + row0] = F128{r2_0, r3_0};
+    if (has_r1) {
+        d_a_out[dst_base + row1] = F128{r0_1, r1_1};
+        d_b_out[dst_base + row1] = F128{r2_1, r3_1};
+    }
 }
 
 template <int Tag = 0>
@@ -947,12 +960,13 @@ inline int eval_ab_dense_chunk_gpu(
     if (t.n_t == 0 || n_cols_chunk == 0) return 0;
     const uint64_t* d_q_u64 = reinterpret_cast<const uint64_t*>(d_q);
     unsigned tpb = (t.n_t >= 4096ull) ? 256u : 64u;
-    dim3 grid((unsigned)((t.n_t + tpb - 1ull) / tpb), n_cols_chunk);
     if (t.d_ab_col_group_ptr && t.d_ab_groups && t.d_ab_ops) {
+        dim3 grid((unsigned)((t.n_t + 2ull * tpb - 1ull) / (2ull * tpb)), n_cols_chunk);
         zc_eval_ab_shiftmask_dense_kernel<0><<<grid, tpb, 0, stream>>>(
             d_q_u64, t.dense_word_start, t.n_t, c0, n_cols_chunk, out_base,
             t.d_ab_col_group_ptr, t.d_ab_groups, t.d_ab_ops, d_a_out, d_b_out);
     } else {
+        dim3 grid((unsigned)((t.n_t + tpb - 1ull) / tpb), n_cols_chunk);
         zc_eval_ab_csr_dense_kernel<0><<<grid, tpb, 0, stream>>>(
             d_q_u64, t.dense_word_start, t.n_t, t.used_cols, c0, n_cols_chunk, out_base,
             t.a_num_rows, t.d_a_row_ptr, t.d_a_col_idx,
@@ -1036,6 +1050,61 @@ __device__ __forceinline__ F128 zc_mul_gamma(F128 z) {
     return F128{(z.lo << 1) ^ (0x87ull & mask), (z.hi << 1) | (z.lo >> 63)};
 }
 
+// Exact 64-bit unsigned division by runtime-invariant divisor d >= 1 (Granlund-Montgomery).
+// Eliminates slow 64-bit integer divisions inside GPU hot loops.
+struct FastDivU64 {
+    uint64_t d;
+    uint64_t mult;
+    uint32_t shift;
+    uint32_t is_pow2;
+
+    static inline FastDivU64 make(uint64_t d) {
+        FastDivU64 f{};
+        f.d = d;
+        if ((d & (d - 1ull)) == 0ull) {
+            f.is_pow2 = 1u;
+            f.shift = (d > 1ull) ? (uint32_t)__builtin_ctzll(d) : 0u;
+            f.mult = 0ull;
+        } else {
+            f.is_pow2 = 0u;
+            uint32_t p = 63u - (uint32_t)__builtin_clzll(d);
+            uint64_t diff = (p == 63u) ? (0ull - d) : ((1ull << (p + 1u)) - d);
+            f.mult = (uint64_t)(((__uint128_t)diff << 64) / d) + 1ull;
+            f.shift = p;
+        }
+        return f;
+    }
+
+    __device__ __forceinline__ uint64_t div(uint64_t n) const {
+        if (is_pow2) return n >> shift;
+        uint64_t t = __umul64hi(mult, n);
+        return (t + ((n - t) >> 1)) >> shift;
+    }
+};
+
+// Reduce a degree-<=21 GF(2)[x] polynomial mod AES poly 0x11b (x^8 + x^4 + x^3 + x + 1).
+// Since x^16 == (0x1b)^2 == 0x5e (mod 0x11b), folding (p >> 16) * 0x5e into (p & 0xffff)
+// fits strictly in 16 bits, then zc_gf8_reduce_u16 completes the reduction bit-identically.
+__device__ __forceinline__ uint8_t zc_gf8_reduce_u22(uint32_t p) {
+    uint64_t lo16 = clmad_lo((uint64_t)(p >> 16), 0x5eull, (uint64_t)(p & 0xffffu));
+    return zc_gf8_reduce_u16((uint16_t)lo16);
+}
+
+__device__ __forceinline__ F128 zc_warp_xor_reduce(F128 v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v.lo ^= __shfl_down_sync(0xffffffffu, v.lo, off);
+        v.hi ^= __shfl_down_sync(0xffffffffu, v.hi, off);
+    }
+    return v;
+}
+
+template <int Tag = 0>
+__global__ void zc_scale_f128_kernel(F128* __restrict__ data, F128 scalar, uint64_t n) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) data[i] = ghash_mul_karatsuba(data[i], scalar);
+}
+
 // Processes a tile of `(a_tile, b_tile)` spanning outer windows `[win_start, win_start + num_wins)`.
 // One warp handles 1 outer window (64 words = 16 b_med chunks x 64 bytes), 32 lanes handle
 // output lanes `{lane, lane + 32}`.
@@ -1050,7 +1119,7 @@ __global__ void zc_round1_ab_tile_kernel(
     const F128* __restrict__ d_eq_hi,
     uint32_t n_lo_bits,
     const uint64_t* __restrict__ d_t0,    // 256 * 8 u64
-    const uint8_t* __restrict__ d_f8mul,  // 256 * 256 u8
+    const uint8_t* __restrict__ /*d_f8mul*/,  // unused: register clmad GF(2^8) mul
     const F128* __restrict__ d_phi,       // 256 F128
     uint64_t win_start,
     uint64_t num_wins,
@@ -1059,7 +1128,7 @@ __global__ void zc_round1_ab_tile_kernel(
     __shared__ uint64_t s_t0[256 * 8];
     __shared__ F128 s_phi[256];
     __shared__ uint64_t s_scol[W * 16];
-    __shared__ uint64_t s_wbuf[W * 128];
+    alignas(16) __shared__ uint64_t s_wbuf[W * 128];
 
     for (int i = threadIdx.x; i < 256 * 8; i += blockDim.x) s_t0[i] = d_t0[i];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
@@ -1114,31 +1183,44 @@ __global__ void zc_round1_ab_tile_kernel(
             }
             __syncwarp();
 
-            uint16_t acc0 = 0, acc1 = 0;
+            uint64_t acc0 = 0, acc1 = 0;
 #pragma unroll
             for (int k = 0; k < 8; k++) {
                 const uint64_t* wc = wbuf + k * 16;
-                uint8_t aL = (uint8_t)(wc[wlo] >> sh);
-                uint8_t aH = (uint8_t)(wc[whi] >> sh);
-                uint8_t bL = (uint8_t)(wc[8 + wlo] >> sh);
-                uint8_t bH = (uint8_t)(wc[8 + whi] >> sh);
-                uint8_t p0 = (aL && bL) ? d_f8mul[(int)aL * 256 + bL] : 0;
-                uint8_t p1 = (aH && bH) ? d_f8mul[(int)aH * 256 + bH] : 0;
-                acc0 ^= (uint16_t)p0 << k;
-                acc1 ^= (uint16_t)p1 << k;
+                uint64_t aL = (wc[wlo] >> sh) & 0xffull;
+                uint64_t aH = (wc[whi] >> sh) & 0xffull;
+                uint64_t bL = (wc[8 + wlo] >> sh) & 0xffull;
+                uint64_t bH = (wc[8 + whi] >> sh) & 0xffull;
+                acc0 = clmad_lo(aL << k, bL, acc0);
+                acc1 = clmad_lo(aH << k, bH, acc1);
             }
-            chunk0 = f128_add(zc_mul_gamma(chunk0), s_phi[zc_gf8_reduce_u16(acc0)]);
-            chunk1 = f128_add(zc_mul_gamma(chunk1), s_phi[zc_gf8_reduce_u16(acc1)]);
+            chunk0 = f128_add(zc_mul_gamma(chunk0), s_phi[zc_gf8_reduce_u22((uint32_t)acc0)]);
+            chunk1 = f128_add(zc_mul_gamma(chunk1), s_phi[zc_gf8_reduce_u22((uint32_t)acc1)]);
             __syncwarp();
         }
         pab0 = f128_add(pab0, ghash_mul_karatsuba(eq_o, chunk0));
         pab1 = f128_add(pab1, ghash_mul_karatsuba(eq_o, chunk1));
     }
 
-    atomicXor((unsigned long long*)&d_raw_ab[lane].lo, pab0.lo);
-    atomicXor((unsigned long long*)&d_raw_ab[lane].hi, pab0.hi);
-    atomicXor((unsigned long long*)&d_raw_ab[lane + 32].lo, pab1.lo);
-    atomicXor((unsigned long long*)&d_raw_ab[lane + 32].hi, pab1.hi);
+    // Block-level XOR reduction across W warps reusing s_wbuf (zero extra SMEM).
+    __syncthreads();
+    F128* s_red = reinterpret_cast<F128*>(s_wbuf);
+    s_red[wid * 64 + lane] = pab0;
+    s_red[wid * 64 + lane + 32] = pab1;
+    __syncthreads();
+    if (wid == 0) {
+        F128 t0 = s_red[lane];
+        F128 t1 = s_red[lane + 32];
+#pragma unroll
+        for (int w = 1; w < W; w++) {
+            t0 = f128_add(t0, s_red[w * 64 + lane]);
+            t1 = f128_add(t1, s_red[w * 64 + lane + 32]);
+        }
+        atomicXor((unsigned long long*)&d_raw_ab[lane].lo, t0.lo);
+        atomicXor((unsigned long long*)&d_raw_ab[lane].hi, t0.hi);
+        atomicXor((unsigned long long*)&d_raw_ab[lane + 32].lo, t1.lo);
+        atomicXor((unsigned long long*)&d_raw_ab[lane + 32].hi, t1.hi);
+    }
 }
 
 // Compact dense-table Round 1 AB kernel: mirrors `zc_round1_c_extract_kernel`,
@@ -1154,20 +1236,21 @@ __global__ void zc_round1_ab_dense_kernel(
     uint32_t c0,
     uint32_t n_cols_chunk,
     uint32_t nu,
+    FastDivU64 wins_div,
     const uint8_t* __restrict__ d_b_med_counts,
     uint64_t within_outer_mask,
     const F128* __restrict__ d_eq_lo_scaled,
     const F128* __restrict__ d_eq_hi,
     uint32_t n_lo_bits,
     const uint64_t* __restrict__ d_t0,
-    const uint8_t* __restrict__ d_f8mul,
+    const uint8_t* __restrict__ /*d_f8mul*/,
     const F128* __restrict__ d_phi,
     F128* __restrict__ d_raw_ab)
 {
     __shared__ uint64_t s_t0[256 * 8];
     __shared__ F128 s_phi[256];
     __shared__ uint64_t s_scol[W * 16];
-    __shared__ uint64_t s_wbuf[W * 128];
+    alignas(16) __shared__ uint64_t s_wbuf[W * 128];
 
     for (int i = threadIdx.x; i < 256 * 8; i += blockDim.x) s_t0[i] = d_t0[i];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
@@ -1182,13 +1265,13 @@ __global__ void zc_round1_ab_dense_kernel(
     int wlo = lane >> 3, whi = wlo + 4, sh = (lane & 7) * 8;
     F128 pab0{0, 0}, pab1{0, 0};
 
-    uint64_t wins_per_col = (n_t + 63ull) / 64ull;
+    uint64_t wins_per_col = wins_div.d;
     uint64_t total_col_wins = (uint64_t)n_cols_chunk * wins_per_col;
     uint64_t total_warps = (uint64_t)gridDim.x * W;
     uint64_t warp_id = (uint64_t)blockIdx.x * W + wid;
 
     for (uint64_t idx = warp_id; idx < total_col_wins; idx += total_warps) {
-        uint64_t c_rel = idx / wins_per_col;
+        uint64_t c_rel = wins_div.div(idx);
         uint64_t rw = idx - c_rel * wins_per_col;
         uint64_t col = (uint64_t)c0 + c_rel;
         uint64_t row_base = rw * 64ull;
@@ -1235,31 +1318,43 @@ __global__ void zc_round1_ab_dense_kernel(
             }
             __syncwarp();
 
-            uint16_t acc0 = 0, acc1 = 0;
+            uint64_t acc0 = 0, acc1 = 0;
 #pragma unroll
             for (int k = 0; k < 8; k++) {
                 const uint64_t* wc = wbuf + k * 16;
-                uint8_t aL = (uint8_t)(wc[wlo] >> sh);
-                uint8_t aH = (uint8_t)(wc[whi] >> sh);
-                uint8_t bL = (uint8_t)(wc[8 + wlo] >> sh);
-                uint8_t bH = (uint8_t)(wc[8 + whi] >> sh);
-                uint8_t p0 = (aL && bL) ? d_f8mul[(int)aL * 256 + bL] : 0;
-                uint8_t p1 = (aH && bH) ? d_f8mul[(int)aH * 256 + bH] : 0;
-                acc0 ^= (uint16_t)p0 << k;
-                acc1 ^= (uint16_t)p1 << k;
+                uint64_t aL = (wc[wlo] >> sh) & 0xffull;
+                uint64_t aH = (wc[whi] >> sh) & 0xffull;
+                uint64_t bL = (wc[8 + wlo] >> sh) & 0xffull;
+                uint64_t bH = (wc[8 + whi] >> sh) & 0xffull;
+                acc0 = clmad_lo(aL << k, bL, acc0);
+                acc1 = clmad_lo(aH << k, bH, acc1);
             }
-            chunk0 = f128_add(zc_mul_gamma(chunk0), s_phi[zc_gf8_reduce_u16(acc0)]);
-            chunk1 = f128_add(zc_mul_gamma(chunk1), s_phi[zc_gf8_reduce_u16(acc1)]);
+            chunk0 = f128_add(zc_mul_gamma(chunk0), s_phi[zc_gf8_reduce_u22((uint32_t)acc0)]);
+            chunk1 = f128_add(zc_mul_gamma(chunk1), s_phi[zc_gf8_reduce_u22((uint32_t)acc1)]);
             __syncwarp();
         }
         pab0 = f128_add(pab0, ghash_mul_karatsuba(eq_o, chunk0));
         pab1 = f128_add(pab1, ghash_mul_karatsuba(eq_o, chunk1));
     }
 
-    atomicXor((unsigned long long*)&d_raw_ab[lane].lo, pab0.lo);
-    atomicXor((unsigned long long*)&d_raw_ab[lane].hi, pab0.hi);
-    atomicXor((unsigned long long*)&d_raw_ab[lane + 32].lo, pab1.lo);
-    atomicXor((unsigned long long*)&d_raw_ab[lane + 32].hi, pab1.hi);
+    __syncthreads();
+    F128* s_red = reinterpret_cast<F128*>(s_wbuf);
+    s_red[wid * 64 + lane] = pab0;
+    s_red[wid * 64 + lane + 32] = pab1;
+    __syncthreads();
+    if (wid == 0) {
+        F128 t0 = s_red[lane];
+        F128 t1 = s_red[lane + 32];
+#pragma unroll
+        for (int w = 1; w < W; w++) {
+            t0 = f128_add(t0, s_red[w * 64 + lane]);
+            t1 = f128_add(t1, s_red[w * 64 + lane + 32]);
+        }
+        atomicXor((unsigned long long*)&d_raw_ab[lane].lo, t0.lo);
+        atomicXor((unsigned long long*)&d_raw_ab[lane].hi, t0.hi);
+        atomicXor((unsigned long long*)&d_raw_ab[lane + 32].lo, t1.lo);
+        atomicXor((unsigned long long*)&d_raw_ab[lane + 32].hi, t1.hi);
+    }
 }
 
 // Processes C-side two-bank extract directly from `d_q` using `BooleanDenseSlotDev`.
@@ -1272,6 +1367,7 @@ __global__ void zc_round1_c_extract_kernel(
     uint64_t n_t,
     uint32_t used_cols,
     uint32_t nu,
+    FastDivU64 wins_div,
     const uint8_t* __restrict__ d_b_med_counts,
     uint64_t within_outer_mask,
     const F128* __restrict__ d_eq_lo_scaled,
@@ -1283,6 +1379,7 @@ __global__ void zc_round1_c_extract_kernel(
 {
     __shared__ F128 s_phi[256];
     __shared__ uint64_t s_crows[W * 8];
+    __shared__ F128 s_red[W * 128];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
     __syncthreads();
 
@@ -1291,7 +1388,7 @@ __global__ void zc_round1_c_extract_kernel(
     uint64_t* crows = s_crows + wid * 8;
     uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
 
-    uint64_t wins_per_col = (n_t + 63ull) / 64ull;
+    uint64_t wins_per_col = wins_div.d;
     uint64_t total_col_wins = (uint64_t)used_cols * wins_per_col;
     uint64_t total_warps = (uint64_t)gridDim.x * W;
     uint64_t warp_id = (uint64_t)blockIdx.x * W + wid;
@@ -1300,7 +1397,7 @@ __global__ void zc_round1_c_extract_kernel(
     F128 pc1_a{0, 0}, pc1_b{0, 0};
 
     for (uint64_t idx = warp_id; idx < total_col_wins; idx += total_warps) {
-        uint64_t col = idx / wins_per_col;
+        uint64_t col = wins_div.div(idx);
         uint64_t rw = idx - col * wins_per_col;
         uint64_t row_base = rw * 64ull;
         uint64_t word_base = padded_word_start + (col << nu) + row_base;
@@ -1348,18 +1445,83 @@ __global__ void zc_round1_c_extract_kernel(
         pc1_b = f128_add(pc1_b, ghash_mul_karatsuba(eq_o, ch1_b));
     }
 
-    atomicXor((unsigned long long*)&d_raw_c0[lane].lo, pc0_a.lo);
-    atomicXor((unsigned long long*)&d_raw_c0[lane].hi, pc0_a.hi);
-    atomicXor((unsigned long long*)&d_raw_c0[lane + 32].lo, pc0_b.lo);
-    atomicXor((unsigned long long*)&d_raw_c0[lane + 32].hi, pc0_b.hi);
+    s_red[wid * 128 + lane] = pc0_a;
+    s_red[wid * 128 + lane + 32] = pc0_b;
+    s_red[wid * 128 + lane + 64] = pc1_a;
+    s_red[wid * 128 + lane + 96] = pc1_b;
+    __syncthreads();
 
-    atomicXor((unsigned long long*)&d_raw_c1[lane].lo, pc1_a.lo);
-    atomicXor((unsigned long long*)&d_raw_c1[lane].hi, pc1_a.hi);
-    atomicXor((unsigned long long*)&d_raw_c1[lane + 32].lo, pc1_b.lo);
-    atomicXor((unsigned long long*)&d_raw_c1[lane + 32].hi, pc1_b.hi);
+    if (wid == 0) {
+        F128 t0 = s_red[lane];
+        F128 t1 = s_red[lane + 32];
+#pragma unroll
+        for (int w = 1; w < W; w++) {
+            t0 = f128_add(t0, s_red[w * 128 + lane]);
+            t1 = f128_add(t1, s_red[w * 128 + lane + 32]);
+        }
+        atomicXor((unsigned long long*)&d_raw_c0[lane].lo, t0.lo);
+        atomicXor((unsigned long long*)&d_raw_c0[lane].hi, t0.hi);
+        atomicXor((unsigned long long*)&d_raw_c0[lane + 32].lo, t1.lo);
+        atomicXor((unsigned long long*)&d_raw_c0[lane + 32].hi, t1.hi);
+    }
+    if (wid == ((W >= 2) ? 1 : 0)) {
+        F128 t0 = s_red[64 + lane];
+        F128 t1 = s_red[96 + lane];
+#pragma unroll
+        for (int w = 1; w < W; w++) {
+            t0 = f128_add(t0, s_red[w * 128 + 64 + lane]);
+            t1 = f128_add(t1, s_red[w * 128 + 96 + lane]);
+        }
+        atomicXor((unsigned long long*)&d_raw_c1[lane].lo, t0.lo);
+        atomicXor((unsigned long long*)&d_raw_c1[lane].hi, t0.hi);
+        atomicXor((unsigned long long*)&d_raw_c1[lane + 32].lo, t1.lo);
+        atomicXor((unsigned long long*)&d_raw_c1[lane + 32].hi, t1.hi);
+    }
 }
 
 // ---- Round 2..m GPU Kernels (Pass 1 / Pass 2 + Sparse & Dense Tail) --------
+
+// 4-bit nibble LUT (16 * 16 = 256 F128s = 4 KiB SMEM vs 32 KiB 8-bit LUT -> 4x occupancy).
+__device__ __forceinline__ void zc_load_fold_nib_lut(
+    F128* __restrict__ s_nib,
+    const F128* __restrict__ d_fold_tab)
+{
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        int nib = i >> 4;
+        int val = i & 15;
+        int byte_idx = nib >> 1;
+        int tab_idx = (nib & 1) ? (val << 4) : val;
+        s_nib[i] = d_fold_tab[byte_idx * 256 + tab_idx];
+    }
+}
+
+__device__ __forceinline__ F128 zc_fold_row_lut4(
+    const F128* __restrict__ s_nib, const uint8_t* __restrict__ row8)
+{
+    F128 acc{0, 0};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        uint8_t b = row8[j];
+        F128 v0 = s_nib[(2 * j) * 16 + (b & 0xfu)];
+        F128 v1 = s_nib[(2 * j + 1) * 16 + (b >> 4)];
+        acc.lo ^= v0.lo ^ v1.lo;
+        acc.hi ^= v0.hi ^ v1.hi;
+    }
+    return acc;
+}
+
+__device__ __forceinline__ F128 zc_fold_u64_lut4(
+    const F128* __restrict__ s_nib, uint64_t w)
+{
+    F128 acc{0, 0};
+#pragma unroll
+    for (int n = 0; n < 16; n++) {
+        F128 v = s_nib[n * 16 + ((w >> (4 * n)) & 0xfu)];
+        acc.lo ^= v.lo;
+        acc.hi ^= v.hi;
+    }
+    return acc;
+}
 
 __device__ __forceinline__ F128 zc_fold_row_lut8(
     const F128* __restrict__ table, const uint8_t* __restrict__ row8)
@@ -1399,6 +1561,7 @@ __global__ void zc_pass1_round23_dense_kernel(
     uint32_t c0,
     uint32_t n_cols_chunk,
     uint32_t nu,
+    FastDivU64 groups_div,
     const F128* __restrict__ d_fold_tab,
     const F128* __restrict__ d_eq_lo,
     const F128* __restrict__ d_eq_hi,
@@ -1408,23 +1571,21 @@ __global__ void zc_pass1_round23_dense_kernel(
     F128* __restrict__ d_out_pinf,
     F128* __restrict__ d_out_w6)
 {
-    __shared__ F128 s_tab[8 * 256];
-    __shared__ F128 s_red[128];
-    for (int i = threadIdx.x; i < 8 * 256; i += blockDim.x) {
-        s_tab[i] = d_fold_tab[i];
-    }
+    __shared__ F128 s_nib[16 * 16]; // 4 KiB
+    __shared__ F128 s_wred[8][8];   // 1 KiB (up to 8 warps = 256 threads)
+    zc_load_fold_nib_lut(s_nib, d_fold_tab);
     __syncthreads();
 
     uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
     F256 p1_e{}, pi_e{}, p1_o{}, pi_o{}, w0{}, w1{}, w2{}, w3{};
 
-    uint64_t groups_per_col = (n_t + 1ull) >> 1;
+    uint64_t groups_per_col = groups_div.d;
     uint64_t total_groups = (uint64_t)n_cols_chunk * groups_per_col;
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
 
     for (uint64_t idx = tid; idx < total_groups; idx += stride) {
-        uint64_t c_rel = idx / groups_per_col;
+        uint64_t c_rel = groups_div.div(idx);
         uint64_t gu = idx - c_rel * groups_per_col;
         uint64_t col = (uint64_t)c0 + c_rel;
         uint64_t u = ((padded_word_start + (col << nu)) >> 1) + gu;
@@ -1435,20 +1596,20 @@ __global__ void zc_pass1_round23_dense_kernel(
 
         F128 wa0 = d_a_dense[q_base + row0];
         F128 wb0 = d_b_dense[q_base + row0];
-        F128 a0 = zc_fold_u64_lut8(s_tab, wa0.lo);
-        F128 a1 = zc_fold_u64_lut8(s_tab, wa0.hi);
-        F128 b0 = zc_fold_u64_lut8(s_tab, wb0.lo);
-        F128 b1 = zc_fold_u64_lut8(s_tab, wb0.hi);
+        F128 a0 = zc_fold_u64_lut4(s_nib, wa0.lo);
+        F128 a1 = zc_fold_u64_lut4(s_nib, wa0.hi);
+        F128 b0 = zc_fold_u64_lut4(s_nib, wb0.lo);
+        F128 b1 = zc_fold_u64_lut4(s_nib, wb0.hi);
 
         bool od_ok = (row1 < n_t);
         F128 a2{0, 0}, a3{0, 0}, b2{0, 0}, b3{0, 0};
         if (od_ok) {
             F128 wa1 = d_a_dense[q_base + row1];
             F128 wb1 = d_b_dense[q_base + row1];
-            a2 = zc_fold_u64_lut8(s_tab, wa1.lo);
-            a3 = zc_fold_u64_lut8(s_tab, wa1.hi);
-            b2 = zc_fold_u64_lut8(s_tab, wb1.lo);
-            b3 = zc_fold_u64_lut8(s_tab, wb1.hi);
+            a2 = zc_fold_u64_lut4(s_nib, wa1.lo);
+            a3 = zc_fold_u64_lut4(s_nib, wa1.hi);
+            b2 = zc_fold_u64_lut4(s_nib, wb1.lo);
+            b3 = zc_fold_u64_lut4(s_nib, wb1.hi);
         }
 
         F128 wt = ghash_mul_karatsuba(d_eq_lo[po & lo_mask], d_eq_hi[po >> n_lo_bits]);
@@ -1471,24 +1632,28 @@ __global__ void zc_pass1_round23_dense_kernel(
         f256_xor(w3, mul_unreduced_karatsuba(f128_add(e_aw, o_aw), f128_add(e_b, o_b)));
     }
 
-    int tx = threadIdx.x;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_warps = blockDim.x >> 5;
     F128 vals[8] = {
         f256_reduce(p1_e), f256_reduce(pi_e),
         f256_reduce(p1_o), f256_reduce(pi_o),
         f256_reduce(w0), f256_reduce(w1), f256_reduce(w2), f256_reduce(w3)
     };
-    F128 acc8[8]{};
+#pragma unroll
     for (int k = 0; k < 8; k++) {
-        __syncthreads();
-        s_red[tx] = vals[k];
-        __syncthreads();
-        for (int s = 64; s > 0; s >>= 1) {
-            if (tx < s) s_red[tx] = f128_add(s_red[tx], s_red[tx + s]);
-            __syncthreads();
-        }
-        if (tx == 0) acc8[k] = s_red[0];
+        F128 vr = zc_warp_xor_reduce(vals[k]);
+        if (lane == 0) s_wred[k][wid] = vr;
     }
-    if (tx == 0) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        F128 acc8[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            F128 s = s_wred[k][0];
+            for (int w = 1; w < n_warps; w++) s = f128_add(s, s_wred[k][w]);
+            acc8[k] = s;
+        }
         F128 pe1 = acc8[0], pei = acc8[1];
         F128 po1 = acc8[2], poi = acc8[3];
         F128 m1 = f128_add(ghash_mul_karatsuba(kappa, pe1), po1);
@@ -1517,6 +1682,7 @@ __global__ void zc_pass2_fold4_dense_kernel(
     uint32_t c0,
     uint32_t n_cols_chunk,
     uint32_t nu,
+    FastDivU64 pairs_div,
     const uint64_t* __restrict__ d_col_dst_base,
     const F128* __restrict__ d_fold_tab,
     F128 l0, F128 l1, F128 l2, F128 l3,
@@ -1528,16 +1694,23 @@ __global__ void zc_pass2_fold4_dense_kernel(
     F128* __restrict__ d_m4_1,
     F128* __restrict__ d_m4_inf)
 {
-    __shared__ F128 s_tab[8 * 256];
-    __shared__ F128 s_m1[128];
-    __shared__ F128 s_mi[128];
-    for (int i = threadIdx.x; i < 8 * 256; i += blockDim.x) {
-        s_tab[i] = d_fold_tab[i];
+    __shared__ F128 s_nib4[4][256]; // 16 KiB pre-scaled 4-bit nibble LUTs for l0..l3
+    __shared__ F128 s_wred[2][8];   // 256 B
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        int nib = i >> 4;
+        int val = i & 15;
+        int byte_idx = nib >> 1;
+        int tab_idx = (nib & 1) ? (val << 4) : val;
+        F128 base = d_fold_tab[byte_idx * 256 + tab_idx];
+        s_nib4[0][i] = ghash_mul_karatsuba(l0, base);
+        s_nib4[1][i] = ghash_mul_karatsuba(l1, base);
+        s_nib4[2][i] = ghash_mul_karatsuba(l2, base);
+        s_nib4[3][i] = ghash_mul_karatsuba(l3, base);
     }
     __syncthreads();
 
     uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
-    uint64_t pairs_per_col = (n_t + 3ull) >> 2;
+    uint64_t pairs_per_col = pairs_div.d;
     uint64_t total_pairs = (uint64_t)n_cols_chunk * pairs_per_col;
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
@@ -1551,28 +1724,20 @@ __global__ void zc_pass2_fold4_dense_kernel(
         }
         F128 wa0 = d_a_dense[q_base + r0];
         F128 wb0 = d_b_dense[q_base + r0];
-        F128 a0 = zc_fold_u64_lut8(s_tab, wa0.lo);
-        F128 a1 = zc_fold_u64_lut8(s_tab, wa0.hi);
-        F128 b0 = zc_fold_u64_lut8(s_tab, wb0.lo);
-        F128 b1 = zc_fold_u64_lut8(s_tab, wb0.hi);
-        F128 sa = f128_add(ghash_mul_karatsuba(l0, a0), ghash_mul_karatsuba(l1, a1));
-        F128 sb = f128_add(ghash_mul_karatsuba(l0, b0), ghash_mul_karatsuba(l1, b1));
+        F128 sa = f128_add(zc_fold_u64_lut4(s_nib4[0], wa0.lo), zc_fold_u64_lut4(s_nib4[1], wa0.hi));
+        F128 sb = f128_add(zc_fold_u64_lut4(s_nib4[0], wb0.lo), zc_fold_u64_lut4(s_nib4[1], wb0.hi));
         if (r0 + 1ull < n_t) {
             F128 wa1 = d_a_dense[q_base + r0 + 1ull];
             F128 wb1 = d_b_dense[q_base + r0 + 1ull];
-            F128 a2 = zc_fold_u64_lut8(s_tab, wa1.lo);
-            F128 a3 = zc_fold_u64_lut8(s_tab, wa1.hi);
-            F128 b2 = zc_fold_u64_lut8(s_tab, wb1.lo);
-            F128 b3 = zc_fold_u64_lut8(s_tab, wb1.hi);
-            sa = f128_add(sa, f128_add(ghash_mul_karatsuba(l2, a2), ghash_mul_karatsuba(l3, a3)));
-            sb = f128_add(sb, f128_add(ghash_mul_karatsuba(l2, b2), ghash_mul_karatsuba(l3, b3)));
+            sa = f128_add(sa, f128_add(zc_fold_u64_lut4(s_nib4[2], wa1.lo), zc_fold_u64_lut4(s_nib4[3], wa1.hi)));
+            sb = f128_add(sb, f128_add(zc_fold_u64_lut4(s_nib4[2], wb1.lo), zc_fold_u64_lut4(s_nib4[3], wb1.hi)));
         }
         out_a = sa;
         out_b = sb;
     };
 
     for (uint64_t idx = tid; idx < total_pairs; idx += stride) {
-        uint64_t c_rel = idx / pairs_per_col;
+        uint64_t c_rel = pairs_div.div(idx);
         uint64_t kp = idx - c_rel * pairs_per_col;
         uint64_t col = (uint64_t)c0 + c_rel;
         uint64_t p = ((padded_word_start + (col << nu)) >> 2) + kp;
@@ -1595,22 +1760,26 @@ __global__ void zc_pass2_fold4_dense_kernel(
                              ew, ghash_mul_karatsuba(f128_add(ae, ao), f128_add(be, bo))));
     }
 
-    int tx = threadIdx.x;
-    s_m1[tx] = f256_reduce(m1_acc);
-    s_mi[tx] = f256_reduce(mi_acc);
-    __syncthreads();
-    for (int s = 64; s > 0; s >>= 1) {
-        if (tx < s) {
-            s_m1[tx] = f128_add(s_m1[tx], s_m1[tx + s]);
-            s_mi[tx] = f128_add(s_mi[tx], s_mi[tx + s]);
-        }
-        __syncthreads();
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_warps = blockDim.x >> 5;
+    F128 r1 = zc_warp_xor_reduce(f256_reduce(m1_acc));
+    F128 ri = zc_warp_xor_reduce(f256_reduce(mi_acc));
+    if (lane == 0) {
+        s_wred[0][wid] = r1;
+        s_wred[1][wid] = ri;
     }
-    if (tx == 0) {
-        atomicXor((unsigned long long*)&d_m4_1->lo, s_m1[0].lo);
-        atomicXor((unsigned long long*)&d_m4_1->hi, s_m1[0].hi);
-        atomicXor((unsigned long long*)&d_m4_inf->lo, s_mi[0].lo);
-        atomicXor((unsigned long long*)&d_m4_inf->hi, s_mi[0].hi);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        F128 sm1 = s_wred[0][0], smi = s_wred[1][0];
+        for (int w = 1; w < n_warps; w++) {
+            sm1 = f128_add(sm1, s_wred[0][w]);
+            smi = f128_add(smi, s_wred[1][w]);
+        }
+        atomicXor((unsigned long long*)&d_m4_1->lo, sm1.lo);
+        atomicXor((unsigned long long*)&d_m4_1->hi, sm1.hi);
+        atomicXor((unsigned long long*)&d_m4_inf->lo, smi.lo);
+        atomicXor((unsigned long long*)&d_m4_inf->hi, smi.hi);
     }
 }
 
@@ -1620,32 +1789,31 @@ __global__ void zc_round2_fold_dense_kernel(
     const F128* __restrict__ d_a_dense,
     const F128* __restrict__ d_b_dense,
     uint64_t dense_base,
-    uint64_t n_t,
+    FastDivU64 nt_div,
     uint32_t n_cols_chunk,
     const uint64_t* __restrict__ d_col_dst_base,
     const F128* __restrict__ d_fold_tab,
     F128* __restrict__ d_a_out,
     F128* __restrict__ d_b_out)
 {
-    __shared__ F128 s_tab[8 * 256];
-    for (int i = threadIdx.x; i < 8 * 256; i += blockDim.x) {
-        s_tab[i] = d_fold_tab[i];
-    }
+    __shared__ F128 s_nib[16 * 16];
+    zc_load_fold_nib_lut(s_nib, d_fold_tab);
     __syncthreads();
 
+    uint64_t n_t = nt_div.d;
     uint64_t total_words = (uint64_t)n_cols_chunk * n_t;
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
     for (uint64_t idx = tid; idx < total_words; idx += stride) {
-        uint64_t c_rel = idx / n_t;
+        uint64_t c_rel = nt_div.div(idx);
         uint64_t row = idx - c_rel * n_t;
         F128 wa = d_a_dense[dense_base + idx];
         F128 wb = d_b_dense[dense_base + idx];
         uint64_t dst = d_col_dst_base[c_rel] + 2ull * row;
-        d_a_out[dst] = zc_fold_u64_lut8(s_tab, wa.lo);
-        d_a_out[dst + 1] = zc_fold_u64_lut8(s_tab, wa.hi);
-        d_b_out[dst] = zc_fold_u64_lut8(s_tab, wb.lo);
-        d_b_out[dst + 1] = zc_fold_u64_lut8(s_tab, wb.hi);
+        d_a_out[dst] = zc_fold_u64_lut4(s_nib, wa.lo);
+        d_a_out[dst + 1] = zc_fold_u64_lut4(s_nib, wa.hi);
+        d_b_out[dst] = zc_fold_u64_lut4(s_nib, wb.lo);
+        d_b_out[dst + 1] = zc_fold_u64_lut4(s_nib, wb.hi);
     }
 }
 
@@ -1670,12 +1838,9 @@ __global__ void zc_pass1_round23_tile_kernel(
     F128* __restrict__ d_out_pinf,
     F128* __restrict__ d_out_w6)
 {
-    __shared__ F128 s_tab[8 * 256]; // 32 KiB
-    __shared__ F128 s_red[128];     // 2 KiB (total 34 KiB <= 48 KiB limit)
-    // Actually 128 threads/block: s_tab = 32 KiB, s_red = 128 * 8 * 16 = 16 KiB -> 48 KiB total (fits cleanly)!
-    for (int i = threadIdx.x; i < 8 * 256; i += blockDim.x) {
-        s_tab[i] = d_fold_tab[i];
-    }
+    __shared__ F128 s_nib[16 * 16]; // 4 KiB
+    __shared__ F128 s_wred[8][8];   // 1 KiB
+    zc_load_fold_nib_lut(s_nib, d_fold_tab);
     __syncthreads();
 
     uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
@@ -1705,17 +1870,17 @@ __global__ void zc_pass1_round23_tile_kernel(
         F128 a2{0, 0}, a3{0, 0}, b2{0, 0}, b3{0, 0};
         if (ev_ok) {
             uint64_t x0 = 4ull * lu;
-            a0 = zc_fold_row_lut8(s_tab, a_packed + x0 * 8ull);
-            a1 = zc_fold_row_lut8(s_tab, a_packed + (x0 + 1ull) * 8ull);
-            b0 = zc_fold_row_lut8(s_tab, b_packed + x0 * 8ull);
-            b1 = zc_fold_row_lut8(s_tab, b_packed + (x0 + 1ull) * 8ull);
+            a0 = zc_fold_row_lut4(s_nib, a_packed + x0 * 8ull);
+            a1 = zc_fold_row_lut4(s_nib, a_packed + (x0 + 1ull) * 8ull);
+            b0 = zc_fold_row_lut4(s_nib, b_packed + x0 * 8ull);
+            b1 = zc_fold_row_lut4(s_nib, b_packed + (x0 + 1ull) * 8ull);
         }
         if (od_ok) {
             uint64_t x2 = 4ull * lu + 2ull;
-            a2 = zc_fold_row_lut8(s_tab, a_packed + x2 * 8ull);
-            a3 = zc_fold_row_lut8(s_tab, a_packed + (x2 + 1ull) * 8ull);
-            b2 = zc_fold_row_lut8(s_tab, b_packed + x2 * 8ull);
-            b3 = zc_fold_row_lut8(s_tab, b_packed + (x2 + 1ull) * 8ull);
+            a2 = zc_fold_row_lut4(s_nib, a_packed + x2 * 8ull);
+            a3 = zc_fold_row_lut4(s_nib, a_packed + (x2 + 1ull) * 8ull);
+            b2 = zc_fold_row_lut4(s_nib, b_packed + x2 * 8ull);
+            b3 = zc_fold_row_lut4(s_nib, b_packed + (x2 + 1ull) * 8ull);
         }
         F128 wt = ghash_mul_karatsuba(d_eq_lo[po & lo_mask], d_eq_hi[po >> n_lo_bits]);
         F128 a0w = ghash_mul_karatsuba(wt, a0);
@@ -1739,24 +1904,28 @@ __global__ void zc_pass1_round23_tile_kernel(
         f256_xor(w3, mul_unreduced_karatsuba(f128_add(e_aw, o_aw), f128_add(e_b, o_b)));
     }
 
-    int tx = threadIdx.x;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_warps = blockDim.x >> 5;
     F128 vals[8] = {
         f256_reduce(p1_e), f256_reduce(pi_e),
         f256_reduce(p1_o), f256_reduce(pi_o),
         f256_reduce(w0), f256_reduce(w1), f256_reduce(w2), f256_reduce(w3)
     };
-    F128 acc8[8]{};
+#pragma unroll
     for (int k = 0; k < 8; k++) {
-        __syncthreads();
-        s_red[tx] = vals[k];
-        __syncthreads();
-        for (int s = 64; s > 0; s >>= 1) {
-            if (tx < s) s_red[tx] = f128_add(s_red[tx], s_red[tx + s]);
-            __syncthreads();
-        }
-        if (tx == 0) acc8[k] = s_red[0];
+        F128 vr = zc_warp_xor_reduce(vals[k]);
+        if (lane == 0) s_wred[k][wid] = vr;
     }
-    if (tx == 0) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        F128 acc8[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            F128 s = s_wred[k][0];
+            for (int w = 1; w < n_warps; w++) s = f128_add(s, s_wred[k][w]);
+            acc8[k] = s;
+        }
         F128 pe1 = acc8[0], pei = acc8[1];
         F128 po1 = acc8[2], poi = acc8[3];
         F128 m1 = f128_add(ghash_mul_karatsuba(kappa, pe1), po1);
@@ -1797,12 +1966,9 @@ __global__ void zc_pass2_fold4_tile_kernel(
     F128* __restrict__ d_m4_1,
     F128* __restrict__ d_m4_inf)
 {
-    __shared__ F128 s_tab[8 * 256];
-    __shared__ F128 s_m1[128];
-    __shared__ F128 s_mi[128];
-    for (int i = threadIdx.x; i < 8 * 256; i += blockDim.x) {
-        s_tab[i] = d_fold_tab[i];
-    }
+    __shared__ F128 s_nib[16 * 16]; // 4 KiB
+    __shared__ F128 s_wred[2][8];   // 256 B
+    zc_load_fold_nib_lut(s_nib, d_fold_tab);
     __syncthreads();
 
     uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
@@ -1825,14 +1991,14 @@ __global__ void zc_pass2_fold4_tile_kernel(
         uint64_t local_g = g - group_tile_start;
         const uint8_t* ap = a_packed + local_g * 32ull;
         const uint8_t* bp = b_packed + local_g * 32ull;
-        F128 a0 = zc_fold_row_lut8(s_tab, ap + 0);
-        F128 a1 = zc_fold_row_lut8(s_tab, ap + 8);
-        F128 a2 = zc_fold_row_lut8(s_tab, ap + 16);
-        F128 a3 = zc_fold_row_lut8(s_tab, ap + 24);
-        F128 b0 = zc_fold_row_lut8(s_tab, bp + 0);
-        F128 b1 = zc_fold_row_lut8(s_tab, bp + 8);
-        F128 b2 = zc_fold_row_lut8(s_tab, bp + 16);
-        F128 b3 = zc_fold_row_lut8(s_tab, bp + 24);
+        F128 a0 = zc_fold_row_lut4(s_nib, ap + 0);
+        F128 a1 = zc_fold_row_lut4(s_nib, ap + 8);
+        F128 a2 = zc_fold_row_lut4(s_nib, ap + 16);
+        F128 a3 = zc_fold_row_lut4(s_nib, ap + 24);
+        F128 b0 = zc_fold_row_lut4(s_nib, bp + 0);
+        F128 b1 = zc_fold_row_lut4(s_nib, bp + 8);
+        F128 b2 = zc_fold_row_lut4(s_nib, bp + 16);
+        F128 b3 = zc_fold_row_lut4(s_nib, bp + 24);
 
         out_a = f128_add(f128_add(ghash_mul_karatsuba(l0, a0), ghash_mul_karatsuba(l1, a1)),
                          f128_add(ghash_mul_karatsuba(l2, a2), ghash_mul_karatsuba(l3, a3)));
@@ -1846,7 +2012,6 @@ __global__ void zc_pass2_fold4_tile_kernel(
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
 
     F256 m1_acc{}, mi_acc{};
-    // Binary search first pair_cover interval >= p_tile_start
     uint32_t iv0 = 0, iv1 = num_pair_cover;
     while (iv0 < iv1) {
         uint32_t mid = iv0 + ((iv1 - iv0) >> 1);
@@ -1897,22 +2062,26 @@ __global__ void zc_pass2_fold4_tile_kernel(
                              ew, ghash_mul_karatsuba(f128_add(ae, ao), f128_add(be, bo))));
     }
 
-    int tx = threadIdx.x;
-    s_m1[tx] = f256_reduce(m1_acc);
-    s_mi[tx] = f256_reduce(mi_acc);
-    __syncthreads();
-    for (int s = 64; s > 0; s >>= 1) {
-        if (tx < s) {
-            s_m1[tx] = f128_add(s_m1[tx], s_m1[tx + s]);
-            s_mi[tx] = f128_add(s_mi[tx], s_mi[tx + s]);
-        }
-        __syncthreads();
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_warps = blockDim.x >> 5;
+    F128 r1 = zc_warp_xor_reduce(f256_reduce(m1_acc));
+    F128 ri = zc_warp_xor_reduce(f256_reduce(mi_acc));
+    if (lane == 0) {
+        s_wred[0][wid] = r1;
+        s_wred[1][wid] = ri;
     }
-    if (tx == 0) {
-        atomicXor((unsigned long long*)&d_m4_1->lo, s_m1[0].lo);
-        atomicXor((unsigned long long*)&d_m4_1->hi, s_m1[0].hi);
-        atomicXor((unsigned long long*)&d_m4_inf->lo, s_mi[0].lo);
-        atomicXor((unsigned long long*)&d_m4_inf->hi, s_mi[0].hi);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        F128 sm1 = s_wred[0][0], smi = s_wred[1][0];
+        for (int w = 1; w < n_warps; w++) {
+            sm1 = f128_add(sm1, s_wred[0][w]);
+            smi = f128_add(smi, s_wred[1][w]);
+        }
+        atomicXor((unsigned long long*)&d_m4_1->lo, sm1.lo);
+        atomicXor((unsigned long long*)&d_m4_1->hi, sm1.hi);
+        atomicXor((unsigned long long*)&d_m4_inf->lo, smi.lo);
+        atomicXor((unsigned long long*)&d_m4_inf->hi, smi.hi);
     }
 }
 
@@ -1931,10 +2100,8 @@ __global__ void zc_round2_fold_tile_kernel(
     F128* __restrict__ d_a_out,
     F128* __restrict__ d_b_out)
 {
-    __shared__ F128 s_tab[8 * 256];
-    for (int i = threadIdx.x; i < 8 * 256; i += blockDim.x) {
-        s_tab[i] = d_fold_tab[i];
-    }
+    __shared__ F128 s_nib[16 * 16];
+    zc_load_fold_nib_lut(s_nib, d_fold_tab);
     __syncthreads();
 
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1977,15 +2144,14 @@ __global__ void zc_round2_fold_tile_kernel(
             }
         }
         uint64_t local_y = y - elem_tile_start;
-        d_a_out[slot] = zc_fold_row_lut8(s_tab, a_packed + local_y * 8ull);
-        d_b_out[slot] = zc_fold_row_lut8(s_tab, b_packed + local_y * 8ull);
+        d_a_out[slot] = zc_fold_row_lut4(s_nib, a_packed + local_y * 8ull);
+        d_b_out[slot] = zc_fold_row_lut4(s_nib, b_packed + local_y * 8ull);
     }
 }
 
 // Sparse pair-fold + next-round message over `LiveLayout` `st_in` -> `st_out` (with `pair_cover_out`).
-// Each output pair `p in pair_cover_out` reads `(2p, 2p+1)` in `st_in`, folds with `rho` to `(a0_out, a1_out)`,
-// `(b0_out, b1_out)` stored at `st_out` (`[2*s, 2*e)` for `pair_cover_out`), AND accumulates next-round
-// `(m1, minf)` if `emit_msg` is true.
+// Uses warp-uniform interval lookup: interior warps do 0-1 search per warp and direct indexed loads
+// for y0..y0+3 (eliminating the 5 per-thread binary searches!).
 template <int Tag = 0>
 __global__ void zc_sparse_fold_and_msg_kernel(
     const F128* __restrict__ d_a_in,
@@ -2007,86 +2173,151 @@ __global__ void zc_sparse_fold_and_msg_kernel(
     F128* __restrict__ d_m1,
     F128* __restrict__ d_mi)
 {
-    __shared__ F128 s_m1[256];
-    __shared__ F128 s_mi[256];
-
-    auto load_in = [&](uint64_t y, F128& a_val, F128& b_val) {
-        uint32_t lo = 0, hi = num_in_ivs;
-        while (lo < hi) {
-            uint32_t mid = lo + ((hi - lo) >> 1);
-            if (d_in_ivs[mid].end <= y) lo = mid + 1;
-            else hi = mid;
-        }
-        if (lo < num_in_ivs && d_in_ivs[lo].start <= y) {
-            uint64_t slot = d_in_offs[lo] + (y - d_in_ivs[lo].start);
-            a_val = d_a_in[slot];
-            b_val = d_b_in[slot];
-        } else {
-            a_val = F128{0, 0};
-            b_val = F128{0, 0};
-        }
-    };
+    __shared__ F128 s_wred[2][8];
 
     uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
     F256 m1_acc{}, mi_acc{};
-    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
 
-    for (uint64_t k = tid; k < total_out_pairs; k += stride) {
-        // Binary search pair p in d_out_pair_cover using d_out_offs[iv] == 2 * prefix_pairs[iv]
-        uint32_t lo = 0, hi = num_out_pairs_ivs;
-        uint64_t target2 = 2ull * k;
-        while (lo + 1u < hi) {
-            uint32_t mid = lo + ((hi - lo) >> 1);
-            if (d_out_offs[mid] <= target2) lo = mid;
-            else hi = mid;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    uint64_t warp_id = ((uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x) >> 5;
+    uint64_t num_warps_grid = ((uint64_t)gridDim.x * (uint64_t)blockDim.x) >> 5;
+    uint64_t total_warps_work = (total_out_pairs + 31ull) >> 5;
+
+    for (uint64_t w = warp_id; w < total_warps_work; w += num_warps_grid) {
+        uint64_t k_base = w << 5;
+        uint64_t k_last = (k_base + 31ull < total_out_pairs) ? (k_base + 31ull) : (total_out_pairs - 1ull);
+        uint64_t k = k_base + (uint64_t)lane;
+        bool active = (k < total_out_pairs);
+
+        uint32_t out_iv_q = 0u;
+        if (lane == 0 || lane == 1) {
+            uint64_t t2 = 2ull * ((lane == 0) ? k_base : k_last);
+            uint32_t lo = 0u, hi = num_out_pairs_ivs;
+            while (lo + 1u < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                if (d_out_offs[mid] <= t2) lo = mid;
+                else hi = mid;
+            }
+            out_iv_q = lo;
         }
-        uint64_t rem = k - (d_out_offs[lo] >> 1);
-        uint64_t p = d_out_pair_cover[lo].start + rem;
-        uint64_t dst_slot = target2;
+        uint32_t out_iv0 = __shfl_sync(0xffffffffu, out_iv_q, 0);
+        uint32_t out_iv1 = __shfl_sync(0xffffffffu, out_iv_q, 1);
 
-        F128 a00, b00, a01, b01, a10, b10, a11, b11;
-        uint64_t y0 = 4ull * p;
-        load_in(y0 + 0ull, a00, b00);
-        load_in(y0 + 1ull, a01, b01);
-        load_in(y0 + 2ull, a10, b10);
-        load_in(y0 + 3ull, a11, b11);
+        uint64_t p = 0ull;
+        if (out_iv0 == out_iv1) {
+            p = d_out_pair_cover[out_iv0].start + (k - (d_out_offs[out_iv0] >> 1));
+        } else if (active) {
+            uint64_t t2 = 2ull * k;
+            uint32_t lo = out_iv0, hi = out_iv1 + 1u;
+            while (lo + 1u < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                if (d_out_offs[mid] <= t2) lo = mid;
+                else hi = mid;
+            }
+            p = d_out_pair_cover[lo].start + (k - (d_out_offs[lo] >> 1));
+        }
 
-        F128 ae = f128_add(a00, ghash_mul_karatsuba(rho, f128_add(a00, a01)));
-        F128 be = f128_add(b00, ghash_mul_karatsuba(rho, f128_add(b00, b01)));
-        F128 ao = f128_add(a10, ghash_mul_karatsuba(rho, f128_add(a10, a11)));
-        F128 bo = f128_add(b10, ghash_mul_karatsuba(rho, f128_add(b10, b11)));
+        bool in_fast = false;
+        uint64_t in_iv_start = 0ull, in_iv_off = 0ull;
+        if (out_iv0 == out_iv1 && num_in_ivs > 0u) {
+            uint64_t p_first = d_out_pair_cover[out_iv0].start + (k_base - (d_out_offs[out_iv0] >> 1));
+            uint64_t y_first = 4ull * p_first;
+            uint64_t y_end_req = 4ull * (p_first + (k_last - k_base)) + 4ull;
+            uint32_t in_iv_q = 0u;
+            if (lane == 0) {
+                uint32_t lo = 0u, hi = num_in_ivs;
+                while (lo < hi) {
+                    uint32_t mid = lo + ((hi - lo) >> 1);
+                    if (d_in_ivs[mid].end <= y_first) lo = mid + 1u;
+                    else hi = mid;
+                }
+                in_iv_q = lo;
+            }
+            uint32_t in_iv = __shfl_sync(0xffffffffu, in_iv_q, 0);
+            if (in_iv < num_in_ivs) {
+                uint64_t ivs = d_in_ivs[in_iv].start;
+                uint64_t ive = d_in_ivs[in_iv].end;
+                if (ivs <= y_first && y_end_req <= ive) {
+                    in_fast = true;
+                    in_iv_start = ivs;
+                    in_iv_off = d_in_offs[in_iv];
+                }
+            }
+        }
 
-        d_a_out[dst_slot] = ae;
-        d_a_out[dst_slot + 1] = ao;
-        d_b_out[dst_slot] = be;
-        d_b_out[dst_slot + 1] = bo;
+        if (active) {
+            F128 a00, b00, a01, b01, a10, b10, a11, b11;
+            uint64_t y0 = 4ull * p;
+            if (in_fast) {
+                uint64_t base_slot = in_iv_off + (y0 - in_iv_start);
+                a00 = d_a_in[base_slot + 0ull]; b00 = d_b_in[base_slot + 0ull];
+                a01 = d_a_in[base_slot + 1ull]; b01 = d_b_in[base_slot + 1ull];
+                a10 = d_a_in[base_slot + 2ull]; b10 = d_b_in[base_slot + 2ull];
+                a11 = d_a_in[base_slot + 3ull]; b11 = d_b_in[base_slot + 3ull];
+            } else {
+                uint32_t lo = 0u, hi = num_in_ivs;
+                while (lo < hi) {
+                    uint32_t mid = lo + ((hi - lo) >> 1);
+                    if (d_in_ivs[mid].end <= y0) lo = mid + 1u;
+                    else hi = mid;
+                }
+                auto load_step = [&](uint64_t y, F128& av, F128& bv) {
+                    while (lo < num_in_ivs && d_in_ivs[lo].end <= y) lo++;
+                    if (lo < num_in_ivs && d_in_ivs[lo].start <= y) {
+                        uint64_t slot = d_in_offs[lo] + (y - d_in_ivs[lo].start);
+                        av = d_a_in[slot];
+                        bv = d_b_in[slot];
+                    } else {
+                        av = F128{0, 0};
+                        bv = F128{0, 0};
+                    }
+                };
+                load_step(y0 + 0ull, a00, b00);
+                load_step(y0 + 1ull, a01, b01);
+                load_step(y0 + 2ull, a10, b10);
+                load_step(y0 + 3ull, a11, b11);
+            }
 
-        if (emit_msg) {
-            F128 ew = ghash_mul_karatsuba(d_eq_lo[p & lo_mask], d_eq_hi[p >> n_lo_bits]);
-            f256_xor(m1_acc, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(ao, bo)));
-            f256_xor(mi_acc, mul_unreduced_karatsuba(
-                                 ew, ghash_mul_karatsuba(f128_add(ae, ao), f128_add(be, bo))));
+            F128 ae = f128_add(a00, ghash_mul_karatsuba(rho, f128_add(a00, a01)));
+            F128 be = f128_add(b00, ghash_mul_karatsuba(rho, f128_add(b00, b01)));
+            F128 ao = f128_add(a10, ghash_mul_karatsuba(rho, f128_add(a10, a11)));
+            F128 bo = f128_add(b10, ghash_mul_karatsuba(rho, f128_add(b10, b11)));
+
+            uint64_t dst_slot = 2ull * k;
+            d_a_out[dst_slot] = ae;
+            d_a_out[dst_slot + 1] = ao;
+            d_b_out[dst_slot] = be;
+            d_b_out[dst_slot + 1] = bo;
+
+            if (emit_msg) {
+                F128 ew = ghash_mul_karatsuba(d_eq_lo[p & lo_mask], d_eq_hi[p >> n_lo_bits]);
+                f256_xor(m1_acc, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(ao, bo)));
+                f256_xor(mi_acc, mul_unreduced_karatsuba(
+                                     ew, ghash_mul_karatsuba(f128_add(ae, ao), f128_add(be, bo))));
+            }
         }
     }
 
     if (emit_msg) {
-        int tx = threadIdx.x;
-        s_m1[tx] = f256_reduce(m1_acc);
-        s_mi[tx] = f256_reduce(mi_acc);
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tx < s) {
-                s_m1[tx] = f128_add(s_m1[tx], s_m1[tx + s]);
-                s_mi[tx] = f128_add(s_mi[tx], s_mi[tx + s]);
-            }
-            __syncthreads();
+        int n_warps = blockDim.x >> 5;
+        F128 r1 = zc_warp_xor_reduce(f256_reduce(m1_acc));
+        F128 ri = zc_warp_xor_reduce(f256_reduce(mi_acc));
+        if (lane == 0) {
+            s_wred[0][wid] = r1;
+            s_wred[1][wid] = ri;
         }
-        if (tx == 0) {
-            atomicXor((unsigned long long*)&d_m1->lo, s_m1[0].lo);
-            atomicXor((unsigned long long*)&d_m1->hi, s_m1[0].hi);
-            atomicXor((unsigned long long*)&d_mi->lo, s_mi[0].lo);
-            atomicXor((unsigned long long*)&d_mi->hi, s_mi[0].hi);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            F128 sm1 = s_wred[0][0], smi = s_wred[1][0];
+            for (int w = 1; w < n_warps; w++) {
+                sm1 = f128_add(sm1, s_wred[0][w]);
+                smi = f128_add(smi, s_wred[1][w]);
+            }
+            atomicXor((unsigned long long*)&d_m1->lo, sm1.lo);
+            atomicXor((unsigned long long*)&d_m1->hi, sm1.hi);
+            atomicXor((unsigned long long*)&d_mi->lo, smi.lo);
+            atomicXor((unsigned long long*)&d_mi->hi, smi.hi);
         }
     }
 }
@@ -2128,8 +2359,7 @@ __global__ void zc_dense_msg_kernel(
     F128* __restrict__ d_m1,
     F128* __restrict__ d_mi)
 {
-    __shared__ F128 s_m1[256];
-    __shared__ F128 s_mi[256];
+    __shared__ F128 s_wred[2][8];
     uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
     F256 m1_acc{}, mi_acc{};
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2142,22 +2372,90 @@ __global__ void zc_dense_msg_kernel(
         f256_xor(mi_acc, mul_unreduced_karatsuba(
                              ew, ghash_mul_karatsuba(f128_add(a0, a1), f128_add(b0, b1))));
     }
-    int tx = threadIdx.x;
-    s_m1[tx] = f256_reduce(m1_acc);
-    s_mi[tx] = f256_reduce(mi_acc);
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tx < s) {
-            s_m1[tx] = f128_add(s_m1[tx], s_m1[tx + s]);
-            s_mi[tx] = f128_add(s_mi[tx], s_mi[tx + s]);
-        }
-        __syncthreads();
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_warps = blockDim.x >> 5;
+    F128 r1 = zc_warp_xor_reduce(f256_reduce(m1_acc));
+    F128 ri = zc_warp_xor_reduce(f256_reduce(mi_acc));
+    if (lane == 0) {
+        s_wred[0][wid] = r1;
+        s_wred[1][wid] = ri;
     }
-    if (tx == 0) {
-        atomicXor((unsigned long long*)&d_m1->lo, s_m1[0].lo);
-        atomicXor((unsigned long long*)&d_m1->hi, s_m1[0].hi);
-        atomicXor((unsigned long long*)&d_mi->lo, s_mi[0].lo);
-        atomicXor((unsigned long long*)&d_mi->hi, s_mi[0].hi);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        F128 sm1 = s_wred[0][0], smi = s_wred[1][0];
+        for (int w = 1; w < n_warps; w++) {
+            sm1 = f128_add(sm1, s_wred[0][w]);
+            smi = f128_add(smi, s_wred[1][w]);
+        }
+        atomicXor((unsigned long long*)&d_m1->lo, sm1.lo);
+        atomicXor((unsigned long long*)&d_m1->hi, sm1.hi);
+        atomicXor((unsigned long long*)&d_mi->lo, smi.lo);
+        atomicXor((unsigned long long*)&d_mi->hi, smi.hi);
+    }
+}
+
+// Fused dense fold + next-round message out-of-place: reads 4 inputs (4p..4p+3),
+// writes 2 folded outputs (2p, 2p+1), and accumulates (m1, mi) in ONE pass (2x less traffic!).
+template <int Tag = 0>
+__global__ void zc_dense_fold_and_msg_oop_kernel(
+    const F128* __restrict__ d_a_in,
+    const F128* __restrict__ d_b_in,
+    F128 rho,
+    const F128* __restrict__ d_eq_lo,
+    const F128* __restrict__ d_eq_hi,
+    uint32_t n_lo_bits,
+    uint64_t n_pairs,
+    F128* __restrict__ d_a_out,
+    F128* __restrict__ d_b_out,
+    F128* __restrict__ d_m1,
+    F128* __restrict__ d_mi)
+{
+    __shared__ F128 s_wred[2][8];
+    uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
+    F256 m1_acc{}, mi_acc{};
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t p = tid; p < n_pairs; p += stride) {
+        uint64_t base = 4ull * p;
+        F128 a00 = d_a_in[base + 0ull], a01 = d_a_in[base + 1ull];
+        F128 a10 = d_a_in[base + 2ull], a11 = d_a_in[base + 3ull];
+        F128 b00 = d_b_in[base + 0ull], b01 = d_b_in[base + 1ull];
+        F128 b10 = d_b_in[base + 2ull], b11 = d_b_in[base + 3ull];
+        F128 ae = f128_add(a00, ghash_mul_karatsuba(rho, f128_add(a00, a01)));
+        F128 ao = f128_add(a10, ghash_mul_karatsuba(rho, f128_add(a10, a11)));
+        F128 be = f128_add(b00, ghash_mul_karatsuba(rho, f128_add(b00, b01)));
+        F128 bo = f128_add(b10, ghash_mul_karatsuba(rho, f128_add(b10, b11)));
+        d_a_out[2ull * p] = ae;
+        d_a_out[2ull * p + 1ull] = ao;
+        d_b_out[2ull * p] = be;
+        d_b_out[2ull * p + 1ull] = bo;
+
+        F128 ew = ghash_mul_karatsuba(d_eq_lo[p & lo_mask], d_eq_hi[p >> n_lo_bits]);
+        f256_xor(m1_acc, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(ao, bo)));
+        f256_xor(mi_acc, mul_unreduced_karatsuba(
+                             ew, ghash_mul_karatsuba(f128_add(ae, ao), f128_add(be, bo))));
+    }
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int n_warps = blockDim.x >> 5;
+    F128 r1 = zc_warp_xor_reduce(f256_reduce(m1_acc));
+    F128 ri = zc_warp_xor_reduce(f256_reduce(mi_acc));
+    if (lane == 0) {
+        s_wred[0][wid] = r1;
+        s_wred[1][wid] = ri;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        F128 sm1 = s_wred[0][0], smi = s_wred[1][0];
+        for (int w = 1; w < n_warps; w++) {
+            sm1 = f128_add(sm1, s_wred[0][w]);
+            smi = f128_add(smi, s_wred[1][w]);
+        }
+        atomicXor((unsigned long long*)&d_m1->lo, sm1.lo);
+        atomicXor((unsigned long long*)&d_m1->hi, sm1.hi);
+        atomicXor((unsigned long long*)&d_mi->lo, smi.lo);
+        atomicXor((unsigned long long*)&d_mi->hi, smi.hi);
     }
 }
 
@@ -2283,7 +2581,13 @@ inline int prove_zerocheck_union_gpu(
     std::vector<F128>& out_s_hat_v_c,
     const fast_affine::FastAffineAlloc& alloc,
     fast_affine::FastAffinePowState* pow_state,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    F128* d_a_pre_full = nullptr,
+    F128* d_b_pre_full = nullptr,
+    uint64_t pre_full_len = 0,
+    const uint8_t* pre_full_ready = nullptr,
+    const F128* const* d_a_table_pre = nullptr,
+    const F128* const* d_b_table_pre = nullptr)
 {
     const uint32_t K_SKIP = 6;
     const uint32_t N_INNER = 7;
@@ -2386,25 +2690,26 @@ inline int prove_zerocheck_union_gpu(
     if (int rc = fast_affine::fa_build_eq_device(d_eq_lo_r1.ptr, r.data() + K_SKIP + N_INNER, (int)r1_lo_bits, stream)) return rc;
     if (int rc = fast_affine::fa_build_eq_device(d_eq_hi_r1.ptr, r.data() + K_SKIP + N_INNER + r1_lo_bits, (int)r1_hi_bits, stream)) return rc;
 
-    // Scale d_eq_lo_r1 by d_inv_val on host if small or device axpy; host vector scale avoids extra kernel
+    // Scale d_eq_lo_r1 by d_inv_val directly on GPU (zero sync, zero DtoH/HtoD).
     {
-        size_t n_lo = 1ull << r1_lo_bits;
-        std::vector<F128> h_lo(n_lo);
-        UNION_CUDA_TRY(cudaMemcpyAsync(h_lo.data(), d_eq_lo_r1.ptr, n_lo * sizeof(F128), cudaMemcpyDeviceToHost, stream));
-        UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-        for (size_t i = 0; i < n_lo; i++) h_lo[i] = f128_mul_hd(h_lo[i], d_inv_val);
-        UNION_CUDA_TRY(cudaMemcpyAsync(d_eq_lo_r1.ptr, h_lo.data(), n_lo * sizeof(F128), cudaMemcpyHostToDevice, stream));
+        uint64_t n_lo = 1ull << r1_lo_bits;
+        unsigned sb = (unsigned)((n_lo + 255ull) / 256ull);
+        if (sb == 0) sb = 1;
+        zc_scale_f128_kernel<0><<<sb, 256, 0, stream>>>(d_eq_lo_r1.ptr, d_inv_val, n_lo);
+        UNION_CUDA_TRY(cudaGetLastError());
     }
 
     // 3. Round 1 C-side extract directly from d_q
     for (const auto& t : tables) {
         if (t.n_t == 0 || t.used_cols == 0) continue;
-        uint64_t wins = (uint64_t)t.used_cols * ((t.n_t + 63ull) / 64ull);
+        uint64_t wins_per_col = (t.n_t + 63ull) / 64ull;
+        FastDivU64 wins_div = FastDivU64::make(wins_per_col);
+        uint64_t wins = (uint64_t)t.used_cols * wins_per_col;
         const int W = 4;
-        unsigned grid = (unsigned)std::min<uint64_t>((wins + W - 1) / W, 2048ull);
+        unsigned grid = (unsigned)std::min<uint64_t>((wins + W - 1) / W, 8192ull);
         if (grid == 0) grid = 1;
         zc_round1_c_extract_kernel<W><<<grid, W * 32, 0, stream>>>(
-            d_q, t.dense_word_start, t.padded_word_start, t.n_t, t.used_cols, nu,
+            d_q, t.dense_word_start, t.padded_word_start, t.n_t, t.used_cols, nu, wins_div,
             d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
             zc_tabs.d_phi.ptr, d_raw_c0.ptr, d_raw_c1.ptr);
     }
@@ -2429,11 +2734,21 @@ inline int prove_zerocheck_union_gpu(
     }
     if (dense_alloc_words == 0ull) use_dense_tables = false;
 
+    const bool use_pre_full = use_dense_tables && (d_a_pre_full != nullptr) &&
+                              (d_b_pre_full != nullptr) && (pre_full_len >= dense_alloc_words);
+    auto has_table_pre = [&](size_t ti) -> bool {
+        return (!use_pre_full) && (d_a_table_pre != nullptr) && (d_b_table_pre != nullptr) &&
+               (d_a_table_pre[ti] != nullptr) && (d_b_table_pre[ti] != nullptr);
+    };
+
     size_t vram_free = 0, vram_total = 0;
     bool dense_ab_cached = false;
     bool full_ab_cached = false;
     uint64_t tile_words = 0ull;
-    if (use_dense_tables) {
+    if (use_pre_full) {
+        dense_ab_cached = true;
+        tile_words = dense_alloc_words;
+    } else if (use_dense_tables) {
         if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess) {
             uint64_t dense_ab_bytes = 2ull * dense_alloc_words * sizeof(F128);
             dense_ab_cached = (dense_ab_bytes <= (256ull << 20)) ||
@@ -2457,26 +2772,55 @@ inline int prove_zerocheck_union_gpu(
         full_ab_cached = (tile_words == total_bool_words);
     }
 
+    bool any_needs_tile = !use_pre_full;
+    if (use_dense_tables && !use_pre_full) {
+        any_needs_tile = false;
+        for (size_t ti = 0; ti < tables.size(); ti++) {
+            if (tables[ti].n_t > 0 && tables[ti].used_cols > 0 && !has_table_pre(ti)) {
+                any_needs_tile = true;
+                break;
+            }
+        }
+    }
+
     DevBuf<F128> d_a_tile(alloc), d_b_tile(alloc);
-    if (int rc = d_a_tile.allocate(alloc, tile_words)) return rc;
-    if (int rc = d_b_tile.allocate(alloc, tile_words)) return rc;
+    if (any_needs_tile) {
+        if (int rc = d_a_tile.allocate(alloc, tile_words)) return rc;
+        if (int rc = d_b_tile.allocate(alloc, tile_words)) return rc;
+    }
+    F128* a_dense_ptr = use_pre_full ? d_a_pre_full : d_a_tile.ptr;
+    F128* b_dense_ptr = use_pre_full ? d_b_pre_full : d_b_tile.ptr;
 
     if (use_dense_tables) {
         const int W = 4;
-        for (const auto& t : tables) {
+        for (size_t ti = 0; ti < tables.size(); ti++) {
+            const auto& t = tables[ti];
             if (t.n_t == 0 || t.used_cols == 0) continue;
-            if (dense_ab_cached) {
-                if (int rc = eval_ab_dense_chunk_gpu(
-                        d_q, t, 0u, t.used_cols, t.dense_word_start,
-                        d_a_tile.ptr, d_b_tile.ptr, stream)) {
-                    return rc;
-                }
-                uint64_t wins = (uint64_t)t.used_cols * ((t.n_t + 63ull) / 64ull);
-                unsigned grid = (unsigned)std::min<uint64_t>((wins + W - 1) / W, 2048ull);
+            uint64_t wins_per_col = (t.n_t + 63ull) / 64ull;
+            FastDivU64 wins_div = FastDivU64::make(wins_per_col);
+            if (has_table_pre(ti)) {
+                uint64_t wins = (uint64_t)t.used_cols * wins_per_col;
+                unsigned grid = (unsigned)std::min<uint64_t>((wins + W - 1) / W, 8192ull);
                 if (grid == 0) grid = 1;
                 zc_round1_ab_dense_kernel<W><<<grid, W * 32, 0, stream>>>(
-                    d_a_tile.ptr, d_b_tile.ptr, t.dense_word_start, t.padded_word_start,
-                    t.n_t, 0u, t.used_cols, nu,
+                    d_a_table_pre[ti], d_b_table_pre[ti], 0ull, t.padded_word_start,
+                    t.n_t, 0u, t.used_cols, nu, wins_div,
+                    d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
+                    zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr, d_raw_ab.ptr);
+            } else if (dense_ab_cached) {
+                if (!(use_pre_full && pre_full_ready != nullptr && pre_full_ready[ti] != 0u)) {
+                    if (int rc = eval_ab_dense_chunk_gpu(
+                            d_q, t, 0u, t.used_cols, t.dense_word_start,
+                            a_dense_ptr, b_dense_ptr, stream)) {
+                        return rc;
+                    }
+                }
+                uint64_t wins = (uint64_t)t.used_cols * wins_per_col;
+                unsigned grid = (unsigned)std::min<uint64_t>((wins + W - 1) / W, 8192ull);
+                if (grid == 0) grid = 1;
+                zc_round1_ab_dense_kernel<W><<<grid, W * 32, 0, stream>>>(
+                    a_dense_ptr, b_dense_ptr, t.dense_word_start, t.padded_word_start,
+                    t.n_t, 0u, t.used_cols, nu, wins_div,
                     d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
                     zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr, d_raw_ab.ptr);
             } else {
@@ -2484,15 +2828,15 @@ inline int prove_zerocheck_union_gpu(
                 for (uint32_t c0 = 0; c0 < t.used_cols; c0 += chunk_cols) {
                     uint32_t n_cc = std::min<uint32_t>(chunk_cols, t.used_cols - c0);
                     if (int rc = eval_ab_dense_chunk_gpu(
-                            d_q, t, c0, n_cc, 0ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                            d_q, t, c0, n_cc, 0ull, a_dense_ptr, b_dense_ptr, stream)) {
                         return rc;
                     }
-                    uint64_t wins = (uint64_t)n_cc * ((t.n_t + 63ull) / 64ull);
-                    unsigned grid = (unsigned)std::min<uint64_t>((wins + W - 1) / W, 2048ull);
+                    uint64_t wins = (uint64_t)n_cc * wins_per_col;
+                    unsigned grid = (unsigned)std::min<uint64_t>((wins + W - 1) / W, 8192ull);
                     if (grid == 0) grid = 1;
                     zc_round1_ab_dense_kernel<W><<<grid, W * 32, 0, stream>>>(
-                        d_a_tile.ptr, d_b_tile.ptr, 0ull, t.padded_word_start,
-                        t.n_t, c0, n_cc, nu,
+                        a_dense_ptr, b_dense_ptr, 0ull, t.padded_word_start,
+                        t.n_t, c0, n_cc, nu, wins_div,
                         d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
                         zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr, d_raw_ab.ptr);
                 }
@@ -2518,7 +2862,7 @@ inline int prove_zerocheck_union_gpu(
             uint64_t win_start = w_start >> 6;
             uint64_t num_wins = (cur_words + 63ull) >> 6;
             const int W = 4;
-            unsigned grid = (unsigned)std::min<uint64_t>((num_wins + W - 1) / W, 2048ull);
+            unsigned grid = (unsigned)std::min<uint64_t>((num_wins + W - 1) / W, 8192ull);
             if (grid == 0) grid = 1;
             zc_round1_ab_tile_kernel<W><<<grid, W * 32, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
@@ -2653,17 +2997,29 @@ inline int prove_zerocheck_union_gpu(
         F128 kappa = f128_mul_hd(f128_add_hd(f128_one(), r1), r1_inv);
 
         if (use_dense_tables) {
-            for (const auto& t : tables) {
+            for (size_t ti = 0; ti < tables.size(); ti++) {
+                const auto& t = tables[ti];
                 if (t.n_t == 0 || t.used_cols == 0) continue;
                 uint64_t g_per_col = (t.n_t + 1ull) >> 1;
-                if (dense_ab_cached) {
+                FastDivU64 groups_div = FastDivU64::make(g_per_col);
+                if (has_table_pre(ti)) {
                     uint64_t ng = (uint64_t)t.used_cols * g_per_col;
-                    unsigned tpb = 128u;
-                    unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 2048ull);
+                    unsigned tpb = 256u;
+                    unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 8192ull);
                     if (grid == 0) grid = 1;
                     zc_pass1_round23_dense_kernel<0><<<grid, tpb, 0, stream>>>(
-                        d_a_tile.ptr, d_b_tile.ptr, t.dense_word_start, t.padded_word_start,
-                        t.n_t, 0u, t.used_cols, nu,
+                        d_a_table_pre[ti], d_b_table_pre[ti], 0ull, t.padded_word_start,
+                        t.n_t, 0u, t.used_cols, nu, groups_div,
+                        d_fold_tab.ptr, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b, kappa,
+                        d_m1.ptr, d_mi.ptr, d_w6.ptr);
+                } else if (dense_ab_cached) {
+                    uint64_t ng = (uint64_t)t.used_cols * g_per_col;
+                    unsigned tpb = 256u;
+                    unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 8192ull);
+                    if (grid == 0) grid = 1;
+                    zc_pass1_round23_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+                        a_dense_ptr, b_dense_ptr, t.dense_word_start, t.padded_word_start,
+                        t.n_t, 0u, t.used_cols, nu, groups_div,
                         d_fold_tab.ptr, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b, kappa,
                         d_m1.ptr, d_mi.ptr, d_w6.ptr);
                 } else {
@@ -2671,16 +3027,16 @@ inline int prove_zerocheck_union_gpu(
                     for (uint32_t c0 = 0; c0 < t.used_cols; c0 += chunk_cols) {
                         uint32_t n_cc = std::min<uint32_t>(chunk_cols, t.used_cols - c0);
                         if (int rc = eval_ab_dense_chunk_gpu(
-                                d_q, t, c0, n_cc, 0ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                                d_q, t, c0, n_cc, 0ull, a_dense_ptr, b_dense_ptr, stream)) {
                             return rc;
                         }
                         uint64_t ng = (uint64_t)n_cc * g_per_col;
-                        unsigned tpb = 128u;
-                        unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 2048ull);
+                        unsigned tpb = 256u;
+                        unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 8192ull);
                         if (grid == 0) grid = 1;
                         zc_pass1_round23_dense_kernel<0><<<grid, tpb, 0, stream>>>(
-                            d_a_tile.ptr, d_b_tile.ptr, 0ull, t.padded_word_start,
-                            t.n_t, c0, n_cc, nu,
+                            a_dense_ptr, b_dense_ptr, 0ull, t.padded_word_start,
+                            t.n_t, c0, n_cc, nu, groups_div,
                             d_fold_tab.ptr, d_eq_lo.ptr, d_eq_hi.ptr, (uint32_t)lo_b, kappa,
                             d_m1.ptr, d_mi.ptr, d_w6.ptr);
                     }
@@ -2689,8 +3045,8 @@ inline int prove_zerocheck_union_gpu(
         } else if (full_ab_cached) {
             uint64_t ng = groups.intervals.empty() ? 0ull : groups.intervals.back().end;
             if (ng > 0) {
-                unsigned tpb = 128u;
-                unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 2048ull);
+                unsigned tpb = 256u;
+                unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 8192ull);
                 if (grid == 0) grid = 1;
                 zc_pass1_round23_tile_kernel<0><<<grid, tpb, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
@@ -2728,8 +3084,8 @@ inline int prove_zerocheck_union_gpu(
                     return rc;
                 }
 
-                unsigned tpb = 128u;
-                unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 2048ull);
+                unsigned tpb = 256u;
+                unsigned grid = (unsigned)std::min<uint64_t>((ng + tpb - 1) / tpb, 8192ull);
                 if (grid == 0) grid = 1;
                 zc_pass1_round23_tile_kernel<0><<<grid, tpb, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
@@ -2865,15 +3221,27 @@ inline int prove_zerocheck_union_gpu(
                 const auto& t = tables[ti];
                 if (t.n_t == 0 || t.used_cols == 0) continue;
                 uint64_t pairs_per_col = (t.n_t + 3ull) >> 2;
+                FastDivU64 pairs_div = FastDivU64::make(pairs_per_col);
                 const uint64_t* t_dst = d_col_dst_all.ptr + t_col_dst_off[ti];
-                if (dense_ab_cached) {
+                if (has_table_pre(ti)) {
                     uint64_t np = (uint64_t)t.used_cols * pairs_per_col;
-                    unsigned tpb = 128u;
-                    unsigned grid = (unsigned)std::min<uint64_t>((np + tpb - 1) / tpb, 2048ull);
+                    unsigned tpb = 256u;
+                    unsigned grid = (unsigned)std::min<uint64_t>((np + tpb - 1) / tpb, 8192ull);
                     if (grid == 0) grid = 1;
                     zc_pass2_fold4_dense_kernel<0><<<grid, tpb, 0, stream>>>(
-                        d_a_tile.ptr, d_b_tile.ptr, t.dense_word_start, t.padded_word_start,
-                        t.n_t, 0u, t.used_cols, nu, t_dst,
+                        d_a_table_pre[ti], d_b_table_pre[ti], 0ull, t.padded_word_start,
+                        t.n_t, 0u, t.used_cols, nu, pairs_div, t_dst,
+                        d_fold_tab.ptr, lam0, lam1, lam2, lam3,
+                        dq_lo.ptr, dq_hi.ptr, (uint32_t)q_lo_b,
+                        d_a_cur.ptr, d_b_cur.ptr, dm4_1.ptr, dm4_i.ptr);
+                } else if (dense_ab_cached) {
+                    uint64_t np = (uint64_t)t.used_cols * pairs_per_col;
+                    unsigned tpb = 256u;
+                    unsigned grid = (unsigned)std::min<uint64_t>((np + tpb - 1) / tpb, 8192ull);
+                    if (grid == 0) grid = 1;
+                    zc_pass2_fold4_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+                        a_dense_ptr, b_dense_ptr, t.dense_word_start, t.padded_word_start,
+                        t.n_t, 0u, t.used_cols, nu, pairs_div, t_dst,
                         d_fold_tab.ptr, lam0, lam1, lam2, lam3,
                         dq_lo.ptr, dq_hi.ptr, (uint32_t)q_lo_b,
                         d_a_cur.ptr, d_b_cur.ptr, dm4_1.ptr, dm4_i.ptr);
@@ -2882,16 +3250,16 @@ inline int prove_zerocheck_union_gpu(
                     for (uint32_t c0 = 0; c0 < t.used_cols; c0 += chunk_cols) {
                         uint32_t n_cc = std::min<uint32_t>(chunk_cols, t.used_cols - c0);
                         if (int rc = eval_ab_dense_chunk_gpu(
-                                d_q, t, c0, n_cc, 0ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                                d_q, t, c0, n_cc, 0ull, a_dense_ptr, b_dense_ptr, stream)) {
                             return rc;
                         }
                         uint64_t np = (uint64_t)n_cc * pairs_per_col;
-                        unsigned tpb = 128u;
-                        unsigned grid = (unsigned)std::min<uint64_t>((np + tpb - 1) / tpb, 2048ull);
+                        unsigned tpb = 256u;
+                        unsigned grid = (unsigned)std::min<uint64_t>((np + tpb - 1) / tpb, 8192ull);
                         if (grid == 0) grid = 1;
                         zc_pass2_fold4_dense_kernel<0><<<grid, tpb, 0, stream>>>(
-                            d_a_tile.ptr, d_b_tile.ptr, 0ull, t.padded_word_start,
-                            t.n_t, c0, n_cc, nu, t_dst + c0,
+                            a_dense_ptr, b_dense_ptr, 0ull, t.padded_word_start,
+                            t.n_t, c0, n_cc, nu, pairs_div, t_dst + c0,
                             d_fold_tab.ptr, lam0, lam1, lam2, lam3,
                             dq_lo.ptr, dq_hi.ptr, (uint32_t)q_lo_b,
                             d_a_cur.ptr, d_b_cur.ptr, dm4_1.ptr, dm4_i.ptr);
@@ -2904,8 +3272,8 @@ inline int prove_zerocheck_union_gpu(
                 uint64_t g_start = 0ull;
                 uint64_t g_cur_end = 2ull * pair_cover.back().end;
                 uint64_t ng = g_cur_end - g_start;
-                unsigned tpb = 128u;
-                unsigned grid = (unsigned)std::min<uint64_t>((ng / 2ull + tpb - 1) / tpb, 2048ull);
+                unsigned tpb = 256u;
+                unsigned grid = (unsigned)std::min<uint64_t>((ng / 2ull + tpb - 1) / tpb, 8192ull);
                 if (grid == 0) grid = 1;
                 zc_pass2_fold4_tile_kernel<0><<<grid, tpb, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
@@ -2944,8 +3312,8 @@ inline int prove_zerocheck_union_gpu(
                     return rc;
                 }
 
-                unsigned tpb = 128u;
-                unsigned grid = (unsigned)std::min<uint64_t>((ng / 2ull + tpb - 1) / tpb, 2048ull);
+                unsigned tpb = 256u;
+                unsigned grid = (unsigned)std::min<uint64_t>((ng / 2ull + tpb - 1) / tpb, 8192ull);
                 if (grid == 0) grid = 1;
                 zc_pass2_fold4_tile_kernel<0><<<grid, tpb, 0, stream>>>(
                     reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
@@ -3034,29 +3402,38 @@ inline int prove_zerocheck_union_gpu(
             for (size_t ti = 0; ti < tables.size(); ti++) {
                 const auto& t = tables[ti];
                 if (t.n_t == 0 || t.used_cols == 0) continue;
+                FastDivU64 nt_div = FastDivU64::make(t.n_t);
                 const uint64_t* t_dst = d_r2_col_dst.ptr + t_r2_col_off[ti];
-                if (dense_ab_cached) {
+                if (has_table_pre(ti)) {
                     uint64_t nw = (uint64_t)t.used_cols * t.n_t;
                     unsigned tpb = 256u;
-                    unsigned grid = (unsigned)std::min<uint64_t>((nw + tpb - 1) / tpb, 2048ull);
+                    unsigned grid = (unsigned)std::min<uint64_t>((nw + tpb - 1) / tpb, 65535ull);
                     if (grid == 0) grid = 1;
                     zc_round2_fold_dense_kernel<0><<<grid, tpb, 0, stream>>>(
-                        d_a_tile.ptr, d_b_tile.ptr, t.dense_word_start, t.n_t, t.used_cols,
+                        d_a_table_pre[ti], d_b_table_pre[ti], 0ull, nt_div, t.used_cols,
+                        t_dst, d_fold_tab.ptr, d_a_cur.ptr, d_b_cur.ptr);
+                } else if (dense_ab_cached) {
+                    uint64_t nw = (uint64_t)t.used_cols * t.n_t;
+                    unsigned tpb = 256u;
+                    unsigned grid = (unsigned)std::min<uint64_t>((nw + tpb - 1) / tpb, 65535ull);
+                    if (grid == 0) grid = 1;
+                    zc_round2_fold_dense_kernel<0><<<grid, tpb, 0, stream>>>(
+                        a_dense_ptr, b_dense_ptr, t.dense_word_start, nt_div, t.used_cols,
                         t_dst, d_fold_tab.ptr, d_a_cur.ptr, d_b_cur.ptr);
                 } else {
                     uint32_t chunk_cols = (uint32_t)std::max<uint64_t>(1ull, tile_words / t.n_t);
                     for (uint32_t c0 = 0; c0 < t.used_cols; c0 += chunk_cols) {
                         uint32_t n_cc = std::min<uint32_t>(chunk_cols, t.used_cols - c0);
                         if (int rc = eval_ab_dense_chunk_gpu(
-                                d_q, t, c0, n_cc, 0ull, d_a_tile.ptr, d_b_tile.ptr, stream)) {
+                                d_q, t, c0, n_cc, 0ull, a_dense_ptr, b_dense_ptr, stream)) {
                             return rc;
                         }
                         uint64_t nw = (uint64_t)n_cc * t.n_t;
                         unsigned tpb = 256u;
-                        unsigned grid = (unsigned)std::min<uint64_t>((nw + tpb - 1) / tpb, 2048ull);
+                        unsigned grid = (unsigned)std::min<uint64_t>((nw + tpb - 1) / tpb, 65535ull);
                         if (grid == 0) grid = 1;
                         zc_round2_fold_dense_kernel<0><<<grid, tpb, 0, stream>>>(
-                            d_a_tile.ptr, d_b_tile.ptr, 0ull, t.n_t, n_cc,
+                            a_dense_ptr, b_dense_ptr, 0ull, nt_div, n_cc,
                             t_dst + c0, d_fold_tab.ptr, d_a_cur.ptr, d_b_cur.ptr);
                     }
                 }
@@ -3143,7 +3520,7 @@ inline int prove_zerocheck_union_gpu(
             if (int rc = fast_affine::fa_build_eq_device(dhi.ptr, mlv_arg.data() + 1 + lb, (int)hb, stream)) return rc;
             UNION_CUDA_TRY(cudaMemsetAsync(dm1.ptr, 0, sizeof(F128), stream));
             UNION_CUDA_TRY(cudaMemsetAsync(dmi.ptr, 0, sizeof(F128), stream));
-            unsigned grid = (unsigned)std::min<uint64_t>((n_pairs + 255) / 256, 2048);
+            unsigned grid = (unsigned)std::min<uint64_t>((n_pairs + 255) / 256, 8192ull);
             if (grid == 0) grid = 1;
             zc_dense_msg_kernel<0><<<grid, 256, 0, stream>>>(
                 d_a_cur.ptr, d_b_cur.ptr, dlo.ptr, dhi.ptr, (uint32_t)lb, n_pairs, dm1.ptr, dmi.ptr);
@@ -3168,170 +3545,54 @@ inline int prove_zerocheck_union_gpu(
     d_fold_tab.reset();
 
     // 7. Tail rounds: fold pending challenge `a_point_mlv.back()` and compute remaining rounds
-    // For i in round_idx .. n_mlv - 1:
-    //   we have already emitted round (i) message and sampled `rho_cur = out_claim.a_point_mlv[i]`.
-    //   if i + 1 < n_mlv, fold by `rho_cur`, emit round (i+1) message, sample `a_point_mlv[i+1]`.
-    //   when i == n_mlv - 1 (last round), just fold by `rho_cur` to domain=1.
-    while (round_idx < n_mlv) {
-        F128 rho_cur = out_claim.a_point_mlv.back();
-        bool emit_next = (round_idx + 1 < n_mlv);
+    // Pre-allocate reusable ping-pong & metadata buffers outside the loop to eliminate per-round alloc churn.
+    DevBuf<F128> d_a_alt(alloc), d_b_alt(alloc);
+    DevBuf<F128> d_t_lo(alloc), d_t_hi(alloc), d_t_m1(alloc), d_t_mi(alloc);
+    DevBuf<IntervalU64> d_t_in_i(alloc), d_t_pc_o(alloc);
+    DevBuf<uint64_t> d_t_in_o(alloc), d_t_out_o(alloc);
+    auto ensure_buf = [&](auto& buf, size_t need) -> int {
+        if (need > buf.count) return buf.allocate(alloc, need);
+        return 0;
+    };
 
-        if (is_sparse && (domain >= 1024ull) && (cur_layout.len * 2ull <= domain)) {
-            auto live_out = shrink_intervals_u64(cur_layout.intervals);
-            auto pair_cover = shrink_intervals_u64(live_out);
-            std::vector<IntervalU64> out_ivs;
-            out_ivs.reserve(pair_cover.size());
-            uint64_t total_out_pairs = 0;
-            if (emit_next) {
-                for (const auto& p : pair_cover) {
-                    out_ivs.push_back(IntervalU64{2ull * p.start, 2ull * p.end});
-                    total_out_pairs += (p.end - p.start);
+    while (round_idx < n_mlv) {
+        // Pull remaining array (<= 32768 elems) to host once & finish all remaining rounds with PCLMUL!
+        if (domain <= 32768ull) {
+            std::vector<F128> ha(domain, F128{0, 0}), hb_v(domain, F128{0, 0});
+            if (is_sparse) {
+                if (cur_layout.len > 0) {
+                    std::vector<F128> sa(cur_layout.len), sb(cur_layout.len);
+                    UNION_CUDA_TRY(cudaMemcpyAsync(sa.data(), d_a_cur.ptr, cur_layout.len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                    UNION_CUDA_TRY(cudaMemcpyAsync(sb.data(), d_b_cur.ptr, cur_layout.len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                    UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                    for (size_t iv = 0; iv < cur_layout.intervals.size(); iv++) {
+                        uint64_t s = cur_layout.intervals[iv].start;
+                        uint64_t e = cur_layout.intervals[iv].end;
+                        uint64_t off = cur_layout.offs[iv];
+                        for (uint64_t i = 0; i < (e - s); i++) {
+                            ha[s + i] = sa[off + i];
+                            hb_v[s + i] = sb[off + i];
+                        }
+                    }
+                } else {
+                    UNION_CUDA_TRY(cudaStreamSynchronize(stream));
                 }
             } else {
-                out_ivs = live_out;
-            }
-
-            if (emit_next) {
-                LiveLayoutHost nxt_layout;
-                nxt_layout.init(std::move(out_ivs));
-                DevBuf<F128> d_a_nxt(alloc), d_b_nxt(alloc);
-                if (int rc = d_a_nxt.allocate(alloc, nxt_layout.len)) return rc;
-                if (int rc = d_b_nxt.allocate(alloc, nxt_layout.len)) return rc;
-
-                uint64_t next_domain = domain >> 1;
-                uint32_t rem_vars = n_mlv - (round_idx + 1) - 1;
-                size_t hb = 0, lb = 0;
-                split_eq_lengths(rem_vars, 12, hb, lb);
-                DevBuf<F128> dlo(alloc), dhi(alloc), dm1(alloc), dmi(alloc);
-                DevBuf<IntervalU64> d_in_i(alloc), d_pc_o(alloc);
-                DevBuf<uint64_t> d_in_o(alloc), d_out_o(alloc);
-                if (int rc = dlo.allocate(alloc, 1ull << lb)) return rc;
-                if (int rc = dhi.allocate(alloc, 1ull << hb)) return rc;
-                if (int rc = dm1.allocate(alloc, 1)) return rc;
-                if (int rc = dmi.allocate(alloc, 1)) return rc;
-                if (int rc = d_in_i.allocate(alloc, cur_layout.intervals.size())) return rc;
-                if (int rc = d_in_o.allocate(alloc, cur_layout.offs.size())) return rc;
-                if (int rc = d_pc_o.allocate(alloc, pair_cover.size())) return rc;
-                if (int rc = d_out_o.allocate(alloc, nxt_layout.offs.size())) return rc;
-
-                if (int rc = fast_affine::fa_build_eq_device(dlo.ptr, mlv_arg.data() + round_idx + 2, (int)lb, stream)) return rc;
-                if (int rc = fast_affine::fa_build_eq_device(dhi.ptr, mlv_arg.data() + round_idx + 2 + lb, (int)hb, stream)) return rc;
-                UNION_CUDA_TRY(cudaMemsetAsync(dm1.ptr, 0, sizeof(F128), stream));
-                UNION_CUDA_TRY(cudaMemsetAsync(dmi.ptr, 0, sizeof(F128), stream));
-                UNION_CUDA_TRY(cudaMemcpyAsync(d_in_i.ptr, cur_layout.intervals.data(), cur_layout.intervals.size() * sizeof(IntervalU64), cudaMemcpyHostToDevice, stream));
-                UNION_CUDA_TRY(cudaMemcpyAsync(d_in_o.ptr, cur_layout.offs.data(), cur_layout.offs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
-                UNION_CUDA_TRY(cudaMemcpyAsync(d_pc_o.ptr, pair_cover.data(), pair_cover.size() * sizeof(IntervalU64), cudaMemcpyHostToDevice, stream));
-                UNION_CUDA_TRY(cudaMemcpyAsync(d_out_o.ptr, nxt_layout.offs.data(), nxt_layout.offs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
-
-                unsigned grid = (unsigned)std::min<uint64_t>((total_out_pairs + 255) / 256, 2048);
-                if (grid == 0) grid = 1;
-                zc_sparse_fold_and_msg_kernel<0><<<grid, 256, 0, stream>>>(
-                    d_a_cur.ptr, d_b_cur.ptr,
-                    d_in_i.ptr, d_in_o.ptr, (uint32_t)cur_layout.intervals.size(),
-                    d_pc_o.ptr, d_out_o.ptr, (uint32_t)pair_cover.size(), total_out_pairs,
-                    rho_cur, true, dlo.ptr, dhi.ptr, (uint32_t)lb,
-                    d_a_nxt.ptr, d_b_nxt.ptr, dm1.ptr, dmi.ptr);
-
-                F128 m1{}, mi{};
-                UNION_CUDA_TRY(cudaMemcpyAsync(&m1, dm1.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
-                UNION_CUDA_TRY(cudaMemcpyAsync(&mi, dmi.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(ha.data(), d_a_cur.ptr, domain * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(hb_v.data(), d_b_cur.ptr, domain * sizeof(F128), cudaMemcpyDeviceToHost, stream));
                 UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-
-                d_a_cur = std::move(d_a_nxt);
-                d_b_cur = std::move(d_b_nxt);
-                cur_layout = std::move(nxt_layout);
-                domain = next_domain;
-
-                out_proof.multilinear_rounds.push_back({m1, mi});
-                challenger.observe_f128(blake3_ch::ChF128{m1.lo, m1.hi});
-                challenger.observe_f128(blake3_ch::ChF128{mi.lo, mi.hi});
-                F128 rho_nxt{};
-                if (int rc = grind_or_sample_u32(grinding.round_bits, rho_nxt)) return rc;
-                out_claim.a_point_mlv.push_back(rho_nxt);
-                round_idx++;
-                continue;
             }
-        }
-
-        // Transition sparse -> dense if needed before dense fold
-        if (is_sparse) {
-            DevBuf<F128> d_a_d(alloc), d_b_d(alloc);
-            if (int rc = d_a_d.allocate(alloc, domain)) return rc;
-            if (int rc = d_b_d.allocate(alloc, domain)) return rc;
-            UNION_CUDA_TRY(cudaMemsetAsync(d_a_d.ptr, 0, domain * sizeof(F128), stream));
-            UNION_CUDA_TRY(cudaMemsetAsync(d_b_d.ptr, 0, domain * sizeof(F128), stream));
-            DevBuf<IntervalU64> d_i(alloc); DevBuf<uint64_t> d_o(alloc);
-            if (int rc = d_i.allocate(alloc, cur_layout.intervals.size())) return rc;
-            if (int rc = d_o.allocate(alloc, cur_layout.offs.size())) return rc;
-            UNION_CUDA_TRY(cudaMemcpyAsync(d_i.ptr, cur_layout.intervals.data(), cur_layout.intervals.size() * sizeof(IntervalU64), cudaMemcpyHostToDevice, stream));
-            UNION_CUDA_TRY(cudaMemcpyAsync(d_o.ptr, cur_layout.offs.data(), cur_layout.offs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
-            zc_expand_to_dense_kernel<0><<<256, 256, 0, stream>>>(
-                d_a_cur.ptr, d_b_cur.ptr, d_i.ptr, d_o.ptr, (uint32_t)cur_layout.intervals.size(),
-                d_a_d.ptr, d_b_d.ptr);
-            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-            d_a_cur = std::move(d_a_d);
-            d_b_cur = std::move(d_b_d);
-            is_sparse = false;
-        }
-
-        // Dense fold domain -> domain / 2
-        uint64_t half = domain >> 1;
-        if (half >= 4096ull) {
-            DevBuf<F128> d_a_nxt(alloc), d_b_nxt(alloc);
-            if (int rc = d_a_nxt.allocate(alloc, half)) return rc;
-            if (int rc = d_b_nxt.allocate(alloc, half)) return rc;
-            unsigned grid = (unsigned)std::min<uint64_t>((half + 255) / 256, 2048);
-            zc_dense_fold_oop_kernel<0><<<grid, 256, 0, stream>>>(
-                d_a_cur.ptr, d_b_cur.ptr, rho_cur, half, d_a_nxt.ptr, d_b_nxt.ptr);
-            d_a_cur = std::move(d_a_nxt);
-            d_b_cur = std::move(d_b_nxt);
-            domain = half;
-
-            if (emit_next) {
-                uint64_t n_pairs = domain >> 1;
-                uint32_t rem_vars = n_mlv - (round_idx + 1) - 1;
-                size_t hb = 0, lb = 0;
-                split_eq_lengths(rem_vars, 12, hb, lb);
-                DevBuf<F128> dlo(alloc), dhi(alloc), dm1(alloc), dmi(alloc);
-                if (int rc = dlo.allocate(alloc, 1ull << lb)) return rc;
-                if (int rc = dhi.allocate(alloc, 1ull << hb)) return rc;
-                if (int rc = dm1.allocate(alloc, 1)) return rc;
-                if (int rc = dmi.allocate(alloc, 1)) return rc;
-                if (int rc = fast_affine::fa_build_eq_device(dlo.ptr, mlv_arg.data() + round_idx + 2, (int)lb, stream)) return rc;
-                if (int rc = fast_affine::fa_build_eq_device(dhi.ptr, mlv_arg.data() + round_idx + 2 + lb, (int)hb, stream)) return rc;
-                UNION_CUDA_TRY(cudaMemsetAsync(dm1.ptr, 0, sizeof(F128), stream));
-                UNION_CUDA_TRY(cudaMemsetAsync(dmi.ptr, 0, sizeof(F128), stream));
-                unsigned mg = (unsigned)std::min<uint64_t>((n_pairs + 255) / 256, 2048);
-                if (mg == 0) mg = 1;
-                zc_dense_msg_kernel<0><<<mg, 256, 0, stream>>>(
-                    d_a_cur.ptr, d_b_cur.ptr, dlo.ptr, dhi.ptr, (uint32_t)lb, n_pairs, dm1.ptr, dmi.ptr);
-                F128 m1{}, mi{};
-                UNION_CUDA_TRY(cudaMemcpyAsync(&m1, dm1.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
-                UNION_CUDA_TRY(cudaMemcpyAsync(&mi, dmi.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
-                UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-                out_proof.multilinear_rounds.push_back({m1, mi});
-                challenger.observe_f128(blake3_ch::ChF128{m1.lo, m1.hi});
-                challenger.observe_f128(blake3_ch::ChF128{mi.lo, mi.hi});
-                F128 rho_nxt{};
-                if (int rc = grind_or_sample_u32(grinding.round_bits, rho_nxt)) return rc;
-                out_claim.a_point_mlv.push_back(rho_nxt);
-            }
-            round_idx++;
-        } else {
-            // Pull tiny remaining array (<= 4096 elems) to host once & finish all remaining rounds!
-            std::vector<F128> ha(domain), hb_v(domain);
-            UNION_CUDA_TRY(cudaMemcpyAsync(ha.data(), d_a_cur.ptr, domain * sizeof(F128), cudaMemcpyDeviceToHost, stream));
-            UNION_CUDA_TRY(cudaMemcpyAsync(hb_v.data(), d_b_cur.ptr, domain * sizeof(F128), cudaMemcpyDeviceToHost, stream));
-            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
             d_a_cur.reset();
             d_b_cur.reset();
+            d_a_alt.reset();
+            d_b_alt.reset();
 
             while (round_idx < n_mlv) {
                 F128 rc_cur = out_claim.a_point_mlv.back();
                 uint64_t h = domain >> 1;
                 for (uint64_t x = 0; x < h; x++) {
-                    ha[x] = f128_add_hd(ha[2 * x], f128_mul_hd(rc_cur, f128_add_hd(ha[2 * x], ha[2 * x + 1])));
-                    hb_v[x] = f128_add_hd(hb_v[2 * x], f128_mul_hd(rc_cur, f128_add_hd(hb_v[2 * x], hb_v[2 * x + 1])));
+                    ha[x] = f128_add_hd(ha[2 * x], fast_affine::fa_mul_host(rc_cur, f128_add_hd(ha[2 * x], ha[2 * x + 1])));
+                    hb_v[x] = f128_add_hd(hb_v[2 * x], fast_affine::fa_mul_host(rc_cur, f128_add_hd(hb_v[2 * x], hb_v[2 * x + 1])));
                 }
                 domain = h;
                 if (round_idx + 1 < n_mlv) {
@@ -3339,8 +3600,8 @@ inline int prove_zerocheck_union_gpu(
                     auto eq = build_eq_table_hd(mlv_arg.data() + round_idx + 2, (size_t)(n_mlv - round_idx - 2));
                     F128 g1{0, 0}, gi{0, 0};
                     for (uint64_t p = 0; p < np; p++) {
-                        g1 = f128_add_hd(g1, f128_mul_hd(eq[p], f128_mul_hd(ha[2 * p + 1], hb_v[2 * p + 1])));
-                        gi = f128_add_hd(gi, f128_mul_hd(eq[p], f128_mul_hd(
+                        g1 = f128_add_hd(g1, fast_affine::fa_mul_host(eq[p], fast_affine::fa_mul_host(ha[2 * p + 1], hb_v[2 * p + 1])));
+                        gi = f128_add_hd(gi, fast_affine::fa_mul_host(eq[p], fast_affine::fa_mul_host(
                             f128_add_hd(ha[2 * p], ha[2 * p + 1]),
                             f128_add_hd(hb_v[2 * p], hb_v[2 * p + 1]))));
                     }
@@ -3358,6 +3619,149 @@ inline int prove_zerocheck_union_gpu(
             out_proof.final_b_eval = hb_v[0];
             break;
         }
+
+        F128 rho_cur = out_claim.a_point_mlv.back();
+        bool emit_next = (round_idx + 1 < n_mlv);
+
+        if (is_sparse && (cur_layout.len * 2ull <= domain)) {
+            auto live_out = shrink_intervals_u64(cur_layout.intervals);
+            auto pair_cover = shrink_intervals_u64(live_out);
+            std::vector<IntervalU64> out_ivs;
+            out_ivs.reserve(pair_cover.size());
+            uint64_t total_out_pairs = 0;
+            if (emit_next) {
+                for (const auto& p : pair_cover) {
+                    out_ivs.push_back(IntervalU64{2ull * p.start, 2ull * p.end});
+                    total_out_pairs += (p.end - p.start);
+                }
+            } else {
+                out_ivs = live_out;
+            }
+
+            if (emit_next) {
+                LiveLayoutHost nxt_layout;
+                nxt_layout.init(std::move(out_ivs));
+                if (int rc = ensure_buf(d_a_alt, nxt_layout.len)) return rc;
+                if (int rc = ensure_buf(d_b_alt, nxt_layout.len)) return rc;
+
+                uint64_t next_domain = domain >> 1;
+                uint32_t rem_vars = n_mlv - (round_idx + 1) - 1;
+                size_t hb = 0, lb = 0;
+                split_eq_lengths(rem_vars, 12, hb, lb);
+                if (int rc = ensure_buf(d_t_lo, 1ull << lb)) return rc;
+                if (int rc = ensure_buf(d_t_hi, 1ull << hb)) return rc;
+                if (int rc = ensure_buf(d_t_m1, 1)) return rc;
+                if (int rc = ensure_buf(d_t_mi, 1)) return rc;
+                if (int rc = ensure_buf(d_t_in_i, cur_layout.intervals.size())) return rc;
+                if (int rc = ensure_buf(d_t_in_o, cur_layout.offs.size())) return rc;
+                if (int rc = ensure_buf(d_t_pc_o, pair_cover.size())) return rc;
+                if (int rc = ensure_buf(d_t_out_o, nxt_layout.offs.size())) return rc;
+
+                if (int rc = fast_affine::fa_build_eq_device(d_t_lo.ptr, mlv_arg.data() + round_idx + 2, (int)lb, stream)) return rc;
+                if (int rc = fast_affine::fa_build_eq_device(d_t_hi.ptr, mlv_arg.data() + round_idx + 2 + lb, (int)hb, stream)) return rc;
+                UNION_CUDA_TRY(cudaMemsetAsync(d_t_m1.ptr, 0, sizeof(F128), stream));
+                UNION_CUDA_TRY(cudaMemsetAsync(d_t_mi.ptr, 0, sizeof(F128), stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(d_t_in_i.ptr, cur_layout.intervals.data(), cur_layout.intervals.size() * sizeof(IntervalU64), cudaMemcpyHostToDevice, stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(d_t_in_o.ptr, cur_layout.offs.data(), cur_layout.offs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(d_t_pc_o.ptr, pair_cover.data(), pair_cover.size() * sizeof(IntervalU64), cudaMemcpyHostToDevice, stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(d_t_out_o.ptr, nxt_layout.offs.data(), nxt_layout.offs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+
+                unsigned grid = (unsigned)std::min<uint64_t>((total_out_pairs + 255ull) / 256ull, 8192ull);
+                if (grid == 0) grid = 1;
+                zc_sparse_fold_and_msg_kernel<0><<<grid, 256, 0, stream>>>(
+                    d_a_cur.ptr, d_b_cur.ptr,
+                    d_t_in_i.ptr, d_t_in_o.ptr, (uint32_t)cur_layout.intervals.size(),
+                    d_t_pc_o.ptr, d_t_out_o.ptr, (uint32_t)pair_cover.size(), total_out_pairs,
+                    rho_cur, true, d_t_lo.ptr, d_t_hi.ptr, (uint32_t)lb,
+                    d_a_alt.ptr, d_b_alt.ptr, d_t_m1.ptr, d_t_mi.ptr);
+
+                F128 m1{}, mi{};
+                UNION_CUDA_TRY(cudaMemcpyAsync(&m1, d_t_m1.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                UNION_CUDA_TRY(cudaMemcpyAsync(&mi, d_t_mi.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+
+                std::swap(d_a_cur, d_a_alt);
+                std::swap(d_b_cur, d_b_alt);
+                cur_layout = std::move(nxt_layout);
+                domain = next_domain;
+
+                out_proof.multilinear_rounds.push_back({m1, mi});
+                challenger.observe_f128(blake3_ch::ChF128{m1.lo, m1.hi});
+                challenger.observe_f128(blake3_ch::ChF128{mi.lo, mi.hi});
+                F128 rho_nxt{};
+                if (int rc = grind_or_sample_u32(grinding.round_bits, rho_nxt)) return rc;
+                out_claim.a_point_mlv.push_back(rho_nxt);
+                round_idx++;
+                continue;
+            }
+        }
+
+        // Transition sparse -> dense if needed before dense fold
+        if (is_sparse) {
+            if (int rc = ensure_buf(d_a_alt, domain)) return rc;
+            if (int rc = ensure_buf(d_b_alt, domain)) return rc;
+            UNION_CUDA_TRY(cudaMemsetAsync(d_a_alt.ptr, 0, domain * sizeof(F128), stream));
+            UNION_CUDA_TRY(cudaMemsetAsync(d_b_alt.ptr, 0, domain * sizeof(F128), stream));
+            if (int rc = ensure_buf(d_t_in_i, cur_layout.intervals.size())) return rc;
+            if (int rc = ensure_buf(d_t_in_o, cur_layout.offs.size())) return rc;
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_t_in_i.ptr, cur_layout.intervals.data(), cur_layout.intervals.size() * sizeof(IntervalU64), cudaMemcpyHostToDevice, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(d_t_in_o.ptr, cur_layout.offs.data(), cur_layout.offs.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            zc_expand_to_dense_kernel<0><<<256, 256, 0, stream>>>(
+                d_a_cur.ptr, d_b_cur.ptr, d_t_in_i.ptr, d_t_in_o.ptr, (uint32_t)cur_layout.intervals.size(),
+                d_a_alt.ptr, d_b_alt.ptr);
+            std::swap(d_a_cur, d_a_alt);
+            std::swap(d_b_cur, d_b_alt);
+            is_sparse = false;
+        }
+
+        // Dense fold domain -> domain / 2 (fused with next-round message in ONE pass when emit_next!)
+        uint64_t half = domain >> 1;
+        if (int rc = ensure_buf(d_a_alt, half)) return rc;
+        if (int rc = ensure_buf(d_b_alt, half)) return rc;
+
+        if (emit_next) {
+            uint64_t n_pairs = half >> 1;
+            uint32_t rem_vars = n_mlv - (round_idx + 1) - 1;
+            size_t hb = 0, lb = 0;
+            split_eq_lengths(rem_vars, 12, hb, lb);
+            if (int rc = ensure_buf(d_t_lo, 1ull << lb)) return rc;
+            if (int rc = ensure_buf(d_t_hi, 1ull << hb)) return rc;
+            if (int rc = ensure_buf(d_t_m1, 1)) return rc;
+            if (int rc = ensure_buf(d_t_mi, 1)) return rc;
+            if (int rc = fast_affine::fa_build_eq_device(d_t_lo.ptr, mlv_arg.data() + round_idx + 2, (int)lb, stream)) return rc;
+            if (int rc = fast_affine::fa_build_eq_device(d_t_hi.ptr, mlv_arg.data() + round_idx + 2 + lb, (int)hb, stream)) return rc;
+            UNION_CUDA_TRY(cudaMemsetAsync(d_t_m1.ptr, 0, sizeof(F128), stream));
+            UNION_CUDA_TRY(cudaMemsetAsync(d_t_mi.ptr, 0, sizeof(F128), stream));
+            unsigned mg = (unsigned)std::min<uint64_t>((n_pairs + 255ull) / 256ull, 8192ull);
+            if (mg == 0) mg = 1;
+            zc_dense_fold_and_msg_oop_kernel<0><<<mg, 256, 0, stream>>>(
+                d_a_cur.ptr, d_b_cur.ptr, rho_cur,
+                d_t_lo.ptr, d_t_hi.ptr, (uint32_t)lb, n_pairs,
+                d_a_alt.ptr, d_b_alt.ptr, d_t_m1.ptr, d_t_mi.ptr);
+            std::swap(d_a_cur, d_a_alt);
+            std::swap(d_b_cur, d_b_alt);
+            domain = half;
+
+            F128 m1{}, mi{};
+            UNION_CUDA_TRY(cudaMemcpyAsync(&m1, d_t_m1.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+            UNION_CUDA_TRY(cudaMemcpyAsync(&mi, d_t_mi.ptr, sizeof(F128), cudaMemcpyDeviceToHost, stream));
+            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+            out_proof.multilinear_rounds.push_back({m1, mi});
+            challenger.observe_f128(blake3_ch::ChF128{m1.lo, m1.hi});
+            challenger.observe_f128(blake3_ch::ChF128{mi.lo, mi.hi});
+            F128 rho_nxt{};
+            if (int rc = grind_or_sample_u32(grinding.round_bits, rho_nxt)) return rc;
+            out_claim.a_point_mlv.push_back(rho_nxt);
+        } else {
+            unsigned grid = (unsigned)std::min<uint64_t>((half + 255ull) / 256ull, 65535ull);
+            if (grid == 0) grid = 1;
+            zc_dense_fold_oop_kernel<0><<<grid, 256, 0, stream>>>(
+                d_a_cur.ptr, d_b_cur.ptr, rho_cur, half, d_a_alt.ptr, d_b_alt.ptr);
+            std::swap(d_a_cur, d_a_alt);
+            std::swap(d_b_cur, d_b_alt);
+            domain = half;
+        }
+        round_idx++;
     }
 
     if (d_a_cur.ptr != nullptr) {

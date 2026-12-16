@@ -2104,6 +2104,27 @@ pub fn generate_z_dense_into_indexed<Get>(
     );
 }
 
+pub fn generate_zab_dense_into_indexed<Get>(
+    n_declared: usize,
+    q_slot: &mut [F128],
+    a_slot: &mut [F128],
+    b_slot: &mut [F128],
+    get_block: Get,
+) where
+    Get: Fn(usize) -> Compression + Sync + Send,
+{
+    super::common::drive_zab_dense_into_indexed(
+        n_declared,
+        K_LOG,
+        USEFUL_BITS,
+        q_slot,
+        a_slot,
+        b_slot,
+        get_block,
+        build_group_batch_major,
+    );
+}
+
 /// Stream `(a, b)` tiles directly into zerocheck without materializing
 /// `a_packed`/`b_packed`.
 #[allow(clippy::too_many_arguments)]

@@ -31,13 +31,26 @@ pub struct NativeTranscript {
     state: [u8; 32],
     pending: Vec<Vec<u64>>,
     challenges: Vec<Challenge>,
+    trust_prover_gt: bool,
 }
 impl NativeTranscript {
     pub fn new(trust: &TrustedBundle, publics: &[u64]) -> Result<Self> {
         Ok(Self {
-            state: hash32(b"hcom", &[trust.statement(publics)?]),
+            state: trust.hcom_hash(publics)?,
             pending: Vec::new(),
             challenges: Vec::new(),
+            trust_prover_gt: false,
+        })
+    }
+    /// Internal prover constructor: `Fq12` elements fed to `append_gt*` come
+    /// directly from `final_exponentiation` inside the prover and are already
+    /// in the prime-order `GT` subgroup.
+    pub(crate) fn new_for_prover(trust: &TrustedBundle, publics: &[u64]) -> Result<Self> {
+        Ok(Self {
+            state: trust.hcom_hash(publics)?,
+            pending: Vec::new(),
+            challenges: Vec::new(),
+            trust_prover_gt: true,
         })
     }
     pub fn state(&self) -> [u8; 32] {
@@ -68,16 +81,25 @@ impl Transcript<Bn254> for NativeTranscript {
         );
     }
     fn append_gt(&mut self, label: &'static [u8], v: &Fq12) {
-        self.append(
-            label,
-            native::from_gt(*v).expect("valid native GT").encode(),
-        );
+        let encoded = if self.trust_prover_gt {
+            native::from_gt_prover_unchecked(*v).encode()
+        } else {
+            native::from_gt(*v).expect("valid native GT").encode()
+        };
+        self.append(label, encoded);
     }
     fn append_gt_pair(&mut self, label: &'static [u8], v: (&Fq12, &Fq12)) {
-        let (gt0, gt1) = rayon::join(
-            || native::from_gt(*v.0).expect("valid native GT").encode(),
-            || native::from_gt(*v.1).expect("valid native GT").encode(),
-        );
+        let (gt0, gt1) = if self.trust_prover_gt {
+            (
+                native::from_gt_prover_unchecked(*v.0).encode(),
+                native::from_gt_prover_unchecked(*v.1).encode(),
+            )
+        } else {
+            rayon::join(
+                || native::from_gt(*v.0).expect("valid native GT").encode(),
+                || native::from_gt(*v.1).expect("valid native GT").encode(),
+            )
+        };
         self.append(label, wire::sequence(&[gt0, gt1]));
     }
     fn challenge_scalar(&mut self, label: &'static [u8]) -> Fr {

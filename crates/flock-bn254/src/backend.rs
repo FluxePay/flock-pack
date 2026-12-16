@@ -2870,6 +2870,155 @@ impl Template {
         }
     }
 
+    /// Generate `(z, a, b)` directly into compacted dense slots (each length
+    /// `real_used_words * n_t`, column stride `n_t`) in a single pass.
+    #[cfg(feature = "gpu")]
+    fn fill_zab_dense_into(
+        &self,
+        trace: Option<&Trace>,
+        w: &WitnessFiller,
+        n_t: usize,
+        q_slot: &mut [F128],
+        a_slot: &mut [F128],
+        b_slot: &mut [F128],
+    ) {
+        if n_t == 0 {
+            return;
+        }
+        if matches!(self.source, Source::Hash) {
+            hash::generate_zab_dense_into_indexed(n_t, q_slot, a_slot, b_slot, |idx| {
+                let op = self.op_at(trace, idx).expect("hash op in bounds");
+                let inputs = (0..op.inputs_len())
+                    .map(|j| op.input(w, j))
+                    .collect::<Vec<_>>();
+                transcript::compression(&inputs)
+            });
+            return;
+        }
+        let real_used_words = self.table.r1cs.useful_bits.div_ceil(128);
+        let expect_len = real_used_words * n_t;
+        assert_eq!(q_slot.len(), expect_len, "dense q_slot length");
+        assert_eq!(a_slot.len(), expect_len, "dense a_slot length");
+        assert_eq!(b_slot.len(), expect_len, "dense b_slot length");
+        let threads = rayon::current_num_threads().max(1);
+        let chunk = if threads == 1 {
+            n_t
+        } else if n_t >= threads * ROWS {
+            (n_t / (threads * 4) / ROWS * ROWS).max(ROWS)
+        } else {
+            n_t.div_ceil(threads).next_multiple_of(8).min(ROWS)
+        };
+        let mut ranges = Vec::with_capacity(n_t.div_ceil(chunk));
+        let mut first = 0;
+        while first < n_t {
+            let task_live = (n_t - first).min(chunk);
+            ranges.push((first, task_live, first + task_live));
+            first += task_live;
+        }
+        let gates = self.gates_len;
+        let use_stream = real_used_words * n_t >= 65_536;
+        let store_word = |planes: &mut [Plane; 128], dst: &mut [F128], live: usize| {
+            let (low_s, high_s) = planes.split_at_mut(64);
+            let low: &mut [Plane; 64] = low_s.try_into().unwrap();
+            let high: &mut [Plane; 64] = high_s.try_into().unwrap();
+            transpose(low);
+            transpose(high);
+            #[cfg(target_arch = "x86_64")]
+            if live == ROWS && std::is_x86_feature_detected!("avx2") {
+                unsafe {
+                    if use_stream {
+                        store_f128_full_avx2::<true>(low, high, dst);
+                    } else {
+                        store_f128_full_avx2::<false>(low, high, dst);
+                    }
+                }
+                return;
+            }
+            for (row, value) in dst.iter_mut().enumerate() {
+                *value = F128::new(low[row % 64][row / 64], high[row % 64][row / 64]);
+            }
+        };
+        let z_parts = partition_columns_ranges(q_slot, n_t, real_used_words, &ranges);
+        let a_parts = partition_columns_ranges(a_slot, n_t, real_used_words, &ranges);
+        let b_parts = partition_columns_ranges(b_slot, n_t, real_used_words, &ranges);
+        z_parts
+            .into_par_iter()
+            .zip(a_parts.into_par_iter())
+            .zip(b_parts.into_par_iter())
+            .zip(ranges.into_par_iter())
+            .for_each_init(
+                || vec![Plane::ZERO; self.program.num_regs],
+                |regs, (((mut z_cols, mut a_cols), mut b_cols), (first, count, _))| {
+                    for start in (0..count).step_by(ROWS) {
+                        let live = (count - start).min(ROWS);
+                        let full_mask = live == ROWS;
+                        let mask = Plane(std::array::from_fn(|t| {
+                            match live.saturating_sub(64 * t).min(64) {
+                                0 => 0,
+                                rows => u64::MAX >> (64 - rows),
+                            }
+                        }));
+                        let changed =
+                            self.stage_and_transpose_regs(trace, w, first + start, live, regs);
+                        if !changed {
+                            let mut src_cursor = 0usize;
+                            let mut z_word = [Plane::ZERO; 128];
+                            let mut a = [Plane::ZERO; 128];
+                            let mut b = [Plane::ZERO; 128];
+                            for word in 0..real_used_words {
+                                let range = (word * 128).min(gates)..((word + 1) * 128).min(gates);
+                                if range.len() < 128 {
+                                    z_word.fill(Plane::ZERO);
+                                    a.fill(Plane::ZERO);
+                                    b.fill(Plane::ZERO);
+                                }
+                                self.program.run(
+                                    range,
+                                    &mut src_cursor,
+                                    mask,
+                                    full_mask,
+                                    regs,
+                                    &mut z_word,
+                                    &mut a,
+                                    &mut b,
+                                );
+                                store_word(&mut z_word, &mut z_cols[word][start..start + live], live);
+                                store_word(&mut a, &mut a_cols[word][start..start + live], live);
+                                store_word(&mut b, &mut b_cols[word][start..start + live], live);
+                            }
+                        } else {
+                            let (full_z, full_a, full_b) = self.eval_changed_full_planes(
+                                trace,
+                                w,
+                                first + start,
+                                live,
+                                real_used_words,
+                                mask,
+                                full_mask,
+                                regs,
+                                true,
+                            );
+                            for word in 0..real_used_words {
+                                let mut z_word: [Plane; 128] =
+                                    full_z[word * 128..(word + 1) * 128].try_into().unwrap();
+                                let mut a_word: [Plane; 128] =
+                                    full_a[word * 128..(word + 1) * 128].try_into().unwrap();
+                                let mut b_word: [Plane; 128] =
+                                    full_b[word * 128..(word + 1) * 128].try_into().unwrap();
+                                store_word(&mut z_word, &mut z_cols[word][start..start + live], live);
+                                store_word(&mut a_word, &mut a_cols[word][start..start + live], live);
+                                store_word(&mut b_word, &mut b_cols[word][start..start + live], live);
+                            }
+                        }
+                    }
+                },
+            );
+        #[cfg(target_arch = "x86_64")]
+        if use_stream && std::is_x86_feature_detected!("avx2") {
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        }
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn fill_rows(
@@ -3388,7 +3537,7 @@ pub struct CompiledTrace {
     pub params: PcsParams,
     fixed: Vec<u64>,
     #[cfg(feature = "gpu")]
-    gpu_ctx: std::sync::OnceLock<Mutex<(flock_cuda_ffi::union_ffi::UnionGpuContext, Vec<F128>)>>,
+    gpu_ctx: std::sync::OnceLock<Mutex<(flock_cuda_ffi::union_ffi::UnionGpuContext, gpu::GpuPackHostScratch)>>,
 }
 enum TileTask {
     Gate {
@@ -4201,10 +4350,10 @@ impl CompiledTrace {
         let ctx_mutex = self.gpu_ctx.get_or_init(|| {
             let ctx = gpu::build_union_gpu_context(self, union)
                 .expect("failed to initialize CUDA union prover context");
-            Mutex::new((ctx, Vec::new()))
+            Mutex::new((ctx, gpu::GpuPackHostScratch::default()))
         });
         let mut guard = ctx_mutex.lock().unwrap();
-        let (ctx, active_buf) = &mut *guard;
+        let (ctx, scratch) = &mut *guard;
 
         let dense_words = union.dense_words();
         let public_ffi: Vec<flock_cuda_ffi::union_ffi::FlockF128> = public
@@ -4224,35 +4373,82 @@ impl CompiledTrace {
                 .expect("CUDA union prover execution failed");
             (out, 0u128)
         } else {
+            let pack_t0 = Instant::now();
             let dense_slots = union.boolean_dense_slots();
-            let slot_ranges: Vec<(usize, usize, usize)> = dense_slots
-                .iter()
-                .enumerate()
-                .filter_map(|(t_idx, s)| {
-                    let len = s.used_cols * s.n_t;
-                    (len > 0).then_some((t_idx, s.dense_word_start, s.dense_word_start + len))
-                })
-                .collect();
-            let mut state = gpu::QStreamState {
-                templates: &self.templates,
-                counts: &self.counts,
-                w,
-                slot_ranges,
-                slot_cursor: 0,
-                active_slot_idx: None,
-                active_buf,
-                pack_ns: 0,
-            };
-            let q_in = flock_cuda_ffi::union_ffi::FlockQInput {
-                q_host: core::ptr::null(),
-                q_len: dense_words as u64,
-                q_chunk_cb: Some(gpu::stream_q_chunk_cb),
-                q_cb_user_data: (&raw mut state).cast(),
-            };
-            let out = unsafe { ctx.prove(&q_in, &public_ffi) }
-                .expect("CUDA union prover execution failed");
-            let pack_ns = state.pack_ns;
-            drop(state);
+            let num_tables = self.templates.len();
+            scratch.ensure_len(num_tables);
+            let mut table_inputs = Vec::with_capacity(num_tables);
+
+            let trace_ref = self.check_data.as_ref().map(|d| &d.trace);
+            for (t_idx, (tmpl, slot)) in self.templates.iter().zip(dense_slots.iter()).enumerate() {
+                let n_t = self.counts[t_idx];
+                let word_len = slot.used_cols * n_t;
+                if word_len == 0 {
+                    table_inputs.push(flock_cuda_ffi::union_ffi::FlockGpuPackTableInput {
+                        mode: flock_cuda_ffi::union_ffi::FlockGpuPackMode::Skip as u32,
+                        _pad0: 0,
+                        dense_word_start: slot.dense_word_start as u64,
+                        len: 0,
+                        data: core::ptr::null(),
+                        a_data: core::ptr::null(),
+                        b_data: core::ptr::null(),
+                    });
+                    continue;
+                }
+                let can_gpu = !matches!(tmpl.source, Source::Hash)
+                    && matches!(tmpl.program.tape, ProgramTape::Compact { .. })
+                    && n_t >= 4096
+                    && word_len >= 65_536
+                    && tmpl.gates_len > 0
+                    && tmpl.program.num_regs > 0
+                    && tmpl.program.num_input_regs > 0;
+                if can_gpu {
+                    let input_u32s = tmpl.program.num_input_regs.div_ceil(32);
+                    let total_u32s = n_t * input_u32s;
+                    let buf = &mut scratch.table_u32s[t_idx];
+                    if buf.len() != total_u32s {
+                        buf.resize(total_u32s, 0);
+                    }
+                    let changed = tmpl.stage_gpu_input_bits(trace_ref, w, n_t, buf);
+                    if !changed {
+                        table_inputs.push(flock_cuda_ffi::union_ffi::FlockGpuPackTableInput {
+                            mode: flock_cuda_ffi::union_ffi::FlockGpuPackMode::Gpu as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: total_u32s as u64,
+                            data: buf.as_ptr().cast(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                        continue;
+                    }
+                }
+                let words = &mut scratch.host_words[t_idx];
+                if words.len() != word_len {
+                    words.resize(word_len, F128::ZERO);
+                }
+                let a_words = &mut scratch.host_a_words[t_idx];
+                if a_words.len() != word_len {
+                    a_words.resize(word_len, F128::ZERO);
+                }
+                let b_words = &mut scratch.host_b_words[t_idx];
+                if b_words.len() != word_len {
+                    b_words.resize(word_len, F128::ZERO);
+                }
+                tmpl.fill_zab_dense_into(trace_ref, w, n_t, words, a_words, b_words);
+                table_inputs.push(flock_cuda_ffi::union_ffi::FlockGpuPackTableInput {
+                    mode: flock_cuda_ffi::union_ffi::FlockGpuPackMode::HostWords as u32,
+                    _pad0: 0,
+                    dense_word_start: slot.dense_word_start as u64,
+                    len: word_len as u64,
+                    data: words.as_ptr().cast(),
+                    a_data: a_words.as_ptr().cast(),
+                    b_data: b_words.as_ptr().cast(),
+                });
+            }
+            let pack_ns = pack_t0.elapsed().as_nanos();
+            let out = unsafe { ctx.prove_gpu_pack(&table_inputs, dense_words as u64, &public_ffi) }
+                .expect("CUDA union GPU-pack prover execution failed");
             (out, pack_ns)
         };
 
@@ -4283,126 +4479,378 @@ impl CompiledTrace {
 }
 
 #[cfg(feature = "gpu")]
+impl Template {
+    /// Stage per-row bit-packed input registers (`n_t * num_input_regs.div_ceil(32)` `u32`s)
+    /// in parallel for direct GPU `GateProgram` execution. Returns `true` if any row's witness
+    /// output disagreed with the table's computed advice (caller falls back to CPU path).
+    pub(super) fn stage_gpu_input_bits(
+        &self,
+        trace: Option<&Trace>,
+        w: &WitnessFiller,
+        n_t: usize,
+        out_bits: &mut [u32],
+    ) -> bool {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        let input_u32s = self.program.num_input_regs.div_ceil(32);
+        assert_eq!(out_bits.len(), n_t * input_u32s);
+        if n_t == 0 || input_u32s == 0 {
+            return false;
+        }
+        let one_reg = self.program.input_reg(self.table.one);
+
+        #[inline(always)]
+        fn set_word_bits(row_bits: &mut [u32], bit_off: usize, word: u64) {
+            let w_idx = bit_off >> 5;
+            let shift = bit_off & 31;
+            if shift == 0 {
+                row_bits[w_idx] |= word as u32;
+                row_bits[w_idx + 1] |= (word >> 32) as u32;
+            } else {
+                row_bits[w_idx] |= (word as u32) << shift;
+                let mid = word >> (32 - shift);
+                row_bits[w_idx + 1] |= mid as u32;
+                row_bits[w_idx + 2] |= (mid >> 32) as u32;
+            }
+        }
+        #[inline(always)]
+        fn set_bit(row_bits: &mut [u32], bit_off: usize, bit: u64) {
+            row_bits[bit_off >> 5] |= ((bit & 1) as u32) << (bit_off & 31);
+        }
+
+        let changed = AtomicBool::new(false);
+        let chunk_rows = if n_t >= 2048 {
+            (n_t / (rayon::current_num_threads().max(1) * 4)).clamp(256, 4096)
+        } else {
+            n_t
+        };
+
+        out_bits
+            .par_chunks_mut(chunk_rows * input_u32s)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                chunk.fill(0);
+                let row_base = chunk_idx * chunk_rows;
+                let rows_in_chunk = chunk.len() / input_u32s;
+                let mut local_changed = false;
+
+                for local_row in 0..rows_in_chunk {
+                    let global_row = row_base + local_row;
+                    let row_bits =
+                        &mut chunk[local_row * input_u32s..(local_row + 1) * input_u32s];
+                    set_bit(row_bits, one_reg, 1);
+                    for lane in 0..self.pack {
+                        let offset = lane * self.base_k;
+                        let op = self.op_at(trace, global_row * self.pack + lane);
+                        match self.source {
+                            Source::Fp2Mul => {
+                                let (inputs, out): ([u64; 16], [u64; 8]) = if let Some(op) = op {
+                                    (
+                                        std::array::from_fn(|j| op.input(w, j)),
+                                        std::array::from_fn(|j| op.output(w, j)),
+                                    )
+                                } else {
+                                    ([0; 16], [0; 8])
+                                };
+                                let (q, r) = Fp2MulTable::advice(&inputs);
+                                local_changed |= out != r;
+                                for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                                    let reg = self.program.input_word_reg(offset + j * 128);
+                                    set_word_bits(row_bits, reg, word);
+                                }
+                                for (j, &word) in q.iter().enumerate() {
+                                    let reg = self.program.input_word_reg(
+                                        offset + Fp2MulTable::QUOTIENT_BIT + j * 64,
+                                    );
+                                    set_word_bits(row_bits, reg, word);
+                                }
+                            }
+                            Source::Fp2Nonresidue => {
+                                let (inputs, out): ([u64; 8], [u64; 8]) = if let Some(op) = op {
+                                    (
+                                        std::array::from_fn(|j| op.input(w, j)),
+                                        std::array::from_fn(|j| op.output(w, j)),
+                                    )
+                                } else {
+                                    ([0; 8], [0; 8])
+                                };
+                                let (q, r) = Fp2NonresidueTable::advice(&inputs);
+                                local_changed |= out != r;
+                                for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                                    let reg = self.program.input_word_reg(offset + j * 128);
+                                    set_word_bits(row_bits, reg, word);
+                                }
+                                for (j, &value) in q.iter().enumerate() {
+                                    for bit in 0..4 {
+                                        let reg = self.program.input_reg(
+                                            offset + Fp2NonresidueTable::QUOTIENT_BIT + j * 4 + bit,
+                                        );
+                                        set_bit(row_bits, reg, value >> bit);
+                                    }
+                                }
+                            }
+                            Source::FpMulConst { id } => {
+                                let (inputs, out): ([u64; 4], [u64; 4]) = if let Some(op) = op {
+                                    (
+                                        std::array::from_fn(|j| op.input(w, j)),
+                                        std::array::from_fn(|j| op.output(w, j)),
+                                    )
+                                } else {
+                                    ([0; 4], [0; 4])
+                                };
+                                let (q, r) = FpMulConstTable::advice(id, &inputs);
+                                local_changed |= out != r;
+                                for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                                    let reg = self.program.input_word_reg(offset + j * 128);
+                                    set_word_bits(row_bits, reg, word);
+                                }
+                                for (j, &word) in q.iter().enumerate() {
+                                    let reg = self.program.input_word_reg(
+                                        offset + FpMulConstTable::QUOTIENT_BIT + j * 64,
+                                    );
+                                    set_word_bits(row_bits, reg, word);
+                                }
+                            }
+                            Source::Fp2Frobenius { id } => {
+                                let (inputs, out): ([u64; 8], [u64; 8]) = if let Some(op) = op {
+                                    (
+                                        std::array::from_fn(|j| op.input(w, j)),
+                                        std::array::from_fn(|j| op.output(w, j)),
+                                    )
+                                } else {
+                                    ([0; 8], [0; 8])
+                                };
+                                let (q, r) = Fp2FrobeniusTable::advice(id, &inputs);
+                                local_changed |= out != r;
+                                for (j, &word) in inputs.iter().chain(&r).enumerate() {
+                                    let reg = self.program.input_word_reg(offset + j * 128);
+                                    set_word_bits(row_bits, reg, word);
+                                }
+                                for (j, &word) in q.iter().enumerate() {
+                                    let reg = self.program.input_word_reg(
+                                        offset + Fp2FrobeniusTable::QUOTIENT_BIT + j * 64,
+                                    );
+                                    set_word_bits(row_bits, reg, word);
+                                }
+                            }
+                            Source::Linear {
+                                inputs: n_el,
+                                outputs: combs,
+                            } => {
+                                let n_in = 4 * n_el;
+                                let n_out = 4 * combs.len();
+                                let mut inputs = [0u64; 64];
+                                let mut out = [0u64; 64];
+                                if let Some(op) = op {
+                                    for j in 0..op.inputs_len() {
+                                        inputs[j] = op.input(w, j);
+                                    }
+                                    for j in 0..op.outputs_len() {
+                                        out[j] = op.output(w, j);
+                                    }
+                                }
+                                let mut q = [0u64; 16];
+                                let mut r = [0u64; 64];
+                                LinearTable::advice_into(
+                                    n_el,
+                                    combs,
+                                    &inputs[..n_in],
+                                    &mut q[..combs.len()],
+                                    &mut r[..n_out],
+                                );
+                                local_changed |= out[..n_out] != r[..n_out];
+                                for (j, &word) in
+                                    inputs[..n_in].iter().chain(&r[..n_out]).enumerate()
+                                {
+                                    let reg = self.program.input_word_reg(offset + j * 128);
+                                    set_word_bits(row_bits, reg, word);
+                                }
+                                let mut at = offset + 512 * (n_el + combs.len());
+                                for (combination, &value) in combs.iter().zip(&q) {
+                                    for bit in 0..combination.quotient_bits() {
+                                        let reg = self.program.input_reg(at + bit);
+                                        set_bit(row_bits, reg, value >> bit);
+                                    }
+                                    at += combination.quotient_bits();
+                                }
+                            }
+                            Source::Select16 => {
+                                if let Some(op) = op {
+                                    match op {
+                                        OpRef::Compact { wires, .. } => {
+                                            for (j, &wire) in wires.iter().enumerate() {
+                                                let reg =
+                                                    self.program.input_word_reg(offset + j * 128);
+                                                set_word_bits(
+                                                    row_bits,
+                                                    reg,
+                                                    OpRef::read_wire(w, wire),
+                                                );
+                                            }
+                                        }
+                                        OpRef::Trace(t_op) => {
+                                            for (j, &wire) in
+                                                t_op.inputs.iter().chain(&t_op.outputs).enumerate()
+                                            {
+                                                let reg =
+                                                    self.program.input_word_reg(offset + j * 128);
+                                                set_word_bits(row_bits, reg, w[wire]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Source::Hash => unreachable!(),
+                            Source::Scalar => {
+                                let (inputs, out) = if let Some(op) = op {
+                                    (
+                                        (0..op.inputs_len())
+                                            .map(|j| op.input(w, j))
+                                            .collect::<Vec<_>>(),
+                                        (0..op.outputs_len())
+                                            .map(|j| op.output(w, j))
+                                            .collect::<Vec<_>>(),
+                                    )
+                                } else {
+                                    let mut inputs = vec![0; 12];
+                                    inputs[0] = 1;
+                                    (inputs, vec![0; 4])
+                                };
+                                let (q, r) = ScalarTable::advice(&inputs);
+                                let mut q = q.to_u64_digits();
+                                q.resize(4, 0);
+                                let mut r = r.to_u64_digits();
+                                r.resize(4, 0);
+                                local_changed |= out != r;
+                                for (j, &word) in inputs.iter().chain(&q).chain(&r).enumerate() {
+                                    let reg = self.program.input_word_reg(offset + j * 128);
+                                    set_word_bits(row_bits, reg, word);
+                                }
+                            }
+                            Source::Bridge => {
+                                if let Some(op) = op {
+                                    for j in 0..op.inputs_len() {
+                                        let reg = self.program.input_word_reg(offset + j * 128);
+                                        set_word_bits(row_bits, reg, op.input(w, j));
+                                    }
+                                }
+                            }
+                            Source::Arithmetic { kind, modulus } => {
+                                let (left, right, result): ([u64; 4], [u64; 4], [u64; 4]) =
+                                    if let Some(op) = op {
+                                        if op.is_inverse() {
+                                            let right = match op {
+                                                OpRef::Compact { .. } => {
+                                                    std::array::from_fn(|j| op.input(w, 4 + j))
+                                                }
+                                                OpRef::Trace(_) => {
+                                                    std::array::from_fn(|j| op.output(w, j))
+                                                }
+                                            };
+                                            (
+                                                std::array::from_fn(|j| op.input(w, j)),
+                                                right,
+                                                [1, 0, 0, 0],
+                                            )
+                                        } else {
+                                            (
+                                                std::array::from_fn(|j| op.input(w, j)),
+                                                std::array::from_fn(|j| op.input(w, 4 + j)),
+                                                std::array::from_fn(|j| op.output(w, j)),
+                                            )
+                                        }
+                                    } else {
+                                        ([0; 4], [0; 4], [0; 4])
+                                    };
+                                let (q, r) =
+                                    ArithmeticTable::advice_limbs_for(kind, modulus, left, right);
+                                local_changed |= result != r;
+                                for (j, value) in [left, right, q, r].iter().enumerate() {
+                                    for (limb, &word) in value.iter().enumerate() {
+                                        let reg = self
+                                            .program
+                                            .input_word_reg(offset + (j * 4 + limb) * 128);
+                                        set_word_bits(row_bits, reg, word);
+                                    }
+                                }
+                            }
+                            Source::Word { inputs: n_in, .. } => {
+                                if let Some(op) = op {
+                                    match op {
+                                        OpRef::Compact { wires, .. } => {
+                                            for (j, &wire) in wires.iter().enumerate() {
+                                                let reg =
+                                                    self.program.input_word_reg(offset + j * 128);
+                                                set_word_bits(
+                                                    row_bits,
+                                                    reg,
+                                                    OpRef::read_wire(w, wire),
+                                                );
+                                            }
+                                        }
+                                        OpRef::Trace(t_op) => {
+                                            for (j, &wire) in
+                                                t_op.inputs.iter().chain(&t_op.outputs).enumerate()
+                                            {
+                                                let reg =
+                                                    self.program.input_word_reg(offset + j * 128);
+                                                set_word_bits(row_bits, reg, w[wire]);
+                                            }
+                                        }
+                                    }
+                                } else if matches!(
+                                    self.kind,
+                                    OpKind::Word(WordKind::Not | WordKind::Eq)
+                                ) {
+                                    let reg = self.program.input_word_reg(offset + n_in * 128);
+                                    set_word_bits(row_bits, reg, u64::MAX);
+                                }
+                            }
+                        }
+                    }
+                }
+                if local_changed {
+                    changed.store(true, Ordering::Relaxed);
+                }
+            });
+        changed.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(feature = "gpu")]
 mod gpu {
     use super::*;
-    use core::ffi::c_void;
     use flock_core::{
         circuit::CellSlot, merkle::HashKind, r1cs::SparseBinaryMatrix, zerocheck::K_SKIP,
     };
     use flock_cuda_ffi::union_ffi::{
         FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FLOCK_UNION_ABI_VERSION, FlockCellSlotDesc,
-        FlockCellSlotKind, FlockF128, FlockGrindingConfig, FlockHashKind, FlockLiveInterval,
-        FlockPaddingRun, FlockPcsConfig, FlockPcsProfileKind, FlockTableDesc,
-        FlockUnionCtxConfig, FlockWiringDesc, UnionGpuContext,
+        FlockCellSlotKind, FlockGrindingConfig, FlockHashKind, FlockLiveInterval,
+        FlockPackGate, FlockPackProgramDesc, FlockPaddingRun, FlockPcsConfig, FlockPcsProfileKind,
+        FlockTableDesc, FlockUnionCtxConfig, FlockWiringDesc, UnionGpuContext,
     };
 
-    pub(super) struct QStreamState<'a> {
-        pub(super) templates: &'a [Template],
-        pub(super) counts: &'a [usize],
-        pub(super) w: &'a WitnessFiller,
-        pub(super) slot_ranges: Vec<(usize, usize, usize)>,
-        pub(super) slot_cursor: usize,
-        pub(super) active_slot_idx: Option<usize>,
-        pub(super) active_buf: &'a mut Vec<F128>,
-        pub(super) pack_ns: u128,
+    #[derive(Default)]
+    pub(super) struct GpuPackHostScratch {
+        pub(super) table_u32s: Vec<Vec<u32>>,
+        pub(super) host_words: Vec<Vec<F128>>,
+        pub(super) host_a_words: Vec<Vec<F128>>,
+        pub(super) host_b_words: Vec<Vec<F128>>,
     }
 
-    pub(super) unsafe extern "C" fn stream_q_chunk_cb(
-        user_data: *mut c_void,
-        word_offset: u64,
-        word_count: u64,
-        dst_pinned: *mut FlockF128,
-    ) -> i32 {
-        if user_data.is_null() || (word_count > 0 && dst_pinned.is_null()) {
-            return -1;
-        }
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), ()> {
-            let state = unsafe { &mut *user_data.cast::<QStreamState<'_>>() };
-            let off = usize::try_from(word_offset).map_err(|_| ())?;
-            let cnt = usize::try_from(word_count).map_err(|_| ())?;
-            if cnt == 0 {
-                return Ok(());
+    impl GpuPackHostScratch {
+        pub(super) fn ensure_len(&mut self, n: usize) {
+            if self.table_u32s.len() < n {
+                self.table_u32s.resize_with(n, Vec::new);
             }
-            let dst = unsafe { core::slice::from_raw_parts_mut(dst_pinned, cnt) };
-            let req_end = off.checked_add(cnt).ok_or(())?;
-            let mut cursor = off;
-
-            while cursor < req_end {
-                let idx = if state
-                    .slot_ranges
-                    .get(state.slot_cursor)
-                    .is_some_and(|&(_, s, e)| cursor >= s && cursor < e)
-                {
-                    state.slot_cursor
-                } else {
-                    let pos = state
-                        .slot_ranges
-                        .partition_point(|&(_, _, e)| e <= cursor);
-                    if pos >= state.slot_ranges.len() {
-                        return Err(());
-                    }
-                    state.slot_cursor = pos;
-                    pos
-                };
-                let (t_idx, start, end) = state.slot_ranges[idx];
-                if cursor < start || cursor >= end {
-                    return Err(());
-                }
-
-                let len = end - start;
-                if state.active_slot_idx != Some(t_idx) {
-                    let pack_t0 = Instant::now();
-                    if state.active_buf.len() < len {
-                        state.active_buf.resize(len, F128::ZERO);
-                    }
-                    state.templates[t_idx].fill_z_dense_into(
-                        None,
-                        state.w,
-                        state.counts[t_idx],
-                        &mut state.active_buf[..len],
-                    );
-                    state.pack_ns += pack_t0.elapsed().as_nanos();
-                    state.active_slot_idx = Some(t_idx);
-                }
-
-                let take = (end - cursor).min(req_end - cursor);
-                let src_slice = &state.active_buf[cursor - start..cursor - start + take];
-                let dst_slice = &mut dst[cursor - off..cursor - off + take];
-                const _: () = {
-                    assert!(core::mem::size_of::<F128>() == core::mem::size_of::<FlockF128>());
-                    assert!(core::mem::offset_of!(F128, lo) == core::mem::offset_of!(FlockF128, lo));
-                    assert!(core::mem::offset_of!(F128, hi) == core::mem::offset_of!(FlockF128, hi));
-                };
-                if take >= 131_072 {
-                    dst_slice
-                        .par_chunks_mut(32_768)
-                        .zip(src_slice.par_chunks(32_768))
-                        .for_each(|(d_chunk, s_chunk)| unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                s_chunk.as_ptr().cast::<FlockF128>(),
-                                d_chunk.as_mut_ptr(),
-                                d_chunk.len(),
-                            );
-                        });
-                } else {
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            src_slice.as_ptr().cast::<FlockF128>(),
-                            dst_slice.as_mut_ptr(),
-                            take,
-                        );
-                    }
-                }
-                cursor += take;
-                if cursor == end {
-                    state.active_slot_idx = None;
-                }
+            if self.host_words.len() < n {
+                self.host_words.resize_with(n, Vec::new);
             }
-            Ok(())
-        }));
-        match res {
-            Ok(Ok(())) => 0,
-            _ => -1,
+            if self.host_a_words.len() < n {
+                self.host_a_words.resize_with(n, Vec::new);
+            }
+            if self.host_b_words.len() < n {
+                self.host_b_words.resize_with(n, Vec::new);
+            }
         }
     }
 
@@ -4795,7 +5243,78 @@ mod gpu {
         };
 
         // SAFETY: All host pointers in `ctx_cfg` remain alive for the entire `create` call.
-        unsafe { UnionGpuContext::create(&ctx_cfg) }.map_err(|e| e.to_string())
+        let mut ctx = unsafe { UnionGpuContext::create(&ctx_cfg) }.map_err(|e| e.to_string())?;
+
+        const _: () = {
+            assert!(core::mem::size_of::<CompactGate>() == core::mem::size_of::<FlockPackGate>());
+            assert!(
+                core::mem::offset_of!(CompactGate, gate_dst)
+                    == core::mem::offset_of!(FlockPackGate, gate_dst)
+            );
+            assert!(
+                core::mem::offset_of!(CompactGate, expr0_dst)
+                    == core::mem::offset_of!(FlockPackGate, expr0_dst)
+            );
+            assert!(
+                core::mem::offset_of!(CompactGate, expr1_dst)
+                    == core::mem::offset_of!(FlockPackGate, expr1_dst)
+            );
+            assert!(
+                core::mem::offset_of!(CompactGate, tag)
+                    == core::mem::offset_of!(FlockPackGate, tag)
+            );
+            assert!(
+                core::mem::offset_of!(CompactGate, len0)
+                    == core::mem::offset_of!(FlockPackGate, len0)
+            );
+            assert!(
+                core::mem::offset_of!(CompactGate, len1)
+                    == core::mem::offset_of!(FlockPackGate, len1)
+            );
+        };
+
+        let pack_descs: Vec<FlockPackProgramDesc> = trace
+            .templates
+            .iter()
+            .zip(dense_slots.iter())
+            .map(|(tmpl, slot)| {
+                if !matches!(tmpl.source, Source::Hash)
+                    && slot.n_t > 0
+                    && slot.used_cols > 0
+                    && tmpl.gates_len > 0
+                    && tmpl.program.num_regs > 0
+                {
+                    if let ProgramTape::Compact { gates, sources } = &tmpl.program.tape {
+                        return FlockPackProgramDesc {
+                            dense_word_start: slot.dense_word_start as u64,
+                            n_t: slot.n_t as u32,
+                            real_used_words: slot.used_cols as u32,
+                            gates_len: tmpl.gates_len as u32,
+                            sources_len: sources.len() as u32,
+                            num_regs: tmpl.program.num_regs as u32,
+                            input_u32s: tmpl.program.num_input_regs.div_ceil(32) as u32,
+                            gates: gates.as_ptr().cast::<FlockPackGate>(),
+                            sources: sources.as_ptr(),
+                        };
+                    }
+                }
+                FlockPackProgramDesc {
+                    dense_word_start: slot.dense_word_start as u64,
+                    n_t: slot.n_t as u32,
+                    real_used_words: slot.used_cols as u32,
+                    gates_len: 0,
+                    sources_len: 0,
+                    num_regs: 0,
+                    input_u32s: 0,
+                    gates: core::ptr::null(),
+                    sources: core::ptr::null(),
+                }
+            })
+            .collect();
+
+        // SAFETY: All pointers in `pack_descs` point into `trace.templates` and stay alive.
+        unsafe { ctx.register_pack_programs(&pack_descs) }.map_err(|e| e.to_string())?;
+        Ok(ctx)
     }
 }
 
@@ -7629,5 +8148,87 @@ mod tests {
         let mut bad_pub = public.clone();
         bad_pub[0] ^= 1;
         assert!(!c.verify(&proof, &bad_pub));
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_pack_with_precomputed_ab_matches_cpu_bit_exact() {
+        use crate::extension::{Context, Element, Fp2};
+        use ark_bn254::{Fq, Fq2};
+
+        let b = CircuitBuilder::new();
+        let ctx = Context::new(&b);
+        let a = Fp2::input(&ctx);
+        let mut cur = a.clone();
+        // 5,000 Fp2Mul ops => n_t = 5,000 >= 4,096 and word_len >= 65,536, exercising FLOCK_PACK_GPU
+        // with WRITE_AB=true alongside FLOCK_PACK_HOST_WORDS (small tables + Blake3 if present).
+        for _ in 0..5_000 {
+            cur = cur.mul(&ctx, &a);
+        }
+        let expected = Fp2::input(&ctx);
+        cur.assert_equal(&ctx, &expected);
+
+        let trace = b.build();
+        let a_val = Fq2::new(Fq::from(7u64), Fq::from(13u64));
+        let mut exp_val = a_val;
+        for _ in 0..5_000 {
+            exp_val *= a_val;
+        }
+        let c = CompiledTrace::new(trace);
+        let has_gpu_pack_table = c
+            .templates
+            .iter()
+            .zip(c.counts.iter())
+            .any(|(tmpl, &n_t)| {
+                let used = tmpl.table.r1cs.useful_bits.div_ceil(128);
+                !matches!(tmpl.source, Source::Hash)
+                    && matches!(tmpl.program.tape, ProgramTape::Compact { .. })
+                    && n_t >= 4096
+                    && used * n_t >= 65_536
+            });
+        assert!(has_gpu_pack_table, "test circuit must trigger FLOCK_PACK_GPU");
+
+        let w = c.populate_witness(|w| {
+            a.populate(w, a_val);
+            expected.populate(w, exp_val);
+        });
+        assert!(c.check(&w));
+        let public: Vec<u64> = c.trace().public.iter().map(|&i| w[i]).collect();
+        let pub_words = c.public(&public);
+        let expanded = c.expanded_witness(&w);
+        let union = UnionInstance::new(&c.registry, c.counts.clone());
+        let nu = c.registry.nu();
+        let trace_ref = c.trace();
+        let inputs = c
+            .templates
+            .iter()
+            .map(|t| {
+                let expanded = &expanded;
+                UnionSlotProverInput::in_place(
+                    move |dst| {
+                        t.fill_without_stripe(Some(trace_ref), expanded, nu, dst);
+                        Vec::new()
+                    },
+                    t.table.r1cs.csc_lincheck_circuit(),
+                )
+            })
+            .collect();
+        let (proof_ref, commit_ref, _) = prove_fast_ligerito_union_circuit(
+            &union,
+            &c.circuit,
+            &pub_words,
+            &c.params,
+            inputs,
+            vec![],
+            &mut FsChallenger::new(DOMAIN),
+        );
+        let proof_cpu = bincode::serialize(&(proof_ref, commit_ref)).unwrap();
+
+        let proof_gpu = c.prove(&w);
+        assert_eq!(
+            proof_gpu, proof_cpu,
+            "GPU pack + precomputed AB proof must match CPU proof bit-for-bit"
+        );
+        assert!(c.verify(&proof_gpu, &public));
     }
 }

@@ -348,6 +348,72 @@ static __global__ void absorb_lane_major_4_kernel(
     for (int k = 0; k < 8; k++) cv_ptr[k] = cv[k];
 }
 
+struct LanePtrs8 {
+    const uint4* p[8];
+};
+
+// Absorb up to 8 lane-major F128 lanes (total_lanes in 1..8) directly into
+// leaf CVs in one kernel launch (1 or 2 BLAKE3 compressions per leaf), cutting
+// d_cvs R/W traffic in half relative to 4-lane absorption.
+// Any null lane pointer is treated as all-zero (avoids memset on dead lanes).
+// When is_first is true, CVs are initialized from IV in registers (no d_cvs read).
+static __global__ void absorb_lane_major_8_kernel(
+    LanePtrs8 lanes,
+    int total_lanes,
+    bool is_first,
+    bool is_last,
+    uint32_t* __restrict__ d_cvs,
+    uint64_t num_leaves)
+{
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= num_leaves) return;
+
+    uint32_t cv[8];
+    uint4* cv4 = reinterpret_cast<uint4*>(d_cvs + i * 8);
+    if (is_first) {
+        load_iv(cv);
+    } else {
+        uint4 c0 = cv4[0];
+        uint4 c1 = cv4[1];
+        cv[0] = c0.x; cv[1] = c0.y; cv[2] = c0.z; cv[3] = c0.w;
+        cv[4] = c1.x; cv[5] = c1.y; cv[6] = c1.z; cv[7] = c1.w;
+    }
+
+    auto load_block4 = [&](int base, int count, uint32_t m[16]) {
+#pragma unroll
+        for (int w = 0; w < 16; w++) m[w] = 0u;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            if (k < count && lanes.p[base + k] != nullptr) {
+                uint4 v = lanes.p[base + k][i];
+                m[k * 4 + 0] = v.x;
+                m[k * 4 + 1] = v.y;
+                m[k * 4 + 2] = v.z;
+                m[k * 4 + 3] = v.w;
+            }
+        }
+    };
+
+    uint32_t m[16];
+    if (total_lanes <= 4) {
+        load_block4(0, total_lanes, m);
+        uint32_t flags = (is_first ? FLAG_CHUNK_START : 0u) | (is_last ? FLAG_CHUNK_END : 0u);
+        compress8(cv, m, 0u, 0u, (uint32_t)(total_lanes * 16), flags, cv);
+    } else {
+        load_block4(0, 4, m);
+        uint32_t flags1 = is_first ? FLAG_CHUNK_START : 0u;
+        compress8(cv, m, 0u, 0u, 64u, flags1, cv);
+
+        int rem = total_lanes - 4;
+        load_block4(4, rem, m);
+        uint32_t flags2 = is_last ? FLAG_CHUNK_END : 0u;
+        compress8(cv, m, 0u, 0u, (uint32_t)(rem * 16), flags2, cv);
+    }
+
+    cv4[0] = make_uint4(cv[0], cv[1], cv[2], cv[3]);
+    cv4[1] = make_uint4(cv[4], cv[5], cv[6], cv[7]);
+}
+
 // Absorb an all-zero block of valid_bytes (1..64) into every leaf CV (matches
 // blake3_absorb_zero_leaf_blocks).
 static __global__ void absorb_zero_blocks_kernel(
@@ -563,6 +629,27 @@ inline cudaError_t launch_absorb_lane_major_4(
         static_cast<const uint4*>(lane2),
         static_cast<const uint4*>(lane3),
         active_lanes, flags, d_cvs, num_leaves);
+    return cudaGetLastError();
+}
+
+inline cudaError_t launch_absorb_lane_major_8(
+    const void* const lane_ptrs[8],
+    int total_lanes,
+    bool is_first,
+    bool is_last,
+    uint32_t* d_cvs,
+    uint64_t num_leaves,
+    cudaStream_t stream = 0,
+    int tpb = 256)
+{
+    if (total_lanes < 1 || total_lanes > 8) return cudaErrorInvalidValue;
+    LanePtrs8 lp;
+    for (int k = 0; k < 8; k++) {
+        lp.p[k] = (k < total_lanes && lane_ptrs) ? static_cast<const uint4*>(lane_ptrs[k]) : nullptr;
+    }
+    uint64_t blocks = (num_leaves + (uint64_t)tpb - 1) / (uint64_t)tpb;
+    absorb_lane_major_8_kernel<<<(unsigned)blocks, tpb, 0, stream>>>(
+        lp, total_lanes, is_first, is_last, d_cvs, num_leaves);
     return cudaGetLastError();
 }
 

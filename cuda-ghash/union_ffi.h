@@ -317,9 +317,65 @@ int32_t flock_cuda_union_ctx_create(
 
 void flock_cuda_union_ctx_free(FlockUnionGpuContext* ctx);
 
+typedef struct FlockPackGate {
+    uint16_t gate_dst;
+    uint16_t expr0_dst;
+    uint16_t expr1_dst;
+    uint8_t  tag;
+    uint8_t  len0;
+    uint8_t  len1;
+    uint8_t  _pad;
+} FlockPackGate;
+
+typedef struct FlockPackProgramDesc {
+    uint64_t dense_word_start;
+    uint32_t n_t;
+    uint32_t real_used_words;
+    uint32_t gates_len;
+    uint32_t sources_len;
+    uint32_t num_regs;
+    uint32_t input_u32s;
+    const FlockPackGate* gates;
+    const uint16_t* sources;
+} FlockPackProgramDesc;
+
+typedef enum FlockGpuPackMode {
+    FLOCK_PACK_SKIP       = 0,
+    FLOCK_PACK_GPU        = 1,
+    FLOCK_PACK_HOST_WORDS = 2,
+} FlockGpuPackMode;
+
+typedef struct FlockGpuPackTableInput {
+    uint32_t mode;
+    uint32_t _pad0;
+    uint64_t dense_word_start;
+    uint64_t len;
+    const void* data;
+    // Optional precomputed dense `(A_0 * z, B_0 * z)` for FLOCK_PACK_HOST_WORDS tables
+    // (length `len` F128 words each, nullable). Eliminates sparse-matrix `eval_ab` in zerocheck.
+    const void* a_data;
+    const void* b_data;
+} FlockGpuPackTableInput;
+
+int32_t flock_cuda_union_ctx_register_pack_programs(
+    FlockUnionGpuContext* ctx,
+    uint32_t num_programs,
+    const FlockPackProgramDesc* programs,
+    char* err_buf,
+    uint32_t err_buf_len);
+
 int32_t flock_cuda_prove_union_circuit(
     FlockUnionGpuContext* ctx,
     const FlockQInput* q_in,
+    const FlockF128* public_words,
+    uint64_t num_public_words,
+    FlockUnionProofOutput* out);
+
+int32_t flock_cuda_prove_union_circuit_gpu_pack(
+    FlockUnionGpuContext* ctx,
+    const FlockGpuPackTableInput* table_inputs,
+    uint32_t num_tables,
+    uint64_t q_len,
     const FlockF128* public_words,
     uint64_t num_public_words,
     FlockUnionProofOutput* out);
@@ -329,6 +385,9 @@ void flock_cuda_free_union_proof(FlockUnionProofOutput* out);
 #ifdef __cplusplus
 }
 // Compile-time ABI layout guards (paired with const assertions in union_ffi.rs).
+static_assert(sizeof(FlockPackGate) == 10, "FlockPackGate size mismatch");
+static_assert(sizeof(void*) != 8 || sizeof(FlockPackProgramDesc) == 48, "FlockPackProgramDesc size mismatch");
+static_assert(sizeof(void*) != 8 || sizeof(FlockGpuPackTableInput) == 48, "FlockGpuPackTableInput size mismatch");
 static_assert(sizeof(FlockF128) == 16, "FlockF128 size mismatch");
 static_assert(sizeof(FlockPaddingRun) == 24, "FlockPaddingRun size mismatch");
 static_assert(sizeof(FlockLiveInterval) == 16, "FlockLiveInterval size mismatch");

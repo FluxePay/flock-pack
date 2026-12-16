@@ -51,7 +51,7 @@ inline F128 eq_prefix_weight_host(const F128* coords, size_t n_coords, uint64_t 
     F128 acc = f128_one();
     for (size_t j = 0; j < n_coords; j++) {
         F128 factor = ((bits >> j) & 1ull) ? coords[j] : f128_add_hd(f128_one(), coords[j]);
-        acc = f128_mul_hd(acc, factor);
+        acc = fast_affine::fa_mul_host(acc, factor);
     }
     return acc;
 }
@@ -65,28 +65,31 @@ inline std::vector<F128> build_quirky_eq_table_hd(
 {
     size_t n_skip = z_skip_weights.size();
     std::vector<F128> cur = z_skip_weights;
+    cur.reserve(n_skip << inner_len);
     for (size_t j = 0; j < inner_len; j++) {
         F128 r = x_inner_rest[j];
-        F128 rp1 = f128_add_hd(f128_one(), r);
         size_t len = cur.size();
         cur.resize(2 * len);
         for (size_t i = 0; i < len; i++) {
             F128 v = cur[i];
-            cur[i] = f128_mul_hd(v, rp1);
-            cur[i + len] = f128_mul_hd(v, r);
+            F128 vr = fast_affine::fa_mul_host(v, r);
+            cur[i] = f128_add_hd(v, vr);
+            cur[i + len] = vr;
         }
     }
-    (void)n_skip;
     return cur;
 }
 
 // ---- GPU Kernels for Lincheck ----------------------------------------------
 
 // Direct bit-bank fold from resident `d_q` against `d_eq_outer[0..2^nu)`.
-// Coalesced shared-memory tiled implementation: 128 threads cooperatively load 128
-// consecutive rows of `col_ptr` and `d_eq_outer` into `__shared__` memory (100% coalesced
-// 16-byte loads, zero redundant global reads), then thread `b = threadIdx.x` accumulates
-// bit position `b` branchlessly across the shared tile.
+// 4-bit nibble LUT + warp `__ballot_sync` 32x32 bit-transpose:
+//   - 128 threads cooperatively load 128 rows of `col_ptr` (into `s_q[128]`) and `d_eq_outer`
+//     (exchanged within 4-thread sub-warps via `__shfl_sync` to build 32 4-bit nibble LUTs
+//     `s_lut[32][16]` = 8 KiB SMEM, 0 `s_eq` SMEM).
+//   - Each warp `wid` transposes 32 rows at a time via `__ballot_sync` into 32-bit bit-columns
+//     `my_col`, then accumulates 8 4-bit nibble LUT lookups per 32 rows (32 lookups per 128 rows
+//     instead of 128 scalar bit-extracts + 256 SMEM reads).
 template <int Tag = 0>
 __global__ void lc_bitbank_fold_col_kernel(
     const F128* __restrict__ d_q,
@@ -100,13 +103,19 @@ __global__ void lc_bitbank_fold_col_kernel(
     F128* __restrict__ d_z_vec)
 {
     __shared__ F128 s_q[128];
-    __shared__ F128 s_eq[128];
+    __shared__ F128 s_lut[32][16];
 
-    uint32_t col = blockIdx.x / blocks_per_col;
-    uint32_t sub = blockIdx.x - col * blocks_per_col;
+    uint32_t col = blockIdx.x;
+    uint32_t sub = blockIdx.y;
     if (col >= used_cols) return;
 
     uint32_t tx = threadIdx.x; // 0..127 (both tile loader and bit position `b`)
+    uint32_t wid = tx >> 5;    // 0..3
+    uint32_t lane = tx & 31u;  // 0..31
+    uint32_t grp_base = lane & ~3u;
+    uint32_t g = tx >> 2;      // 0..31 (4-row group)
+    uint32_t sub_t = tx & 3u;  // 0..3 (quarter of 16-entry nibble LUT)
+
     uint64_t global_bit = (uint64_t)col * 128ull + tx;
     bool active_bit = (global_bit < useful_bits);
 
@@ -114,34 +123,64 @@ __global__ void lc_bitbank_fold_col_kernel(
     F128 acc{0, 0};
 
     uint64_t num_tiles = (n_t + 127ull) >> 7;
-    uint32_t shift = tx & 63u;
-    bool is_hi = (tx >= 64u);
 
     for (uint64_t tile = sub; tile < num_tiles; tile += blocks_per_col) {
         uint64_t base = tile << 7;
         uint64_t r = base + tx;
+        F128 my_q{0, 0};
+        F128 my_eq{0, 0};
         if (r < n_t) {
             ulonglong2 qv = __ldg(reinterpret_cast<const ulonglong2*>(col_ptr + r));
             ulonglong2 ev = __ldg(reinterpret_cast<const ulonglong2*>(d_eq_outer + r));
-            s_q[tx] = F128{qv.x, qv.y};
-            s_eq[tx] = F128{ev.x, ev.y};
+            my_q = F128{qv.x, qv.y};
+            my_eq = F128{ev.x, ev.y};
         }
+        s_q[tx] = my_q;
+
+        // Build 4-bit nibble LUT for 4-row group `g` using intra-warp shuffles (zero extra barrier).
+        F128 e0{__shfl_sync(0xffffffffu, my_eq.lo, grp_base + 0u),
+                __shfl_sync(0xffffffffu, my_eq.hi, grp_base + 0u)};
+        F128 e1{__shfl_sync(0xffffffffu, my_eq.lo, grp_base + 1u),
+                __shfl_sync(0xffffffffu, my_eq.hi, grp_base + 1u)};
+        F128 e2{__shfl_sync(0xffffffffu, my_eq.lo, grp_base + 2u),
+                __shfl_sync(0xffffffffu, my_eq.hi, grp_base + 2u)};
+        F128 e3{__shfl_sync(0xffffffffu, my_eq.lo, grp_base + 3u),
+                __shfl_sync(0xffffffffu, my_eq.hi, grp_base + 3u)};
+
+        F128 base_v{0, 0};
+        if (sub_t & 1u) { base_v.lo ^= e2.lo; base_v.hi ^= e2.hi; }
+        if (sub_t & 2u) { base_v.lo ^= e3.lo; base_v.hi ^= e3.hi; }
+        uint32_t m0 = sub_t << 2;
+        F128 v1{base_v.lo ^ e0.lo, base_v.hi ^ e0.hi};
+        F128 v2{base_v.lo ^ e1.lo, base_v.hi ^ e1.hi};
+        F128 v3{v2.lo ^ e0.lo, v2.hi ^ e0.hi};
+        s_lut[g][m0 + 0u] = base_v;
+        s_lut[g][m0 + 1u] = v1;
+        s_lut[g][m0 + 2u] = v2;
+        s_lut[g][m0 + 3u] = v3;
         __syncthreads();
 
-        uint32_t cnt = (uint32_t)min((unsigned long long)128ull, (unsigned long long)(n_t - base));
-        if (active_bit) {
-            if (!is_hi) {
-                for (uint32_t k = 0; k < cnt; k++) {
-                    uint64_t mask = 0ull - ((s_q[k].lo >> shift) & 1ull);
-                    acc.lo ^= s_eq[k].lo & mask;
-                    acc.hi ^= s_eq[k].hi & mask;
-                }
-            } else {
-                for (uint32_t k = 0; k < cnt; k++) {
-                    uint64_t mask = 0ull - ((s_q[k].hi >> shift) & 1ull);
-                    acc.lo ^= s_eq[k].lo & mask;
-                    acc.hi ^= s_eq[k].hi & mask;
-                }
+        // Transpose 32 rows at a time via `__ballot_sync` (all 32 warp lanes participate).
+        #pragma unroll
+        for (uint32_t chunk = 0; chunk < 4; chunk++) {
+            F128 qrow = s_q[(chunk << 5) + lane];
+            uint32_t w32 = (wid == 0u) ? (uint32_t)qrow.lo
+                         : (wid == 1u) ? (uint32_t)(qrow.lo >> 32)
+                         : (wid == 2u) ? (uint32_t)qrow.hi
+                                       : (uint32_t)(qrow.hi >> 32);
+            uint32_t my_col = 0u;
+            #pragma unroll
+            for (uint32_t b = 0; b < 32; b++) {
+                uint32_t col_b = __ballot_sync(0xffffffffu, (w32 >> b) & 1u);
+                if (lane == b) my_col = col_b;
+            }
+            uint32_t g0 = chunk << 3;
+            #pragma unroll
+            for (uint32_t n = 0; n < 8; n++) {
+                uint32_t nib = (my_col >> (n << 2)) & 0xfu;
+                F128 v = s_lut[g0 + n][nib];
+                acc.lo ^= v.lo;
+                acc.hi ^= v.hi;
             }
         }
         __syncthreads();
@@ -238,10 +277,12 @@ __global__ void lc_combine_and_place_kernel(
     uint64_t off,
     F128* __restrict__ d_comb_vec)
 {
-    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= len) return;
-    F128 v = f128_add(ghash_mul_karatsuba(alpha, d_comb_a[i]), d_comb_b[i]);
-    d_comb_vec[off + i] = ghash_mul_karatsuba(w_t, v);
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t i = tid; i < len; i += stride) {
+        F128 v = f128_add(ghash_mul_karatsuba(alpha, d_comb_a[i]), d_comb_b[i]);
+        d_comb_vec[off + i] = ghash_mul_karatsuba(w_t, v);
+    }
 }
 
 // Top-bit sumcheck round eval: `half = cur_len / 2`, pairs `(i, i + half)`.
@@ -253,7 +294,7 @@ __global__ void lc_sumcheck_eval_kernel(
     F128* __restrict__ d_e1,
     F128* __restrict__ d_einf)
 {
-    __shared__ F128 s1[256], si[256];
+    __shared__ F128 s1[8], si[8];
     F256 a1{}, ai{};
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
@@ -263,22 +304,28 @@ __global__ void lc_sumcheck_eval_kernel(
         f256_xor(a1, mul_unreduced_karatsuba(c1, z1));
         f256_xor(ai, mul_unreduced_karatsuba(f128_add(c0, c1), f128_add(z0, z1)));
     }
+    F128 r1 = zc_warp_xor_reduce(f256_reduce(a1));
+    F128 ri = zc_warp_xor_reduce(f256_reduce(ai));
     int tx = threadIdx.x;
-    s1[tx] = f256_reduce(a1);
-    si[tx] = f256_reduce(ai);
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tx < s) {
-            s1[tx] = f128_add(s1[tx], s1[tx + s]);
-            si[tx] = f128_add(si[tx], si[tx + s]);
-        }
-        __syncthreads();
+    int wid = tx >> 5;
+    int lane = tx & 31;
+    if (lane == 0) {
+        s1[wid] = r1;
+        si[wid] = ri;
     }
-    if (tx == 0) {
-        atomicXor((unsigned long long*)&d_e1->lo, s1[0].lo);
-        atomicXor((unsigned long long*)&d_e1->hi, s1[0].hi);
-        atomicXor((unsigned long long*)&d_einf->lo, si[0].lo);
-        atomicXor((unsigned long long*)&d_einf->hi, si[0].hi);
+    __syncthreads();
+    if (wid == 0) {
+        int nwarps = blockDim.x >> 5;
+        F128 v1 = (lane < nwarps) ? s1[lane] : F128{0, 0};
+        F128 vi = (lane < nwarps) ? si[lane] : F128{0, 0};
+        v1 = zc_warp_xor_reduce(v1);
+        vi = zc_warp_xor_reduce(vi);
+        if (lane == 0) {
+            atomicXor((unsigned long long*)&d_e1->lo, v1.lo);
+            atomicXor((unsigned long long*)&d_e1->hi, v1.hi);
+            atomicXor((unsigned long long*)&d_einf->lo, vi.lo);
+            atomicXor((unsigned long long*)&d_einf->hi, vi.hi);
+        }
     }
 }
 
@@ -293,7 +340,7 @@ __global__ void lc_sumcheck_bind_and_eval_kernel(
     F128* __restrict__ d_e1,
     F128* __restrict__ d_einf)
 {
-    __shared__ F128 s1[256], si[256];
+    __shared__ F128 s1[8], si[8];
     F256 a1{}, ai{};
     uint64_t half = quarter * 2ull;
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -314,22 +361,28 @@ __global__ void lc_sumcheck_bind_and_eval_kernel(
         }
     }
     if (emit_next) {
+        F128 r1 = zc_warp_xor_reduce(f256_reduce(a1));
+        F128 ri = zc_warp_xor_reduce(f256_reduce(ai));
         int tx = threadIdx.x;
-        s1[tx] = f256_reduce(a1);
-        si[tx] = f256_reduce(ai);
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tx < s) {
-                s1[tx] = f128_add(s1[tx], s1[tx + s]);
-                si[tx] = f128_add(si[tx], si[tx + s]);
-            }
-            __syncthreads();
+        int wid = tx >> 5;
+        int lane = tx & 31;
+        if (lane == 0) {
+            s1[wid] = r1;
+            si[wid] = ri;
         }
-        if (tx == 0) {
-            atomicXor((unsigned long long*)&d_e1->lo, s1[0].lo);
-            atomicXor((unsigned long long*)&d_e1->hi, s1[0].hi);
-            atomicXor((unsigned long long*)&d_einf->lo, si[0].lo);
-            atomicXor((unsigned long long*)&d_einf->hi, si[0].hi);
+        __syncthreads();
+        if (wid == 0) {
+            int nwarps = blockDim.x >> 5;
+            F128 v1 = (lane < nwarps) ? s1[lane] : F128{0, 0};
+            F128 vi = (lane < nwarps) ? si[lane] : F128{0, 0};
+            v1 = zc_warp_xor_reduce(v1);
+            vi = zc_warp_xor_reduce(vi);
+            if (lane == 0) {
+                atomicXor((unsigned long long*)&d_e1->lo, v1.lo);
+                atomicXor((unsigned long long*)&d_e1->hi, v1.hi);
+                atomicXor((unsigned long long*)&d_einf->lo, vi.lo);
+                atomicXor((unsigned long long*)&d_einf->hi, vi.hi);
+            }
         }
     }
 }
@@ -372,10 +425,11 @@ inline int union_bitbank_fold_from_dense_q_gpu(
         if (t.n_t == 0 || t.used_cols == 0) continue;
         uint64_t z_vec_off = (t.padded_word_start >> nu) << 7;
         uint32_t num_tiles = (uint32_t)((t.n_t + 127ull) >> 7);
+        uint32_t max_bpc = (t.used_cols < 16u) ? 64u : 32u;
         uint32_t blocks_per_col = std::min<uint32_t>(
-            std::max<uint32_t>(1u, num_tiles / 8u), 32u);
+            std::max<uint32_t>(1u, num_tiles / 8u), max_bpc);
         if (blocks_per_col > num_tiles) blocks_per_col = std::max<uint32_t>(1u, num_tiles);
-        unsigned grid = t.used_cols * blocks_per_col;
+        dim3 grid(t.used_cols, blocks_per_col);
         lc_bitbank_fold_col_kernel<0><<<grid, 128, 0, stream>>>(
             d_q, d_eq_outer.ptr, t.dense_word_start, t.n_t,
             t.used_cols, t.useful_bits, blocks_per_col, z_vec_off, d_z_vec_out);
@@ -460,22 +514,45 @@ inline int prove_lincheck_union_gpu(
     if (int rc = d_z_vec.allocate(alloc, n_cols_union)) return rc;
     UNION_CUDA_TRY(cudaMemsetAsync(d_comb_vec.ptr, 0, n_cols_union * sizeof(F128), stream));
 
+    // Hoist reusable per-table scratch buffers outside the loop to eliminate
+    // arena reuse hazards while async HtoD/DtoH transfers and kernels are in flight.
+    uint64_t max_comb_len = 0;
+    for (size_t t = 0; t < num_tables; t++) {
+        uint64_t cl = 1ull << tables[t].k_log;
+        if (cl > max_comb_len) max_comb_len = cl;
+    }
+    DevBuf<F128> d_eq_in(alloc), d_ca(alloc), d_cb(alloc);
+    if (max_comb_len > 0) {
+        if (int rc = d_eq_in.allocate(alloc, max_comb_len)) return rc;
+        if (int rc = d_ca.allocate(alloc, max_comb_len)) return rc;
+        if (int rc = d_cb.allocate(alloc, max_comb_len)) return rc;
+    }
+    // Cache host `eq_inner` tables by `inner` and keep them alive until after stream sync!
+    std::vector<std::vector<F128>> eq_by_inner(col_vars + 1);
+    uint32_t last_uploaded_inner = UINT32_MAX;
+
     for (size_t t = 0; t < num_tables; t++) {
         const auto& tb = tables[t];
         uint32_t inner = tb.k_log - K_SKIP;
-        auto eq_inner = build_quirky_eq_table_hd(z_skip_weights, x_inner_rest_ab, inner);
+        if (eq_by_inner[inner].empty()) {
+            eq_by_inner[inner] = build_quirky_eq_table_hd(z_skip_weights, x_inner_rest_ab, inner);
+        }
+        const auto& eq_inner = eq_by_inner[inner];
         uint64_t comb_len = 1ull << tb.k_log;
 
-        DevBuf<F128> d_eq_in(alloc), d_ca(alloc), d_cb(alloc);
-        if (int rc = d_eq_in.allocate(alloc, eq_inner.size())) return rc;
-        if (int rc = d_ca.allocate(alloc, comb_len)) return rc;
-        if (int rc = d_cb.allocate(alloc, comb_len)) return rc;
-        UNION_CUDA_TRY(cudaMemcpyAsync(d_eq_in.ptr, eq_inner.data(), eq_inner.size() * sizeof(F128), cudaMemcpyHostToDevice, stream));
-        UNION_CUDA_TRY(cudaMemsetAsync(d_ca.ptr, 0, comb_len * sizeof(F128), stream));
-        UNION_CUDA_TRY(cudaMemsetAsync(d_cb.ptr, 0, comb_len * sizeof(F128), stream));
+        if (inner != last_uploaded_inner) {
+            UNION_CUDA_TRY(cudaMemcpyAsync(
+                d_eq_in.ptr, eq_inner.data(), eq_inner.size() * sizeof(F128),
+                cudaMemcpyHostToDevice, stream));
+            last_uploaded_inner = inner;
+        }
 
         if (tb.d_a_csc_col_ptr && tb.d_a_csc_row_idx) {
             uint32_t ncols = std::min<uint32_t>(tb.a_num_cols, (uint32_t)comb_len);
+            if (ncols < comb_len) {
+                UNION_CUDA_TRY(cudaMemsetAsync(
+                    d_ca.ptr + ncols, 0, (comb_len - ncols) * sizeof(F128), stream));
+            }
             unsigned grid = (ncols + 255u) / 256u;
             if (grid > 0) {
                 lc_comb_csc_kernel<0><<<grid, 256, 0, stream>>>(
@@ -483,7 +560,8 @@ inline int prove_lincheck_union_gpu(
                     tb.d_a_csc_col_ptr, tb.d_a_csc_row_idx, d_ca.ptr);
             }
         } else {
-            unsigned grid = std::min<unsigned>((tb.a_num_rows + 7u) / 8u, 2048u);
+            UNION_CUDA_TRY(cudaMemsetAsync(d_ca.ptr, 0, comb_len * sizeof(F128), stream));
+            unsigned grid = std::min<unsigned>((tb.a_num_rows + 7u) / 8u, 8192u);
             if (grid == 0) grid = 1;
             lc_comb_csr_kernel<0><<<grid, 256, 0, stream>>>(
                 d_eq_in.ptr, tb.a_num_rows, (uint32_t)comb_len,
@@ -492,6 +570,10 @@ inline int prove_lincheck_union_gpu(
 
         if (tb.d_b_csc_col_ptr && tb.d_b_csc_row_idx) {
             uint32_t ncols = std::min<uint32_t>(tb.b_num_cols, (uint32_t)comb_len);
+            if (ncols < comb_len) {
+                UNION_CUDA_TRY(cudaMemsetAsync(
+                    d_cb.ptr + ncols, 0, (comb_len - ncols) * sizeof(F128), stream));
+            }
             unsigned grid = (ncols + 255u) / 256u;
             if (grid > 0) {
                 lc_comb_csc_kernel<0><<<grid, 256, 0, stream>>>(
@@ -499,7 +581,8 @@ inline int prove_lincheck_union_gpu(
                     tb.d_b_csc_col_ptr, tb.d_b_csc_row_idx, d_cb.ptr);
             }
         } else {
-            unsigned grid = std::min<unsigned>((tb.b_num_rows + 7u) / 8u, 2048u);
+            UNION_CUDA_TRY(cudaMemsetAsync(d_cb.ptr, 0, comb_len * sizeof(F128), stream));
+            unsigned grid = std::min<unsigned>((tb.b_num_rows + 7u) / 8u, 8192u);
             if (grid == 0) grid = 1;
             lc_comb_csr_kernel<0><<<grid, 256, 0, stream>>>(
                 d_eq_in.ptr, tb.b_num_rows, (uint32_t)comb_len,
@@ -516,12 +599,15 @@ inline int prove_lincheck_union_gpu(
                           : eq_prefix_weight_host(x_inner_rest_ab + inner,
                                                   inner_rest_len - inner, tb.slot_prefix);
         uint64_t off = single ? 0ull : ((tb.padded_word_start >> nu) << 7);
-        unsigned grid = (unsigned)std::min<uint64_t>((comb_len + 255ull) / 256ull, 2048ull);
+        unsigned grid = (unsigned)std::min<uint64_t>((comb_len + 255ull) / 256ull, 65535ull);
         if (grid == 0) grid = 1;
         lc_combine_and_place_kernel<0><<<grid, 256, 0, stream>>>(
             d_ca.ptr, d_cb.ptr, comb_len, alpha, w_t, off, d_comb_vec.ptr);
     }
     UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+    d_eq_in.reset();
+    d_ca.reset();
+    d_cb.reset();
 
     // 2b. Const-wire pins (per table in slot order, batched into 1 kernel launch)
     {
@@ -556,15 +642,16 @@ inline int prove_lincheck_union_gpu(
         return rc;
     }
 
-    // Capture pre-sumcheck z_vec_pre on host for s_hat_v_ab
+    // Capture pre-sumcheck z_vec_pre on host for s_hat_v_ab (overlapped with round-0 eval below).
     out_z_vec_pre.resize(n_cols_union);
     UNION_CUDA_TRY(cudaMemcpyAsync(out_z_vec_pre.data(), d_z_vec.ptr, n_cols_union * sizeof(F128), cudaMemcpyDeviceToHost, stream));
-    UNION_CUDA_TRY(cudaStreamSynchronize(stream));
 
     // 4-5. Top-bit product sumcheck over inner_rest_len rounds
     std::vector<F128> r_rounds;
     r_rounds.reserve(inner_rest_len);
-    if (inner_rest_len > 0) {
+    if (inner_rest_len == 0) {
+        UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+    } else {
         DevBuf<F128> d_e1(alloc), d_einf(alloc);
         if (int rc = d_e1.allocate(alloc, 1)) return rc;
         if (int rc = d_einf.allocate(alloc, 1)) return rc;
@@ -573,7 +660,7 @@ inline int prove_lincheck_union_gpu(
         F128 e1{}, einf{};
         UNION_CUDA_TRY(cudaMemsetAsync(d_e1.ptr, 0, sizeof(F128), stream));
         UNION_CUDA_TRY(cudaMemsetAsync(d_einf.ptr, 0, sizeof(F128), stream));
-        unsigned grid0 = (unsigned)std::min<uint64_t>((cur_len / 2ull + 255ull) / 256ull, 2048ull);
+        unsigned grid0 = (unsigned)std::min<uint64_t>((cur_len / 2ull + 255ull) / 256ull, 8192ull);
         if (grid0 == 0) grid0 = 1;
         lc_sumcheck_eval_kernel<0><<<grid0, 256, 0, stream>>>(
             d_comb_vec.ptr, d_z_vec.ptr, cur_len / 2ull, d_e1.ptr, d_einf.ptr);
@@ -591,7 +678,7 @@ inline int prove_lincheck_union_gpu(
             out_proof.rounds.push_back({e1, einf});
             r_rounds.push_back(rr);
 
-            if (!lc_on_host && cur_len <= 8192ull) {
+            if (!lc_on_host && cur_len <= 32768ull) {
                 h_comb.resize(cur_len);
                 h_z.resize(cur_len);
                 UNION_CUDA_TRY(cudaMemcpyAsync(h_comb.data(), d_comb_vec.ptr, cur_len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
@@ -602,28 +689,36 @@ inline int prove_lincheck_union_gpu(
 
             if (lc_on_host) {
                 uint64_t half = cur_len >> 1;
-                for (uint64_t i = 0; i < half; i++) {
-                    h_comb[i] = f128_add_hd(h_comb[i], f128_mul_hd(rr, f128_add_hd(h_comb[i], h_comb[i + half])));
-                    h_z[i] = f128_add_hd(h_z[i], f128_mul_hd(rr, f128_add_hd(h_z[i], h_z[i + half])));
-                }
-                cur_len = half;
-                if (round + 1 < inner_rest_len) {
-                    uint64_t q = cur_len >> 1;
+                if (round + 1 < inner_rest_len && cur_len >= 4ull) {
+                    uint64_t q = cur_len >> 2;
                     F128 s1{0, 0}, si{0, 0};
                     for (uint64_t i = 0; i < q; i++) {
-                        F128 c0 = h_comb[i], c1 = h_comb[i + q];
-                        F128 z0 = h_z[i], z1 = h_z[i + q];
-                        s1 = f128_add_hd(s1, f128_mul_hd(c1, z1));
-                        si = f128_add_hd(si, f128_mul_hd(f128_add_hd(c0, c1), f128_add_hd(z0, z1)));
+                        uint64_t j = i + q;
+                        F128 c0 = f128_add_hd(h_comb[i], fast_affine::fa_mul_host(rr, f128_add_hd(h_comb[i], h_comb[i + half])));
+                        F128 z0 = f128_add_hd(h_z[i], fast_affine::fa_mul_host(rr, f128_add_hd(h_z[i], h_z[i + half])));
+                        F128 c1 = f128_add_hd(h_comb[j], fast_affine::fa_mul_host(rr, f128_add_hd(h_comb[j], h_comb[j + half])));
+                        F128 z1 = f128_add_hd(h_z[j], fast_affine::fa_mul_host(rr, f128_add_hd(h_z[j], h_z[j + half])));
+                        h_comb[i] = c0;
+                        h_z[i] = z0;
+                        h_comb[j] = c1;
+                        h_z[j] = z1;
+                        s1 = f128_add_hd(s1, fast_affine::fa_mul_host(c1, z1));
+                        si = f128_add_hd(si, fast_affine::fa_mul_host(f128_add_hd(c0, c1), f128_add_hd(z0, z1)));
                     }
+                    cur_len = half;
                     e1 = s1;
                     einf = si;
+                } else {
+                    for (uint64_t i = 0; i < half; i++) {
+                        h_z[i] = f128_add_hd(h_z[i], fast_affine::fa_mul_host(rr, f128_add_hd(h_z[i], h_z[i + half])));
+                    }
+                    cur_len = half;
                 }
             } else if (round + 1 < inner_rest_len) {
                 uint64_t quarter = cur_len / 4ull;
                 UNION_CUDA_TRY(cudaMemsetAsync(d_e1.ptr, 0, sizeof(F128), stream));
                 UNION_CUDA_TRY(cudaMemsetAsync(d_einf.ptr, 0, sizeof(F128), stream));
-                unsigned mg = (unsigned)std::min<uint64_t>((quarter + 255ull) / 256ull, 2048ull);
+                unsigned mg = (unsigned)std::min<uint64_t>((quarter + 255ull) / 256ull, 8192ull);
                 if (mg == 0) mg = 1;
                 lc_sumcheck_bind_and_eval_kernel<0><<<mg, 256, 0, stream>>>(
                     d_comb_vec.ptr, d_z_vec.ptr, quarter, rr, true, d_e1.ptr, d_einf.ptr);
@@ -633,9 +728,8 @@ inline int prove_lincheck_union_gpu(
                 cur_len >>= 1;
             } else {
                 uint64_t half = cur_len / 2ull;
-                unsigned mg = (unsigned)std::min<uint64_t>((half + 255ull) / 256ull, 2048ull);
+                unsigned mg = (unsigned)std::min<uint64_t>((half + 255ull) / 256ull, 8192ull);
                 if (mg == 0) mg = 1;
-                lc_sumcheck_bind_top_kernel<0><<<mg, 256, 0, stream>>>(d_comb_vec.ptr, half, rr);
                 lc_sumcheck_bind_top_kernel<0><<<mg, 256, 0, stream>>>(d_z_vec.ptr, half, rr);
                 UNION_CUDA_TRY(cudaStreamSynchronize(stream));
                 cur_len >>= 1;
@@ -674,7 +768,7 @@ inline int prove_lincheck_union_gpu(
     auto lambda_w = lagrange_weights_s_host(K_SKIP, r_inner_skip);
     F128 w_val{0, 0};
     for (size_t i = 0; i < n_skip; i++) {
-        w_val = f128_add_hd(w_val, f128_mul_hd(lambda_w[i], out_proof.z_partial[i]));
+        w_val = f128_add_hd(w_val, fast_affine::fa_mul_host(lambda_w[i], out_proof.z_partial[i]));
     }
     out_claim.w = w_val;
 
@@ -691,11 +785,14 @@ inline int prove_lincheck_union_gpu(
         for (size_t j = 0; j < eq_rr.size(); j++) {
             F128 ej = eq_rr[j];
             size_t base = j * n_skip;
+            F128 sa{0, 0}, sb{0, 0};
             for (size_t s = 0; s < n_skip; s++) {
-                F128 wc = f128_mul_hd(ej, out_proof.z_partial[s]);
-                va = f128_add_hd(va, f128_mul_hd(wc, host_comb_a[t][base + s]));
-                vb = f128_add_hd(vb, f128_mul_hd(wc, host_comb_b[t][base + s]));
+                F128 zs = out_proof.z_partial[s];
+                sa = f128_add_hd(sa, fast_affine::fa_mul_host(zs, host_comb_a[t][base + s]));
+                sb = f128_add_hd(sb, fast_affine::fa_mul_host(zs, host_comb_b[t][base + s]));
             }
+            va = f128_add_hd(va, fast_affine::fa_mul_host(ej, sa));
+            vb = f128_add_hd(vb, fast_affine::fa_mul_host(ej, sb));
         }
         out_proof.matrix_evals[t] = {va, vb};
     }
@@ -711,7 +808,7 @@ inline int prove_lincheck_union_gpu(
             F128 ek = eq_tail[k];
             const F128* blk = out_z_vec_pre.data() + k * 128;
             for (size_t b = 0; b < 128; b++) {
-                out_s_hat_v_ab[b] = f128_add_hd(out_s_hat_v_ab[b], f128_mul_hd(ek, blk[b]));
+                out_s_hat_v_ab[b] = f128_add_hd(out_s_hat_v_ab[b], fast_affine::fa_mul_host(ek, blk[b]));
             }
         }
     }

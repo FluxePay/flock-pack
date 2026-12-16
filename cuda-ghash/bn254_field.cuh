@@ -111,7 +111,7 @@ BN254_HD void cond_sub_mod(u64 a[4], const u64 m[4]) {
     u32 m4 = (u32)m[2], m5 = (u32)(m[2] >> 32);
     u32 m6 = (u32)m[3], m7 = (u32)(m[3] >> 32);
     u32 d0, d1, d2, d3, d4, d5, d6, d7, mask;
-    asm volatile(
+    asm(
         "sub.cc.u32 %0, %9, %17;\n\t"
         "subc.cc.u32 %1, %10, %18;\n\t"
         "subc.cc.u32 %2, %11, %19;\n\t"
@@ -121,8 +121,8 @@ BN254_HD void cond_sub_mod(u64 a[4], const u64 m[4]) {
         "subc.cc.u32 %6, %15, %23;\n\t"
         "subc.cc.u32 %7, %16, %24;\n\t"
         "subc.u32 %8, 0, 0;\n\t"
-        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3),
-          "=&r"(d4), "=&r"(d5), "=&r"(d6), "=&r"(d7), "=&r"(mask)
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3),
+          "=r"(d4), "=r"(d5), "=r"(d6), "=r"(d7), "=r"(mask)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
           "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7));
     u32 nmask = ~mask;
@@ -171,7 +171,7 @@ BN254_HD void mod_add_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 
     u32 b4 = (u32)b[2], b5 = (u32)(b[2] >> 32);
     u32 b6 = (u32)b[3], b7 = (u32)(b[3] >> 32);
     u32 s0, s1, s2, s3, s4, s5, s6, s7;
-    asm volatile(
+    asm(
         "add.cc.u32 %0, %8, %16;\n\t"
         "addc.cc.u32 %1, %9, %17;\n\t"
         "addc.cc.u32 %2, %10, %18;\n\t"
@@ -180,8 +180,8 @@ BN254_HD void mod_add_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 
         "addc.cc.u32 %5, %13, %21;\n\t"
         "addc.cc.u32 %6, %14, %22;\n\t"
         "addc.u32 %7, %15, %23;\n\t"
-        : "=&r"(s0), "=&r"(s1), "=&r"(s2), "=&r"(s3),
-          "=&r"(s4), "=&r"(s5), "=&r"(s6), "=&r"(s7)
+        : "=r"(s0), "=r"(s1), "=r"(s2), "=r"(s3),
+          "=r"(s4), "=r"(s5), "=r"(s6), "=r"(s7)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
           "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5), "r"(b6), "r"(b7));
     out[0] = (u64)s0 | ((u64)s1 << 32);
@@ -212,7 +212,7 @@ BN254_HD void mod_sub_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 
     u32 b4 = (u32)b[2], b5 = (u32)(b[2] >> 32);
     u32 b6 = (u32)b[3], b7 = (u32)(b[3] >> 32);
     u32 d0, d1, d2, d3, d4, d5, d6, d7, mask;
-    asm volatile(
+    asm(
         "sub.cc.u32 %0, %9, %17;\n\t"
         "subc.cc.u32 %1, %10, %18;\n\t"
         "subc.cc.u32 %2, %11, %19;\n\t"
@@ -222,8 +222,8 @@ BN254_HD void mod_sub_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 
         "subc.cc.u32 %6, %15, %23;\n\t"
         "subc.cc.u32 %7, %16, %24;\n\t"
         "subc.u32 %8, 0, 0;\n\t"
-        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3),
-          "=&r"(d4), "=&r"(d5), "=&r"(d6), "=&r"(d7), "=&r"(mask)
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3),
+          "=r"(d4), "=r"(d5), "=r"(d6), "=r"(d7), "=r"(mask)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
           "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(b4), "r"(b5), "r"(b6), "r"(b7));
     u32 m0 = ((u32)m[0]) & mask, m1 = ((u32)(m[0] >> 32)) & mask;
@@ -231,7 +231,7 @@ BN254_HD void mod_sub_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 
     u32 m4 = ((u32)m[2]) & mask, m5 = ((u32)(m[2] >> 32)) & mask;
     u32 m6 = ((u32)m[3]) & mask, m7 = ((u32)(m[3] >> 32)) & mask;
     u32 r0, r1, r2, r3, r4, r5, r6, r7;
-    asm volatile(
+    asm(
         "add.cc.u32 %0, %8, %16;\n\t"
         "addc.cc.u32 %1, %9, %17;\n\t"
         "addc.cc.u32 %2, %10, %18;\n\t"
@@ -240,8 +240,8 @@ BN254_HD void mod_sub_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64 
         "addc.cc.u32 %5, %13, %21;\n\t"
         "addc.cc.u32 %6, %14, %22;\n\t"
         "addc.u32 %7, %15, %23;\n\t"
-        : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
-          "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+          "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
         : "r"(d0), "r"(d1), "r"(d2), "r"(d3), "r"(d4), "r"(d5), "r"(d6), "r"(d7),
           "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7));
     out[0] = (u64)r0 | ((u64)r1 << 32);
@@ -288,7 +288,7 @@ BN254_HD void mod_neg_raw(const u64 a[4], u64 out[4], const u64 m[4]) {
     u32 m4 = (u32)m[2], m5 = (u32)(m[2] >> 32);
     u32 m6 = (u32)m[3], m7 = (u32)(m[3] >> 32);
     u32 r0, r1, r2, r3, r4, r5, r6, r7;
-    asm volatile(
+    asm(
         "sub.cc.u32 %0, %8, %16;\n\t"
         "subc.cc.u32 %1, %9, %17;\n\t"
         "subc.cc.u32 %2, %10, %18;\n\t"
@@ -297,8 +297,8 @@ BN254_HD void mod_neg_raw(const u64 a[4], u64 out[4], const u64 m[4]) {
         "subc.cc.u32 %5, %13, %21;\n\t"
         "subc.cc.u32 %6, %14, %22;\n\t"
         "subc.u32 %7, %15, %23;\n\t"
-        : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3),
-          "=&r"(r4), "=&r"(r5), "=&r"(r6), "=&r"(r7)
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+          "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
         : "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7),
           "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7));
     out[0] = (u64)r0 | ((u64)r1 << 32);
@@ -342,8 +342,8 @@ BN254_HD void cios_mul_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64
     BN254_UNROLL
     for (int i = 0; i < 8; i++) {
         u32 bi = b32[i];
-        u32 t8 = 0, tmp = 0;
-        asm volatile(
+        u32 t8 = 0;
+        asm(
             "mad.lo.cc.u32 %0, %9, %17, %0;\n\t"
             "madc.lo.cc.u32 %1, %10, %17, %1;\n\t"
             "madc.lo.cc.u32 %2, %11, %17, %2;\n\t"
@@ -361,34 +361,34 @@ BN254_HD void cios_mul_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64
             "madc.hi.cc.u32 %6, %14, %17, %6;\n\t"
             "madc.hi.cc.u32 %7, %15, %17, %7;\n\t"
             "madc.hi.u32 %8, %16, %17, %8;\n\t"
-            : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3),
-              "+&r"(t4), "+&r"(t5), "+&r"(t6), "+&r"(t7),
-              "=&r"(t8)
+            : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3),
+              "+r"(t4), "+r"(t5), "+r"(t6), "+r"(t7),
+              "=r"(t8)
             : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
               "r"(a4), "r"(a5), "r"(a6), "r"(a7),
               "r"(bi));
         u32 k = t0 * inv32;
-        asm volatile(
-            "mad.lo.cc.u32 %9, %18, %10, %0;\n\t"
-            "madc.lo.cc.u32 %1, %18, %11, %1;\n\t"
-            "madc.lo.cc.u32 %2, %18, %12, %2;\n\t"
-            "madc.lo.cc.u32 %3, %18, %13, %3;\n\t"
-            "madc.lo.cc.u32 %4, %18, %14, %4;\n\t"
-            "madc.lo.cc.u32 %5, %18, %15, %5;\n\t"
-            "madc.lo.cc.u32 %6, %18, %16, %6;\n\t"
-            "madc.lo.cc.u32 %7, %18, %17, %7;\n\t"
+        asm(
+            "mad.lo.cc.u32 %0, %17, %9, %0;\n\t"
+            "madc.lo.cc.u32 %1, %17, %10, %1;\n\t"
+            "madc.lo.cc.u32 %2, %17, %11, %2;\n\t"
+            "madc.lo.cc.u32 %3, %17, %12, %3;\n\t"
+            "madc.lo.cc.u32 %4, %17, %13, %4;\n\t"
+            "madc.lo.cc.u32 %5, %17, %14, %5;\n\t"
+            "madc.lo.cc.u32 %6, %17, %15, %6;\n\t"
+            "madc.lo.cc.u32 %7, %17, %16, %7;\n\t"
             "addc.u32 %8, %8, 0;\n\t"
-            "mad.hi.cc.u32 %0, %18, %10, %1;\n\t"
-            "madc.hi.cc.u32 %1, %18, %11, %2;\n\t"
-            "madc.hi.cc.u32 %2, %18, %12, %3;\n\t"
-            "madc.hi.cc.u32 %3, %18, %13, %4;\n\t"
-            "madc.hi.cc.u32 %4, %18, %14, %5;\n\t"
-            "madc.hi.cc.u32 %5, %18, %15, %6;\n\t"
-            "madc.hi.cc.u32 %6, %18, %16, %7;\n\t"
-            "madc.hi.u32 %7, %18, %17, %8;\n\t"
-            : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3),
-              "+&r"(t4), "+&r"(t5), "+&r"(t6), "+&r"(t7),
-              "+&r"(t8), "=&r"(tmp)
+            "mad.hi.cc.u32 %0, %17, %9, %1;\n\t"
+            "madc.hi.cc.u32 %1, %17, %10, %2;\n\t"
+            "madc.hi.cc.u32 %2, %17, %11, %3;\n\t"
+            "madc.hi.cc.u32 %3, %17, %12, %4;\n\t"
+            "madc.hi.cc.u32 %4, %17, %13, %5;\n\t"
+            "madc.hi.cc.u32 %5, %17, %14, %6;\n\t"
+            "madc.hi.cc.u32 %6, %17, %15, %7;\n\t"
+            "madc.hi.u32 %7, %17, %16, %8;\n\t"
+            : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3),
+              "+r"(t4), "+r"(t5), "+r"(t6), "+r"(t7),
+              "+r"(t8)
             : "r"(m0), "r"(m1), "r"(m2), "r"(m3),
               "r"(m4), "r"(m5), "r"(m6), "r"(m7),
               "r"(k));
@@ -433,6 +433,334 @@ BN254_HD void cios_mul_raw(const u64 a[4], const u64 b[4], u64 out[4], const u64
     out[3] = r[3];
 #endif
 }
+
+// ============================================================================
+// 512-bit Multiplication, Dedicated Squaring, and Montgomery Reduction
+// ============================================================================
+
+#ifdef __CUDA_ARCH__
+
+BN254_HD void mul_256x256_u32(const u32 a[8], const u32 b[8], u32 t[16]) {
+    u32 a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+    u32 a4 = a[4], a5 = a[5], a6 = a[6], a7 = a[7];
+    {
+        u32 b0 = b[0];
+        asm(
+            "mul.lo.u32 %0, %9, %17;\n\t"
+            "mul.lo.u32 %1, %10, %17;\n\t"
+            "mul.lo.u32 %2, %11, %17;\n\t"
+            "mul.lo.u32 %3, %12, %17;\n\t"
+            "mul.lo.u32 %4, %13, %17;\n\t"
+            "mul.lo.u32 %5, %14, %17;\n\t"
+            "mul.lo.u32 %6, %15, %17;\n\t"
+            "mul.lo.u32 %7, %16, %17;\n\t"
+            "mad.hi.cc.u32 %1, %9, %17, %1;\n\t"
+            "madc.hi.cc.u32 %2, %10, %17, %2;\n\t"
+            "madc.hi.cc.u32 %3, %11, %17, %3;\n\t"
+            "madc.hi.cc.u32 %4, %12, %17, %4;\n\t"
+            "madc.hi.cc.u32 %5, %13, %17, %5;\n\t"
+            "madc.hi.cc.u32 %6, %14, %17, %6;\n\t"
+            "madc.hi.cc.u32 %7, %15, %17, %7;\n\t"
+            "madc.hi.u32 %8, %16, %17, 0;\n\t"
+            : "=r"(t[0]), "=r"(t[1]), "=r"(t[2]), "=r"(t[3]),
+              "=r"(t[4]), "=r"(t[5]), "=r"(t[6]), "=r"(t[7]), "=r"(t[8])
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
+              "r"(b0));
+    }
+    BN254_UNROLL
+    for (int i = 1; i < 8; i++) {
+        u32 bi = b[i];
+        asm(
+            "mad.lo.cc.u32 %0, %9, %17, %0;\n\t"
+            "madc.lo.cc.u32 %1, %10, %17, %1;\n\t"
+            "madc.lo.cc.u32 %2, %11, %17, %2;\n\t"
+            "madc.lo.cc.u32 %3, %12, %17, %3;\n\t"
+            "madc.lo.cc.u32 %4, %13, %17, %4;\n\t"
+            "madc.lo.cc.u32 %5, %14, %17, %5;\n\t"
+            "madc.lo.cc.u32 %6, %15, %17, %6;\n\t"
+            "madc.lo.cc.u32 %7, %16, %17, %7;\n\t"
+            "addc.u32 %8, 0, 0;\n\t"
+            "mad.hi.cc.u32 %1, %9, %17, %1;\n\t"
+            "madc.hi.cc.u32 %2, %10, %17, %2;\n\t"
+            "madc.hi.cc.u32 %3, %11, %17, %3;\n\t"
+            "madc.hi.cc.u32 %4, %12, %17, %4;\n\t"
+            "madc.hi.cc.u32 %5, %13, %17, %5;\n\t"
+            "madc.hi.cc.u32 %6, %14, %17, %6;\n\t"
+            "madc.hi.cc.u32 %7, %15, %17, %7;\n\t"
+            "madc.hi.u32 %8, %16, %17, %8;\n\t"
+            : "+r"(t[i + 0]), "+r"(t[i + 1]), "+r"(t[i + 2]), "+r"(t[i + 3]),
+              "+r"(t[i + 4]), "+r"(t[i + 5]), "+r"(t[i + 6]), "+r"(t[i + 7]),
+              "=r"(t[i + 8])
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
+              "r"(bi));
+    }
+}
+
+// Symmetric 256-bit squaring: 56 off-diagonal IMADs + 15 adds + 16 diagonal IMADs = 72 IMADs.
+BN254_HD void sqr_256_u32(const u32 a[8], u32 t[16]) {
+    u32 a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+    u32 a4 = a[4], a5 = a[5], a6 = a[6], a7 = a[7];
+    u32 t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15;
+    // i = 0: a0 * a[1..7] -> t[1..8]
+    asm(
+        "mul.lo.u32 %0, %8, %9;\n\t"
+        "mul.lo.u32 %1, %8, %10;\n\t"
+        "mul.lo.u32 %2, %8, %11;\n\t"
+        "mul.lo.u32 %3, %8, %12;\n\t"
+        "mul.lo.u32 %4, %8, %13;\n\t"
+        "mul.lo.u32 %5, %8, %14;\n\t"
+        "mul.lo.u32 %6, %8, %15;\n\t"
+        "mad.hi.cc.u32 %1, %8, %9, %1;\n\t"
+        "madc.hi.cc.u32 %2, %8, %10, %2;\n\t"
+        "madc.hi.cc.u32 %3, %8, %11, %3;\n\t"
+        "madc.hi.cc.u32 %4, %8, %12, %4;\n\t"
+        "madc.hi.cc.u32 %5, %8, %13, %5;\n\t"
+        "madc.hi.cc.u32 %6, %8, %14, %6;\n\t"
+        "madc.hi.u32 %7, %8, %15, 0;\n\t"
+        : "=r"(t1), "=r"(t2), "=r"(t3), "=r"(t4),
+          "=r"(t5), "=r"(t6), "=r"(t7), "=r"(t8)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7));
+    // i = 1: a1 * a[2..7] -> t[3..9]
+    asm(
+        "mad.lo.cc.u32 %0, %7, %8, %0;\n\t"
+        "madc.lo.cc.u32 %1, %7, %9, %1;\n\t"
+        "madc.lo.cc.u32 %2, %7, %10, %2;\n\t"
+        "madc.lo.cc.u32 %3, %7, %11, %3;\n\t"
+        "madc.lo.cc.u32 %4, %7, %12, %4;\n\t"
+        "madc.lo.cc.u32 %5, %7, %13, %5;\n\t"
+        "addc.u32 %6, 0, 0;\n\t"
+        "mad.hi.cc.u32 %1, %7, %8, %1;\n\t"
+        "madc.hi.cc.u32 %2, %7, %9, %2;\n\t"
+        "madc.hi.cc.u32 %3, %7, %10, %3;\n\t"
+        "madc.hi.cc.u32 %4, %7, %11, %4;\n\t"
+        "madc.hi.cc.u32 %5, %7, %12, %5;\n\t"
+        "madc.hi.u32 %6, %7, %13, %6;\n\t"
+        : "+r"(t3), "+r"(t4), "+r"(t5), "+r"(t6), "+r"(t7), "+r"(t8), "=r"(t9)
+        : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7));
+    // i = 2: a2 * a[3..7] -> t[5..10]
+    asm(
+        "mad.lo.cc.u32 %0, %6, %7, %0;\n\t"
+        "madc.lo.cc.u32 %1, %6, %8, %1;\n\t"
+        "madc.lo.cc.u32 %2, %6, %9, %2;\n\t"
+        "madc.lo.cc.u32 %3, %6, %10, %3;\n\t"
+        "madc.lo.cc.u32 %4, %6, %11, %4;\n\t"
+        "addc.u32 %5, 0, 0;\n\t"
+        "mad.hi.cc.u32 %1, %6, %7, %1;\n\t"
+        "madc.hi.cc.u32 %2, %6, %8, %2;\n\t"
+        "madc.hi.cc.u32 %3, %6, %9, %3;\n\t"
+        "madc.hi.cc.u32 %4, %6, %10, %4;\n\t"
+        "madc.hi.u32 %5, %6, %11, %5;\n\t"
+        : "+r"(t5), "+r"(t6), "+r"(t7), "+r"(t8), "+r"(t9), "=r"(t10)
+        : "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7));
+    // i = 3: a3 * a[4..7] -> t[7..11]
+    asm(
+        "mad.lo.cc.u32 %0, %5, %6, %0;\n\t"
+        "madc.lo.cc.u32 %1, %5, %7, %1;\n\t"
+        "madc.lo.cc.u32 %2, %5, %8, %2;\n\t"
+        "madc.lo.cc.u32 %3, %5, %9, %3;\n\t"
+        "addc.u32 %4, 0, 0;\n\t"
+        "mad.hi.cc.u32 %1, %5, %6, %1;\n\t"
+        "madc.hi.cc.u32 %2, %5, %7, %2;\n\t"
+        "madc.hi.cc.u32 %3, %5, %8, %3;\n\t"
+        "madc.hi.u32 %4, %5, %9, %4;\n\t"
+        : "+r"(t7), "+r"(t8), "+r"(t9), "+r"(t10), "=r"(t11)
+        : "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7));
+    // i = 4: a4 * a[5..7] -> t[9..12]
+    asm(
+        "mad.lo.cc.u32 %0, %4, %5, %0;\n\t"
+        "madc.lo.cc.u32 %1, %4, %6, %1;\n\t"
+        "madc.lo.cc.u32 %2, %4, %7, %2;\n\t"
+        "addc.u32 %3, 0, 0;\n\t"
+        "mad.hi.cc.u32 %1, %4, %5, %1;\n\t"
+        "madc.hi.cc.u32 %2, %4, %6, %2;\n\t"
+        "madc.hi.u32 %3, %4, %7, %3;\n\t"
+        : "+r"(t9), "+r"(t10), "+r"(t11), "=r"(t12)
+        : "r"(a4), "r"(a5), "r"(a6), "r"(a7));
+    // i = 5: a5 * a[6..7] -> t[11..13], i = 6: a6 * a7 -> t[13..14]
+    asm(
+        "mad.lo.cc.u32 %0, %4, %5, %0;\n\t"
+        "madc.lo.cc.u32 %1, %4, %6, %1;\n\t"
+        "addc.u32 %2, 0, 0;\n\t"
+        "mad.hi.cc.u32 %1, %4, %5, %1;\n\t"
+        "madc.hi.u32 %2, %4, %6, %2;\n\t"
+        "mad.lo.cc.u32 %2, %5, %6, %2;\n\t"
+        "madc.hi.u32 %3, %5, %6, 0;\n\t"
+        : "+r"(t11), "+r"(t12), "=r"(t13), "=r"(t14)
+        : "r"(a5), "r"(a6), "r"(a7));
+    // Double off-diagonal sum (t[1..14] <<= 1 into t[1..15]) and add diagonal squares a[k]^2.
+    asm(
+        "add.cc.u32 %1, %1, %1;\n\t"
+        "addc.cc.u32 %2, %2, %2;\n\t"
+        "addc.cc.u32 %3, %3, %3;\n\t"
+        "addc.cc.u32 %4, %4, %4;\n\t"
+        "addc.cc.u32 %5, %5, %5;\n\t"
+        "addc.cc.u32 %6, %6, %6;\n\t"
+        "addc.cc.u32 %7, %7, %7;\n\t"
+        "addc.cc.u32 %8, %8, %8;\n\t"
+        "addc.cc.u32 %9, %9, %9;\n\t"
+        "addc.cc.u32 %10, %10, %10;\n\t"
+        "addc.cc.u32 %11, %11, %11;\n\t"
+        "addc.cc.u32 %12, %12, %12;\n\t"
+        "addc.cc.u32 %13, %13, %13;\n\t"
+        "addc.cc.u32 %14, %14, %14;\n\t"
+        "addc.u32 %15, 0, 0;\n\t"
+        "mul.lo.u32 %0, %16, %16;\n\t"
+        "mad.hi.cc.u32 %1, %16, %16, %1;\n\t"
+        "madc.lo.cc.u32 %2, %17, %17, %2;\n\t"
+        "madc.hi.cc.u32 %3, %17, %17, %3;\n\t"
+        "madc.lo.cc.u32 %4, %18, %18, %4;\n\t"
+        "madc.hi.cc.u32 %5, %18, %18, %5;\n\t"
+        "madc.lo.cc.u32 %6, %19, %19, %6;\n\t"
+        "madc.hi.cc.u32 %7, %19, %19, %7;\n\t"
+        "madc.lo.cc.u32 %8, %20, %20, %8;\n\t"
+        "madc.hi.cc.u32 %9, %20, %20, %9;\n\t"
+        "madc.lo.cc.u32 %10, %21, %21, %10;\n\t"
+        "madc.hi.cc.u32 %11, %21, %21, %11;\n\t"
+        "madc.lo.cc.u32 %12, %22, %22, %12;\n\t"
+        "madc.hi.cc.u32 %13, %22, %22, %13;\n\t"
+        "madc.lo.cc.u32 %14, %23, %23, %14;\n\t"
+        "madc.hi.u32 %15, %23, %23, %15;\n\t"
+        : "=r"(t0), "+r"(t1), "+r"(t2), "+r"(t3),
+          "+r"(t4), "+r"(t5), "+r"(t6), "+r"(t7),
+          "+r"(t8), "+r"(t9), "+r"(t10), "+r"(t11),
+          "+r"(t12), "+r"(t13), "+r"(t14), "=r"(t15)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7));
+    t[0] = t0; t[1] = t1; t[2] = t2; t[3] = t3;
+    t[4] = t4; t[5] = t5; t[6] = t6; t[7] = t7;
+    t[8] = t8; t[9] = t9; t[10] = t10; t[11] = t11;
+    t[12] = t12; t[13] = t13; t[14] = t14; t[15] = t15;
+}
+
+// Montgomery reduction for any 512-bit integer T < m * 2^256 (m = BN254 q < 2^254).
+BN254_HD void mont_red_512_u32(u32 t[16], const u64 m[4], u32 inv32, u64 out[4]) {
+    u32 m0 = (u32)m[0], m1 = (u32)(m[0] >> 32);
+    u32 m2 = (u32)m[1], m3 = (u32)(m[1] >> 32);
+    u32 m4 = (u32)m[2], m5 = (u32)(m[2] >> 32);
+    u32 m6 = (u32)m[3], m7 = (u32)(m[3] >> 32);
+    u32 prev_c = 0;
+    BN254_UNROLL
+    for (int i = 0; i < 8; i++) {
+        u32 k = t[i] * inv32;
+        u32 next_c = 0;
+        asm(
+            "mad.lo.cc.u32 %0, %18, %10, %0;\n\t"
+            "madc.lo.cc.u32 %1, %18, %11, %1;\n\t"
+            "madc.lo.cc.u32 %2, %18, %12, %2;\n\t"
+            "madc.lo.cc.u32 %3, %18, %13, %3;\n\t"
+            "madc.lo.cc.u32 %4, %18, %14, %4;\n\t"
+            "madc.lo.cc.u32 %5, %18, %15, %5;\n\t"
+            "madc.lo.cc.u32 %6, %18, %16, %6;\n\t"
+            "madc.lo.cc.u32 %7, %18, %17, %7;\n\t"
+            "addc.cc.u32 %8, %8, %19;\n\t"
+            "addc.u32 %9, 0, 0;\n\t"
+            "mad.hi.cc.u32 %1, %18, %10, %1;\n\t"
+            "madc.hi.cc.u32 %2, %18, %11, %2;\n\t"
+            "madc.hi.cc.u32 %3, %18, %12, %3;\n\t"
+            "madc.hi.cc.u32 %4, %18, %13, %4;\n\t"
+            "madc.hi.cc.u32 %5, %18, %14, %5;\n\t"
+            "madc.hi.cc.u32 %6, %18, %15, %6;\n\t"
+            "madc.hi.cc.u32 %7, %18, %16, %7;\n\t"
+            "madc.hi.cc.u32 %8, %18, %17, %8;\n\t"
+            "addc.u32 %9, %9, 0;\n\t"
+            : "+r"(t[i + 0]), "+r"(t[i + 1]), "+r"(t[i + 2]), "+r"(t[i + 3]),
+              "+r"(t[i + 4]), "+r"(t[i + 5]), "+r"(t[i + 6]), "+r"(t[i + 7]),
+              "+r"(t[i + 8]), "=r"(next_c)
+            : "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7),
+              "r"(k), "r"(prev_c));
+        prev_c = next_c;
+    }
+    u64 r[4] = {
+        (u64)t[8]  | ((u64)t[9]  << 32),
+        (u64)t[10] | ((u64)t[11] << 32),
+        (u64)t[12] | ((u64)t[13] << 32),
+        (u64)t[14] | ((u64)t[15] << 32)
+    };
+    cond_sub_mod(r, m);
+    out[0] = r[0];
+    out[1] = r[1];
+    out[2] = r[2];
+    out[3] = r[3];
+}
+
+#else
+
+BN254_HD void mul_256x256_u64(const u64 a[4], const u64 b[4], u64 t[8]) {
+    for (int i = 0; i < 8; i++) t[i] = 0;
+    for (int i = 0; i < 4; i++) {
+        u128 bi = (u128)b[i];
+        u128 c = 0;
+        for (int j = 0; j < 4; j++) {
+            u128 acc = (u128)t[i + j] + (u128)a[j] * bi + c;
+            t[i + j] = (u64)acc;
+            c = acc >> 64;
+        }
+        t[i + 4] = (u64)c;
+    }
+}
+
+BN254_HD void sqr_256_u64(const u64 a[4], u64 t[8]) {
+    t[0] = 0;
+    u128 c = 0;
+    // Off-diagonal pairs
+    u128 p01 = (u128)a[0] * (u128)a[1];
+    t[1] = (u64)p01; c = p01 >> 64;
+    u128 p02 = (u128)a[0] * (u128)a[2] + c;
+    t[2] = (u64)p02; c = p02 >> 64;
+    u128 p03 = (u128)a[0] * (u128)a[3] + c;
+    t[3] = (u64)p03; t[4] = (u64)(p03 >> 64);
+
+    u128 p12 = (u128)a[1] * (u128)a[2] + (u128)t[3];
+    t[3] = (u64)p12; c = p12 >> 64;
+    u128 p13 = (u128)a[1] * (u128)a[3] + (u128)t[4] + c;
+    t[4] = (u64)p13; t[5] = (u64)(p13 >> 64);
+
+    u128 p23 = (u128)a[2] * (u128)a[3] + (u128)t[5];
+    t[5] = (u64)p23; t[6] = (u64)(p23 >> 64);
+    t[7] = 0;
+
+    // Double off-diagonal
+    u64 carry = 0;
+    for (int i = 1; i < 8; i++) {
+        u64 nc = t[i] >> 63;
+        t[i] = (t[i] << 1) | carry;
+        carry = nc;
+    }
+    // Add diagonals
+    u128 dc = 0;
+    for (int i = 0; i < 4; i++) {
+        u128 sq = (u128)a[i] * (u128)a[i];
+        u128 s0 = (u128)t[2 * i] + (u64)sq + dc;
+        t[2 * i] = (u64)s0;
+        dc = s0 >> 64;
+        u128 s1 = (u128)t[2 * i + 1] + (sq >> 64) + dc;
+        t[2 * i + 1] = (u64)s1;
+        dc = s1 >> 64;
+    }
+}
+
+BN254_HD void mont_red_512_u64(u64 t[8], const u64 m[4], u64 inv, u64 out[4]) {
+    u64 prev_c = 0;
+    for (int i = 0; i < 4; i++) {
+        u128 k = (u128)(t[i] * inv);
+        u128 c = ((u128)t[i] + k * (u128)m[0]) >> 64;
+        for (int j = 1; j < 4; j++) {
+            u128 acc = (u128)t[i + j] + k * (u128)m[j] + c;
+            t[i + j] = (u64)acc;
+            c = acc >> 64;
+        }
+        u128 hi = (u128)t[i + 4] + (u128)prev_c + c;
+        t[i + 4] = (u64)hi;
+        prev_c = (u64)(hi >> 64);
+    }
+    u64 r[4] = {t[4], t[5], t[6], t[7]};
+    cond_sub_mod(r, m);
+    out[0] = r[0];
+    out[1] = r[1];
+    out[2] = r[2];
+    out[3] = r[3];
+}
+
+#endif
 
 // ---- Fp Operations ----
 
@@ -483,7 +811,26 @@ BN254_HD Fp fp_mul(const Fp& a, const Fp& b) {
     return out;
 }
 
-BN254_HD Fp fp_sqr(const Fp& a) { return fp_mul(a, a); }
+BN254_HD Fp fp_sqr(const Fp& a) {
+    Fp out;
+    Fp m = fq_mod();
+#ifdef __CUDA_ARCH__
+    u32 a32[8] = {
+        (u32)a.limbs[0], (u32)(a.limbs[0] >> 32),
+        (u32)a.limbs[1], (u32)(a.limbs[1] >> 32),
+        (u32)a.limbs[2], (u32)(a.limbs[2] >> 32),
+        (u32)a.limbs[3], (u32)(a.limbs[3] >> 32)
+    };
+    u32 t[16];
+    sqr_256_u32(a32, t);
+    mont_red_512_u32(t, m.limbs, (u32)FQ_INV_VAL, out.limbs);
+#else
+    u64 t[8];
+    sqr_256_u64(a.limbs, t);
+    mont_red_512_u64(t, m.limbs, FQ_INV_VAL, out.limbs);
+#endif
+    return out;
+}
 
 BN254_DEV Fp fp_to_mont(const Fp& canon) { return fp_mul(canon, fp_r2()); }
 
@@ -621,23 +968,385 @@ BN254_HD Fp2 fp2_mul_fp(const Fp2& a, const Fp& b) {
     return Fp2{fp_mul(a.c0, b), fp_mul(a.c1, b)};
 }
 
+// Fast (9*a + c) mod q for 0 <= a < q and 0 <= c <= q (so X = 9*a + c < 10*q).
+// Uses reciprocal C = 0xa948e8c0U: k_est = umulhi(x_h, C) >> 28 satisfies
+// 0 <= X - k_est * q < 2*q, requiring only a single cond_sub_mod.
+BN254_HD Fp fp_mul9_plus_reduced(const Fp& a, const u64 c[4]) {
+    Fp m = fq_mod();
+    Fp out;
+#ifdef __CUDA_ARCH__
+    u32 a0 = (u32)a.limbs[0], a1 = (u32)(a.limbs[0] >> 32);
+    u32 a2 = (u32)a.limbs[1], a3 = (u32)(a.limbs[1] >> 32);
+    u32 a4 = (u32)a.limbs[2], a5 = (u32)(a.limbs[2] >> 32);
+    u32 a6 = (u32)a.limbs[3], a7 = (u32)(a.limbs[3] >> 32);
+    u32 c0 = (u32)c[0], c1 = (u32)(c[0] >> 32);
+    u32 c2 = (u32)c[1], c3 = (u32)(c[1] >> 32);
+    u32 c4 = (u32)c[2], c5 = (u32)(c[2] >> 32);
+    u32 c6 = (u32)c[3], c7 = (u32)(c[3] >> 32);
+    u32 x0, x1, x2, x3, x4, x5, x6, x7, x_hi;
+    asm(
+        "mad.lo.cc.u32 %0, %9, 9, %17;\n\t"
+        "madc.lo.cc.u32 %1, %10, 9, %18;\n\t"
+        "madc.lo.cc.u32 %2, %11, 9, %19;\n\t"
+        "madc.lo.cc.u32 %3, %12, 9, %20;\n\t"
+        "madc.lo.cc.u32 %4, %13, 9, %21;\n\t"
+        "madc.lo.cc.u32 %5, %14, 9, %22;\n\t"
+        "madc.lo.cc.u32 %6, %15, 9, %23;\n\t"
+        "madc.lo.cc.u32 %7, %16, 9, %24;\n\t"
+        "addc.u32 %8, 0, 0;\n\t"
+        "mad.hi.cc.u32 %1, %9, 9, %1;\n\t"
+        "madc.hi.cc.u32 %2, %10, 9, %2;\n\t"
+        "madc.hi.cc.u32 %3, %11, 9, %3;\n\t"
+        "madc.hi.cc.u32 %4, %12, 9, %4;\n\t"
+        "madc.hi.cc.u32 %5, %13, 9, %5;\n\t"
+        "madc.hi.cc.u32 %6, %14, 9, %6;\n\t"
+        "madc.hi.cc.u32 %7, %15, 9, %7;\n\t"
+        "madc.hi.u32 %8, %16, 9, %8;\n\t"
+        : "=r"(x0), "=r"(x1), "=r"(x2), "=r"(x3),
+          "=r"(x4), "=r"(x5), "=r"(x6), "=r"(x7), "=r"(x_hi)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7),
+          "r"(c0), "r"(c1), "r"(c2), "r"(c3), "r"(c4), "r"(c5), "r"(c6), "r"(c7));
+    u32 x_h = (x_hi << 31) | (x7 >> 1);
+    u32 k_est = __umulhi(x_h, 0xa948e8c0U) >> 28;
+    u32 m0 = (u32)m.limbs[0], m1 = (u32)(m.limbs[0] >> 32);
+    u32 m2 = (u32)m.limbs[1], m3 = (u32)(m.limbs[1] >> 32);
+    u32 m4 = (u32)m.limbs[2], m5 = (u32)(m.limbs[2] >> 32);
+    u32 m6 = (u32)m.limbs[3], m7 = (u32)(m.limbs[3] >> 32);
+    u32 kq0, kq1, kq2, kq3, kq4, kq5, kq6, kq7;
+    asm(
+        "mul.lo.u32 %0, %8, %16;\n\t"
+        "mul.lo.u32 %1, %9, %16;\n\t"
+        "mul.lo.u32 %2, %10, %16;\n\t"
+        "mul.lo.u32 %3, %11, %16;\n\t"
+        "mul.lo.u32 %4, %12, %16;\n\t"
+        "mul.lo.u32 %5, %13, %16;\n\t"
+        "mul.lo.u32 %6, %14, %16;\n\t"
+        "mul.lo.u32 %7, %15, %16;\n\t"
+        "mad.hi.cc.u32 %1, %8, %16, %1;\n\t"
+        "madc.hi.cc.u32 %2, %9, %16, %2;\n\t"
+        "madc.hi.cc.u32 %3, %10, %16, %3;\n\t"
+        "madc.hi.cc.u32 %4, %11, %16, %4;\n\t"
+        "madc.hi.cc.u32 %5, %12, %16, %5;\n\t"
+        "madc.hi.cc.u32 %6, %13, %16, %6;\n\t"
+        "madc.hi.u32 %7, %14, %16, %7;\n\t"
+        : "=r"(kq0), "=r"(kq1), "=r"(kq2), "=r"(kq3),
+          "=r"(kq4), "=r"(kq5), "=r"(kq6), "=r"(kq7)
+        : "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7),
+          "r"(k_est));
+    // Since 0 <= X - k_est*q < 2*q < 2^255 < 2^256, low 256 bits are exact.
+    u32 r0, r1, r2, r3, r4, r5, r6, r7;
+    asm(
+        "sub.cc.u32 %0, %8, %16;\n\t"
+        "subc.cc.u32 %1, %9, %17;\n\t"
+        "subc.cc.u32 %2, %10, %18;\n\t"
+        "subc.cc.u32 %3, %11, %19;\n\t"
+        "subc.cc.u32 %4, %12, %20;\n\t"
+        "subc.cc.u32 %5, %13, %21;\n\t"
+        "subc.cc.u32 %6, %14, %22;\n\t"
+        "subc.u32 %7, %15, %23;\n\t"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+          "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
+        : "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x7),
+          "r"(kq0), "r"(kq1), "r"(kq2), "r"(kq3), "r"(kq4), "r"(kq5), "r"(kq6), "r"(kq7));
+    out.limbs[0] = (u64)r0 | ((u64)r1 << 32);
+    out.limbs[1] = (u64)r2 | ((u64)r3 << 32);
+    out.limbs[2] = (u64)r4 | ((u64)r5 << 32);
+    out.limbs[3] = (u64)r6 | ((u64)r7 << 32);
+    cond_sub_mod(out.limbs, m.limbs);
+#else
+    u64 x[4];
+    u128 carry = 0;
+    for (int i = 0; i < 4; i++) {
+        u128 s = (u128)a.limbs[i] * 9U + (u128)c[i] + carry;
+        x[i] = (u64)s;
+        carry = s >> 64;
+    }
+    u32 x_hi = (u32)carry;
+    u32 x7 = (u32)(x[3] >> 32);
+    u32 x_h = (x_hi << 31) | (x7 >> 1);
+    u64 k_est = (((u64)x_h * 0xa948e8c0ULL) >> 32) >> 28;
+    u64 kq[4];
+    u128 kc = 0;
+    for (int i = 0; i < 4; i++) {
+        u128 p = (u128)m.limbs[i] * k_est + kc;
+        kq[i] = (u64)p;
+        kc = p >> 64;
+    }
+    u64 borrow = 0;
+    for (int i = 0; i < 4; i++) {
+        u64 xi = x[i], qi = kq[i];
+        u64 t = xi - qi;
+        u64 b1 = (xi < qi) ? 1ULL : 0ULL;
+        u64 r = t - borrow;
+        u64 b2 = (t < borrow) ? 1ULL : 0ULL;
+        out.limbs[i] = r;
+        borrow = b1 + b2;
+    }
+    cond_sub_mod(out.limbs, m.limbs);
+#endif
+    return out;
+}
+
 // Nonresidue xi = 9 + u: (c0 + u*c1)*(9 + u) = (9*c0 - c1) + u*(9*c1 + c0)
-BN254_DEV Fp2 fp2_mul_by_xi(const Fp2& a) {
-    Fp c0_8 = fp_dbl(fp_dbl(fp_dbl(a.c0)));
-    Fp c1_8 = fp_dbl(fp_dbl(fp_dbl(a.c1)));
-    Fp c0_9 = fp_add(c0_8, a.c0);
-    Fp c1_9 = fp_add(c1_8, a.c1);
-    return Fp2{fp_sub(c0_9, a.c1), fp_add(c1_9, a.c0)};
+// Uses 9*c0 + (q - c1) and 9*c1 + c0: 2 cond_sub_mod total instead of 10.
+BN254_HD Fp2 fp2_mul_by_xi(const Fp2& a) {
+    Fp m = fq_mod();
+    u64 q_minus_c1[4];
+#ifdef __CUDA_ARCH__
+    u32 a0 = (u32)a.c1.limbs[0], a1 = (u32)(a.c1.limbs[0] >> 32);
+    u32 a2 = (u32)a.c1.limbs[1], a3 = (u32)(a.c1.limbs[1] >> 32);
+    u32 a4 = (u32)a.c1.limbs[2], a5 = (u32)(a.c1.limbs[2] >> 32);
+    u32 a6 = (u32)a.c1.limbs[3], a7 = (u32)(a.c1.limbs[3] >> 32);
+    u32 m0 = (u32)m.limbs[0], m1 = (u32)(m.limbs[0] >> 32);
+    u32 m2 = (u32)m.limbs[1], m3 = (u32)(m.limbs[1] >> 32);
+    u32 m4 = (u32)m.limbs[2], m5 = (u32)(m.limbs[2] >> 32);
+    u32 m6 = (u32)m.limbs[3], m7 = (u32)(m.limbs[3] >> 32);
+    u32 r0, r1, r2, r3, r4, r5, r6, r7;
+    asm(
+        "sub.cc.u32 %0, %8, %16;\n\t"
+        "subc.cc.u32 %1, %9, %17;\n\t"
+        "subc.cc.u32 %2, %10, %18;\n\t"
+        "subc.cc.u32 %3, %11, %19;\n\t"
+        "subc.cc.u32 %4, %12, %20;\n\t"
+        "subc.cc.u32 %5, %13, %21;\n\t"
+        "subc.cc.u32 %6, %14, %22;\n\t"
+        "subc.u32 %7, %15, %23;\n\t"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
+          "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
+        : "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7),
+          "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a6), "r"(a7));
+    q_minus_c1[0] = (u64)r0 | ((u64)r1 << 32);
+    q_minus_c1[1] = (u64)r2 | ((u64)r3 << 32);
+    q_minus_c1[2] = (u64)r4 | ((u64)r5 << 32);
+    q_minus_c1[3] = (u64)r6 | ((u64)r7 << 32);
+#else
+    u64 borrow = 0;
+    for (int i = 0; i < 4; i++) {
+        u64 mi = m.limbs[i], ai = a.c1.limbs[i];
+        u64 t = mi - ai;
+        u64 b1 = (mi < ai) ? 1ULL : 0ULL;
+        u64 r = t - borrow;
+        u64 b2 = (t < borrow) ? 1ULL : 0ULL;
+        q_minus_c1[i] = r;
+        borrow = b1 + b2;
+    }
+#endif
+    return Fp2{
+        fp_mul9_plus_reduced(a.c0, q_minus_c1),
+        fp_mul9_plus_reduced(a.c1, a.c0.limbs)};
 }
 
-BN254_DEV Fp2 fp2_mul(const Fp2& a, const Fp2& b) {
-    Fp aa = fp_mul(a.c0, b.c0);
-    Fp bb = fp_mul(a.c1, b.c1);
-    Fp s = fp_mul(fp_add(a.c0, a.c1), fp_add(b.c0, b.c1));
-    return Fp2{fp_sub(aa, bb), fp_sub(fp_sub(s, aa), bb)};
+// Lazy 2-reduction Karatsuba Fp2 multiplication:
+//   p0 = a0 * b0, p1 = a1 * b1, p2 = (a0 + a1) * (b0 + b1)   (3 x 256x256 muls)
+//   re = p0 - p1 + (p0 < p1 ? q * 2^256 : 0) < q * 2^256
+//   im = p2 - p0 - p1 = a0*b1 + a1*b0 < 2*q^2 < q * 2^256
+//   out = (mont_red_512(re), mont_red_512(im))               (2 reductions vs 3)
+BN254_HD Fp2 fp2_mul(const Fp2& a, const Fp2& b) {
+    Fp m = fq_mod();
+    Fp2 out;
+#ifdef __CUDA_ARCH__
+    u32 a0[8] = {
+        (u32)a.c0.limbs[0], (u32)(a.c0.limbs[0] >> 32), (u32)a.c0.limbs[1], (u32)(a.c0.limbs[1] >> 32),
+        (u32)a.c0.limbs[2], (u32)(a.c0.limbs[2] >> 32), (u32)a.c0.limbs[3], (u32)(a.c0.limbs[3] >> 32)
+    };
+    u32 a1[8] = {
+        (u32)a.c1.limbs[0], (u32)(a.c1.limbs[0] >> 32), (u32)a.c1.limbs[1], (u32)(a.c1.limbs[1] >> 32),
+        (u32)a.c1.limbs[2], (u32)(a.c1.limbs[2] >> 32), (u32)a.c1.limbs[3], (u32)(a.c1.limbs[3] >> 32)
+    };
+    u32 b0[8] = {
+        (u32)b.c0.limbs[0], (u32)(b.c0.limbs[0] >> 32), (u32)b.c0.limbs[1], (u32)(b.c0.limbs[1] >> 32),
+        (u32)b.c0.limbs[2], (u32)(b.c0.limbs[2] >> 32), (u32)b.c0.limbs[3], (u32)(b.c0.limbs[3] >> 32)
+    };
+    u32 b1[8] = {
+        (u32)b.c1.limbs[0], (u32)(b.c1.limbs[0] >> 32), (u32)b.c1.limbs[1], (u32)(b.c1.limbs[1] >> 32),
+        (u32)b.c1.limbs[2], (u32)(b.c1.limbs[2] >> 32), (u32)b.c1.limbs[3], (u32)(b.c1.limbs[3] >> 32)
+    };
+    // Unreduced sums sa = a0 + a1 < 2q < 2^255, sb = b0 + b1 < 2q < 2^255.
+    u32 sa[8], sb[8];
+    asm(
+        "add.cc.u32 %0, %8, %16;\n\t"
+        "addc.cc.u32 %1, %9, %17;\n\t"
+        "addc.cc.u32 %2, %10, %18;\n\t"
+        "addc.cc.u32 %3, %11, %19;\n\t"
+        "addc.cc.u32 %4, %12, %20;\n\t"
+        "addc.cc.u32 %5, %13, %21;\n\t"
+        "addc.cc.u32 %6, %14, %22;\n\t"
+        "addc.u32 %7, %15, %23;\n\t"
+        : "=r"(sa[0]), "=r"(sa[1]), "=r"(sa[2]), "=r"(sa[3]),
+          "=r"(sa[4]), "=r"(sa[5]), "=r"(sa[6]), "=r"(sa[7])
+        : "r"(a0[0]), "r"(a0[1]), "r"(a0[2]), "r"(a0[3]), "r"(a0[4]), "r"(a0[5]), "r"(a0[6]), "r"(a0[7]),
+          "r"(a1[0]), "r"(a1[1]), "r"(a1[2]), "r"(a1[3]), "r"(a1[4]), "r"(a1[5]), "r"(a1[6]), "r"(a1[7]));
+    asm(
+        "add.cc.u32 %0, %8, %16;\n\t"
+        "addc.cc.u32 %1, %9, %17;\n\t"
+        "addc.cc.u32 %2, %10, %18;\n\t"
+        "addc.cc.u32 %3, %11, %19;\n\t"
+        "addc.cc.u32 %4, %12, %20;\n\t"
+        "addc.cc.u32 %5, %13, %21;\n\t"
+        "addc.cc.u32 %6, %14, %22;\n\t"
+        "addc.u32 %7, %15, %23;\n\t"
+        : "=r"(sb[0]), "=r"(sb[1]), "=r"(sb[2]), "=r"(sb[3]),
+          "=r"(sb[4]), "=r"(sb[5]), "=r"(sb[6]), "=r"(sb[7])
+        : "r"(b0[0]), "r"(b0[1]), "r"(b0[2]), "r"(b0[3]), "r"(b0[4]), "r"(b0[5]), "r"(b0[6]), "r"(b0[7]),
+          "r"(b1[0]), "r"(b1[1]), "r"(b1[2]), "r"(b1[3]), "r"(b1[4]), "r"(b1[5]), "r"(b1[6]), "r"(b1[7]));
+
+    u32 p0[16], p1[16], p2[16];
+    mul_256x256_u32(a0, b0, p0);
+    mul_256x256_u32(a1, b1, p1);
+    mul_256x256_u32(sa, sb, p2);
+
+    // im = p2 - p0 - p1 (non-negative, < 2*q^2 < q * 2^256).
+    asm(
+        "sub.cc.u32 %0, %0, %16;\n\t"
+        "subc.cc.u32 %1, %1, %17;\n\t"
+        "subc.cc.u32 %2, %2, %18;\n\t"
+        "subc.cc.u32 %3, %3, %19;\n\t"
+        "subc.cc.u32 %4, %4, %20;\n\t"
+        "subc.cc.u32 %5, %5, %21;\n\t"
+        "subc.cc.u32 %6, %6, %22;\n\t"
+        "subc.cc.u32 %7, %7, %23;\n\t"
+        "subc.cc.u32 %8, %8, %24;\n\t"
+        "subc.cc.u32 %9, %9, %25;\n\t"
+        "subc.cc.u32 %10, %10, %26;\n\t"
+        "subc.cc.u32 %11, %11, %27;\n\t"
+        "subc.cc.u32 %12, %12, %28;\n\t"
+        "subc.cc.u32 %13, %13, %29;\n\t"
+        "subc.cc.u32 %14, %14, %30;\n\t"
+        "subc.u32 %15, %15, %31;\n\t"
+        : "+r"(p2[0]), "+r"(p2[1]), "+r"(p2[2]), "+r"(p2[3]),
+          "+r"(p2[4]), "+r"(p2[5]), "+r"(p2[6]), "+r"(p2[7]),
+          "+r"(p2[8]), "+r"(p2[9]), "+r"(p2[10]), "+r"(p2[11]),
+          "+r"(p2[12]), "+r"(p2[13]), "+r"(p2[14]), "+r"(p2[15])
+        : "r"(p0[0]), "r"(p0[1]), "r"(p0[2]), "r"(p0[3]),
+          "r"(p0[4]), "r"(p0[5]), "r"(p0[6]), "r"(p0[7]),
+          "r"(p0[8]), "r"(p0[9]), "r"(p0[10]), "r"(p0[11]),
+          "r"(p0[12]), "r"(p0[13]), "r"(p0[14]), "r"(p0[15]));
+    asm(
+        "sub.cc.u32 %0, %0, %16;\n\t"
+        "subc.cc.u32 %1, %1, %17;\n\t"
+        "subc.cc.u32 %2, %2, %18;\n\t"
+        "subc.cc.u32 %3, %3, %19;\n\t"
+        "subc.cc.u32 %4, %4, %20;\n\t"
+        "subc.cc.u32 %5, %5, %21;\n\t"
+        "subc.cc.u32 %6, %6, %22;\n\t"
+        "subc.cc.u32 %7, %7, %23;\n\t"
+        "subc.cc.u32 %8, %8, %24;\n\t"
+        "subc.cc.u32 %9, %9, %25;\n\t"
+        "subc.cc.u32 %10, %10, %26;\n\t"
+        "subc.cc.u32 %11, %11, %27;\n\t"
+        "subc.cc.u32 %12, %12, %28;\n\t"
+        "subc.cc.u32 %13, %13, %29;\n\t"
+        "subc.cc.u32 %14, %14, %30;\n\t"
+        "subc.u32 %15, %15, %31;\n\t"
+        : "+r"(p2[0]), "+r"(p2[1]), "+r"(p2[2]), "+r"(p2[3]),
+          "+r"(p2[4]), "+r"(p2[5]), "+r"(p2[6]), "+r"(p2[7]),
+          "+r"(p2[8]), "+r"(p2[9]), "+r"(p2[10]), "+r"(p2[11]),
+          "+r"(p2[12]), "+r"(p2[13]), "+r"(p2[14]), "+r"(p2[15])
+        : "r"(p1[0]), "r"(p1[1]), "r"(p1[2]), "r"(p1[3]),
+          "r"(p1[4]), "r"(p1[5]), "r"(p1[6]), "r"(p1[7]),
+          "r"(p1[8]), "r"(p1[9]), "r"(p1[10]), "r"(p1[11]),
+          "r"(p1[12]), "r"(p1[13]), "r"(p1[14]), "r"(p1[15]));
+
+    // re = p0 - p1; if borrow, add q * 2^256 to upper 8 limbs p0[8..15].
+    u32 mask;
+    asm(
+        "sub.cc.u32 %0, %0, %17;\n\t"
+        "subc.cc.u32 %1, %1, %18;\n\t"
+        "subc.cc.u32 %2, %2, %19;\n\t"
+        "subc.cc.u32 %3, %3, %20;\n\t"
+        "subc.cc.u32 %4, %4, %21;\n\t"
+        "subc.cc.u32 %5, %5, %22;\n\t"
+        "subc.cc.u32 %6, %6, %23;\n\t"
+        "subc.cc.u32 %7, %7, %24;\n\t"
+        "subc.cc.u32 %8, %8, %25;\n\t"
+        "subc.cc.u32 %9, %9, %26;\n\t"
+        "subc.cc.u32 %10, %10, %27;\n\t"
+        "subc.cc.u32 %11, %11, %28;\n\t"
+        "subc.cc.u32 %12, %12, %29;\n\t"
+        "subc.cc.u32 %13, %13, %30;\n\t"
+        "subc.cc.u32 %14, %14, %31;\n\t"
+        "subc.cc.u32 %15, %15, %32;\n\t"
+        "subc.u32 %16, 0, 0;\n\t"
+        : "+r"(p0[0]), "+r"(p0[1]), "+r"(p0[2]), "+r"(p0[3]),
+          "+r"(p0[4]), "+r"(p0[5]), "+r"(p0[6]), "+r"(p0[7]),
+          "+r"(p0[8]), "+r"(p0[9]), "+r"(p0[10]), "+r"(p0[11]),
+          "+r"(p0[12]), "+r"(p0[13]), "+r"(p0[14]), "+r"(p0[15]),
+          "=r"(mask)
+        : "r"(p1[0]), "r"(p1[1]), "r"(p1[2]), "r"(p1[3]),
+          "r"(p1[4]), "r"(p1[5]), "r"(p1[6]), "r"(p1[7]),
+          "r"(p1[8]), "r"(p1[9]), "r"(p1[10]), "r"(p1[11]),
+          "r"(p1[12]), "r"(p1[13]), "r"(p1[14]), "r"(p1[15]));
+    u32 m0 = ((u32)m.limbs[0]) & mask, m1 = ((u32)(m.limbs[0] >> 32)) & mask;
+    u32 m2 = ((u32)m.limbs[1]) & mask, m3 = ((u32)(m.limbs[1] >> 32)) & mask;
+    u32 m4 = ((u32)m.limbs[2]) & mask, m5 = ((u32)(m.limbs[2] >> 32)) & mask;
+    u32 m6 = ((u32)m.limbs[3]) & mask, m7 = ((u32)(m.limbs[3] >> 32)) & mask;
+    asm(
+        "add.cc.u32 %0, %0, %8;\n\t"
+        "addc.cc.u32 %1, %1, %9;\n\t"
+        "addc.cc.u32 %2, %2, %10;\n\t"
+        "addc.cc.u32 %3, %3, %11;\n\t"
+        "addc.cc.u32 %4, %4, %12;\n\t"
+        "addc.cc.u32 %5, %5, %13;\n\t"
+        "addc.cc.u32 %6, %6, %14;\n\t"
+        "addc.u32 %7, %7, %15;\n\t"
+        : "+r"(p0[8]), "+r"(p0[9]), "+r"(p0[10]), "+r"(p0[11]),
+          "+r"(p0[12]), "+r"(p0[13]), "+r"(p0[14]), "+r"(p0[15])
+        : "r"(m0), "r"(m1), "r"(m2), "r"(m3), "r"(m4), "r"(m5), "r"(m6), "r"(m7));
+
+    mont_red_512_u32(p0, m.limbs, (u32)FQ_INV_VAL, out.c0.limbs);
+    mont_red_512_u32(p2, m.limbs, (u32)FQ_INV_VAL, out.c1.limbs);
+#else
+    u64 sa[4], sb[4];
+    u128 ca = 0, cb = 0;
+    for (int i = 0; i < 4; i++) {
+        u128 s1 = (u128)a.c0.limbs[i] + (u128)a.c1.limbs[i] + ca;
+        sa[i] = (u64)s1; ca = s1 >> 64;
+        u128 s2 = (u128)b.c0.limbs[i] + (u128)b.c1.limbs[i] + cb;
+        sb[i] = (u64)s2; cb = s2 >> 64;
+    }
+    u64 p0[8], p1[8], p2[8];
+    mul_256x256_u64(a.c0.limbs, b.c0.limbs, p0);
+    mul_256x256_u64(a.c1.limbs, b.c1.limbs, p1);
+    mul_256x256_u64(sa, sb, p2);
+
+    u64 b_im = 0;
+    for (int i = 0; i < 8; i++) {
+        u64 t = p2[i] - p0[i];
+        u64 b1 = (p2[i] < p0[i]) ? 1ULL : 0ULL;
+        u64 r = t - b_im;
+        u64 b2 = (t < b_im) ? 1ULL : 0ULL;
+        p2[i] = r; b_im = b1 + b2;
+    }
+    b_im = 0;
+    for (int i = 0; i < 8; i++) {
+        u64 t = p2[i] - p1[i];
+        u64 b1 = (p2[i] < p1[i]) ? 1ULL : 0ULL;
+        u64 r = t - b_im;
+        u64 b2 = (t < b_im) ? 1ULL : 0ULL;
+        p2[i] = r; b_im = b1 + b2;
+    }
+    u64 b_re = 0;
+    for (int i = 0; i < 8; i++) {
+        u64 t = p0[i] - p1[i];
+        u64 b1 = (p0[i] < p1[i]) ? 1ULL : 0ULL;
+        u64 r = t - b_re;
+        u64 b2 = (t < b_re) ? 1ULL : 0ULL;
+        p0[i] = r; b_re = b1 + b2;
+    }
+    if (b_re) {
+        u128 c = 0;
+        for (int i = 0; i < 4; i++) {
+            u128 s = (u128)p0[i + 4] + (u128)m.limbs[i] + c;
+            p0[i + 4] = (u64)s; c = s >> 64;
+        }
+    }
+    mont_red_512_u64(p0, m.limbs, FQ_INV_VAL, out.c0.limbs);
+    mont_red_512_u64(p2, m.limbs, FQ_INV_VAL, out.c1.limbs);
+#endif
+    return out;
 }
 
-BN254_DEV Fp2 fp2_sqr(const Fp2& a) {
+BN254_HD Fp2 fp2_sqr(const Fp2& a) {
     Fp s = fp_add(a.c0, a.c1);
     Fp d = fp_sub(a.c0, a.c1);
     Fp two_a0 = fp_dbl(a.c0);
@@ -662,31 +1371,31 @@ BN254_DEV Fp2 fp2_frob(const Fp2& a, int power) {
 BN254_HD Fp6 fp6_zero() { return Fp6{fp2_zero(), fp2_zero(), fp2_zero()}; }
 BN254_HD Fp6 fp6_one() { return Fp6{fp2_one(), fp2_zero(), fp2_zero()}; }
 
-BN254_DEV Fp6 fp6_add(const Fp6& a, const Fp6& b) {
+BN254_HD Fp6 fp6_add(const Fp6& a, const Fp6& b) {
     return Fp6{fp2_add(a.c0, b.c0), fp2_add(a.c1, b.c1), fp2_add(a.c2, b.c2)};
 }
 
-BN254_DEV Fp6 fp6_sub(const Fp6& a, const Fp6& b) {
+BN254_HD Fp6 fp6_sub(const Fp6& a, const Fp6& b) {
     return Fp6{fp2_sub(a.c0, b.c0), fp2_sub(a.c1, b.c1), fp2_sub(a.c2, b.c2)};
 }
 
-BN254_DEV Fp6 fp6_dbl(const Fp6& a) {
+BN254_HD Fp6 fp6_dbl(const Fp6& a) {
     return Fp6{fp2_dbl(a.c0), fp2_dbl(a.c1), fp2_dbl(a.c2)};
 }
 
-BN254_DEV Fp6 fp6_neg(const Fp6& a) {
+BN254_HD Fp6 fp6_neg(const Fp6& a) {
     return Fp6{fp2_neg(a.c0), fp2_neg(a.c1), fp2_neg(a.c2)};
 }
 
-BN254_DEV Fp6 fp6_mul_by_v(const Fp6& a) {
+BN254_HD Fp6 fp6_mul_by_v(const Fp6& a) {
     return Fp6{fp2_mul_by_xi(a.c2), a.c0, a.c1};
 }
 
-BN254_DEV Fp6 fp6_mul_by_fp2(const Fp6& a, const Fp2& b) {
+BN254_HD Fp6 fp6_mul_by_fp2(const Fp6& a, const Fp2& b) {
     return Fp6{fp2_mul(a.c0, b), fp2_mul(a.c1, b), fp2_mul(a.c2, b)};
 }
 
-BN254_DEV Fp6 fp6_mul(const Fp6& a, const Fp6& b) {
+BN254_HD Fp6 fp6_mul(const Fp6& a, const Fp6& b) {
     Fp2 v0 = fp2_mul(a.c0, b.c0);
     Fp2 v1 = fp2_mul(a.c1, b.c1);
     Fp2 v2 = fp2_mul(a.c2, b.c2);
@@ -718,7 +1427,7 @@ BN254_DEV Fp6 fp6_sqr(const Fp6& a) {
     return Fp6{c0, c1, c2};
 }
 
-BN254_DEV Fp6 fp6_mul_by_01(const Fp6& a, const Fp2& c0, const Fp2& c1) {
+BN254_HD Fp6 fp6_mul_by_01(const Fp6& a, const Fp2& c0, const Fp2& c1) {
     Fp2 a_a = fp2_mul(a.c0, c0);
     Fp2 b_b = fp2_mul(a.c1, c1);
 
@@ -809,7 +1518,7 @@ inline Fp12 fp12_conjugate(const Fp12& a) {
     return Fp12{a.c0, fp6_neg(a.c1)};
 }
 
-BN254_DEV Fp12 fp12_mul(const Fp12& a, const Fp12& b) {
+BN254_NOINLINE Fp12 fp12_mul(const Fp12& a, const Fp12& b) {
     Fp6 v0 = fp6_mul(a.c0, b.c0);
     Fp6 v1 = fp6_mul(a.c1, b.c1);
     Fp6 c1 = fp6_sub(fp6_sub(fp6_mul(fp6_add(a.c0, a.c1), fp6_add(b.c0, b.c1)), v0), v1);
@@ -817,7 +1526,7 @@ BN254_DEV Fp12 fp12_mul(const Fp12& a, const Fp12& b) {
     return Fp12{c0, c1};
 }
 
-BN254_DEV Fp12 fp12_sqr(const Fp12& a) {
+BN254_NOINLINE Fp12 fp12_sqr(const Fp12& a) {
     Fp6 ab = fp6_mul(a.c0, a.c1);
     Fp6 c0_p_c1 = fp6_add(a.c0, a.c1);
     Fp6 c0_p_c1v = fp6_add(a.c0, fp6_mul_by_v(a.c1));
@@ -827,7 +1536,7 @@ BN254_DEV Fp12 fp12_sqr(const Fp12& a) {
     return Fp12{c0, c1};
 }
 
-BN254_DEV void fp12_mul_by_034(Fp12& f, const Fp2& c0, const Fp2& c3, const Fp2& c4) {
+BN254_HD void fp12_mul_by_034(Fp12& f, const Fp2& c0, const Fp2& c3, const Fp2& c4) {
     Fp6 a{fp2_mul(f.c0.c0, c0), fp2_mul(f.c0.c1, c0), fp2_mul(f.c0.c2, c0)};
     Fp6 b = fp6_mul_by_01(f.c1, c3, c4);
     Fp2 c0_p_c3 = fp2_add(c0, c3);
@@ -889,19 +1598,22 @@ inline Fp12 fp12_frob(const Fp12& a, int power) {
     return Fp12{c0, c1};
 }
 
+// Bitmask representation of BN254 parameter u = 4965661367192848881 in NAF
+// (bit 62 is +1; bits 0..61 encoded in U_NAF_POS / U_NAF_NEG).
+enum : u64 {
+    U_NAF_POS = 0x050a14044a890a01ULL,
+    U_NAF_NEG = 0x0020815000200010ULL,
+};
+
 inline Fp12 fp12_exp_by_neg_x(const Fp12& f) {
-    const int8_t x_naf[63] = {
-        1, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, -1, 0, 1, 0, 1, 0, 1, 0, 0, 1,
-        0, 0, 0, 1, 0, -1, 0, -1, 0, -1, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 1, 0, -1, 0, 0, 1, 0, 1, 0, 0,
-        0, 1};
     Fp12 f_inv = fp12_conjugate(f);
     Fp12 res = f;
     for (int i = 61; i >= 0; i--) {
         res = fp12_cyclotomic_sqr(res);
-        int8_t bit = x_naf[i];
-        if (bit > 0) {
+        u64 bit = 1ULL << i;
+        if (U_NAF_POS & bit) {
             res = fp12_mul(res, f);
-        } else if (bit < 0) {
+        } else if (U_NAF_NEG & bit) {
             res = fp12_mul(res, f_inv);
         }
     }
@@ -1198,7 +1910,7 @@ BN254_DEV bool g1_is_valid_point(const G1Affine& p) {
     return fp_eq(fp_sqr(p.y), fp_add(x3, three));
 }
 
-BN254_DEV bool g2_jac_eq(const G2Jac& a, const G2Jac& b) {
+BN254_DEV bool g2_jac_eq_internal(const G2Jac& a, const G2Jac& b) {
     bool az = fp2_is_zero(a.z);
     bool bz = fp2_is_zero(b.z);
     if (az || bz) return az == bz;
@@ -1221,32 +1933,36 @@ BN254_DEV bool g2_is_valid_point(const G2Affine& q) {
     Fp2 x3 = fp2_mul(x2, q.x);
     if (!fp2_eq(fp2_sqr(q.y), fp2_add(x3, g2_coeff_b()))) return false;
 
-    const int8_t u_naf[63] = {
-        1, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, -1, 0, 1, 0, 1, 0, 1, 0, 0, 1,
-        0, 0, 0, 1, 0, -1, 0, -1, 0, -1, 0, 1, 0, 1, 0, 0, -1, 0, 1, 0, 1, 0, -1, 0, 0, 1, 0, 1, 0, 0,
-        0, 1};
-    G2Affine neg_q = g2_aff_neg(q);
+    // Subgroup check: [u + 1]Q + psi([u]Q) + psi^2([u]Q) == [2]*psi^3([u]Q).
+    // Uses U_NAF bitmasks and keeps at most 2 G2Jac live to cut register pressure.
     G2Jac u_q = g2_aff_to_jac(q);
+#ifdef __CUDA_ARCH__
+#pragma unroll 1
+#endif
     for (int i = 61; i >= 0; i--) {
         g2_dbl_in_place(u_q);
-        int8_t d = u_naf[i];
-        if (d > 0) {
-            g2_add_mixed_in_place(u_q, q);
-        } else if (d < 0) {
-            g2_add_mixed_in_place(u_q, neg_q);
+        u64 bit = 1ULL << i;
+        if ((U_NAF_POS | U_NAF_NEG) & bit) {
+            G2Affine pt = q;
+            if (U_NAF_NEG & bit) pt.y = fp2_neg(pt.y);
+            g2_add_mixed_in_place(u_q, pt);
         }
     }
+    // Compute p1 = psi([u]Q), then fold [u]Q -> lhs = [u]Q + psi^2([u]Q) + Q + p1,
+    // and transform p1 in-place -> rhs = [2]*psi^2(p1).
     G2Jac p1{fp2_mul(fp2_conj(u_q.x), twist_mul_by_q_x()),
              fp2_mul(fp2_conj(u_q.y), twist_mul_by_q_y()),
              fp2_conj(u_q.z)};
-    G2Jac p2{fp2_mul_fp(u_q.x, fp_beta()), fp2_neg(u_q.y), u_q.z};
-    G2Jac rhs{fp2_mul_fp(p1.x, fp_beta()), fp2_neg(p1.y), p1.z};
-    g2_dbl_in_place(rhs);
-    G2Jac lhs = u_q;
-    g2_add_mixed_in_place(lhs, q);
-    g2_add_in_place(lhs, p1);
-    g2_add_in_place(lhs, p2);
-    return g2_jac_eq(lhs, rhs);
+    {
+        G2Jac p2{fp2_mul_fp(u_q.x, fp_beta()), fp2_neg(u_q.y), u_q.z};
+        g2_add_in_place(u_q, p2);
+    }
+    g2_add_mixed_in_place(u_q, q);
+    g2_add_in_place(u_q, p1);
+    p1.x = fp2_mul_fp(p1.x, fp_beta());
+    p1.y = fp2_neg(p1.y);
+    g2_dbl_in_place(p1);
+    return g2_jac_eq_internal(u_q, p1);
 }
 
 // ============================================================================
@@ -1307,14 +2023,20 @@ BN254_DEV G1GlvDecomp g1_glv_decompose(const Fr& canon_s) {
     return G1GlvDecomp{m0, m1, n0, n1};
 }
 
+// Packed G1 JSF representation: 8 x 4-bit digits per u32 word (68 bytes vs 130 bytes)
+// to minimize register/local-memory pressure.
 struct G1Jsf {
-    uint8_t digits[130];
+    u32 packed[17];
     int len;
     bool is_one;
 };
 
+BN254_HD uint8_t g1_jsf_get(const G1Jsf& jsf, int i) {
+    return (uint8_t)((jsf.packed[i >> 3] >> ((i & 7) << 2)) & 0xFU);
+}
+
 BN254_DEV G1Jsf g1_glv_jsf(const Fr& canon_s) {
-    G1Jsf out;
+    G1Jsf out{};
     out.len = 0;
     out.is_one = false;
     if (fr_is_zero(canon_s)) return out;
@@ -1340,7 +2062,9 @@ BN254_DEV G1Jsf g1_glv_jsf(const Fr& canon_s) {
         }
         int d1 = u0 * s1;
         int d2 = u1 * s2;
-        out.digits[out.len++] = (uint8_t)((d1 + 1) * 3 + (d2 + 1));
+        u32 code = (u32)((d1 + 1) * 3 + (d2 + 1));
+        int pos = out.len++;
+        out.packed[pos >> 3] |= (code << ((pos & 7) << 2));
         m0 = (u128)((i128)m0 - (i128)u0) >> 1;
         m1 = (u128)((i128)m1 - (i128)u1) >> 1;
     }
@@ -1410,6 +2134,81 @@ BN254_DEV G2GlvDecomp g2_glv_decompose(const Fr& canon_s) {
     return out;
 }
 
+// 2-pair 4D-JSF for G2 scalar multiplication (density 1/2 per pair vs 3/4 binary -> -25% adds).
+// Bit positions 0..63 stored in pos[c]/neg[c]; bit position 64 stored in top_pos/top_neg (bit c).
+struct G2Jsf4 {
+    u64 pos[4];
+    u64 neg[4];
+    uint8_t top_pos;
+    uint8_t top_neg;
+    uint8_t max_bits;
+    uint8_t is_one;
+};
+
+BN254_HD int g2_jsf4_digit(const G2Jsf4& jsf, int c, int bit) {
+    if (bit < 64) {
+        u64 m = 1ULL << bit;
+        return ((jsf.pos[c] & m) ? 1 : 0) - ((jsf.neg[c] & m) ? 1 : 0);
+    }
+    uint8_t m = (uint8_t)(1U << c);
+    return ((jsf.top_pos & m) ? 1 : 0) - ((jsf.top_neg & m) ? 1 : 0);
+}
+
+BN254_DEV G2Jsf4 g2_glv_jsf4(const Fr& canon_s) {
+    G2Jsf4 out{};
+    if (fr_is_zero(canon_s)) return out;
+    if (fr_is_one_canon(canon_s)) {
+        out.is_one = 1;
+        out.max_bits = 1;
+        out.pos[0] = 1ULL;
+        return out;
+    }
+    G2GlvDecomp d = g2_glv_decompose(canon_s);
+    int max_len = 0;
+    BN254_UNROLL
+    for (int pair = 0; pair < 2; pair++) {
+        int c0 = pair * 2;
+        int c1 = c0 + 1;
+        int s0 = d.neg[c0] ? -1 : 1;
+        int s1 = d.neg[c1] ? -1 : 1;
+        u128 m0 = (u128)d.mags[c0];
+        u128 m1 = (u128)d.mags[c1];
+        int bit = 0;
+        while (m0 != 0 || m1 != 0) {
+            int u0 = 0;
+            if (m0 & 1U) {
+                u0 = ((m0 & 3U) == 1U) ? 1 : -1;
+                if (((m0 & 7U) == 3U || (m0 & 7U) == 5U) && (m1 & 3U) == 2U) u0 = -u0;
+            }
+            int u1 = 0;
+            if (m1 & 1U) {
+                u1 = ((m1 & 3U) == 1U) ? 1 : -1;
+                if (((m1 & 7U) == 3U || (m1 & 7U) == 5U) && (m0 & 3U) == 2U) u1 = -u1;
+            }
+            int d0 = u0 * s0;
+            int d1 = u1 * s1;
+            if (bit < 64) {
+                u64 mask = 1ULL << bit;
+                if (d0 > 0) out.pos[c0] |= mask;
+                else if (d0 < 0) out.neg[c0] |= mask;
+                if (d1 > 0) out.pos[c1] |= mask;
+                else if (d1 < 0) out.neg[c1] |= mask;
+            } else {
+                if (d0 > 0) out.top_pos |= (uint8_t)(1U << c0);
+                else if (d0 < 0) out.top_neg |= (uint8_t)(1U << c0);
+                if (d1 > 0) out.top_pos |= (uint8_t)(1U << c1);
+                else if (d1 < 0) out.top_neg |= (uint8_t)(1U << c1);
+            }
+            m0 = (u128)((i128)m0 - (i128)u0) >> 1;
+            m1 = (u128)((i128)m1 - (i128)u1) >> 1;
+            bit++;
+        }
+        if (bit > max_len) max_len = bit;
+    }
+    out.max_bits = (uint8_t)max_len;
+    return out;
+}
+
 // ============================================================================
 // Homogeneous Projective G2 Pairing Helpers (exact ark_bn254 D-type Twist)
 // ============================================================================
@@ -1422,7 +2221,7 @@ struct EllCoeff {
     Fp2 c0, c1, c2;
 };
 
-BN254_DEV EllCoeff g2_hom_double(G2HomProj& r, const Fp& two_inv) {
+BN254_NOINLINE EllCoeff g2_hom_double(G2HomProj& r, const Fp& two_inv) {
     Fp2 a = fp2_mul_fp(fp2_mul(r.x, r.y), two_inv);
     Fp2 b = fp2_sqr(r.y);
     Fp2 c = fp2_sqr(r.z);
@@ -1441,7 +2240,7 @@ BN254_DEV EllCoeff g2_hom_double(G2HomProj& r, const Fp& two_inv) {
     return EllCoeff{fp2_neg(h), fp2_add(fp2_dbl(j), j), i};
 }
 
-BN254_DEV EllCoeff g2_hom_add(G2HomProj& r, const G2Affine& q, const Fp& two_inv, bool& skip_line) {
+BN254_NOINLINE EllCoeff g2_hom_add(G2HomProj& r, const G2Affine& q, const Fp& two_inv, bool& skip_line) {
     skip_line = false;
     if (q.infinity) {
         skip_line = true;
@@ -1479,22 +2278,24 @@ BN254_DEV EllCoeff g2_hom_add(G2HomProj& r, const G2Affine& q, const Fp& two_inv
     return EllCoeff{lambda, fp2_neg(theta), j};
 }
 
-BN254_DEV void ell_d_type(Fp12& f, const EllCoeff& coeff, const G1Affine& p) {
+BN254_HD void ell_d_type(Fp12& f, const EllCoeff& coeff, const G1Affine& p) {
     Fp2 c0 = fp2_mul_fp(coeff.c0, p.y);
     Fp2 c1 = fp2_mul_fp(coeff.c1, p.x);
     fp12_mul_by_034(f, c0, c1, coeff.c2);
 }
 
-// Total number of EllCoeff steps for ark_bn254::ATE_LOOP_COUNT:
-// 64 doublings + 25 nonzero bits in [0..63] + 2 Frobenius additions = 91.
-enum : int { NUM_MILLER_LINES = 91 };
+// Minimal NAF of BN254 ATE_LOOP_COUNT = 6u + 2 = 29793968203157093288:
+// bit 64 is +1; bits 0..63 have 21 nonzero digits (64 doublings + 21 adds + 2 Frobenius = 87 lines).
+enum : int { NUM_MILLER_LINES = 87 };
+enum : u64 {
+    ATE_NAF_POS = 0xa002004200804028ULL,
+    ATE_NAF_NEG = 0x02889008420a0480ULL,
+};
 
-BN254_DEV int8_t ate_loop_bit(int i) {
-    const int8_t ate[65] = {
-        0, 0, 0, 1, 0, 1, 0, -1, 0, 0, 1, -1, 0, 0, 1, 0, 0, 1, 1, 0, -1, 0, 0, 1, 0, -1, 0, 0, 0,
-        0, 1, 1, 1, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 1, 0, 0, -1, 0, 0, 0, 1, 1, 0,
-        -1, 0, 0, 1, 0, 1, 1};
-    return ate[i];
+BN254_HD int8_t ate_loop_bit(int i) {
+    if (i == 64) return 1;
+    u64 bit = 1ULL << i;
+    return (int8_t)(((ATE_NAF_POS & bit) ? 1 : 0) - ((ATE_NAF_NEG & bit) ? 1 : 0));
 }
 
 } // namespace bn254

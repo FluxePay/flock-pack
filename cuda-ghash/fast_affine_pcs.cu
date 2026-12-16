@@ -200,6 +200,8 @@ __global__ void fa_ntt_lm_smem_tile_kernel(
     constexpr int NTW = TILE - 1;
     __shared__ F128 sm[TILE * 8];
     __shared__ F128 twid[NTW > 0 ? NTW : 1];
+    __shared__ F128 sm_tw_base[K];
+    __shared__ F128 sm_sub_basis[K][K];
 
     uint32_t lane_idx = blockIdx.y;
     if (lane_idx >= batch_live) return;
@@ -239,13 +241,31 @@ __global__ void fa_ntt_lm_smem_tile_kernel(
         }
     }
 
-    for (int t = threadIdx.x; t < NTW; t += blockDim.x) {
-        int j = 31 - __clz(t + 1);
-        int sub = (t + 1) - (1 << j);
-        twid[t] = evaluate_ntt_twiddle_dev(
-            ntt_basis_for_layer_dev(d_tw, L + j),
-            L + j,
-            (block << j) + (uint64_t)sub);
+    // Cache per-layer twiddle base (from `block` bits) and sub-basis in SMEM once,
+    // then expand all NTW sub-twiddles in warp 0 without repeating the O(L) loop.
+    if (threadIdx.x < 32) {
+        if (threadIdx.x < K) {
+            int j = threadIdx.x;
+            const F128* basis = ntt_basis_for_layer_dev(d_tw, L + j);
+            F128 base_tw{0ull, 0ull};
+            for (int m = 0; m < L; m++) {
+                if ((block >> m) & 1ull) base_tw = f128_add(base_tw, basis[j + m]);
+            }
+            sm_tw_base[j] = base_tw;
+            for (int b = 0; b < j; b++) {
+                sm_sub_basis[j][b] = basis[b];
+            }
+        }
+        __syncwarp();
+        for (int t = threadIdx.x; t < NTW; t += 32) {
+            int j = 31 - __clz(t + 1);
+            int sub = (t + 1) - (1 << j);
+            F128 tw = sm_tw_base[j];
+            for (int b = 0; b < j; b++) {
+                if ((sub >> b) & 1) tw = f128_add(tw, sm_sub_basis[j][b]);
+            }
+            twid[t] = tw;
+        }
     }
     __syncthreads();
 
@@ -518,12 +538,79 @@ __global__ void fa_gather_tree_nodes_kernel(
 
 // ---- GPU Eq Table & Inner Products -----------------------------------------
 
+struct FaSmallChal12 {
+    F128 c[12];
+};
+
+struct FaSmallChal24 {
+    F128 c[24];
+};
+
+__global__ void fa_write_one_kernel(F128* __restrict__ out) {
+    out[0] = F128{1ull, 0ull};
+}
+
 __global__ void fa_double_eq_kernel(F128* __restrict__ out, F128 r, F128 opr, uint64_t len) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= len) return;
     F128 v = out[i];
     out[i + len] = ghash_mul_karatsuba(v, r);
     out[i] = ghash_mul_karatsuba(v, opr);
+}
+
+__global__ void fa_build_eq_direct_byval_kernel(
+    FaSmallChal12 chal,
+    int d,
+    uint64_t n,
+    F128* __restrict__ out)
+{
+    uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= n) return;
+    F128 acc{1ull, 0ull};
+    for (int j = 0; j < d; j++) {
+        F128 c = chal.c[j];
+        F128 f = ((x >> j) & 1ull) ? c : F128{c.lo ^ 1ull, c.hi};
+        acc = ghash_mul_karatsuba(acc, f);
+    }
+    out[x] = acc;
+}
+
+// Single-pass split-eq builder for 9 <= d <= 24 (zero alloc, zero HtoD, zero sync).
+// LSB-first bit ordering: bit j of x = (hi << 8) | lo corresponds to chal.c[j].
+// Block has 256 threads (lo = threadIdx.x) and emits up to 8 consecutive hi slices.
+__global__ void fa_build_eq_split_byval_kernel(
+    FaSmallChal24 chal,
+    int d_hi,
+    uint64_t n_hi,
+    F128* __restrict__ out)
+{
+    __shared__ F128 s_hi[8];
+    uint32_t lo = threadIdx.x;
+    F128 e_lo{1ull, 0ull};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        F128 c = chal.c[j];
+        F128 f = ((lo >> j) & 1u) ? c : F128{c.lo ^ 1ull, c.hi};
+        e_lo = ghash_mul_karatsuba(e_lo, f);
+    }
+    uint64_t hi_base = (uint64_t)blockIdx.x * 8ull;
+    if (threadIdx.x < 8) {
+        uint64_t hi = hi_base + (uint64_t)threadIdx.x;
+        if (hi < n_hi) {
+            F128 e_hi{1ull, 0ull};
+            for (int j = 0; j < d_hi; j++) {
+                F128 c = chal.c[8 + j];
+                F128 f = ((hi >> j) & 1ull) ? c : F128{c.lo ^ 1ull, c.hi};
+                e_hi = ghash_mul_karatsuba(e_hi, f);
+            }
+            s_hi[threadIdx.x] = e_hi;
+        }
+    }
+    __syncthreads();
+    uint64_t k_lim = (hi_base + 8ull <= n_hi) ? 8ull : (n_hi - hi_base);
+    for (uint64_t k = 0; k < k_lim; k++) {
+        out[((hi_base + k) << 8) | (uint64_t)lo] = ghash_mul_karatsuba(e_lo, s_hi[k]);
+    }
 }
 
 __global__ void fa_build_eq_direct_kernel(
@@ -599,10 +686,16 @@ __global__ void fa_dot_reduce_kernel(
 
 // ---- Lane Statistics Fused Kernels -----------------------------------------
 
+__device__ __forceinline__ void fa_atomic_xor_f128(F128* dst, F128 v) {
+    if (v.lo) atomicXor(reinterpret_cast<unsigned long long*>(&dst->lo),
+                        static_cast<unsigned long long>(v.lo));
+    if (v.hi) atomicXor(reinterpret_cast<unsigned long long*>(&dst->hi),
+                        static_cast<unsigned long long>(v.hi));
+}
+
 // Reduces top c - low bits of d_q[lane * d + h * blk + idx] against eq_top[h]
-// into d_v[lane * blk + idx].
-// Grid: (blk / 256 (or 1), live_lanes) or (num_idx_blocks, live_lanes).
-// Each thread handles one (lane, idx) across h = 0..n_h-1.
+// into d_v[lane * blk + idx], parallelized across SMs via split-K on blockIdx.z.
+// When gridDim.z > 1, d_v must be zero-initialized before launch.
 __global__ void fa_lane_stats_fold_top_kernel(
     const F128* __restrict__ d_q,
     const F128* __restrict__ d_eq_top,
@@ -616,12 +709,146 @@ __global__ void fa_lane_stats_fold_top_kernel(
     if (lane >= live_lanes) return;
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= blk) return;
+
+    uint64_t chunk = (n_h + (uint64_t)gridDim.z - 1ull) / (uint64_t)gridDim.z;
+    uint64_t h0 = (uint64_t)blockIdx.z * chunk;
+    if (h0 >= n_h) return;
+    uint64_t h1 = (h0 + chunk < n_h) ? (h0 + chunk) : n_h;
+
     const F128* row = d_q + (uint64_t)lane * d;
-    F128 acc{0ull, 0ull};
-    for (uint64_t h = 0; h < n_h; h++) {
-        acc = f128_add(acc, ghash_mul_karatsuba(d_eq_top[h], row[h * (uint64_t)blk + idx]));
+    F256 acc{0ull, 0ull, 0ull, 0ull};
+    for (uint64_t h = h0; h < h1; h++) {
+        f256_xor(acc, mul_unreduced_karatsuba(d_eq_top[h], row[h * (uint64_t)blk + idx]));
     }
-    d_v[(uint64_t)lane * blk + idx] = acc;
+    F128 res = f256_reduce(acc);
+    if (gridDim.z == 1u) {
+        d_v[(uint64_t)lane * blk + idx] = res;
+    } else {
+        fa_atomic_xor_f128(&d_v[(uint64_t)lane * blk + idx], res);
+    }
+}
+
+// Builds binary heap d_eq_levels[1 .. n_h - 1] from d_eq_top[0 .. n_h - 1] via pure XORs:
+// Since (1 + z_b) + z_b = 1 in GF(2^128), summing consecutive pairs drops the LSB challenge.
+// Heap slot idx = (1 << above_bits) + h holds eq(col_point[b+1 .. log_dim-1], h)
+// for b = log_dim - 1 - above_bits (above_bits in 0 .. log_dim - low - 1).
+__global__ void fa_build_eq_levels_1block_kernel(
+    const F128* __restrict__ d_eq_top,
+    F128* __restrict__ d_eq_levels,
+    uint64_t n_h)
+{
+    uint64_t half = n_h >> 1;
+    for (uint64_t h = threadIdx.x; h < half; h += blockDim.x) {
+        d_eq_levels[half + h] = f128_add(d_eq_top[2ull * h], d_eq_top[2ull * h + 1ull]);
+    }
+    __syncthreads();
+    for (uint64_t base = half >> 1; base >= 1ull; base >>= 1) {
+        for (uint64_t h = threadIdx.x; h < base; h += blockDim.x) {
+            uint64_t idx = base + h;
+            d_eq_levels[idx] = f128_add(d_eq_levels[2ull * idx], d_eq_levels[2ull * idx + 1ull]);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void fa_xor_pairs_kernel(
+    const F128* __restrict__ src,
+    F128* __restrict__ dst,
+    uint64_t count)
+{
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        dst[i] = f128_add(src[2ull * i], src[2ull * i + 1ull]);
+    }
+}
+
+// Fused split-correction window gather across ALL levels b in [low, log_dim - 1] in 1 launch.
+// Grid: (n_chunks, live_lanes), blockDim.x = 256.
+// chunk_items is a power of 2 (e.g., 128), so every chunk blockIdx.x >= 1 lies within
+// a single level b (fast SMEM reduction -> 1 atomicXor per (block, j)).
+// Chunk blockIdx.x == 0 covers idx in [1, min(chunk_items, n_h) - 1] across top levels.
+__global__ void fa_lane_stats_split_win_fused_kernel(
+    const F128* __restrict__ d_q,
+    const F128* __restrict__ d_eq_levels,
+    uint64_t d,
+    uint32_t log_dim,
+    uint32_t low,
+    uint32_t max_s,
+    uint32_t G,
+    uint64_t n_h,
+    uint64_t chunk_items,
+    uint32_t live_lanes,
+    F128* __restrict__ d_win_all)
+{
+    __shared__ F128 sm_red[256];
+
+    uint32_t lane = blockIdx.y;
+    if (lane >= live_lanes) return;
+
+    uint64_t idx_start = (uint64_t)blockIdx.x * chunk_items;
+    if (idx_start >= n_h) return;
+    uint64_t idx_end = (idx_start + chunk_items < n_h) ? (idx_start + chunk_items) : n_h;
+
+    uint32_t j_lane = threadIdx.x & (G - 1u);
+    uint32_t g_id = threadIdx.x / G;
+    uint32_t n_groups = blockDim.x / G;
+    const F128* row = d_q + (uint64_t)lane * d;
+
+    if (blockIdx.x == 0u) {
+        // Mixed-level top chunk: idx in [1, idx_end - 1].
+        for (uint64_t idx = 1ull + (uint64_t)g_id; idx < idx_end; idx += (uint64_t)n_groups) {
+            uint32_t above_bits = 63u - (uint32_t)__clzll(idx);
+            uint32_t b = log_dim - 1u - above_bits;
+            uint32_t lvl = b - low;
+            uint64_t h = idx - (1ull << above_bits);
+            uint64_t half = 1ull << b;
+            uint64_t lo = half - (uint64_t)max_s;
+            uint64_t base = h << (b + 1u);
+            F128 eq_val = d_eq_levels[idx];
+            F128* dst_base = d_win_all + ((uint64_t)lvl * (uint64_t)live_lanes + (uint64_t)lane) * (uint64_t)max_s;
+            for (uint32_t j = j_lane; j < max_s; j += G) {
+                F128 sum = f128_add(row[base + lo + j], row[base + half + lo + j]);
+                fa_atomic_xor_f128(&dst_base[j], ghash_mul_karatsuba(eq_val, sum));
+            }
+        }
+        return;
+    }
+
+    // Single-level chunk (idx_start >= chunk_items is a non-zero multiple of power-of-2 chunk_items).
+    uint32_t above_bits = 63u - (uint32_t)__clzll(idx_start);
+    uint32_t b = log_dim - 1u - above_bits;
+    uint32_t lvl = b - low;
+    uint64_t lvl_base = 1ull << above_bits;
+    uint64_t half = 1ull << b;
+    uint64_t lo = half - (uint64_t)max_s;
+    F128* dst_base = d_win_all + ((uint64_t)lvl * (uint64_t)live_lanes + (uint64_t)lane) * (uint64_t)max_s;
+
+    for (uint32_t j_off = 0u; j_off < max_s; j_off += G) {
+        uint32_t j = j_off + j_lane;
+        F256 acc{0ull, 0ull, 0ull, 0ull};
+        if (j < max_s) {
+            for (uint64_t idx = idx_start + (uint64_t)g_id; idx < idx_end; idx += (uint64_t)n_groups) {
+                uint64_t h = idx - lvl_base;
+                uint64_t base = h << (b + 1u);
+                F128 sum = f128_add(row[base + lo + j], row[base + half + lo + j]);
+                f256_xor(acc, mul_unreduced_karatsuba(d_eq_levels[idx], sum));
+            }
+        }
+        sm_red[threadIdx.x] = (j < max_s) ? f256_reduce(acc) : F128{0ull, 0ull};
+        __syncthreads();
+        for (uint32_t s = n_groups >> 1; s > 0u; s >>= 1) {
+            if (g_id < s) {
+                uint32_t a_i = g_id * G + j_lane;
+                uint32_t b_i = (g_id + s) * G + j_lane;
+                sm_red[a_i] = f128_add(sm_red[a_i], sm_red[b_i]);
+            }
+            __syncthreads();
+        }
+        if (g_id == 0u && j < max_s) {
+            fa_atomic_xor_f128(&dst_base[j], sm_red[j_lane]);
+        }
+        if (j_off + G < max_s) __syncthreads();
+    }
 }
 
 // Parallel split-correction window gather for level b in [low, c - 1]:
@@ -1185,6 +1412,153 @@ __global__ void fa_transposed_ntt_layer_kernel(
     data[base + j + bsh] = f128_add(ghash_mul_karatsuba(t, s), b);
 }
 
+// SMEM-tiled multi-layer transposed additive NTT covering K consecutive layers
+// [L, L + K) in reverse order (layer = L + K - 1 down to L).
+// Cuts 24 global-memory passes down to 4 passes at log_d = 24.
+template <int K>
+__global__ void fa_transposed_ntt_smem_tile_kernel(
+    F128* __restrict__ d_data,
+    const F128* __restrict__ d_tw,
+    int L,
+    int log_d)
+{
+    constexpr int TILE = 1 << K;
+    constexpr int NTW = TILE - 1;
+    __shared__ F128 sm[TILE * 8];
+    __shared__ F128 twid[NTW > 0 ? NTW : 1];
+    __shared__ F128 sm_tw_base[K];
+    __shared__ F128 sm_sub_basis[K][K];
+
+    int log_seg = log_d - L - K;
+    uint64_t seg = 1ull << log_seg;
+    int R_TILE = (seg >= 8ull) ? 8 : (int)seg;
+    int log_r_tile = 31 - __clz(R_TILE);
+    int log_n_r_tiles = log_seg - log_r_tile;
+    uint64_t n_r_tiles = 1ull << log_n_r_tiles;
+
+    uint64_t pos_tile = (uint64_t)blockIdx.x;
+    uint64_t r_tile_idx = pos_tile & (n_r_tiles - 1ull);
+    uint64_t block = pos_tile >> log_n_r_tiles;
+    uint64_t r_base = r_tile_idx << log_r_tile;
+    uint64_t block_size = 1ull << (log_d - L);
+    uint64_t gbase = block * block_size + r_base;
+
+    int tcount = TILE * R_TILE;
+    int rmask = R_TILE - 1;
+    for (int e = threadIdx.x; e < tcount; e += blockDim.x) {
+        int i = e >> log_r_tile;
+        int ro = e & rmask;
+        uint64_t pos = gbase + ((uint64_t)i << log_seg) + (uint64_t)ro;
+        sm[e] = d_data[pos];
+    }
+
+    if (threadIdx.x < 32) {
+        if (threadIdx.x < K) {
+            int j = threadIdx.x;
+            const F128* basis = ntt_basis_for_layer_dev(d_tw, L + j);
+            F128 base_tw{0ull, 0ull};
+            for (int m = 0; m < L; m++) {
+                if ((block >> m) & 1ull) base_tw = f128_add(base_tw, basis[j + m]);
+            }
+            sm_tw_base[j] = base_tw;
+            for (int b = 0; b < j; b++) {
+                sm_sub_basis[j][b] = basis[b];
+            }
+        }
+        __syncwarp();
+        for (int t = threadIdx.x; t < NTW; t += 32) {
+            int j = 31 - __clz(t + 1);
+            int sub = (t + 1) - (1 << j);
+            F128 tw = sm_tw_base[j];
+            for (int b = 0; b < j; b++) {
+                if ((sub >> b) & 1) tw = f128_add(tw, sm_sub_basis[j][b]);
+            }
+            twid[t] = tw;
+        }
+    }
+    __syncthreads();
+
+    int bpl = (TILE >> 1) * R_TILE;
+#pragma unroll
+    for (int j = K - 1; j >= 0; j--) {
+        int strj = 1 << (K - 1 - j);
+        int twoff = (1 << j) - 1;
+        for (int q = threadIdx.x; q < bpl; q += blockDim.x) {
+            int ro = q & rmask;
+            int bi = q >> log_r_tile;
+            int sub = bi >> (K - 1 - j);
+            int p_in = bi & (strj - 1);
+            int ubase = (sub << (K - j)) + p_in;
+            F128 t = twid[twoff + sub];
+            int ui = (ubase << log_r_tile) + ro;
+            int vi = ((ubase + strj) << log_r_tile) + ro;
+            F128 a = sm[ui];
+            F128 b = sm[vi];
+            F128 s = f128_add(a, b);
+            sm[ui] = s;
+            sm[vi] = f128_add(ghash_mul_karatsuba(t, s), b);
+        }
+        __syncthreads();
+    }
+
+    for (int e = threadIdx.x; e < tcount; e += blockDim.x) {
+        int i = e >> log_r_tile;
+        int ro = e & rmask;
+        uint64_t pos = gbase + ((uint64_t)i << log_seg) + (uint64_t)ro;
+        d_data[pos] = sm[e];
+    }
+}
+
+template <int K>
+static cudaError_t launch_transposed_ntt_pass(
+    F128* d_data,
+    const F128* d_tw,
+    int L,
+    int log_d,
+    cudaStream_t stream)
+{
+    int log_seg = log_d - L - K;
+    uint64_t seg = 1ull << log_seg;
+    int R_TILE = (seg >= 8ull) ? 8 : (int)seg;
+    int log_r_tile = 31 - __builtin_clz((unsigned)R_TILE);
+    uint64_t n_pos_tiles = 1ull << (log_d - K - log_r_tile);
+    int bpl = (1 << (K - 1)) * R_TILE;
+    int tpb = std::min(256, std::max(32, bpl));
+    fa_transposed_ntt_smem_tile_kernel<K><<<(unsigned)n_pos_tiles, tpb, 0, stream>>>(
+        d_data, d_tw, L, log_d);
+    return cudaGetLastError();
+}
+
+static int launch_transposed_ntt_inplace(
+    F128* d_data,
+    const F128* d_tw,
+    int log_d,
+    cudaStream_t stream)
+{
+    if (log_d <= 0) return 0;
+    int npass = (log_d + 5) / 6;
+    int base = log_d / npass;
+    int extra = log_d % npass;
+    int top = log_d;
+    for (int p = 0; p < npass; p++) {
+        int c = base + (p < extra ? 1 : 0);
+        int L = top - c;
+        cudaError_t err = cudaSuccess;
+        switch (c) {
+            case 6: err = launch_transposed_ntt_pass<6>(d_data, d_tw, L, log_d, stream); break;
+            case 5: err = launch_transposed_ntt_pass<5>(d_data, d_tw, L, log_d, stream); break;
+            case 4: err = launch_transposed_ntt_pass<4>(d_data, d_tw, L, log_d, stream); break;
+            case 3: err = launch_transposed_ntt_pass<3>(d_data, d_tw, L, log_d, stream); break;
+            case 2: err = launch_transposed_ntt_pass<2>(d_data, d_tw, L, log_d, stream); break;
+            case 1: err = launch_transposed_ntt_pass<1>(d_data, d_tw, L, log_d, stream); break;
+            default: return (int)FLOCK_CUDA_ERR_INTERNAL;
+        }
+        FA_CK(err);
+        top = L;
+    }
+    return 0;
+}
+
 // ---- Internal Launch Helpers -----------------------------------------------
 
 static int detect_live_lanes_impl(
@@ -1374,29 +1748,27 @@ int fa_build_eq_device(
     cudaStream_t stream)
 {
     if (d <= 0) {
-        F128 one = f128_one();
-        FA_CK(cudaMemcpyAsync(d_out, &one, sizeof(F128), cudaMemcpyHostToDevice, stream));
+        fa_write_one_kernel<<<1, 1, 0, stream>>>(d_out);
+        FA_CK(cudaGetLastError());
         return 0;
     }
-    if (d <= 12) {
-        F128* d_chal = nullptr;
-        FA_CK(cudaMalloc(&d_chal, (size_t)d * sizeof(F128)));
-        cudaError_t err = cudaMemcpyAsync(d_chal, h_challenges, (size_t)d * sizeof(F128),
-                                          cudaMemcpyHostToDevice, stream);
-        if (err == cudaSuccess) {
-            uint64_t n = 1ull << d;
-            fa_build_eq_direct_kernel<<<(unsigned)((n + 255ull) / 256ull), 256, 0, stream>>>(
-                d_chal, d, n, d_out);
-            err = cudaGetLastError();
-        }
-        cudaStreamSynchronize(stream);
-        cudaFree(d_chal);
-        FA_CK(err);
+    if (d <= 8) {
+        FaSmallChal12 sc{};
+        for (int j = 0; j < d; j++) sc.c[j] = h_challenges[j];
+        uint64_t n = 1ull << d;
+        fa_build_eq_direct_byval_kernel<<<1, (unsigned)n, 0, stream>>>(sc, d, n, d_out);
+        FA_CK(cudaGetLastError());
         return 0;
     }
-    F128 one = f128_one();
-    FA_CK(cudaMemcpyAsync(d_out, &one, sizeof(F128), cudaMemcpyHostToDevice, stream));
-    for (int j = 0; j < d; j++) {
+    int d_init = (d <= 24) ? d : 24;
+    FaSmallChal24 sc{};
+    for (int j = 0; j < d_init; j++) sc.c[j] = h_challenges[j];
+    int d_hi = d_init - 8;
+    uint64_t n_hi = 1ull << d_hi;
+    uint64_t grid = (n_hi + 7ull) / 8ull;
+    fa_build_eq_split_byval_kernel<<<(unsigned)grid, 256, 0, stream>>>(sc, d_hi, n_hi, d_out);
+    FA_CK(cudaGetLastError());
+    for (int j = 24; j < d; j++) {
         F128 r = h_challenges[j];
         F128 opr{r.lo ^ 1ull, r.hi};
         uint64_t len = 1ull << j;
@@ -1411,42 +1783,10 @@ static int fa_build_eq_device_alloc(
     F128* d_out,
     const F128* h_challenges,
     int d,
-    const FastAffineAlloc& alloc,
+    const FastAffineAlloc& /*alloc*/,
     cudaStream_t stream)
 {
-    if (d <= 0) {
-        F128 one = f128_one();
-        FA_CK(cudaMemcpyAsync(d_out, &one, sizeof(F128), cudaMemcpyHostToDevice, stream));
-        return 0;
-    }
-    if (d <= 12) {
-        F128* d_chal = nullptr;
-        FA_ALLOC(alloc, &d_chal, (size_t)d * sizeof(F128));
-        cudaError_t err = cudaMemcpyAsync(d_chal, h_challenges, (size_t)d * sizeof(F128),
-                                          cudaMemcpyHostToDevice, stream);
-        if (err == cudaSuccess) {
-            uint64_t n = 1ull << d;
-            fa_build_eq_direct_kernel<<<(unsigned)((n + 255ull) / 256ull), 256, 0, stream>>>(
-                d_chal, d, n, d_out);
-            err = cudaGetLastError();
-        }
-        cudaError_t sync_err = cudaStreamSynchronize(stream);
-        alloc.free(d_chal);
-        FA_CK(err);
-        FA_CK(sync_err);
-        return 0;
-    }
-    F128 one = f128_one();
-    FA_CK(cudaMemcpyAsync(d_out, &one, sizeof(F128), cudaMemcpyHostToDevice, stream));
-    for (int j = 0; j < d; j++) {
-        F128 r = h_challenges[j];
-        F128 opr{r.lo ^ 1ull, r.hi};
-        uint64_t len = 1ull << j;
-        uint64_t blocks = (len + 255ull) / 256ull;
-        fa_double_eq_kernel<<<(unsigned)blocks, 256, 0, stream>>>(d_out, r, opr, len);
-        FA_CK(cudaGetLastError());
-    }
-    return 0;
+    return fa_build_eq_device(d_out, h_challenges, d, stream);
 }
 
 static int fa_dot_device(
@@ -1599,7 +1939,8 @@ int commit_lane_major_streaming(
     FastAffineL0CommitResult& out,
     const FastAffineAlloc& alloc,
     cudaStream_t stream,
-    bool skip_dead_lanes)
+    bool skip_dead_lanes,
+    int live_lanes_hint)
 {
     if (!d_q || !d_l0_tree) return (int)FLOCK_CUDA_ERR_NULL_PTR;
     if (num_lanes == 0 || num_lanes > 64 || log_inv_rate < 1) {
@@ -1612,20 +1953,27 @@ int commit_lane_major_streaming(
     uint64_t n_leaves = 1ull << k_code;
 
     uint32_t live = num_lanes;
-    if (skip_dead_lanes) {
+    if (live_lanes_hint > 0) {
+        live = std::min<uint32_t>((uint32_t)live_lanes_hint, num_lanes);
+    } else if (skip_dead_lanes) {
         int rc = detect_live_lanes_impl(d_q, D, num_lanes, live, alloc, stream);
         if (rc != 0) return rc;
     }
 
+    // Automatic VRAM tiering: 8-lane tile (2 GiB @ k=24) on >=48 GiB GPUs,
+    // 4-lane tile (1 GiB @ k=24) on 32 GiB GPUs to stay safely <32 GiB.
+    size_t vram_free = 0, vram_total = 0;
+    cudaMemGetInfo(&vram_free, &vram_total);
+    uint32_t tile_lanes = (vram_total >= (48ull << 30)) ? 8u : 4u;
+
     uint32_t* d_cvs = reinterpret_cast<uint32_t*>(d_l0_tree);
-    FA_CK(blake3_merkle::launch_init_cvs(d_cvs, n_leaves, stream));
 
     DevTwiddles tw;
     F128* d_tile_cw = nullptr;
     if (live > 0) {
         int rc = tw.init((int)k_code, alloc, stream);
         if (rc != 0) return rc;
-        uint32_t max_batch = std::min<uint32_t>(num_lanes, 4u);
+        uint32_t max_batch = std::min<uint32_t>(live, tile_lanes);
         cudaError_t err = alloc.allocate(
             (void**)&d_tile_cw,
             (size_t)max_batch * (size_t)n_leaves * sizeof(F128));
@@ -1635,41 +1983,31 @@ int commit_lane_major_streaming(
         }
     }
 
-    uint32_t n_batches = (num_lanes + 3u) / 4u;
+    uint32_t n_batches = (num_lanes + tile_lanes - 1u) / tile_lanes;
     int status = 0;
     for (uint32_t b = 0; b < n_batches; b++) {
-        uint32_t l0 = b * 4u;
-        uint32_t l1 = std::min<uint32_t>(l0 + 4u, num_lanes);
+        uint32_t l0 = b * tile_lanes;
+        uint32_t l1 = std::min<uint32_t>(l0 + tile_lanes, num_lanes);
         uint32_t rem_lanes = l1 - l0;
         uint32_t batch_live = (live > l0) ? std::min<uint32_t>(live - l0, rem_lanes) : 0u;
         bool is_first = (b == 0);
         bool is_last = (b + 1 == n_batches);
 
-        if (batch_live == 0) {
-            cudaError_t err = blake3_merkle::launch_absorb_zero_blocks(
-                rem_lanes * 16u, is_first, is_last, d_cvs, n_leaves, stream);
-            if (err != cudaSuccess) { status = (int)FLOCK_CUDA_ERR_CUDA; break; }
-        } else {
+        if (batch_live > 0) {
             status = encode_lane_major_batch(
                 d_q + (uint64_t)l0 * D, d_tile_cw, tw.d_tw,
                 log_dim, log_inv_rate, batch_live, stream);
             if (status != 0) break;
-            if (batch_live < rem_lanes) {
-                cudaError_t err = cudaMemsetAsync(
-                    d_tile_cw + (uint64_t)batch_live * n_leaves,
-                    0,
-                    (size_t)(rem_lanes - batch_live) * (size_t)n_leaves * sizeof(F128),
-                    stream);
-                if (err != cudaSuccess) { status = (int)FLOCK_CUDA_ERR_CUDA; break; }
-            }
-            const void* p0 = d_tile_cw;
-            const void* p1 = (rem_lanes >= 2u) ? (d_tile_cw + 1ull * n_leaves) : nullptr;
-            const void* p2 = (rem_lanes >= 3u) ? (d_tile_cw + 2ull * n_leaves) : nullptr;
-            const void* p3 = (rem_lanes >= 4u) ? (d_tile_cw + 3ull * n_leaves) : nullptr;
-            cudaError_t err = blake3_merkle::launch_absorb_lane_major_4(
-                p0, p1, p2, p3, (int)rem_lanes, is_first, is_last, d_cvs, n_leaves, stream);
-            if (err != cudaSuccess) { status = (int)FLOCK_CUDA_ERR_CUDA; break; }
         }
+
+        const void* ptrs[8] = {nullptr, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, nullptr, nullptr};
+        for (uint32_t k = 0; k < batch_live; k++) {
+            ptrs[k] = d_tile_cw + (uint64_t)k * n_leaves;
+        }
+        cudaError_t err = blake3_merkle::launch_absorb_lane_major_8(
+            ptrs, (int)rem_lanes, is_first, is_last, d_cvs, n_leaves, stream);
+        if (err != cudaSuccess) { status = (int)FLOCK_CUDA_ERR_CUDA; break; }
     }
 
     if (d_tile_cw) alloc.free(d_tile_cw);
@@ -1688,6 +2026,23 @@ int commit_lane_major_streaming(
                           cap_nodes * 32ull, cudaMemcpyDeviceToHost, stream));
     FA_CK(cudaStreamSynchronize(stream));
     return 0;
+}
+
+int commit_lane_major_streaming(
+    const F128* d_q,
+    uint32_t log_dim,
+    uint32_t log_inv_rate,
+    uint32_t num_lanes,
+    uint32_t cap_depth,
+    uint8_t* d_l0_tree,
+    FastAffineL0CommitResult& out,
+    const FastAffineAlloc& alloc,
+    cudaStream_t stream,
+    bool skip_dead_lanes)
+{
+    return commit_lane_major_streaming(
+        d_q, log_dim, log_inv_rate, num_lanes, cap_depth,
+        d_l0_tree, out, alloc, stream, skip_dead_lanes, 0);
 }
 
 int commit_lane_major_materialized(
@@ -1980,7 +2335,19 @@ int eval_positions_from_lane_major_device(
     int rc = tw.init((int)k_code, alloc, stream);
     if (rc != 0) return rc;
 
-    uint32_t batch_cap = std::min<uint32_t>(live, 4u);
+    size_t vram_free = 0, vram_total = 0;
+    cudaMemGetInfo(&vram_free, &vram_total);
+    size_t per_lane_elems = (size_t)U_leaves * (size_t)sub_d +
+        (bottom_passes.empty()
+             ? 0
+             : (size_t)bottom_passes[0].next_num_nodes * (size_t)bottom_passes[0].next_sub_d);
+    size_t per_lane_bytes = per_lane_elems * sizeof(F128);
+    size_t tier_cap = (vram_total >= (48ull << 30)) ? (16ull << 30) : (8ull << 30);
+    size_t budget = (vram_free > 0) ? std::min<size_t>(tier_cap, (vram_free * 3u) / 5u) : tier_cap;
+    uint32_t fit_lanes = (per_lane_bytes > 0)
+                             ? (uint32_t)std::max<size_t>(4u, budget / per_lane_bytes)
+                             : 64u;
+    uint32_t batch_cap = std::min<uint32_t>(live, std::min<uint32_t>(64u, fit_lanes));
     size_t buf_a_elems = (size_t)batch_cap * (size_t)U_leaves * (size_t)sub_d;
     size_t buf_b_elems = bottom_passes.empty()
                              ? 0
@@ -2213,16 +2580,21 @@ int compute_lane_statistics_device(
     uint64_t n_h = 1ull << (log_dim - low);
 
     // 1. Fold top (log_dim - low) bits on GPU: d_v[lane * blk + idx].
+    uint32_t n_levels = (low < log_dim) ? (log_dim - low) : 0u;
     F128* d_v = nullptr;
     F128* d_eq_top = nullptr;
-    F128* d_win = nullptr;
+    F128* d_eq_levels = nullptr;
+    F128* d_win_all = nullptr;
     FA_ALLOC(alloc, &d_v, (size_t)live * (size_t)blk * sizeof(F128));
     if (alloc.allocate((void**)&d_eq_top, (size_t)n_h * sizeof(F128)) != cudaSuccess) {
         alloc.free(d_v);
         return (int)FLOCK_CUDA_ERR_OOM;
     }
-    if (max_s > 0 && low < log_dim) {
-        if (alloc.allocate((void**)&d_win, (size_t)live * (size_t)max_s * sizeof(F128)) != cudaSuccess) {
+    if (max_s > 0 && n_levels > 0) {
+        if (alloc.allocate((void**)&d_eq_levels, (size_t)n_h * sizeof(F128)) != cudaSuccess ||
+            alloc.allocate((void**)&d_win_all,
+                           (size_t)n_levels * (size_t)live * (size_t)max_s * sizeof(F128)) != cudaSuccess) {
+            if (d_eq_levels) alloc.free(d_eq_levels);
             alloc.free(d_eq_top);
             alloc.free(d_v);
             return (int)FLOCK_CUDA_ERR_OOM;
@@ -2230,7 +2602,8 @@ int compute_lane_statistics_device(
     }
 
     auto cleanup = [&]() {
-        if (d_win) alloc.free(d_win);
+        if (d_win_all) alloc.free(d_win_all);
+        if (d_eq_levels) alloc.free(d_eq_levels);
         if (d_eq_top) alloc.free(d_eq_top);
         if (d_v) alloc.free(d_v);
     };
@@ -2240,8 +2613,22 @@ int compute_lane_statistics_device(
     if (rc != 0) { cleanup(); return rc; }
 
     {
-        uint32_t bx = (blk + 255u) / 256u;
-        fa_lane_stats_fold_top_kernel<<<dim3(bx, live), std::min(blk, 256u), 0, stream>>>(
+        uint32_t tpb = std::min(blk, 256u);
+        uint32_t bx = (blk + tpb - 1u) / tpb;
+        uint32_t base_blocks = std::max(1u, bx * live);
+        uint32_t split_h = 1u;
+        if (n_h >= 64ull) {
+            uint32_t want = (4096u + base_blocks - 1u) / base_blocks;
+            uint32_t max_by_nh = (uint32_t)std::min<uint64_t>(64ull, n_h / 32ull);
+            split_h = std::max(1u, std::min(want, max_by_nh));
+        }
+        if (split_h > 1u) {
+            if (cudaMemsetAsync(d_v, 0, (size_t)live * (size_t)blk * sizeof(F128), stream) != cudaSuccess) {
+                cleanup();
+                return (int)FLOCK_CUDA_ERR_CUDA;
+            }
+        }
+        fa_lane_stats_fold_top_kernel<<<dim3(bx, live, split_h), tpb, 0, stream>>>(
             d_q, d_eq_top, D, blk, n_h, live, d_v);
         if (cudaGetLastError() != cudaSuccess) { cleanup(); return (int)FLOCK_CUDA_ERR_CUDA; }
     }
@@ -2253,29 +2640,53 @@ int compute_lane_statistics_device(
         return (int)FLOCK_CUDA_ERR_CUDA;
     }
 
-    // 2. Collect split_correction windows for b in [low, log_dim - 1].
-    if (max_s > 0 && low < log_dim) {
-        std::vector<F128> h_win((size_t)live * (size_t)max_s);
-        for (int b = (int)log_dim - 1; b >= (int)low; b--) {
-            int above_bits = (int)log_dim - (b + 1);
-            uint64_t n_above = 1ull << above_bits;
-            rc = fa_build_eq_device_alloc(
-                d_eq_top, col_point + (b + 1), above_bits, alloc, stream);
-            if (rc != 0) { cleanup(); return rc; }
-            fa_lane_stats_split_win_kernel<<<dim3(1, live), max_s, 0, stream>>>(
-                d_q, d_eq_top, D, (uint32_t)b, max_s, n_above, live, d_win);
-            if (cudaGetLastError() != cudaSuccess ||
-                cudaMemcpyAsync(h_win.data(), d_win, h_win.size() * sizeof(F128),
-                                cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-                cudaStreamSynchronize(stream) != cudaSuccess) {
-                cleanup();
-                return (int)FLOCK_CUDA_ERR_CUDA;
+    // 2. Collect ALL split_correction windows for b in [low, log_dim - 1] in 1 fused launch.
+    std::vector<F128> h_win_all;
+    if (max_s > 0 && n_levels > 0) {
+        if (n_h <= 16384ull) {
+            fa_build_eq_levels_1block_kernel<<<1, 256, 0, stream>>>(d_eq_top, d_eq_levels, n_h);
+            if (cudaGetLastError() != cudaSuccess) { cleanup(); return (int)FLOCK_CUDA_ERR_CUDA; }
+        } else {
+            uint64_t half = n_h >> 1;
+            fa_xor_pairs_kernel<<<(unsigned)((half + 255ull) / 256ull), 256, 0, stream>>>(
+                d_eq_top, d_eq_levels + half, half);
+            if (cudaGetLastError() != cudaSuccess) { cleanup(); return (int)FLOCK_CUDA_ERR_CUDA; }
+            for (uint64_t base = half >> 1; base >= 1ull; base >>= 1) {
+                fa_xor_pairs_kernel<<<(unsigned)((base + 255ull) / 256ull), 256, 0, stream>>>(
+                    d_eq_levels + (base << 1), d_eq_levels + base, base);
+                if (cudaGetLastError() != cudaSuccess) { cleanup(); return (int)FLOCK_CUDA_ERR_CUDA; }
             }
+        }
+
+        size_t win_elems = (size_t)n_levels * (size_t)live * (size_t)max_s;
+        if (cudaMemsetAsync(d_win_all, 0, win_elems * sizeof(F128), stream) != cudaSuccess) {
+            cleanup();
+            return (int)FLOCK_CUDA_ERR_CUDA;
+        }
+        uint32_t G = 1u;
+        while (G < max_s && G < 32u) G <<= 1;
+        uint64_t chunk_items = (n_h >= 2048ull) ? 128ull : 64ull;
+        uint64_t n_chunks = (n_h + chunk_items - 1ull) / chunk_items;
+        fa_lane_stats_split_win_fused_kernel<<<dim3((unsigned)n_chunks, live), 256, 0, stream>>>(
+            d_q, d_eq_levels, D, log_dim, low, max_s, G, n_h, chunk_items, live, d_win_all);
+        if (cudaGetLastError() != cudaSuccess) { cleanup(); return (int)FLOCK_CUDA_ERR_CUDA; }
+
+        h_win_all.resize(win_elems);
+        if (cudaMemcpyAsync(h_win_all.data(), d_win_all, win_elems * sizeof(F128),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            cleanup();
+            return (int)FLOCK_CUDA_ERR_CUDA;
+        }
+
+        for (int b = (int)log_dim - 1; b >= (int)low; b--) {
+            size_t lvl = (size_t)(b - (int)low);
+            const F128* lvl_base = h_win_all.data() + lvl * (size_t)live * (size_t)max_s;
             for (uint32_t lane = 0; lane < live; lane++) {
                 std::vector<F128> lane_out(max_s + 1, f128_zero());
                 std::vector<F128> win_vec(
-                    h_win.begin() + (size_t)lane * max_s,
-                    h_win.begin() + (size_t)(lane + 1) * max_s);
+                    lvl_base + (size_t)lane * max_s,
+                    lvl_base + (size_t)(lane + 1) * max_s);
                 split_correction_host(std::move(win_vec), (size_t)b, col_point, p, lane_out);
                 for (uint32_t s = 0; s <= max_s; s++) {
                     out_stats[(size_t)lane * stride_s + s] =
@@ -3111,14 +3522,9 @@ int prove_affine_l0(
                 d_ind_basis, d_ind_pos, d_ind_wts, (uint32_t)u_pos.size());
             if (cudaGetLastError() != cudaSuccess) { tw_ind.free(alloc); free_all(); return (int)FLOCK_CUDA_ERR_CUDA; }
 
-            uint64_t half_ind = 1ull << (log_blk - 1);
-            uint64_t blocks_ind = (half_ind + 255ull) / 256ull;
-            for (int layer = log_blk - 1; layer >= 0; layer--) {
-                fa_transposed_ntt_layer_kernel<<<(unsigned)blocks_ind, 256, 0, stream>>>(
-                    d_ind_basis, tw_ind.d_tw + tw_ind.host->off[layer], layer, log_blk);
-                if (cudaGetLastError() != cudaSuccess) {
-                    tw_ind.free(alloc); free_all(); return (int)FLOCK_CUDA_ERR_CUDA;
-                }
+            rc = launch_transposed_ntt_inplace(d_ind_basis, tw_ind.d_tw, log_blk, stream);
+            if (rc != 0) {
+                tw_ind.free(alloc); free_all(); return rc;
             }
             tw_ind.free(alloc);
         }

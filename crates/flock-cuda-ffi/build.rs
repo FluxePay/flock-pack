@@ -2,9 +2,11 @@
 //!
 //! Without `--features gpu` this script is a complete no-op, so the workspace
 //! builds cleanly on machines without nvcc. With it, existing CUDA translation
-//! units in `cuda-ghash/` are compiled with `-rdc=true` (`nvcc -dc`) for
-//! `sm_120` (the inline-PTX `clmad` kernels are Blackwell-only), device-linked
-//! via `nvcc -dlink`, and archived into `libflock_cuda_prover.a`.
+//! units in `cuda-ghash/` are compiled for `sm_120` (the inline-PTX `clmad`
+//! kernels are Blackwell-only): standalone `bn254_*.cu` TUs are compiled with
+//! `-c` (no `-rdc=true`, enabling full inlining and eliminating cross-TU ABI
+//! overhead), while cross-TU union prover TUs use `-rdc=true` (`nvcc -dc`) +
+//! `nvcc -dlink`, and all objects are archived into `libflock_cuda_prover.a`.
 
 use std::{
     env::{var, var_os},
@@ -93,7 +95,13 @@ fn main() {
         }
     }
 
-    let objs: Vec<PathBuf> = std::thread::scope(|scope| {
+    let build_rs_mtime = manifest
+        .join("build.rs")
+        .metadata()
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH);
+
+    let objs: Vec<(bool, PathBuf)> = std::thread::scope(|scope| {
         let handles: Vec<_> = existing_tus
             .iter()
             .map(|&tu| {
@@ -101,7 +109,8 @@ fn main() {
                 let stem = src.file_stem().unwrap().to_str().unwrap().to_string();
                 let obj = out_dir.join(format!("{stem}.o"));
                 let nvcc = nvcc.clone();
-                let hdr_mtime = if tu.starts_with("bn254_") {
+                let is_standalone = tu.starts_with("bn254_");
+                let hdr_mtime = if is_standalone {
                     latest_bn254_hdr
                 } else {
                     latest_union_hdr
@@ -111,7 +120,7 @@ fn main() {
                         .metadata()
                         .and_then(|m| m.modified())
                         .unwrap_or(std::time::SystemTime::now());
-                    let needed_mtime = src_mtime.max(hdr_mtime);
+                    let needed_mtime = src_mtime.max(hdr_mtime).max(build_rs_mtime);
                     let up_to_date = obj
                         .metadata()
                         .and_then(|m| m.modified())
@@ -122,20 +131,24 @@ fn main() {
                         } else {
                             "-fPIC"
                         };
-                        let status = Command::new(&nvcc)
-                            .args(["-O3", "-std=c++17", "-lineinfo"])
+                        let mut cmd = Command::new(&nvcc);
+                        cmd.args(["-O3", "-std=c++17", "-lineinfo"])
                             .args(["-gencode", "arch=compute_120,code=sm_120"])
-                            .arg("-rdc=true")
-                            .args(["-Xcompiler", xcomp])
-                            .arg("-dc")
+                            .args(["-Xcompiler", xcomp]);
+                        if is_standalone {
+                            cmd.arg("-c");
+                        } else {
+                            cmd.arg("-rdc=true").arg("-dc");
+                        }
+                        let status = cmd
                             .arg(&src)
                             .arg("-o")
                             .arg(&obj)
                             .status()
-                            .expect("failed to spawn nvcc -dc");
-                        assert!(status.success(), "nvcc -dc failed on {}", src.display());
+                            .expect("failed to spawn nvcc");
+                        assert!(status.success(), "nvcc failed on {}", src.display());
                     }
-                    obj
+                    (is_standalone, obj)
                 })
             })
             .collect();
@@ -145,26 +158,35 @@ fn main() {
             .collect()
     });
 
+    let rdc_objs: Vec<&PathBuf> = objs
+        .iter()
+        .filter(|(standalone, _)| !*standalone)
+        .map(|(_, p)| p)
+        .collect();
     let dlink_obj = out_dir.join("flock_cuda_dlink.o");
-    let mut dlink_cmd = Command::new(&nvcc);
-    dlink_cmd
-        .args(["-gencode", "arch=compute_120,code=sm_120"])
-        .args(["-Xcompiler", "-fPIC"])
-        .arg("-dlink");
-    for obj in &objs {
-        dlink_cmd.arg(obj);
+    if !rdc_objs.is_empty() {
+        let mut dlink_cmd = Command::new(&nvcc);
+        dlink_cmd
+            .args(["-gencode", "arch=compute_120,code=sm_120"])
+            .args(["-Xcompiler", "-fPIC"])
+            .arg("-dlink");
+        for obj in &rdc_objs {
+            dlink_cmd.arg(obj);
+        }
+        dlink_cmd.arg("-o").arg(&dlink_obj);
+        let dlink_status = dlink_cmd.status().expect("failed to spawn nvcc -dlink");
+        assert!(dlink_status.success(), "nvcc -dlink failed");
     }
-    dlink_cmd.arg("-o").arg(&dlink_obj);
-    let dlink_status = dlink_cmd.status().expect("failed to spawn nvcc -dlink");
-    assert!(dlink_status.success(), "nvcc -dlink failed");
 
     let _ = remove_file(&lib);
     let mut ar_cmd = Command::new(&ar);
     ar_cmd.arg("rcs").arg(&lib);
-    for obj in &objs {
+    for (_, obj) in &objs {
         ar_cmd.arg(obj);
     }
-    ar_cmd.arg(&dlink_obj);
+    if !rdc_objs.is_empty() {
+        ar_cmd.arg(&dlink_obj);
+    }
     let ar_status = ar_cmd.status().expect("failed to spawn ar");
     assert!(ar_status.success(), "ar rcs failed for {}", lib.display());
 

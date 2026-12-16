@@ -192,6 +192,65 @@ int32_t bn254_cuda_validate_groth16_proofs(
     uint64_t len,
     uint64_t* first_bad_idx);
 
+// ---- GPU-Resident GIPA Prover Session --------------------------------------
+// Keeps proof arrays (a, b, c) and SRS arrays (v1, v2, w1, w2) GPU-resident
+// across Validation -> Pass 1 -> Scale -> Pass 2 -> GIPA rounds, overlapping
+// G1/G2 and Miller/MSM work across 2 non-blocking CUDA streams.
+typedef struct Bn254GipaSession Bn254GipaSession;
+
+int32_t bn254_cuda_session_create(
+    const Bn254G1Affine* a,
+    const Bn254G2Affine* b,
+    const Bn254G1Affine* c,
+    const Bn254G2Affine* v1,
+    const Bn254G2Affine* v2,
+    const Bn254G1Affine* w1,
+    const Bn254G1Affine* w2,
+    uint64_t n,
+    uint32_t validate_proofs,
+    uint64_t* first_bad_idx,
+    Bn254GipaSession** out_session);
+
+int32_t bn254_cuda_session_pass1(
+    Bn254GipaSession* session,
+    Bn254Fp12 out_pass1[12]);
+
+int32_t bn254_cuda_session_scale(
+    Bn254GipaSession* session,
+    const Bn254Fr* r_vec,
+    const Bn254Fr* r_inv,
+    uint32_t scalars_are_mont);
+
+int32_t bn254_cuda_session_pass2(
+    Bn254GipaSession* session,
+    Bn254Fp12 out_miller[7],
+    Bn254G1Projective* out_s_l,
+    Bn254G1Projective* out_s_r);
+
+int32_t bn254_cuda_session_fold(
+    Bn254GipaSession* session,
+    const Bn254Fr* c_scalar,
+    const Bn254Fr* c_inv_scalar,
+    uint32_t scalars_are_mont);
+
+int32_t bn254_cuda_session_gipa_round(
+    Bn254GipaSession* session,
+    Bn254Fp12 out_miller[10],
+    Bn254G1Projective* out_raw_l,
+    Bn254G1Projective* out_raw_r);
+
+int32_t bn254_cuda_session_download(
+    Bn254GipaSession* session,
+    Bn254G1Affine* out_a,
+    Bn254G2Affine* out_b,
+    Bn254G1Affine* out_c,
+    Bn254G2Affine* out_v1,
+    Bn254G2Affine* out_v2,
+    Bn254G1Affine* out_w1,
+    Bn254G1Affine* out_w2);
+
+void bn254_cuda_session_destroy(Bn254GipaSession* session);
+
 void bn254_cuda_release_workspace(void);
 
 #ifdef __cplusplus

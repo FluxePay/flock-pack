@@ -14,6 +14,8 @@ pub(crate) const GPU_PAIRING_THRESHOLD: usize = 64;
 pub(crate) const GPU_MSM_THRESHOLD: usize = 256;
 pub(crate) const GPU_SCALE_THRESHOLD: usize = 256;
 pub(crate) const GPU_FOLD_THRESHOLD: usize = 256;
+pub(crate) const GPU_SESSION_THRESHOLD: usize = 128;
+pub(crate) const GPU_SESSION_CPU_TAIL: usize = 64;
 
 const PAR_CONVERT_THRESHOLD: usize = 256;
 
@@ -97,6 +99,11 @@ struct Bn254MillerTermDesc {
 struct Bn254MillerProductDesc {
     term_offset: u32,
     term_count: u32,
+}
+
+#[repr(C)]
+struct Bn254GipaSession {
+    _opaque: [u8; 0],
 }
 
 extern "C" {
@@ -190,6 +197,66 @@ extern "C" {
     ) -> i32;
 
     fn bn254_cuda_release_workspace();
+
+    fn bn254_cuda_session_create(
+        a: *const Bn254G1Affine,
+        b: *const Bn254G2Affine,
+        c: *const Bn254G1Affine,
+        v1: *const Bn254G2Affine,
+        v2: *const Bn254G2Affine,
+        w1: *const Bn254G1Affine,
+        w2: *const Bn254G1Affine,
+        n: u64,
+        validate_proofs: u32,
+        first_bad_idx: *mut u64,
+        out_session: *mut *mut Bn254GipaSession,
+    ) -> i32;
+
+    fn bn254_cuda_session_pass1(
+        session: *mut Bn254GipaSession,
+        out_ml12: *mut Bn254Fp12,
+    ) -> i32;
+
+    fn bn254_cuda_session_scale(
+        session: *mut Bn254GipaSession,
+        r_vec: *const Bn254Fr,
+        r_inv: *const Bn254Fr,
+        scalars_are_mont: u32,
+    ) -> i32;
+
+    fn bn254_cuda_session_pass2(
+        session: *mut Bn254GipaSession,
+        out_ml7: *mut Bn254Fp12,
+        out_s_l: *mut Bn254G1Projective,
+        out_s_r: *mut Bn254G1Projective,
+    ) -> i32;
+
+    fn bn254_cuda_session_fold(
+        session: *mut Bn254GipaSession,
+        c: *const Bn254Fr,
+        c_inv: *const Bn254Fr,
+        scalars_are_mont: u32,
+    ) -> i32;
+
+    fn bn254_cuda_session_gipa_round(
+        session: *mut Bn254GipaSession,
+        out_ml10: *mut Bn254Fp12,
+        out_raw_l: *mut Bn254G1Projective,
+        out_raw_r: *mut Bn254G1Projective,
+    ) -> i32;
+
+    fn bn254_cuda_session_download(
+        session: *mut Bn254GipaSession,
+        out_a: *mut Bn254G1Affine,
+        out_b: *mut Bn254G2Affine,
+        out_c: *mut Bn254G1Affine,
+        out_v1: *mut Bn254G2Affine,
+        out_v2: *mut Bn254G2Affine,
+        out_w1: *mut Bn254G1Affine,
+        out_w2: *mut Bn254G1Affine,
+    ) -> i32;
+
+    fn bn254_cuda_session_destroy(session: *mut Bn254GipaSession);
 }
 
 #[inline(always)]
@@ -364,11 +431,216 @@ impl Drop for WorkspaceGuard {
     }
 }
 
+pub(crate) fn device_available() -> bool {
+    flock_cuda_ffi::gpu::device_count() > 0
+}
+
 pub(crate) fn release_workspace() {
     let _ = flock_cuda_ffi::gpu::device_count();
     unsafe {
         let _ = bn254_cuda_abi_version();
         bn254_cuda_release_workspace();
+    }
+}
+
+pub(crate) struct GipaSession {
+    raw: *mut Bn254GipaSession,
+    cur_len: usize,
+}
+
+pub(crate) enum SessionCreateResult {
+    Ready(GipaSession),
+    InvalidProof(usize),
+}
+
+impl Drop for GipaSession {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                bn254_cuda_session_destroy(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+impl GipaSession {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create(
+        a: &[G1Affine],
+        b: &[G2Affine],
+        c: &[G1Affine],
+        v1: &[G2Affine],
+        v2: &[G2Affine],
+        w1: &[G1Affine],
+        w2: &[G1Affine],
+        validate_proofs: bool,
+    ) -> Result<SessionCreateResult, Error> {
+        let n = a.len();
+        if n < 2
+            || !n.is_power_of_two()
+            || b.len() != n
+            || c.len() != n
+            || v1.len() != n
+            || v2.len() != n
+            || w1.len() != n
+            || w2.len() != n
+        {
+            return Err(Error::InvalidIPVectorLength);
+        }
+        let ((ffi_a, (ffi_b, ffi_c)), ((ffi_v1, ffi_v2), (ffi_w1, ffi_w2))) = rayon::join(
+            || {
+                rayon::join(
+                    || convert_g1_slice(a),
+                    || rayon::join(|| convert_g2_slice(b), || convert_g1_slice(c)),
+                )
+            },
+            || {
+                rayon::join(
+                    || rayon::join(|| convert_g2_slice(v1), || convert_g2_slice(v2)),
+                    || rayon::join(|| convert_g1_slice(w1), || convert_g1_slice(w2)),
+                )
+            },
+        );
+        let mut first_bad: u64 = n as u64;
+        let mut raw: *mut Bn254GipaSession = std::ptr::null_mut();
+        let rc = unsafe {
+            bn254_cuda_session_create(
+                ffi_a.as_ptr(),
+                ffi_b.as_ptr(),
+                ffi_c.as_ptr(),
+                ffi_v1.as_ptr(),
+                ffi_v2.as_ptr(),
+                ffi_w1.as_ptr(),
+                ffi_w2.as_ptr(),
+                n as u64,
+                u32::from(validate_proofs),
+                &mut first_bad,
+                &mut raw,
+            )
+        };
+        check_ffi(rc)?;
+        if validate_proofs && (first_bad as usize) < n {
+            if !raw.is_null() {
+                unsafe {
+                    bn254_cuda_session_destroy(raw);
+                }
+            }
+            return Ok(SessionCreateResult::InvalidProof(first_bad as usize));
+        }
+        if raw.is_null() {
+            return Err(Error::InvalidPairing);
+        }
+        Ok(SessionCreateResult::Ready(Self { raw, cur_len: n }))
+    }
+
+    #[inline(always)]
+    pub(crate) fn cur_len(&self) -> usize {
+        self.cur_len
+    }
+
+    pub(crate) fn pass1(&mut self) -> Result<Vec<Fq12>, Error> {
+        let mut out = [Bn254Fp12::default(); 12];
+        let rc = unsafe { bn254_cuda_session_pass1(self.raw, out.as_mut_ptr()) };
+        check_ffi(rc)?;
+        Ok(out.iter().map(fq12_from_ffi).collect())
+    }
+
+    pub(crate) fn scale(&mut self, r_vec: &[Fr], r_inv: &[Fr]) -> Result<(), Error> {
+        if r_vec.len() != self.cur_len || r_inv.len() != self.cur_len {
+            return Err(Error::InvalidKeyLength);
+        }
+        let (ffi_r, ffi_rinv) = rayon::join(|| convert_fr_slice(r_vec), || convert_fr_slice(r_inv));
+        let rc = unsafe {
+            bn254_cuda_session_scale(self.raw, ffi_r.as_ptr(), ffi_rinv.as_ptr(), 1)
+        };
+        check_ffi(rc)
+    }
+
+    pub(crate) fn pass2(&mut self) -> Result<(Vec<Fq12>, G1Projective, G1Projective), Error> {
+        let mut out_ml = [Bn254Fp12::default(); 7];
+        let mut s_l = Bn254G1Projective::default();
+        let mut s_r = Bn254G1Projective::default();
+        let rc = unsafe {
+            bn254_cuda_session_pass2(self.raw, out_ml.as_mut_ptr(), &mut s_l, &mut s_r)
+        };
+        check_ffi(rc)?;
+        Ok((
+            out_ml.iter().map(fq12_from_ffi).collect(),
+            g1_proj_from_ffi(&s_l),
+            g1_proj_from_ffi(&s_r),
+        ))
+    }
+
+    pub(crate) fn fold(&mut self, c: &Fr, c_inv: &Fr) -> Result<(), Error> {
+        let ffi_c = fr_to_ffi_mont(c);
+        let ffi_c_inv = fr_to_ffi_mont(c_inv);
+        let rc = unsafe { bn254_cuda_session_fold(self.raw, &ffi_c, &ffi_c_inv, 1) };
+        check_ffi(rc)?;
+        self.cur_len /= 2;
+        Ok(())
+    }
+
+    pub(crate) fn gipa_round(&mut self) -> Result<(Vec<Fq12>, G1Projective, G1Projective), Error> {
+        let mut out_ml = [Bn254Fp12::default(); 10];
+        let mut raw_l = Bn254G1Projective::default();
+        let mut raw_r = Bn254G1Projective::default();
+        let rc = unsafe {
+            bn254_cuda_session_gipa_round(self.raw, out_ml.as_mut_ptr(), &mut raw_l, &mut raw_r)
+        };
+        check_ffi(rc)?;
+        Ok((
+            out_ml.iter().map(fq12_from_ffi).collect(),
+            g1_proj_from_ffi(&raw_l),
+            g1_proj_from_ffi(&raw_r),
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn download(
+        &mut self,
+    ) -> Result<
+        (
+            Vec<G1Affine>,
+            Vec<G2Affine>,
+            Vec<G1Affine>,
+            Vec<G2Affine>,
+            Vec<G2Affine>,
+            Vec<G1Affine>,
+            Vec<G1Affine>,
+        ),
+        Error,
+    > {
+        let len = self.cur_len;
+        let mut a = vec![Bn254G1Affine::default(); len];
+        let mut b = vec![Bn254G2Affine::default(); len];
+        let mut c = vec![Bn254G1Affine::default(); len];
+        let mut v1 = vec![Bn254G2Affine::default(); len];
+        let mut v2 = vec![Bn254G2Affine::default(); len];
+        let mut w1 = vec![Bn254G1Affine::default(); len];
+        let mut w2 = vec![Bn254G1Affine::default(); len];
+        let rc = unsafe {
+            bn254_cuda_session_download(
+                self.raw,
+                a.as_mut_ptr(),
+                b.as_mut_ptr(),
+                c.as_mut_ptr(),
+                v1.as_mut_ptr(),
+                v2.as_mut_ptr(),
+                w1.as_mut_ptr(),
+                w2.as_mut_ptr(),
+            )
+        };
+        check_ffi(rc)?;
+        Ok((
+            convert_g1_back(&a),
+            convert_g2_back(&b),
+            convert_g1_back(&c),
+            convert_g2_back(&v1),
+            convert_g2_back(&v2),
+            convert_g1_back(&w1),
+            convert_g1_back(&w2),
+        ))
     }
 }
 

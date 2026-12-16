@@ -4,7 +4,7 @@ use ark_groth16::Proof;
 use ark_std::Zero;
 
 use rayon::prelude::*;
-use std::ops::{AddAssign, MulAssign};
+use std::ops::MulAssign;
 
 use super::{
     batch_into_affine, commitment,
@@ -17,6 +17,315 @@ use super::{
     structured_scalar_power,
     transcript::Transcript,
 };
+
+/// Result of GPU-validated BN254 aggregation (`aggregate_proofs_bn254_validated`).
+#[cfg(feature = "gpu")]
+pub enum ValidatedAggResult<E: Pairing> {
+    Ok(AggregateProof<E>),
+    InvalidProof(usize),
+}
+
+/// GPU-resident BN254 Groth16 proof aggregation that validates `(a, b, c)` once
+/// during session upload and keeps all proof & SRS arrays GPU-resident through
+/// Pass 1, scaling, Pass 2, and GIPA rounds down to `GPU_SESSION_CPU_TAIL`.
+#[cfg(feature = "gpu")]
+pub fn aggregate_proofs_bn254_validated<T: Transcript<ark_bn254::Bn254>>(
+    srs: &ProverSRS<ark_bn254::Bn254>,
+    transcript: &mut T,
+    a: &[ark_bn254::G1Affine],
+    b: &[ark_bn254::G2Affine],
+    c: &[ark_bn254::G1Affine],
+) -> Result<ValidatedAggResult<ark_bn254::Bn254>, Error> {
+    let n = a.len();
+    if n < 2 || b.len() != n || c.len() != n {
+        return Err(Error::InvalidProof("invalid proof size < 2".to_string()));
+    }
+    if !n.is_power_of_two() {
+        return Err(Error::InvalidProof(
+            "invalid proof size: not power of two".to_string(),
+        ));
+    }
+    if !srs.has_correct_len(n) {
+        return Err(Error::InvalidSRS("SRS len != proofs len".to_string()));
+    }
+    let _gpu_workspace_guard = ip::gpu_accel::WorkspaceGuard(true);
+    aggregate_proofs_gpu_session::<ark_bn254::Bn254, T>(srs, transcript, a, b, c, true)
+}
+
+#[cfg(feature = "gpu")]
+fn aggregate_proofs_gpu_session<E: Pairing, T: Transcript<E>>(
+    srs: &ProverSRS<E>,
+    transcript: &mut T,
+    a: &[E::G1Affine],
+    b: &[E::G2Affine],
+    c: &[E::G1Affine],
+    validate_proofs: bool,
+) -> Result<ValidatedAggResult<E>, Error> {
+    let n = a.len();
+    let half = n / 2;
+
+    let a_bn = crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(a).unwrap();
+    let b_bn = crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(b).unwrap();
+    let c_bn = crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(c).unwrap();
+    let v1_bn = crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(&srs.vkey.a).unwrap();
+    let v2_bn = crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(&srs.vkey.b).unwrap();
+    let w1_bn = crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(&srs.wkey.a).unwrap();
+    let w2_bn = crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(&srs.wkey.b).unwrap();
+
+    let mut session = match ip::gpu_accel::GipaSession::create(
+        a_bn,
+        b_bn,
+        c_bn,
+        v1_bn,
+        v2_bn,
+        w1_bn,
+        w2_bn,
+        validate_proofs,
+    )? {
+        ip::gpu_accel::SessionCreateResult::Ready(s) => s,
+        ip::gpu_accel::SessionCreateResult::InvalidProof(idx) => {
+            return Ok(ValidatedAggResult::InvalidProof(idx));
+        }
+    };
+
+    // Pass 1 on GPU-resident proof & SRS arrays.
+    let pass1_bn = session.pass1()?;
+    let mut pass1 = crate::bn254::cast_vec::<ark_bn254::Fq12, E::TargetField>(pass1_bn).unwrap();
+    let pass1_tab_ml = pass1.split_off(8);
+    let pass1_gt = ip::final_exponentiations::<E>(pass1)?;
+    let com_ab = commitment::Output(pass1_gt[0], pass1_gt[1]);
+    let com_c = commitment::Output(pass1_gt[2], pass1_gt[3]);
+    let r0_tuc_l = commitment::Output(pass1_gt[4], pass1_gt[5]);
+    let r0_tuc_r = commitment::Output(pass1_gt[6], pass1_gt[7]);
+
+    transcript.append_gt_pair(b"AB-commitment", (&com_ab.0, &com_ab.1));
+    transcript.append_gt_pair(b"C-commitment", (&com_c.0, &com_c.1));
+    let r = transcript.challenge_scalar(b"r-random-fiatshamir");
+
+    let r_inv_scalar = r
+        .inverse()
+        .ok_or_else(|| Error::InvalidProof("zero transcript challenge".into()))?;
+    let (r_vec, r_inv): (Vec<E::ScalarField>, Vec<E::ScalarField>) = rayon::join(
+        || structured_scalar_power(n, &r),
+        || structured_scalar_power(n, &r_inv_scalar),
+    );
+
+    // Scale B^r || w^{r^{-1}} on 2 GPU streams and cache r_vec[..half] on GPU.
+    let r_vec_bn = crate::bn254::cast_slice::<E::ScalarField, ark_bn254::Fr>(&r_vec).unwrap();
+    let r_inv_bn = crate::bn254::cast_slice::<E::ScalarField, ark_bn254::Fr>(&r_inv).unwrap();
+    session.scale(r_vec_bn, r_inv_bn)?;
+
+    // Pass 2: 7 Miller products || paired G1 MSM (s_l, s_r) on 2 GPU streams.
+    let (pass2_bn, s_l_bn, s_r_bn) = session.pass2()?;
+    let mut pass2 = crate::bn254::cast_vec::<ark_bn254::Fq12, E::TargetField>(pass2_bn).unwrap();
+    for i in 0..4 {
+        pass2[1 + i] *= pass1_tab_ml[i];
+    }
+    let pass2_gt = ip::final_exponentiations::<E>(pass2)?;
+    let ip_ab = pass2_gt[0];
+
+    let s_l = *crate::bn254::cast_ref::<ark_bn254::G1Projective, E::G1>(&s_l_bn).unwrap();
+    let s_r = *crate::bn254::cast_ref::<ark_bn254::G1Projective, E::G1>(&s_r_bn).unwrap();
+    let r_half = r_vec[half];
+    let mut s_r_shifted = s_r;
+    s_r_shifted.mul_assign(r_half);
+    let agg_c = (s_l + s_r_shifted).into_affine();
+    let r0_zc_l = s_r.into_affine();
+    let mut r0_zc_r_proj = s_l;
+    r0_zc_r_proj.mul_assign(r_half);
+    let r0_zc_r = r0_zc_r_proj.into_affine();
+
+    let mut precomputed_round0 = Some(RoundZeroMessages {
+        tab_l: commitment::Output(pass2_gt[1], pass2_gt[2]),
+        tab_r: commitment::Output(pass2_gt[3], pass2_gt[4]),
+        zab_l: pass2_gt[5],
+        zab_r: pass2_gt[6],
+        tuc_l: r0_tuc_l,
+        tuc_r: r0_tuc_r,
+        zc_l: r0_zc_l,
+        zc_r: r0_zc_r,
+    });
+
+    // Begin GIPA protocol on GPU-resident session until cur_len <= GPU_SESSION_CPU_TAIL.
+    let nproofs = n as u32;
+    let mut comms_ab = Vec::new();
+    let mut comms_c = Vec::new();
+    let mut z_ab = Vec::new();
+    let mut z_c = Vec::new();
+    let mut challenges: Vec<E::ScalarField> = Vec::new();
+    let mut challenges_inv: Vec<E::ScalarField> = Vec::new();
+    let mut r_scale = E::ScalarField::one();
+
+    transcript.append_gt(b"inner-product-ab", &ip_ab);
+    transcript.append_g1(b"comm-c", &agg_c);
+    let mut c_inv: E::ScalarField = transcript.challenge_scalar(b"first-challenge");
+
+    while session.cur_len() > ip::gpu_accel::GPU_SESSION_CPU_TAIL {
+        let split = session.cur_len() / 2;
+        let (tab_l, tab_r, zab_l, zab_r, tuc_l, tuc_r, zc_l, zc_r) =
+            if let Some(r0) = precomputed_round0.take() {
+                (
+                    r0.tab_l, r0.tab_r, r0.zab_l, r0.zab_r, r0.tuc_l, r0.tuc_r, r0.zc_l, r0.zc_r,
+                )
+            } else {
+                let (ml10_bn, raw_l_bn, raw_r_bn) = session.gipa_round()?;
+                let ml10 =
+                    crate::bn254::cast_vec::<ark_bn254::Fq12, E::TargetField>(ml10_bn).unwrap();
+                let cross = ip::final_exponentiations::<E>(ml10)?;
+                let raw_l =
+                    *crate::bn254::cast_ref::<ark_bn254::G1Projective, E::G1>(&raw_l_bn).unwrap();
+                let raw_r =
+                    *crate::bn254::cast_ref::<ark_bn254::G1Projective, E::G1>(&raw_r_bn).unwrap();
+                let mut zc_l_proj = raw_r;
+                zc_l_proj.mul_assign(r_scale);
+                let mut zc_r_proj = raw_l;
+                zc_r_proj.mul_assign(r_scale * r_vec[split]);
+                (
+                    commitment::Output(cross[0], cross[1]),
+                    commitment::Output(cross[2], cross[3]),
+                    cross[4],
+                    cross[5],
+                    commitment::Output(cross[6], cross[7]),
+                    commitment::Output(cross[8], cross[9]),
+                    zc_l_proj.into_affine(),
+                    zc_r_proj.into_affine(),
+                )
+            };
+
+        transcript.append_scalar(b"c_inv", &c_inv);
+        transcript.append_gt(b"zab_l", &zab_l);
+        transcript.append_gt(b"zab_r", &zab_r);
+        transcript.append_g1(b"zc_l", &zc_l);
+        transcript.append_g1(b"zc_r", &zc_r);
+        transcript.append_gt_pair(b"tab_l", (&tab_l.0, &tab_l.1));
+        transcript.append_gt_pair(b"tab_r", (&tab_r.0, &tab_r.1));
+        transcript.append_gt_pair(b"tuc_l", (&tuc_l.0, &tuc_l.1));
+        transcript.append_gt_pair(b"tuc_r", (&tuc_r.0, &tuc_r.1));
+        c_inv = transcript.challenge_scalar(b"challenge_i");
+
+        let c = c_inv
+            .inverse()
+            .ok_or_else(|| Error::InvalidProof("zero transcript challenge".into()))?;
+
+        let c_bn = crate::bn254::cast_ref::<E::ScalarField, ark_bn254::Fr>(&c).unwrap();
+        let c_inv_bn = crate::bn254::cast_ref::<E::ScalarField, ark_bn254::Fr>(&c_inv).unwrap();
+        session.fold(c_bn, c_inv_bn)?;
+        r_scale *= E::ScalarField::one() + c_inv * r_vec[split];
+
+        comms_ab.push((tab_l, tab_r));
+        comms_c.push((tuc_l, tuc_r));
+        z_ab.push((zab_l, zab_r));
+        z_c.push((zc_l, zc_r));
+        challenges.push(c);
+        challenges_inv.push(c_inv);
+    }
+
+    // Download small tail (<= 64 points) and release session VRAM before KZG openings.
+    let (dl_a, dl_b, dl_c, dl_v1, dl_v2, dl_w1, dl_w2) = session.download()?;
+    drop(session);
+
+    let m_a = crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(dl_a).unwrap();
+    let m_b = crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(dl_b).unwrap();
+    let m_c = crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(dl_c).unwrap();
+    let owned_vkey = Some(VKey::<E> {
+        a: crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(dl_v1).unwrap(),
+        b: crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(dl_v2).unwrap(),
+    });
+    let wkey = WKey::<E> {
+        a: crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(dl_w1).unwrap(),
+        b: crate::bn254::cast_vec::<ark_bn254::G1Affine, E::G1Affine>(dl_w2).unwrap(),
+    };
+
+    let (gipa_proof, mut challenges, mut challenges_inv) = gipa_run_rounds(
+        transcript,
+        nproofs,
+        m_a,
+        m_b,
+        m_c,
+        &srs.vkey,
+        owned_vkey,
+        wkey,
+        &r_vec,
+        r_scale,
+        c_inv,
+        precomputed_round0,
+        comms_ab,
+        comms_c,
+        z_ab,
+        z_c,
+        challenges,
+        challenges_inv,
+    )?;
+
+    challenges.reverse();
+    challenges_inv.reverse();
+    let r_inverse = r_vec[1]
+        .inverse()
+        .ok_or_else(|| Error::InvalidProof("zero transcript challenge".into()))?;
+
+    let z = crate::transcript::kzg_challenge(transcript, &gipa_proof, &challenges[0]);
+    par! {
+        let vkey_opening = prove_commitment_v(
+            &srs.h_alpha_powers_table,
+            &srs.h_beta_powers_table,
+            &challenges_inv,
+            &z,
+        ),
+        let wkey_opening = prove_commitment_w(
+            &srs.g_alpha_powers_table,
+            &srs.g_beta_powers_table,
+            &challenges,
+            &r_inverse,
+            &z,
+        )
+    };
+
+    Ok(ValidatedAggResult::Ok(AggregateProof {
+        com_ab,
+        com_c,
+        ip_ab,
+        agg_c,
+        tmipp: TippMippProof {
+            gipa: gipa_proof,
+            vkey_opening: vkey_opening?,
+            wkey_opening: wkey_opening?,
+        },
+    }))
+}
+
+fn multiexponentiation_pair<G: AffineRepr>(
+    bases_a: &[G],
+    bases_b: &[G],
+    scalars: &[G::ScalarField],
+) -> Result<(G::Group, G::Group), Error> {
+    if bases_a.len() != scalars.len() || bases_b.len() != scalars.len() {
+        return Err(Error::InvalidPairing);
+    }
+    #[cfg(feature = "gpu")]
+    if bases_a.len() >= ip::gpu_accel::GPU_MSM_THRESHOLD && ip::gpu_accel::device_available() {
+        if let (Some(aa), Some(ab), Some(sc)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(bases_a),
+            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(bases_b),
+            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(scalars),
+        ) {
+            let (a, b) = ip::gpu_accel::msm_g1_pair(aa, ab, sc)?;
+            let a = *crate::bn254::cast_ref::<ark_bn254::G1Projective, G::Group>(&a).unwrap();
+            let b = *crate::bn254::cast_ref::<ark_bn254::G1Projective, G::Group>(&b).unwrap();
+            return Ok((a, b));
+        }
+        if let (Some(aa), Some(ab), Some(sc)) = (
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(bases_a),
+            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(bases_b),
+            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(scalars),
+        ) {
+            let (a, b) = ip::gpu_accel::msm_g2_pair(aa, ab, sc)?;
+            let a = *crate::bn254::cast_ref::<ark_bn254::G2Projective, G::Group>(&a).unwrap();
+            let b = *crate::bn254::cast_ref::<ark_bn254::G2Projective, G::Group>(&b).unwrap();
+            return Ok((a, b));
+        }
+    }
+    Ok(crate::bn254::msm::msm_pair(bases_a, bases_b, scalars))
+}
 
 /// Aggregate `n` zkSnark proofs, where `n` must be a power of two.
 /// WARNING: transcript_include represents everything that should be included in
@@ -49,7 +358,8 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     #[cfg(feature = "gpu")]
     let _gpu_workspace_guard = ip::gpu_accel::WorkspaceGuard(
         std::any::TypeId::of::<E>() == std::any::TypeId::of::<ark_bn254::Bn254>()
-            && proofs.len() >= ip::gpu_accel::GPU_PAIRING_THRESHOLD,
+            && proofs.len() >= ip::gpu_accel::GPU_PAIRING_THRESHOLD
+            && ip::gpu_accel::device_available(),
     );
     // We first commit to A B and C - these commitments are what the verifier
     // will use later to verify the TIPP and MIPP proofs
@@ -72,6 +382,19 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
             ),
         )
     };
+
+    #[cfg(feature = "gpu")]
+    if std::any::TypeId::of::<E>() == std::any::TypeId::of::<ark_bn254::Bn254>()
+        && proofs.len() >= ip::gpu_accel::GPU_SESSION_THRESHOLD
+        && ip::gpu_accel::device_available()
+    {
+        return match aggregate_proofs_gpu_session::<E, T>(srs, transcript, &a, &b, &c, false)? {
+            ValidatedAggResult::Ok(proof) => Ok(proof),
+            ValidatedAggResult::InvalidProof(_) => {
+                unreachable!("validate_proofs is false in aggregate_proofs")
+            }
+        };
+    }
 
     let n = proofs.len();
     let half = n / 2;
@@ -137,7 +460,9 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
                 crate::bn254::cast_slice::<E::ScalarField, ark_bn254::Fr>(&r_vec),
             ) {
                 #[cfg(feature = "gpu")]
-                if b_bn.len() >= ip::gpu_accel::GPU_SCALE_THRESHOLD {
+                if b_bn.len() >= ip::gpu_accel::GPU_SCALE_THRESHOLD
+                    && ip::gpu_accel::device_available()
+                {
                     let scaled = ip::gpu_accel::scale_g2(b_bn, r_bn)?;
                     return Ok(crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(scaled)
                         .unwrap());
@@ -157,7 +482,9 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
         },
         || {
             #[cfg(feature = "gpu")]
-            if srs.wkey.a.len() >= ip::gpu_accel::GPU_SCALE_THRESHOLD {
+            if srs.wkey.a.len() >= ip::gpu_accel::GPU_SCALE_THRESHOLD
+                && ip::gpu_accel::device_available()
+            {
                 if let (Some(wa), Some(wb), Some(r_inv_bn)) = (
                     crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(&srs.wkey.a),
                     crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(&srs.wkey.b),
@@ -179,13 +506,14 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     let wkey_r_inv = wkey_r_inv?;
 
     let (br_l, br_r) = b_r.split_at(half);
-    let (r_l, r_r) = r_vec.split_at(half);
+    let r_l = &r_vec[..half];
     let (wk_l_a, wk_r_a) = wkey_r_inv.a.split_at(half);
     let (wk_l_b, wk_r_b) = wkey_r_inv.b.split_at(half);
 
     // Pass 2 (n G2 preps): prepare B^r once for ip_ab, Round-0 zab_l/r, and
-    // the w-side Miller accumulators of Round-0 tab_l/r; run C MSMs concurrently.
-    let (pass2, (agg_c, (r0_zc_l, r0_zc_r))) = rayon::join(
+    // the w-side Miller accumulators of Round-0 tab_l/r; exploit r_r = r^{half} * r_l
+    // so agg_c, r0_zc_l, and r0_zc_r all come from ONE paired MSM of length n/2.
+    let (pass2, c_pair) = rayon::join(
         || {
             ip::miller_products::<E>(
                 &[br_l, br_r],
@@ -204,17 +532,7 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
                 ],
             )
         },
-        || {
-            rayon::join(
-                || ip::multiexponentiation::<E::G1Affine>(&c, &r_vec),
-                || {
-                    rayon::join(
-                        || ip::multiexponentiation::<E::G1Affine>(c_r, r_l),
-                        || ip::multiexponentiation::<E::G1Affine>(c_l, r_r),
-                    )
-                },
-            )
-        },
+        || multiexponentiation_pair::<E::G1Affine>(c_l, c_r, r_l),
     );
     let mut pass2 = pass2?;
     for i in 0..4 {
@@ -222,7 +540,15 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
     }
     let pass2_gt = ip::final_exponentiations::<E>(pass2)?;
     let ip_ab = pass2_gt[0];
-    let agg_c = agg_c?.into_affine();
+    let (s_l, s_r) = c_pair?;
+    let r_half = r_vec[half];
+    let mut s_r_shifted = s_r;
+    s_r_shifted.mul_assign(r_half);
+    let agg_c = (s_l + s_r_shifted).into_affine();
+    let r0_zc_l = s_r.into_affine();
+    let mut r0_zc_r_proj = s_l;
+    r0_zc_r_proj.mul_assign(r_half);
+    let r0_zc_r = r0_zc_r_proj.into_affine();
     let round0 = RoundZeroMessages {
         tab_l: commitment::Output(pass2_gt[1], pass2_gt[2]),
         tab_r: commitment::Output(pass2_gt[3], pass2_gt[4]),
@@ -230,8 +556,8 @@ pub fn aggregate_proofs<E: Pairing + std::fmt::Debug, T: Transcript<E>>(
         zab_r: pass2_gt[6],
         tuc_l: r0_tuc_l,
         tuc_r: r0_tuc_r,
-        zc_l: r0_zc_l?.into_affine(),
-        zc_r: r0_zc_r?.into_affine(),
+        zc_l: r0_zc_l,
+        zc_r: r0_zc_r,
     };
 
     // we prove tipp and mipp using the same recursive loop
@@ -336,38 +662,77 @@ fn prove_tipp_mipp<E: Pairing, T: Transcript<E>>(
     })
 }
 
-/// gipa_tipp_mipp peforms the recursion of the GIPA protocol for TIPP and MIPP.
-/// It returns a proof containing all intermdiate committed values, as well as
+/// gipa_tipp_mipp performs the recursion of the GIPA protocol for TIPP and MIPP.
+/// It returns a proof containing all intermediate committed values, as well as
 /// the challenges generated necessary to do the polynomial commitment proof
 /// later in TIPP.
+#[allow(clippy::too_many_arguments)]
 fn gipa_tipp_mipp<E: Pairing>(
     transcript: &mut impl Transcript<E>,
-    mut m_a: Vec<E::G1Affine>,
-    mut m_b: Vec<E::G2Affine>,
-    mut m_c: Vec<E::G1Affine>,
+    m_a: Vec<E::G1Affine>,
+    m_b: Vec<E::G2Affine>,
+    m_c: Vec<E::G1Affine>,
     initial_vkey: &VKey<E>,
-    mut wkey: WKey<E>, // scaled key w^r^-1
-    mut m_r: Vec<E::ScalarField>,
+    wkey: WKey<E>, // scaled key w^r^-1
+    r_orig: Vec<E::ScalarField>,
     ip_ab: &<E as Pairing>::TargetField,
     agg_c: &E::G1Affine,
     round0: RoundZeroMessages<E>,
 ) -> Result<(GipaProof<E>, Vec<E::ScalarField>, Vec<E::ScalarField>), Error> {
     let nproofs = m_a.len() as u32;
-    let mut owned_vkey: Option<VKey<E>> = None;
-    let mut precomputed_round0 = Some(round0);
-
-    // storing the values for including in the proof
-    let mut comms_ab = Vec::new();
-    let mut comms_c = Vec::new();
-    let mut z_ab = Vec::new();
-    let mut z_c = Vec::new();
-    let mut challenges: Vec<E::ScalarField> = Vec::new();
-    let mut challenges_inv: Vec<E::ScalarField> = Vec::new();
-
     transcript.append_gt(b"inner-product-ab", ip_ab);
     transcript.append_g1(b"comm-c", agg_c);
-    let mut c_inv: E::ScalarField = transcript.challenge_scalar(b"first-challenge");
+    let c_inv: E::ScalarField = transcript.challenge_scalar(b"first-challenge");
 
+    gipa_run_rounds(
+        transcript,
+        nproofs,
+        m_a,
+        m_b,
+        m_c,
+        initial_vkey,
+        None,
+        wkey,
+        &r_orig,
+        E::ScalarField::one(),
+        c_inv,
+        Some(round0),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn gipa_run_rounds<E: Pairing>(
+    transcript: &mut impl Transcript<E>,
+    nproofs: u32,
+    mut m_a: Vec<E::G1Affine>,
+    mut m_b: Vec<E::G2Affine>,
+    mut m_c: Vec<E::G1Affine>,
+    initial_vkey: &VKey<E>,
+    mut owned_vkey: Option<VKey<E>>,
+    mut wkey: WKey<E>, // scaled key w^r^-1
+    r_orig: &[E::ScalarField],
+    mut r_scale: E::ScalarField,
+    mut c_inv: E::ScalarField,
+    mut precomputed_round0: Option<RoundZeroMessages<E>>,
+    mut comms_ab: Vec<(
+        commitment::Output<E::TargetField>,
+        commitment::Output<E::TargetField>,
+    )>,
+    mut comms_c: Vec<(
+        commitment::Output<E::TargetField>,
+        commitment::Output<E::TargetField>,
+    )>,
+    mut z_ab: Vec<(E::TargetField, E::TargetField)>,
+    mut z_c: Vec<(E::G1Affine, E::G1Affine)>,
+    mut challenges: Vec<E::ScalarField>,
+    mut challenges_inv: Vec<E::ScalarField>,
+) -> Result<(GipaProof<E>, Vec<E::ScalarField>, Vec<E::ScalarField>), Error> {
     while m_a.len() > 1 {
         // recursive step
         // Recurse with problem of half size
@@ -397,11 +762,12 @@ fn gipa_tipp_mipp<E: Pairing>(
                 let (a_left, a_right) = m_a.split_at(split);
                 let (b_left, b_right) = m_b.split_at(split);
                 let (c_left, c_right) = m_c.split_at(split);
-                let (r_left, r_right) = m_r.split_at(split);
 
                 // See section 3.3 for paper version with equivalent names. Each v and
                 // B half is prepared once for every product of the round.
-                let (cross, (zc_l, zc_r)) = rayon::join(
+                // Since m_r[i] = r_scale * r^i at every round, both zc_l and zc_r come
+                // from ONE paired MSM against r_orig[..split].
+                let (cross, zc_pair) = rayon::join(
                     || {
                         ip::pairing_products::<E>(
                             &[vk_a_l, vk_b_l, vk_a_r, vk_b_r, b_left, b_right],
@@ -425,16 +791,14 @@ fn gipa_tipp_mipp<E: Pairing>(
                             ],
                         )
                     },
-                    || {
-                        rayon::join(
-                            // z_l = c[n':] ^ r[:n']
-                            || ip::multiexponentiation::<E::G1Affine>(c_right, r_left),
-                            // Z_r = c[:n'] ^ r[n':]
-                            || ip::multiexponentiation::<E::G1Affine>(c_left, r_right),
-                        )
-                    },
+                    || multiexponentiation_pair::<E::G1Affine>(c_left, c_right, &r_orig[..split]),
                 );
                 let cross = cross?;
+                let (raw_l, raw_r) = zc_pair?;
+                let mut zc_l_proj = raw_r;
+                zc_l_proj.mul_assign(r_scale);
+                let mut zc_r_proj = raw_l;
+                zc_r_proj.mul_assign(r_scale * r_orig[split]);
                 (
                     commitment::Output(cross[0], cross[1]),
                     commitment::Output(cross[2], cross[3]),
@@ -442,8 +806,8 @@ fn gipa_tipp_mipp<E: Pairing>(
                     cross[5],
                     commitment::Output(cross[6], cross[7]),
                     commitment::Output(cross[8], cross[9]),
-                    zc_l?.into_affine(),
-                    zc_r?.into_affine(),
+                    zc_l_proj.into_affine(),
+                    zc_r_proj.into_affine(),
                 )
             };
 
@@ -479,11 +843,11 @@ fn gipa_tipp_mipp<E: Pairing>(
             #[cfg(feature = "gpu")]
             if split >= ip::gpu_accel::GPU_FOLD_THRESHOLD
                 && std::any::TypeId::of::<E>() == std::any::TypeId::of::<ark_bn254::Bn254>()
+                && ip::gpu_accel::device_available()
             {
                 let (a_l, a_r) = m_a.split_at(split);
                 let (b_l, b_r) = m_b.split_at(split);
                 let (c_l, c_r) = m_c.split_at(split);
-                let (r_left, r_right) = m_r.split_at_mut(split);
 
                 let g1_l = [
                     crate::bn254::cast_slice::<E::G1Affine, ark_bn254::G1Affine>(a_l).unwrap(),
@@ -508,25 +872,10 @@ fn gipa_tipp_mipp<E: Pairing>(
                     crate::bn254::cast_slice::<E::G2Affine, ark_bn254::G2Affine>(vk_b_r).unwrap(),
                 ];
 
-                let mut gpu_g1_res: Result<Vec<Vec<ark_bn254::G1Affine>>, Error> = Ok(Vec::new());
-                let mut gpu_g2_res: Result<Vec<Vec<ark_bn254::G2Affine>>, Error> = Ok(Vec::new());
-                rayon::scope(|s| {
-                    s.spawn(|_| {
-                        gpu_g1_res = ip::gpu_accel::fold_g1_batch(&g1_l, &g1_r, c_bn);
-                        if gpu_g1_res.is_ok() {
-                            gpu_g2_res = ip::gpu_accel::fold_g2_batch(&g2_l, &g2_r, c_inv_bn);
-                        }
-                    });
-                    s.spawn(|_| {
-                        r_left
-                            .par_iter_mut()
-                            .zip(r_right.par_iter_mut())
-                            .for_each(|(r_l, r_r)| {
-                                r_r.mul_assign(&c_inv);
-                                r_l.add_assign(r_r.clone());
-                            });
-                    });
-                });
+                let (gpu_g1_res, gpu_g2_res) = rayon::join(
+                    || ip::gpu_accel::fold_g1_batch(&g1_l, &g1_r, c_bn),
+                    || ip::gpu_accel::fold_g2_batch(&g2_l, &g2_r, c_inv_bn),
+                );
                 let mut g1_vecs = gpu_g1_res?;
                 let mut g2_vecs = gpu_g2_res?;
                 let next_wk_b =
@@ -550,7 +899,6 @@ fn gipa_tipp_mipp<E: Pairing>(
                 m_b =
                     crate::bn254::cast_vec::<ark_bn254::G2Affine, E::G2Affine>(g2_vecs.pop().unwrap())
                         .unwrap();
-                m_r.resize(split, E::ScalarField::zero());
                 next_vkey_res = Some(Ok(VKey::<E> {
                     a: next_vk_a,
                     b: next_vk_b,
@@ -595,7 +943,6 @@ fn gipa_tipp_mipp<E: Pairing>(
                 let (a_l, a_r) = m_a.split_at(split);
                 let (b_l, b_r) = m_b.split_at(split);
                 let (c_l, c_r) = m_c.split_at(split);
-                let (r_left, r_right) = m_r.split_at_mut(split);
 
                 rayon::scope(|s| {
                     s.spawn(|_| next_a = fold_g1(a_l, a_r));
@@ -605,21 +952,11 @@ fn gipa_tipp_mipp<E: Pairing>(
                     s.spawn(|_| next_vk_b = fold_g2(vk_b_l, vk_b_r));
                     s.spawn(|_| next_wk_a = fold_g1(wk_a_l, wk_a_r));
                     s.spawn(|_| next_wk_b = fold_g1(wk_b_l, wk_b_r));
-                    s.spawn(|_| {
-                        r_left
-                            .par_iter_mut()
-                            .zip(r_right.par_iter_mut())
-                            .for_each(|(r_l, r_r)| {
-                                r_r.mul_assign(&c_inv);
-                                r_l.add_assign(r_r.clone());
-                            });
-                    });
                 });
 
                 m_a = next_a;
                 m_b = next_b;
                 m_c = next_c;
-                m_r.resize(split, E::ScalarField::zero());
                 next_vkey_res = Some(Ok(VKey::<E> {
                     a: next_vk_a,
                     b: next_vk_b,
@@ -646,25 +983,15 @@ fn gipa_tipp_mipp<E: Pairing>(
                 a: wk_a_r.to_vec(),
                 b: wk_b_r.to_vec(),
             };
-            let (r_left, r_right) = m_r.split_at_mut(split);
             rayon::scope(|s| {
                 s.spawn(|_| compress(&mut m_a, split, &c));
                 s.spawn(|_| compress(&mut m_b, split, &c_inv));
                 s.spawn(|_| compress(&mut m_c, split, &c));
                 s.spawn(|_| next_vkey_res = Some(vk_left.compress(&vk_right, &c_inv)));
                 s.spawn(|_| next_wkey_res = Some(wk_left.compress(&wk_right, &c)));
-                s.spawn(|_| {
-                    r_left
-                        .par_iter_mut()
-                        .zip(r_right.par_iter_mut())
-                        .for_each(|(r_l, r_r)| {
-                            r_r.mul_assign(&c_inv);
-                            r_l.add_assign(r_r.clone());
-                        });
-                });
             });
-            m_r.resize(split, E::ScalarField::zero());
         }
+        r_scale *= E::ScalarField::one() + c_inv * r_orig[split];
         owned_vkey = Some(next_vkey_res.unwrap()?);
         wkey = next_wkey_res.unwrap()?;
 
@@ -678,7 +1005,7 @@ fn gipa_tipp_mipp<E: Pairing>(
 
     let vkey = owned_vkey.expect("at least one GIPA round for n >= 2");
     assert!(m_a.len() == 1 && m_b.len() == 1);
-    assert!(m_c.len() == 1 && m_r.len() == 1);
+    assert!(m_c.len() == 1);
     assert!(vkey.a.len() == 1 && vkey.b.len() == 1);
     assert!(wkey.a.len() == 1 && wkey.b.len() == 1);
 
@@ -882,36 +1209,11 @@ fn create_kzg_opening<G: AffineRepr>(
         ));
     }
 
-    #[cfg(feature = "gpu")]
-    if quotient_polynomial_coeffs.len() >= ip::gpu_accel::GPU_MSM_THRESHOLD {
-        if let (Some(aa), Some(ab), Some(sc)) = (
-            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(srs_powers_alpha_table),
-            crate::bn254::cast_slice::<G, ark_bn254::G1Affine>(srs_powers_beta_table),
-            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(&quotient_polynomial_coeffs),
-        ) {
-            let (a, b) = ip::gpu_accel::msm_g1_pair(aa, ab, sc)?;
-            let a = *crate::bn254::cast_ref::<ark_bn254::G1Projective, G::Group>(&a).unwrap();
-            let b = *crate::bn254::cast_ref::<ark_bn254::G1Projective, G::Group>(&b).unwrap();
-            return Ok(KZGOpening::new_from_proj(a, b));
-        }
-        if let (Some(aa), Some(ab), Some(sc)) = (
-            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(srs_powers_alpha_table),
-            crate::bn254::cast_slice::<G, ark_bn254::G2Affine>(srs_powers_beta_table),
-            crate::bn254::cast_slice::<G::ScalarField, ark_bn254::Fr>(&quotient_polynomial_coeffs),
-        ) {
-            let (a, b) = ip::gpu_accel::msm_g2_pair(aa, ab, sc)?;
-            let a = *crate::bn254::cast_ref::<ark_bn254::G2Projective, G::Group>(&a).unwrap();
-            let b = *crate::bn254::cast_ref::<ark_bn254::G2Projective, G::Group>(&b).unwrap();
-            return Ok(KZGOpening::new_from_proj(a, b));
-        }
-    }
-
-    // Share parallel signed w-NAF digit extraction across both SRS tables.
-    let (a, b) = crate::bn254::msm::msm_pair(
+    let (a, b) = multiexponentiation_pair(
         srs_powers_alpha_table,
         srs_powers_beta_table,
         &quotient_polynomial_coeffs,
-    );
+    )?;
     Ok(KZGOpening::new_from_proj(a, b))
 }
 

@@ -1175,6 +1175,123 @@ pub(crate) fn drive_z_dense_into_indexed<S, Get, F>(
     let _ = flock_core::run_hetero_chunks_stateful(n_super, init, |s, sg| body(s, sg));
 }
 
+/// Generate compacted dense `(z, a, b)` directly into column-major `q_slot`,
+/// `a_slot`, and `b_slot` (each `useful_chunks * n_declared` `F128` words),
+/// reusing the `(a, b)` planes already produced by `per_group`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drive_zab_dense_into_indexed<S, Get, F>(
+    n_declared: usize,
+    k_log: usize,
+    useful_bits: usize,
+    q_slot: &mut [F128],
+    a_slot: &mut [F128],
+    b_slot: &mut [F128],
+    get_input: Get,
+    per_group: F,
+) where
+    Get: Fn(usize) -> S + Sync + Send,
+    F: Fn([&S; BM_V], &mut [BmRow], &mut [BmRow], &mut [BmRow]) + Sync + Send,
+{
+    let u64_per_block = (1usize << k_log) / 64;
+    let useful_chunks = useful_bits.div_ceil(128);
+    let useful_words = useful_bits.div_ceil(64);
+    assert_eq!(
+        q_slot.len(),
+        useful_chunks * n_declared,
+        "dense q slot length"
+    );
+    assert_eq!(a_slot.len(), q_slot.len(), "dense a slot length");
+    assert_eq!(b_slot.len(), q_slot.len(), "dense b slot length");
+    if n_declared == 0 {
+        return;
+    }
+
+    let qp = SendPtr(q_slot.as_mut_ptr() as *mut u64);
+    let ap = SendPtr(a_slot.as_mut_ptr() as *mut u64);
+    let bp = SendPtr(b_slot.as_mut_ptr() as *mut u64);
+    let n_groups = n_declared.div_ceil(BM_V);
+    const WG: usize = 8;
+    let n_super = n_groups.div_ceil(WG);
+    let init = || {
+        (
+            vec![[0u64; BM_V]; WG * u64_per_block],
+            vec![[0u64; BM_V]; WG * u64_per_block],
+            vec![[0u64; BM_V]; WG * u64_per_block],
+        )
+    };
+    type Staging = (Vec<BmRow>, Vec<BmRow>, Vec<BmRow>);
+    let body = move |(rz_all, ra_all, rb_all): &mut Staging, sg: usize| {
+        let g0 = sg * WG;
+        let n_in = WG.min(n_groups - g0);
+        for i in 0..n_in {
+            let g = g0 + i;
+            let rz = &mut rz_all[i * u64_per_block..(i + 1) * u64_per_block];
+            let ra = &mut ra_all[i * u64_per_block..(i + 1) * u64_per_block];
+            let rb = &mut rb_all[i * u64_per_block..(i + 1) * u64_per_block];
+            rz[..useful_words].fill([0u64; BM_V]);
+            ra[..useful_words].fill([0u64; BM_V]);
+            rb[..useful_words].fill([0u64; BM_V]);
+            let o0 = g * BM_V;
+            let live = n_declared.saturating_sub(o0).min(BM_V);
+            let items: [S; BM_V] = from_fn(|j| get_input((o0 + j).min(n_declared - 1)));
+            let refs: [&S; BM_V] = from_fn(|j| &items[j]);
+            per_group(refs, rz, ra, rb);
+            if live < BM_V {
+                for row in rz[..useful_words].iter_mut() {
+                    for lane in row[live..].iter_mut() {
+                        *lane = 0;
+                    }
+                }
+                for row in ra[..useful_words].iter_mut() {
+                    for lane in row[live..].iter_mut() {
+                        *lane = 0;
+                    }
+                }
+                for row in rb[..useful_words].iter_mut() {
+                    for lane in row[live..].iter_mut() {
+                        *lane = 0;
+                    }
+                }
+            }
+        }
+        let row_base = g0 * BM_V;
+        let super_live = (n_declared - row_base).min(n_in * BM_V);
+        let flush_one = |src_all: &[BmRow], dst_ptr: *mut u64| {
+            for c in 0..useful_chunks {
+                for i in 0..n_in {
+                    let rows = &src_all[i * u64_per_block..(i + 1) * u64_per_block];
+                    let even = &rows[2 * c];
+                    let odd = &rows[2 * c + 1];
+                    let mut buf = [0u64; 2 * BM_V];
+                    for j in 0..BM_V {
+                        buf[2 * j] = even[j];
+                        buf[2 * j + 1] = odd[j];
+                    }
+                    let group_row_off = i * BM_V;
+                    let group_live = super_live.saturating_sub(group_row_off).min(BM_V);
+                    let dst_word = c * n_declared + row_base + group_row_off;
+                    // SAFETY: `dst_word + group_live <= (c + 1) * n_declared`, disjoint across super-groups.
+                    unsafe {
+                        if group_live == BM_V {
+                            nt_store_row(buf.as_ptr(), dst_ptr.add(dst_word * 2));
+                        } else if group_live > 0 {
+                            std::ptr::copy_nonoverlapping(
+                                buf.as_ptr(),
+                                dst_ptr.add(dst_word * 2),
+                                2 * group_live,
+                            );
+                        }
+                    }
+                }
+            }
+        };
+        flush_one(rz_all, qp.get());
+        flush_one(ra_all, ap.get());
+        flush_one(rb_all, bp.get());
+    };
+    let _ = flock_core::run_hetero_chunks_stateful(n_super, init, |s, sg| body(s, sg));
+}
+
 /// Stream `(a, b)` tiles (`64` rows = `64` `F128` words = `1024 B` per column)
 /// across all live super-groups in parallel without materializing `a_packed`/`b_packed`.
 #[allow(clippy::too_many_arguments)]

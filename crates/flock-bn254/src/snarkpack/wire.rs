@@ -180,6 +180,7 @@ impl Scalar {
     pub fn from_value(value: Fr) -> Self {
         Self(value.into_bigint().0)
     }
+    #[allow(dead_code)]
     pub(crate) fn encode(self) -> Vec<u64> {
         record(2, &self.0)
     }
@@ -293,6 +294,12 @@ impl Gt {
             return Err("not prime-order GT");
         }
         Ok(out)
+    }
+    /// Internal constructor for prover-generated `Fq12` elements produced by
+    /// `final_exponentiation` (already canonical limbs in the prime-order `GT` subgroup).
+    #[inline]
+    pub(crate) fn new_unchecked_prover(a: [u64; 48]) -> Self {
+        Self(a)
     }
     pub fn words(self) -> [u64; 48] {
         self.0

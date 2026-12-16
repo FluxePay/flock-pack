@@ -387,6 +387,52 @@ pub struct FlockUnionGpuContext {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlockPackGate {
+    pub gate_dst: u16,
+    pub expr0_dst: u16,
+    pub expr1_dst: u16,
+    pub tag: u8,
+    pub len0: u8,
+    pub len1: u8,
+    pub _pad: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlockPackProgramDesc {
+    pub dense_word_start: u64,
+    pub n_t: u32,
+    pub real_used_words: u32,
+    pub gates_len: u32,
+    pub sources_len: u32,
+    pub num_regs: u32,
+    pub input_u32s: u32,
+    pub gates: *const FlockPackGate,
+    pub sources: *const u16,
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlockGpuPackMode {
+    Skip = 0,
+    Gpu = 1,
+    HostWords = 2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlockGpuPackTableInput {
+    pub mode: u32,
+    pub _pad0: u32,
+    pub dense_word_start: u64,
+    pub len: u64,
+    pub data: *const c_void,
+    pub a_data: *const c_void,
+    pub b_data: *const c_void,
+}
+
 unsafe extern "C" {
     pub fn flock_cuda_union_abi_version() -> u32;
 
@@ -399,9 +445,27 @@ unsafe extern "C" {
 
     pub fn flock_cuda_union_ctx_free(ctx: *mut FlockUnionGpuContext);
 
+    pub fn flock_cuda_union_ctx_register_pack_programs(
+        ctx: *mut FlockUnionGpuContext,
+        num_programs: u32,
+        programs: *const FlockPackProgramDesc,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> i32;
+
     pub fn flock_cuda_prove_union_circuit(
         ctx: *mut FlockUnionGpuContext,
         q_in: *const FlockQInput,
+        public_words: *const FlockF128,
+        num_public_words: u64,
+        out: *mut FlockUnionProofOutput,
+    ) -> i32;
+
+    pub fn flock_cuda_prove_union_circuit_gpu_pack(
+        ctx: *mut FlockUnionGpuContext,
+        table_inputs: *const FlockGpuPackTableInput,
+        num_tables: u32,
+        q_len: u64,
         public_words: *const FlockF128,
         num_public_words: u64,
         out: *mut FlockUnionProofOutput,
@@ -528,6 +592,80 @@ impl UnionGpuContext {
         }
         Ok(UnionProofOutput { raw })
     }
+
+    /// Register compact GPU GatePrograms for direct-to-`d_q` witness packing.
+    ///
+    /// # Safety
+    /// All gate and source pointers inside `programs` must remain valid for the duration of this call.
+    pub unsafe fn register_pack_programs(
+        &mut self,
+        programs: &[FlockPackProgramDesc],
+    ) -> Result<(), UnionFfiError> {
+        let mut err_buf = [0 as c_char; FLOCK_ERR_MSG_LEN];
+        let rc = unsafe {
+            flock_cuda_union_ctx_register_pack_programs(
+                self.ptr.as_ptr(),
+                programs.len() as u32,
+                programs.as_ptr(),
+                err_buf.as_mut_ptr(),
+                FLOCK_ERR_MSG_LEN as u32,
+            )
+        };
+        if rc != FlockUnionStatus::Ok as i32 {
+            let msg = if err_buf[0] != 0 {
+                unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                format!("flock_cuda_union_ctx_register_pack_programs failed with status {rc}")
+            };
+            return Err(UnionFfiError {
+                code: rc,
+                cuda_error: 0,
+                message: msg,
+            });
+        }
+        Ok(())
+    }
+
+    /// Prove a union circuit using registered GPU GatePrograms to pack `d_q` directly on GPU.
+    ///
+    /// # Safety
+    /// All `data` pointers in `table_inputs` and `public_words` must remain valid for this call.
+    pub unsafe fn prove_gpu_pack(
+        &mut self,
+        table_inputs: &[FlockGpuPackTableInput],
+        q_len: u64,
+        public_words: &[FlockF128],
+    ) -> Result<UnionProofOutput, UnionFfiError> {
+        let mut raw = FlockUnionProofOutput::default();
+        let rc = unsafe {
+            flock_cuda_prove_union_circuit_gpu_pack(
+                self.ptr.as_ptr(),
+                table_inputs.as_ptr(),
+                table_inputs.len() as u32,
+                q_len,
+                public_words.as_ptr(),
+                public_words.len() as u64,
+                &mut raw as *mut FlockUnionProofOutput,
+            )
+        };
+        if rc != FlockUnionStatus::Ok as i32 {
+            let msg = cstr_buf_to_string(&raw.error_msg);
+            let cuda_error = raw.cuda_error;
+            unsafe { flock_cuda_free_union_proof(&mut raw) };
+            return Err(UnionFfiError {
+                code: rc,
+                cuda_error,
+                message: if msg.is_empty() {
+                    format!("flock_cuda_prove_union_circuit_gpu_pack failed with status {rc}")
+                } else {
+                    msg
+                },
+            });
+        }
+        Ok(UnionProofOutput { raw })
+    }
 }
 
 impl Drop for UnionGpuContext {
@@ -592,6 +730,7 @@ const _: () = {
 
     assert!(size_of::<FlockF128>() == 16);
     assert!(align_of::<FlockF128>() == 8);
+    assert!(size_of::<FlockPackGate>() == 10);
     assert!(size_of::<FlockPaddingRun>() == 24);
     assert!(size_of::<FlockLiveInterval>() == 16);
     assert!(size_of::<FlockCellSlotDesc>() == 56);
@@ -602,6 +741,8 @@ const _: () = {
     assert!(offset_of!(FlockPcsConfig, stratified) == 624);
 
     if size_of::<usize>() == 8 {
+        assert!(size_of::<FlockPackProgramDesc>() == 48);
+        assert!(size_of::<FlockGpuPackTableInput>() == 48);
         assert!(size_of::<FlockTableDesc>() == 152);
         assert!(size_of::<FlockWiringDesc>() == 128);
         assert!(size_of::<FlockQInput>() == 32);

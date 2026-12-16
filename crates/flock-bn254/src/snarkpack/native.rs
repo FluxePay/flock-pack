@@ -72,13 +72,45 @@ pub fn from_gt(p: Fq12) -> Result<Gt> {
     }
     Gt::new(w)
 }
+/// Internal converter for prover-generated `Fq12` outputs from `final_exponentiation`
+/// (already canonical limbs in the prime-order `GT` subgroup).
+pub(crate) fn from_gt_prover_unchecked(p: Fq12) -> Gt {
+    let mut w = [0; 48];
+    for (dst, v) in w.chunks_exact_mut(4).zip([
+        p.c0.c0.c0, p.c0.c0.c1, p.c0.c1.c0, p.c0.c1.c1, p.c0.c2.c0, p.c0.c2.c1, p.c1.c0.c0,
+        p.c1.c0.c1, p.c1.c1.c0, p.c1.c1.c1, p.c1.c2.c0, p.c1.c2.c1,
+    ]) {
+        dst.copy_from_slice(&v.into_bigint().0);
+    }
+    Gt::new_unchecked_prover(w)
+}
 pub fn export(p: &AggregateProof<Bn254>, expected_n: usize) -> Result<Aggregate> {
+    export_impl(p, expected_n, false)
+}
+pub(crate) fn export_from_prover(
+    p: &AggregateProof<Bn254>,
+    expected_n: usize,
+) -> Result<Aggregate> {
+    export_impl(p, expected_n, true)
+}
+fn export_impl(
+    p: &AggregateProof<Bn254>,
+    expected_n: usize,
+    trust_prover_gt: bool,
+) -> Result<Aggregate> {
     let k = wire::batch(expected_n)?;
     p.parsing_check().map_err(|_| "invalid Native aggregate")?;
     let g = &p.tmipp.gipa;
     if g.nproofs as usize != expected_n {
         return Err("Native count mismatch");
     }
+    let convert_gt = |v: Fq12| -> Result<Gt> {
+        if trust_prover_gt {
+            Ok(from_gt_prover_unchecked(v))
+        } else {
+            from_gt(v)
+        }
+    };
     let (rounds_res, top_gt_res) = rayon::join(
         || {
             (0..k)
@@ -96,8 +128,11 @@ pub fn export(p: &AggregateProof<Bn254>, expected_n: usize) -> Result<Aggregate>
                         g.comms_c[i].1.0,
                         g.comms_c[i].1.1,
                     ];
-                    let checked_gt: Vec<Result<Gt>> =
-                        gts.par_iter().map(|&v| from_gt(v)).collect();
+                    let checked_gt: Vec<Result<Gt>> = if trust_prover_gt {
+                        gts.iter().map(|&v| Ok(from_gt_prover_unchecked(v))).collect()
+                    } else {
+                        gts.par_iter().map(|&v| from_gt(v)).collect()
+                    };
                     let zl = checked_gt[0]?;
                     let zr = checked_gt[1]?;
                     let ql = from_g1(g.z_c[i].0)?;
@@ -122,7 +157,7 @@ pub fn export(p: &AggregateProof<Bn254>, expected_n: usize) -> Result<Aggregate>
         || {
             [p.com_ab.0, p.com_ab.1, p.com_c.0, p.com_c.1, p.ip_ab]
                 .par_iter()
-                .map(|&v| from_gt(v))
+                .map(|&v| convert_gt(v))
                 .collect::<Vec<Result<Gt>>>()
         },
     );
@@ -303,6 +338,52 @@ mod gpu_validate {
         }
     }
 
+    pub(super) fn convert_unchecked_split(
+        proofs: &[crate::groth16::Proof],
+    ) -> (Vec<G1Affine>, Vec<G2Affine>, Vec<G1Affine>) {
+        debug_assert_eq!((ark_bn254::Fq::from(7u64).0).0, (Fq::from(7u64).0).0);
+        let to_g1 = |p: &ark_bn254::G1Affine| {
+            if p.infinity {
+                G1Affine::zero()
+            } else {
+                G1Affine::new_unchecked(fq05_to_04(p.x), fq05_to_04(p.y))
+            }
+        };
+        let to_g2 = |p: &ark_bn254::G2Affine| {
+            if p.infinity {
+                G2Affine::zero()
+            } else {
+                G2Affine::new_unchecked(
+                    Fq2::new(fq05_to_04(p.x.c0), fq05_to_04(p.x.c1)),
+                    Fq2::new(fq05_to_04(p.y.c0), fq05_to_04(p.y.c1)),
+                )
+            }
+        };
+        let (a, (b, c)) = rayon::join(
+            || proofs.par_iter().map(|p| to_g1(&p.a)).collect(),
+            || {
+                rayon::join(
+                    || proofs.par_iter().map(|p| to_g2(&p.b)).collect(),
+                    || proofs.par_iter().map(|p| to_g1(&p.c)).collect(),
+                )
+            },
+        );
+        (a, b, c)
+    }
+
+    pub(super) fn report_bad_proof(bad: &crate::groth16::Proof) -> wire::Error {
+        if let Err(e) = G1::from_value(bad.a) {
+            return e;
+        }
+        if let Err(e) = G2::from_value(bad.b) {
+            return e;
+        }
+        if let Err(e) = G1::from_value(bad.c) {
+            return e;
+        }
+        "invalid proof"
+    }
+
     pub(super) fn convert_validated(
         proofs: &[crate::groth16::Proof],
     ) -> Option<Result<Vec<ark04_groth16::Proof<Bn254>>>> {
@@ -381,7 +462,25 @@ pub fn aggregate(
     if proofs.len() != trust.n() {
         return Err("original proof count");
     }
-    let mut t = super::transcript::NativeTranscript::new(trust, publics)?;
+    let mut t = super::transcript::NativeTranscript::new_for_prover(trust, publics)?;
+    #[cfg(feature = "gpu")]
+    if proofs.len() >= 128 && flock_cuda_ffi::gpu::device_count() > 0 {
+        let (a, b, c) = gpu_validate::convert_unchecked_split(proofs);
+        let agg = snarkpack_native::aggregate_proofs_bn254_validated(
+            &trust.prover,
+            &mut t,
+            &a,
+            &b,
+            &c,
+        )
+        .map_err(|_| "Native aggregation failed")?;
+        return match agg {
+            snarkpack_native::ValidatedAggResult::Ok(p) => export_from_prover(&p, trust.n()),
+            snarkpack_native::ValidatedAggResult::InvalidProof(idx) => {
+                Err(gpu_validate::report_bad_proof(&proofs[idx]))
+            }
+        };
+    }
     // Points are checked independently in parallel; the first failure in proof
     // order is reported.
     #[cfg(feature = "gpu")]
@@ -415,7 +514,7 @@ pub fn aggregate(
         .collect::<Result<Vec<_>>>()?;
     let p = snarkpack_native::aggregate_proofs(&trust.prover, &mut t, &proofs)
         .map_err(|_| "Native aggregation failed")?;
-    export(&p, trust.n())
+    export_from_prover(&p, trust.n())
 }
 /// Independent randomized Native oracle; this result is never circuit advice.
 pub fn verify(

@@ -216,35 +216,124 @@ impl TrustedBundle {
             .map(|p| Scalar::new(p.try_into().unwrap()))
             .collect()
     }
-    pub fn statement(&self, words: &[u64]) -> Result<Vec<u64>> {
-        let values = self.publics(words)?;
+    fn statement_expected_bytes(&self) -> Result<usize> {
         let l = self.l();
-        let out = wire::record(
-            12,
-            &[
-                wire::label(b"BN254"),
-                wire::record(15, &crate::BASE_MODULUS),
-                wire::record(15, &crate::SCALAR_MODULUS),
-                self.key_record.clone(),
-                self.trust_record.clone(),
-                wire::sequence(&values.into_iter().map(Scalar::encode).collect::<Vec<_>>()),
-            ]
-            .concat(),
-        );
-        let expected_bytes = 1584usize
+        1584usize
             .checked_add(
                 88usize
                     .checked_mul(l + 1)
                     .ok_or("statement size overflow")?,
             )
-            .and_then(|x| {
-                x.checked_add(48usize.checked_mul(self.n)?.checked_mul(l)?)
-            })
-            .ok_or("statement size overflow")?;
-        if out.len() * 8 != expected_bytes {
+            .and_then(|x| x.checked_add(48usize.checked_mul(self.n)?.checked_mul(l)?))
+            .ok_or("statement size overflow")
+    }
+    pub fn statement(&self, words: &[u64]) -> Result<Vec<u64>> {
+        let values = self.publics(words)?;
+        let expected_bytes = self.statement_expected_bytes()?;
+        let label_bn254 = wire::label(b"BN254");
+        let base_mod = wire::record(15, &crate::BASE_MODULUS);
+        let scalar_mod = wire::record(15, &crate::SCALAR_MODULUS);
+        let seq_payload_len = 1 + 6 * values.len();
+        let stmt_payload_len = label_bn254.len()
+            + base_mod.len()
+            + scalar_mod.len()
+            + self.key_record.len()
+            + self.trust_record.len()
+            + 2
+            + seq_payload_len;
+        let stmt_len = 2 + stmt_payload_len;
+        if stmt_len * 8 != expected_bytes {
             return Err("statement size");
         }
+        let mut out = Vec::with_capacity(stmt_len);
+        out.push(12);
+        out.push(stmt_payload_len as u64);
+        out.extend_from_slice(&label_bn254);
+        out.extend_from_slice(&base_mod);
+        out.extend_from_slice(&scalar_mod);
+        out.extend_from_slice(&self.key_record);
+        out.extend_from_slice(&self.trust_record);
+        out.push(9);
+        out.push(seq_payload_len as u64);
+        out.push(values.len() as u64);
+        for v in values {
+            out.push(2);
+            out.push(4);
+            out.extend_from_slice(&v.words());
+        }
+        debug_assert_eq!(out.len(), stmt_len);
         Ok(out)
+    }
+    /// Streams `transcript::hash32(b"hcom", &[self.statement(words)?])` directly into
+    /// BLAKE3 without intermediate `Vec<u64>` allocations or byte-vector copies.
+    pub(crate) fn hcom_hash(&self, words: &[u64]) -> Result<[u8; 32]> {
+        let num_scalars = self
+            .n
+            .checked_mul(self.l())
+            .ok_or("public word count overflow")?;
+        let expected_words = num_scalars
+            .checked_mul(4)
+            .ok_or("public word count overflow")?;
+        if words.len() != expected_words {
+            return Err("public word count");
+        }
+        let expected_bytes = self.statement_expected_bytes()?;
+        let label_bn254 = wire::label(b"BN254");
+        let base_mod = wire::record(15, &crate::BASE_MODULUS);
+        let scalar_mod = wire::record(15, &crate::SCALAR_MODULUS);
+        let seq_payload_len = 1 + 6 * num_scalars;
+        let stmt_payload_len = label_bn254.len()
+            + base_mod.len()
+            + scalar_mod.len()
+            + self.key_record.len()
+            + self.trust_record.len()
+            + 2
+            + seq_payload_len;
+        let stmt_len = 2 + stmt_payload_len;
+        if stmt_len * 8 != expected_bytes {
+            return Err("statement size");
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 4096];
+        let mut pos = 0usize;
+        let flush = |hasher: &mut blake3::Hasher, buf: &[u8; 4096], pos: &mut usize| {
+            if *pos > 0 {
+                hasher.update(&buf[..*pos]);
+                *pos = 0;
+            }
+        };
+        let mut push_words = |ws: &[u64]| {
+            for &w in ws {
+                if pos + 8 > buf.len() {
+                    flush(&mut hasher, &buf, &mut pos);
+                }
+                buf[pos..pos + 8].copy_from_slice(&w.to_le_bytes());
+                pos += 8;
+            }
+        };
+
+        // transcript::preimage(b"hcom", &[stmt])
+        push_words(&wire::label(b"flock-bn254-snarkpack"));
+        push_words(&wire::label(b"hcom"));
+        // wire::sequence(&[stmt]) header: [9, 1 + stmt_len, 1]
+        push_words(&[9, (1 + stmt_len) as u64, 1]);
+        // stmt = wire::record(12, ...)
+        push_words(&[12, stmt_payload_len as u64]);
+        push_words(&label_bn254);
+        push_words(&base_mod);
+        push_words(&scalar_mod);
+        push_words(&self.key_record);
+        push_words(&self.trust_record);
+        // wire::sequence(scalars) header
+        push_words(&[9, seq_payload_len as u64, num_scalars as u64]);
+        for chunk in words.chunks_exact(4) {
+            let s = Scalar::new([chunk[0], chunk[1], chunk[2], chunk[3]])?;
+            let sw = s.words();
+            push_words(&[2, 4, sw[0], sw[1], sw[2], sw[3]]);
+        }
+        flush(&mut hasher, &buf, &mut pos);
+        Ok(*hasher.finalize().as_bytes())
     }
 }
 
@@ -455,6 +544,31 @@ mod prep_tests {
                 assert!(srs_record(&bad, CAPACITY).is_err());
                 assert!(srs_digest(&bad, CAPACITY).is_err());
                 assert!(TrustedBundle::new(&key(), &bad, CAPACITY, 2, pin).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_hcom_hash_matches_materialized_statement_for_all_l() {
+        let s = fixture();
+        let pin = srs_digest(&s, CAPACITY).unwrap();
+        let base_key = key();
+        let g1_gen = base_key.k[0];
+        for l in [0usize, 1, 3, 5] {
+            let mut k = base_key.clone();
+            k.k = vec![g1_gen; l + 1];
+            let n = 4usize;
+            let bundle = TrustedBundle::new(&k, &s, CAPACITY, n, pin).unwrap();
+            let publics: Vec<u64> = (0..n * l)
+                .flat_map(|i| [(i as u64) * 17 + 3, i as u64, 0, 0])
+                .collect();
+            let expected = transcript::hash32(b"hcom", &[bundle.statement(&publics).unwrap()]);
+            assert_eq!(bundle.hcom_hash(&publics).unwrap(), expected, "l={l}");
+            if l > 0 {
+                let mut bad = publics.clone();
+                bad[0..4].copy_from_slice(&crate::SCALAR_MODULUS);
+                assert_eq!(bundle.hcom_hash(&bad).unwrap_err(), "noncanonical Fr");
+                assert_eq!(bundle.statement(&bad).unwrap_err(), "noncanonical Fr");
             }
         }
     }

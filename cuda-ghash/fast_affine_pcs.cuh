@@ -110,6 +110,19 @@ int commit_lane_major_streaming(
     cudaStream_t stream = 0,
     bool skip_dead_lanes = true);
 
+int commit_lane_major_streaming(
+    const F128* d_q,
+    uint32_t log_dim,
+    uint32_t log_inv_rate,
+    uint32_t num_lanes,
+    uint32_t cap_depth,
+    uint8_t* d_l0_tree,
+    FastAffineL0CommitResult& out,
+    const FastAffineAlloc& alloc,
+    cudaStream_t stream,
+    bool skip_dead_lanes,
+    int live_lanes_hint);
+
 // Materializes full interleaved L0 codeword d_out_codeword (n_leaves * num_lanes)
 // and builds d_l0_tree (reference / test helper; NOT used in m=36 production).
 int commit_lane_major_materialized(
