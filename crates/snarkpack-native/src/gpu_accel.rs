@@ -16,7 +16,7 @@ pub(crate) const GPU_MSM_THRESHOLD: usize = 256;
 pub(crate) const GPU_SCALE_THRESHOLD: usize = 256;
 pub(crate) const GPU_FOLD_THRESHOLD: usize = 256;
 pub(crate) const GPU_SESSION_THRESHOLD: usize = 128;
-pub(crate) const GPU_SESSION_CPU_TAIL: usize = 2;
+pub(crate) const GPU_SESSION_CPU_TAIL: usize = 64;
 
 const PAR_CONVERT_THRESHOLD: usize = 256;
 
