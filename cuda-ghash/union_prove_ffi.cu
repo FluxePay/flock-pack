@@ -1041,7 +1041,9 @@ static int32_t prove_union_with_d_q(
             pre_full_len,
             pre_full_ready,
             d_a_table_pre,
-            d_b_table_pre)) {
+            d_b_table_pre,
+            d_a_pre ? d_a_pre : d_host_a_all,
+            d_b_pre ? d_b_pre : d_host_b_all)) {
         return fail_with(rc, "prove_zerocheck_union_gpu failed");
     }
     if (d_a_pre) d_a_pre->reset();
@@ -1350,16 +1352,24 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         }
     }
 
+    if (ctx->vram_total < (40ull << 30)) {
+        ctx->arena.release_transient_cache();
+    }
     const uint64_t ab_bytes = 2ull * q_len * sizeof(F128);
     const bool smem_ok_ab = (ctx->max_smem_optin >= (int)flock_union::GPACK_AB_SMEM_BYTES);
     size_t cur_vram_free = 0, cur_vram_total = 0;
     const bool has_mem_info = (cudaMemGetInfo(&cur_vram_free, &cur_vram_total) == cudaSuccess);
-    // d_q is already allocated; leave >= 4.5 GiB VRAM headroom for L0 commit + ZC quarter-level arrays
-    // (d_a_pre/d_b_pre are freed immediately after zerocheck, before wiring and open).
-    const bool vram_fits_ab = (ab_bytes <= (256ull << 20)) ||
+    // Reserve >= 10.5 GiB headroom after d_q + AB for L0 commit + ZC Pass 2 (d_a_cur/d_b_cur ~ 7.5 GiB at m=36).
+    const uint64_t ab_headroom = 10752ull << 20; // 10.5 GiB
+    const bool vram_fits_full_ab = (ab_bytes <= (256ull << 20)) ||
         (ctx->vram_total >= (48ull << 30) && ab_bytes + (24ull << 30) <= ctx->vram_total) ||
-        (has_mem_info && cur_vram_free >= ab_bytes + (4608ull << 20));
-    const bool precompute_full_ab = smem_ok_ab && (q_len > 0) && (ctx->nu >= 6u) && vram_fits_ab;
+        (has_mem_info && cur_vram_free >= ab_bytes + ab_headroom);
+    const bool precompute_full_ab = smem_ok_ab && (q_len > 0) && (ctx->nu >= 6u) && vram_fits_full_ab;
+    // On 32 GiB GPUs where full AB (15 GiB) exceeds free - 10.5 GiB, cache the heaviest tables
+    // (Blake3 + Fp2Mul + ScalarMul, ~12.2 GiB = >93% of eval_ab work) in compact partial AB buffers.
+    const uint64_t partial_ab_budget = (!precompute_full_ab && has_mem_info && cur_vram_free > ab_headroom + (256ull << 20))
+        ? (cur_vram_free - ab_headroom)
+        : (256ull << 20);
 
     struct GpuPackJob {
         uint32_t t;
@@ -1370,7 +1380,7 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
     uint64_t total_in_u32s = 0ull;
     uint64_t host_ab_total = 0ull;
     std::vector<uint64_t> host_ab_off(num_tables, 0ull);
-    std::vector<uint8_t> has_host_ab(num_tables, 0u);
+    std::vector<uint8_t> has_partial_ab(num_tables, 0u);
 
     for (uint32_t t = 0; t < num_tables; ++t) {
         const auto& ti = table_inputs[t];
@@ -1401,16 +1411,31 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                 return fail_with(FLOCK_CUDA_ERR_INVALID_ARG, "HOST_WORDS range exceeds q_len");
             }
             if (!precompute_full_ab && ti.a_data && ti.b_data) {
-                // On < 48 GiB GPUs, cache precomputed (A, B) for host-packed tables (e.g. 48.3M-nnz Blake3)
-                // when total compact size fits within 1 GiB/side so zerocheck skips Blake3 eval_ab all 3x.
-                if ((host_ab_total + ti.len) * sizeof(F128) <= (1ull << 30)) {
+                // Prioritize host-packed tables (e.g. 48.3M-nnz Blake3) first in partial AB cache.
+                if (2ull * (host_ab_total + ti.len) * sizeof(F128) <= partial_ab_budget) {
                     host_ab_off[t] = host_ab_total;
                     host_ab_total += ti.len;
-                    has_host_ab[t] = 1u;
+                    has_partial_ab[t] = 1u;
                 }
             }
         } else {
             return fail_with(FLOCK_CUDA_ERR_INVALID_ARG, "unknown FlockGpuPackMode");
+        }
+    }
+
+    // LPT-sort GPU jobs once; on < 48 GiB GPUs greedily assign remaining partial_ab_budget
+    // to the heaviest GPU-packed tables (e.g. Fp2Mul + ScalarMul) so they emit (z, a, b) in 1 pass.
+    std::sort(gpu_jobs.begin(), gpu_jobs.end(),
+              [](const GpuPackJob& a, const GpuPackJob& b) { return a.work > b.work; });
+    if (!precompute_full_ab && smem_ok_ab && ctx->nu >= 6u) {
+        for (const auto& j : gpu_jobs) {
+            const auto& prog = ctx->pack_progs[j.t];
+            uint64_t t_words = (uint64_t)prog.real_used_words * (uint64_t)prog.n_t;
+            if (t_words > 0 && 2ull * (host_ab_total + t_words) * sizeof(F128) <= partial_ab_budget) {
+                host_ab_off[j.t] = host_ab_total;
+                host_ab_total += t_words;
+                has_partial_ab[j.t] = 1u;
+            }
         }
     }
 
@@ -1432,7 +1457,7 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         if (d_host_a_all.allocate(ctx->alloc, host_ab_total) == 0 &&
             d_host_b_all.allocate(ctx->alloc, host_ab_total) == 0) {
             for (uint32_t t = 0; t < num_tables; ++t) {
-                if (has_host_ab[t]) {
+                if (has_partial_ab[t]) {
                     d_a_table_pre[t] = d_host_a_all.ptr + host_ab_off[t];
                     d_b_table_pre[t] = d_host_b_all.ptr + host_ab_off[t];
                     use_table_pre = true;
@@ -1457,8 +1482,6 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         const uint64_t per_stream_spill_budget =
             (ctx->vram_total >= (48ull << 30)) ? (128ull << 20) : (64ull << 20);
 
-        std::sort(gpu_jobs.begin(), gpu_jobs.end(),
-                  [](const GpuPackJob& a, const GpuPackJob& b) { return a.work > b.work; });
         for (const auto& j : gpu_jobs) {
             int best_s = 0;
             for (int s = 1; s < NS; ++s) {
@@ -1466,13 +1489,14 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             }
             stream_jobs[best_s].push_back(j.t);
             stream_load[best_s] += j.work;
+            const bool t_write_ab = precompute_full_ab || (use_table_pre && d_a_table_pre[j.t] != nullptr);
             uint64_t need = flock_union::compute_gpu_pack_scratch_u32s(
                 ctx->pack_progs[j.t].n_t,
                 ctx->pack_progs[j.t].num_regs,
                 ctx->max_smem_optin,
                 ctx->sm_count,
                 ctx->l2_bytes,
-                precompute_full_ab,
+                t_write_ab,
                 per_stream_spill_budget);
             if (need > stream_spill_u32s[best_s]) stream_spill_u32s[best_s] = need;
         }
@@ -1526,12 +1550,21 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                 : nullptr;
             for (uint32_t t : stream_jobs[s]) {
                 const auto& prog = ctx->pack_progs[t];
+                F128* a_slot = nullptr;
+                F128* b_slot = nullptr;
+                if (precompute_full_ab) {
+                    a_slot = d_a_pre.ptr + prog.dense_word_start;
+                    b_slot = d_b_pre.ptr + prog.dense_word_start;
+                } else if (use_table_pre && d_a_table_pre[t] && d_b_table_pre[t]) {
+                    a_slot = const_cast<F128*>(d_a_table_pre[t]);
+                    b_slot = const_cast<F128*>(d_b_table_pre[t]);
+                }
                 cudaError_t le = flock_union::launch_gpu_pack_gate_program(
                     prog,
                     d_pack_in_all.ptr + gpu_in_off[t],
                     d_q.ptr,
-                    precompute_full_ab ? d_a_pre.ptr : nullptr,
-                    precompute_full_ab ? d_b_pre.ptr : nullptr,
+                    a_slot,
+                    b_slot,
                     spill_ptr,
                     stream_spill_u32s[s],
                     ctx->max_smem_optin,

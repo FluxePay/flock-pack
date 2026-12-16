@@ -293,8 +293,8 @@ inline cudaError_t launch_gpu_pack_gate_program(
     const GpuPackProgramDev& prog,
     const uint32_t* d_inputs,
     F128* d_q,
-    F128* d_a,
-    F128* d_b,
+    F128* d_a_slot,
+    F128* d_b_slot,
     uint32_t* d_global_reg_scratch,
     uint64_t global_reg_scratch_u32s,
     int max_smem_optin,
@@ -304,10 +304,8 @@ inline cudaError_t launch_gpu_pack_gate_program(
     if (!prog.enabled || prog.n_t == 0 || prog.real_used_words == 0) {
         return cudaSuccess;
     }
-    const bool write_ab = (d_a != nullptr && d_b != nullptr);
+    const bool write_ab = (d_a_slot != nullptr && d_b_slot != nullptr);
     F128* d_q_slot = d_q + prog.dense_word_start;
-    F128* d_a_slot = write_ab ? (d_a + prog.dense_word_start) : nullptr;
-    F128* d_b_slot = write_ab ? (d_b + prog.dense_word_start) : nullptr;
     const uint32_t total_tiles = (prog.n_t + 1023u) >> 10;
     const size_t max_smem = (max_smem_optin > 49152) ? (size_t)max_smem_optin : 49152ull;
     const size_t base_smem = write_ab ? (size_t)GPACK_AB_SMEM_BYTES : (size_t)GPACK_SMEM_BYTES;

@@ -2587,7 +2587,9 @@ inline int prove_zerocheck_union_gpu(
     uint64_t pre_full_len = 0,
     const uint8_t* pre_full_ready = nullptr,
     const F128* const* d_a_table_pre = nullptr,
-    const F128* const* d_b_table_pre = nullptr)
+    const F128* const* d_b_table_pre = nullptr,
+    DevBuf<F128>* d_a_pre_owner = nullptr,
+    DevBuf<F128>* d_b_pre_owner = nullptr)
 {
     const uint32_t K_SKIP = 6;
     const uint32_t N_INNER = 7;
@@ -2757,7 +2759,7 @@ inline int prove_zerocheck_union_gpu(
         tile_words = dense_ab_cached
                          ? dense_alloc_words
                          : std::min<uint64_t>(dense_alloc_words,
-                                              std::max<uint64_t>(1ull << 24, max_col_n_t));
+                                              std::max<uint64_t>(1ull << 23, max_col_n_t));
     } else {
         bool allow_full_cache = false;
         if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess) {
@@ -3539,10 +3541,12 @@ inline int prove_zerocheck_union_gpu(
         round_idx = 0;
     }
 
-    // Free tile buffers before tail
+    // Free tile & precomputed AB buffers immediately before tail rounds allocate d_a_alt/d_b_alt.
     d_a_tile.reset();
     d_b_tile.reset();
     d_fold_tab.reset();
+    if (d_a_pre_owner) d_a_pre_owner->reset();
+    if (d_b_pre_owner) d_b_pre_owner->reset();
 
     // 7. Tail rounds: fold pending challenge `a_point_mlv.back()` and compute remaining rounds
     // Pre-allocate reusable ping-pong & metadata buffers outside the loop to eliminate per-round alloc churn.
