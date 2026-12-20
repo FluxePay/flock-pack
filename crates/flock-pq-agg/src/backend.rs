@@ -28,7 +28,10 @@ use flock_prover::{
 };
 use rayon::prelude::*;
 
-use crate::circuit::{GeometryReport, NUM_TABLE_KINDS, PqTables, PqTrace, TableKind};
+use crate::circuit::{
+    GeometryReport, NUM_TABLE_KINDS, PqTables, PqTrace, StageBStatement, TableKind,
+    build_stage_b_verifier_trace,
+};
 use crate::tables::{
     Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSubTable, Fp64PseudoMersenneMulTable,
     Fp64SlotDotTable, Fp64TailDotTable, GateProgram, NO_REG_WIDE, Plane, ROWS,
@@ -964,6 +967,94 @@ pub fn verify_cpu(
         &params,
         &mut FsChallenger::new(STAGE_B_DOMAIN),
     )?;
+    Ok((claims, t0.elapsed().as_nanos()))
+}
+
+#[derive(Debug)]
+pub enum StageBVerifyError {
+    /// The public statement is malformed / internally inconsistent (circuit rebuild failed).
+    MalformedStatement(String),
+    /// The outer Flock proof does not verify against the verifier-rebuilt circuit.
+    Flock(FlockVerifyError),
+}
+
+impl core::fmt::Display for StageBVerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for StageBVerifyError {}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageBVerifyTiming {
+    /// Verifier-side circuit + public-value rebuild from the public statement.
+    pub rebuild_ns: u128,
+    /// `verify_ligerito_union_circuit` proper.
+    pub flock_verify_ns: u128,
+}
+
+/// Verifier-side compiled circuit: rebuilt ONLY from the public statement (never from the prover).
+pub fn rebuild_verifier_circuit(
+    tables: &PqTables,
+    st: &StageBStatement<'_>,
+) -> Result<PreparedStageB, StageBVerifyError> {
+    let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        build_stage_b_verifier_trace(st)
+    }))
+    .map_err(|e| {
+        let msg = e
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_else(|| "panic during circuit rebuild".into());
+        StageBVerifyError::MalformedStatement(msg)
+    })?;
+    Ok(PreparedStageB::compile(tables, trace))
+}
+
+/// Full Stage-B verifier: rebuilds circuit AND public values from `st` and verifies `bundle`
+/// against them. The bundle's own `public_values` / `geometry` are ignored (prover-supplied).
+pub fn verify_stage_b(
+    tables: &PqTables,
+    st: &StageBStatement<'_>,
+    bundle: &StageBProofBundle,
+) -> Result<(UnionClassClaims, StageBVerifyTiming), StageBVerifyError> {
+    let t0 = Instant::now();
+    let prepared = rebuild_verifier_circuit(tables, st)?;
+    let rebuild_ns = t0.elapsed().as_nanos();
+    let (claims, flock_verify_ns) = verify_with_rebuilt(tables, &prepared, bundle)?;
+    Ok((
+        claims,
+        StageBVerifyTiming {
+            rebuild_ns,
+            flock_verify_ns,
+        },
+    ))
+}
+
+/// Verifies `bundle` against an already verifier-rebuilt circuit (`rebuild_verifier_circuit`),
+/// using the REBUILT public values.
+pub fn verify_with_rebuilt(
+    tables: &PqTables,
+    verifier_prepared: &PreparedStageB,
+    bundle: &StageBProofBundle,
+) -> Result<(UnionClassClaims, u128), StageBVerifyError> {
+    let t0 = Instant::now();
+    let union = UnionInstance::new(&verifier_prepared.registry, verifier_prepared.counts.clone());
+    let params = pcs_params(&union);
+    let circuits = bool_lincheck_circuits(tables, &verifier_prepared.order);
+    let claims = verify_ligerito_union_circuit(
+        &union,
+        &verifier_prepared.circuit,
+        &verifier_prepared.trace.public_values,
+        &circuits,
+        &bundle.commitment,
+        &bundle.proof,
+        &params,
+        &mut FsChallenger::new(STAGE_B_DOMAIN),
+    )
+    .map_err(StageBVerifyError::Flock)?;
     Ok((claims, t0.elapsed().as_nanos()))
 }
 

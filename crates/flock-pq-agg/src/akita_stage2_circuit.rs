@@ -1260,15 +1260,22 @@ pub(crate) fn verify_stage1_circuit(
             ctx.assert_eq(out_claim, expected_out);
 
             let eta = ctx.challenge_ext2(GrindingSite::L2VirtualBatch { level }, 1)[0];
-            // Single virtual evaluation in Direct L2: claim = virt[0], batching = [1]
-            let l2_claim = virt[0];
-            let one_ext = ctx.one();
-            let _ = eta;
-            let native_dummy = vec![ext_u64(1)];
-            let native_fams = pplan.virtualization_families(&native_dummy).unwrap();
+            // Native `batch_l2_virtual_evaluations(eta, &[v0])`: the constant term is reserved
+            // for the Stage-2 relation/opening residual, so virtual evaluation `i` receives
+            // `eta^(i + 1)`. For the single Direct table: claim = eta * v0, batching = [eta].
+            let l2_claim = ctx.mul(eta, virt[0]);
+            // `PhysicalResponsePlan::virtualization_families(&[eta])` (Direct) has unit family
+            // scalars and dense limb weights `eta * fold_basis^k`, i.e. it is linear in
+            // `batching[0]`: families(eta) == eta * families(1). Build the schedule-only
+            // geometry with batching `[1]` and carry the in-circuit `eta` as the family scalar.
+            let native_unit = vec![ext_u64(1)];
+            let native_fams = pplan.virtualization_families(&native_unit).unwrap();
             let fams: Vec<CircuitTensorFamily> = native_fams
                 .into_iter()
-                .map(|nf| convert_native_constant_family(ctx, &nf, one_ext))
+                .map(|nf| {
+                    assert!(nf.scalar == ext_u64(1), "Direct L2 family scalar must be unit");
+                    convert_native_constant_family(ctx, &nf, eta)
+                })
                 .collect();
             (chals, range_img, l2_claim, fams)
         } else {

@@ -45,6 +45,7 @@ spongefish = { version = "0.8.0", default-features = false, features = ["keccak"
 
 [dev-dependencies]
 pq-lnps-zk = { path = "../../../fluxe-pq-client/crates/pq-lnps-zk" }
+pq-spend-circuit = { path = "../../../fluxe-pq-client/crates/pq-spend-circuit" }
 
 [lints]
 workspace = true

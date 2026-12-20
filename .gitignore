@@ -88,3 +88,6 @@ docs/*.toc
 
 # Agent checkpoints are local-only.
 /agents/
+
+# Per-agent cargo target dirs
+/target-*/

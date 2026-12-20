@@ -14,9 +14,16 @@ use flock_prover::r1cs_hashes::blake3 as hash;
 use serde::{Deserialize, Serialize};
 
 use crate::coupling::{
-    CHALLENGE_HAMMING_WEIGHT, DOMAIN_CHAL, Fp64Ext2, PROTOCOL_VERSION, SLOT_K_ACTIVE, SlotInput,
-    StageATranscriptInput, compute_fs_hash, fs_preimage,
+    CHALLENGE_HAMMING_WEIGHT, DOMAIN_CHAL, Fp64Ext2, SLOT_K_ACTIVE, SlotInput, compute_fs_hash,
+    fs_preimage,
 };
+use crate::akita_verifier_circuit::verify_akita_proof_circuit;
+use crate::sponge_circuit::{CircuitExt2, KeccakSpongeCircuit, pq_to_ext2};
+use crate::stage_a_verifier::verify_stage_a_sumchecks_circuit;
+use akita_types::AkitaVerifierSetup;
+use fluxe_batch_statement::config::FluxeBaseField;
+use fluxe_batch_statement::witness::BatchPublicMatrices;
+use fluxe_stage_a_prover::{StageAProof, StageAPublicInputs};
 use crate::tables::{
     Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSubTable, Fp64PseudoMersenneMulTable,
     Fp64SlotDotTable, Fp64TailDotTable, GolombStepTable, KeccakF1600Table, Pack4x29Table,
@@ -368,6 +375,9 @@ pub struct PqTrace {
     pub wire_classes: Vec<Vec<CellRef>>,
     pub wire_values: Vec<F128>,
     pub terminal_equations: usize,
+    /// Value-level violations recorded while building (always 0 for `BuildMode::Honest`).
+    pub violations: usize,
+    pub first_violation: Option<String>,
 }
 
 impl PqTrace {
@@ -548,6 +558,10 @@ impl GeometryReport {
 
 pub(crate) struct TraceBuilder<'a> {
     pub(crate) wcrt: &'a WeightCrtTable,
+    pub(crate) mode: BuildMode,
+    /// Number of value-level constraint violations recorded in non-`Honest` modes.
+    pub(crate) violations: usize,
+    pub(crate) first_violation: Option<String>,
     pub(crate) wires: Vec<WireEntry>,
     uf_parent: Vec<u32>,
     const_cache: HashMap<F128, WireId>,
@@ -577,8 +591,15 @@ pub(crate) struct TraceBuilder<'a> {
 
 impl<'a> TraceBuilder<'a> {
     pub(crate) fn new(wcrt: &'a WeightCrtTable) -> Self {
+        Self::new_with_mode(wcrt, BuildMode::Honest)
+    }
+
+    pub(crate) fn new_with_mode(wcrt: &'a WeightCrtTable, mode: BuildMode) -> Self {
         Self {
             wcrt,
+            mode,
+            violations: 0,
+            first_violation: None,
             wires: Vec::new(),
             uf_parent: Vec::new(),
             const_cache: HashMap::new(),
@@ -697,15 +718,39 @@ impl<'a> TraceBuilder<'a> {
         let ra = self.uf_find(a.0);
         let rb = self.uf_find(b.0);
         if self.wires[ra as usize].val != self.wires[rb as usize].val {
-            panic!(
+            let msg = format!(
                 "assert_eq_wires mismatch: {:?} ({:?}) != {:?} ({:?}) at term_eq={}",
                 a, self.wires[ra as usize].val, b, self.wires[rb as usize].val, self.terminal_equations
             );
+            self.record_violation(msg);
         }
         if ra != rb {
             self.uf_parent[rb as usize] = ra;
         }
         self.terminal_equations += 1;
+    }
+
+    /// Records a value-level inconsistency. In `BuildMode::Honest` this is a bug in the honest
+    /// witness and panics. In `Lenient` (malicious-prover simulation) and `VerifierShape`
+    /// (verifier-side circuit rebuild, where private witness values are dummies) the circuit
+    /// STRUCTURE is still emitted identically (the copy constraint is kept), and the violation is
+    /// only counted: the constraint itself is enforced by the outer Flock proof, not here.
+    pub(crate) fn record_violation(&mut self, msg: String) {
+        if self.mode == BuildMode::Honest {
+            panic!("{msg}");
+        }
+        self.violations += 1;
+        if self.first_violation.is_none() {
+            self.first_violation = Some(msg);
+        }
+    }
+
+    /// Value-level consistency check used by native mirrors/diagnostics inside the in-circuit
+    /// verifiers (never a substitute for a circuit constraint).
+    pub(crate) fn soft_assert(&mut self, cond: bool, msg: impl FnOnce() -> String) {
+        if !cond {
+            self.record_violation(msg());
+        }
     }
 
     pub(crate) fn assert_eq_public(&mut self, w: WireId, expected_public: WireId) {
@@ -1065,79 +1110,208 @@ impl<'a> TraceBuilder<'a> {
             wire_classes,
             wire_values,
             terminal_equations: self.terminal_equations,
+            violations: self.violations,
+            first_violation: self.first_violation,
         }
     }
 }
 
 static GLOBAL_WEIGHT_CRT: std::sync::OnceLock<WeightCrtTable> = std::sync::OnceLock::new();
 
-pub fn build_stage_b_trace(
-    slots: &[SlotInput],
-    stage_a: &StageATranscriptInput,
-    zeta_1: &[Fp64Ext2],
-    zeta_2: &[Fp64Ext2],
-) -> PqTrace {
-    let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
-    build_stage_b_trace_with_wcrt(wcrt, slots, stage_a, zeta_1, zeta_2)
+/// Trace-builder operating mode.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BuildMode {
+    /// Honest prover: every value-level check must hold (panics otherwise).
+    Honest,
+    /// Malicious-prover simulation (fault injection): the circuit structure is emitted exactly as
+    /// in `Honest`, value mismatches are only counted. The resulting proof MUST be rejected.
+    Lenient,
+    /// Verifier-side circuit rebuild from PUBLIC data only (Stage-A public inputs + Stage-A proof
+    /// transcript + batch digest `D`); private slot witnesses are replaced by a fixed dummy slot.
+    VerifierShape,
 }
 
-/// Builds the full Stage-B `PqTrace` binding:
+// ---------------------------------------------------------------------------
+// v1.1 WBIND: batch digest `D` binding Stage-B's slot witness `W'` into the Stage-A transcript.
+// ---------------------------------------------------------------------------
+
+/// Domain tag of the batch digest `D` (PROTOCOL_CONTRACT §5, v1.1: WBIND).
+pub const DOMAIN_WBIND: &[u8; 17] = b"FLUXE-PQ-WBIND-V1";
+
+const WBIND_COUNTER: u64 = 0;
+const WBIND_BLOCK_LEN: u32 = 64;
+const WBIND_FLAGS: u32 = 0;
+
+fn bytes64_to_u32x16(b: &[u8; 64]) -> [u32; 16] {
+    std::array::from_fn(|k| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap()))
+}
+
+/// Domain-tag first block of the `D` chain: `"FLUXE-PQ-WBIND-V1" || 0^7 || N (u64 LE) || 0^32`.
+pub fn wbind_tag_block(n: usize) -> [u8; 64] {
+    let mut b = [0u8; 64];
+    b[..DOMAIN_WBIND.len()].copy_from_slice(DOMAIN_WBIND);
+    b[24..32].copy_from_slice(&(n as u64).to_le_bytes());
+    b
+}
+
+/// Slot header word (`W'[i][0]`).
+pub fn slot_header_word(slot: &SlotInput) -> u64 {
+    (slot.slot_valid as u64) | ((slot.is_dummy_noop as u64) << 1) | ((slot.version as u64) << 2)
+}
+
+/// Native batch digest `D` (32 bytes) over the Stage-B slot witness `W'`:
+/// fixed-length Merkle–Damgård chain of `BLAKE3` compressions (ctr = 0, len = 64, flags = 0)
+/// starting from the `BLAKE3` IV over `1 + N + N/8` blocks:
+///   1. domain-tag block [`wbind_tag_block`],
+///   2. per slot `i`: `h_fs_i (32 B) || z_digest_i (32 B)`,
+///   3. per 8 slots: the 8 header words (`u64` LE).
+/// `D` is the final chaining value.
+pub fn compute_batch_digest(slots: &[SlotInput]) -> [u8; 32] {
+    let n = slots.len();
+    assert!(n.is_power_of_two() && n >= 8, "batch size must be a power of two >= 8");
+    let mut cv = hash::BLAKE3_IV;
+    let step = |cv: &mut [u32; 8], block: &[u8; 64]| {
+        let out = blake3_compress(cv, &bytes64_to_u32x16(block), WBIND_COUNTER, WBIND_BLOCK_LEN, WBIND_FLAGS);
+        cv.copy_from_slice(&out[0..8]);
+    };
+    step(&mut cv, &wbind_tag_block(n));
+    let h_fs: Vec<[u8; 32]> = {
+        use rayon::prelude::*;
+        slots
+            .par_iter()
+            .map(|s| compute_fs_hash(&s.pub_inputs, &s.h_lat))
+            .collect()
+    };
+    for (s, h) in slots.iter().zip(&h_fs) {
+        let mut block = [0u8; 64];
+        block[..32].copy_from_slice(h);
+        block[32..].copy_from_slice(&s.z_digest);
+        step(&mut cv, &block);
+    }
+    for chunk in slots.chunks(8) {
+        let mut block = [0u8; 64];
+        for (t, s) in chunk.iter().enumerate() {
+            block[8 * t..8 * t + 8].copy_from_slice(&slot_header_word(s).to_le_bytes());
+        }
+        step(&mut cv, &block);
+    }
+    let mut out = [0u8; 32];
+    for (k, w) in cv.iter().enumerate() {
+        out[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Stage-A transcript session binding `D`: `"FLUXE-PQ-WBIND-V1" || N (u64 LE) || D` (57 bytes).
+pub fn stage_a_session(n: usize, batch_digest: &[u8; 32]) -> Vec<u8> {
+    let mut s = Vec::with_capacity(DOMAIN_WBIND.len() + 8 + 32);
+    s.extend_from_slice(DOMAIN_WBIND);
+    s.extend_from_slice(&(n as u64).to_le_bytes());
+    s.extend_from_slice(batch_digest);
+    s
+}
+
+/// Converts a `pq-wire` slot (Stage-A `W_w` source of truth) into the Stage-B `SlotInput`.
+pub fn slot_from_w_words(words: &[u64; crate::coupling::WORDS_PER_SLOT]) -> SlotInput {
+    SlotInput::unpack_words(words).expect("Stage-A W_w slot must unpack canonically")
+}
+
+/// Canonical dummy private slot used by the verifier-side circuit rebuild
+/// (`BuildMode::VerifierShape`); its values never influence the circuit structure.
+pub fn verifier_dummy_slot() -> SlotInput {
+    let h_lat = [0u8; crate::coupling::H_LAT_BYTES];
+    SlotInput::dummy_noop(h_lat, [0u8; 32])
+}
+
+/// Public Stage-B statement. Everything the outer verifier needs to rebuild the circuit and the
+/// public-value vector, without any prover-supplied circuit, `ζ`, or public values.
+pub struct StageBStatement<'a> {
+    /// Client/batch public matrices (`A_cm`, seed) used by the Stage-A batch statement.
+    pub matrices: &'a BatchPublicMatrices,
+    /// Pinned Akita verifier setup (`fluxe_fp64_n65536.aks` schedule + setup seed).
+    pub verifier_setup: &'a AkitaVerifierSetup<FluxeBaseField>,
+    /// Stage-A public inputs (Akita commitment, `n_slots`, `nv`, `bz_sq`, `(ŷ1, ŷ2)`, ...).
+    pub stage_a_pub: &'a StageAPublicInputs,
+    /// Stage-A proof transcript. Read by the in-circuit verifier as WITNESS wires; the verifier
+    /// uses it only to rebuild the (value-independent) circuit shape.
+    pub stage_a_proof: &'a StageAProof,
+    /// v1.1 WBIND batch digest `D` of the slot witness (public).
+    pub batch_digest: [u8; 32],
+}
+
+pub fn build_stage_b_trace(slots: &[SlotInput], st: &StageBStatement<'_>, mode: BuildMode) -> PqTrace {
+    let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
+    build_stage_b_trace_with_wcrt(wcrt, slots, st, mode)
+}
+
+/// Verifier-side circuit + public-value rebuild from the public statement only.
+pub fn build_stage_b_verifier_trace(st: &StageBStatement<'_>) -> PqTrace {
+    let n = st.stage_a_pub.n_slots;
+    let slots = vec![verifier_dummy_slot(); n];
+    build_stage_b_trace(&slots, st, BuildMode::VerifierShape)
+}
+
+/// Builds the full Stage-B `PqTrace`:
 /// 1. All `N` client `BLAKE3` Fiat-Shamir checks (`7` FS blocks + `2` XOF blocks/slot)
 ///    + deterministic 24-weight sparse ternary `c_i` check (`TernaryFsDerive`)
-///    + canonical `h_lat,i < p` + 62-bit `W_packed` (`SlotPack62`).
-/// 2. Factored $\hat{W}_{\text{Flock}}(\boldsymbol{\zeta}_1), \hat{W}_{\text{Flock}}(\boldsymbol{\zeta}_2)$
-///    over `K_active = 65` (`Fp64SlotDot` x 4 + `Fp64TailDot` x 1 + `Fp64Ext2Fold` $\log_2 N$-level slot tree),
-///    asserting equality to Stage-A's public `(y_1, y_2)`.
-/// 3. Typed-table `akita-verifier` replay over `Keccak` Spongefish (`KeccakF1600`,
-///    `Word64Xor`) + `Fp64PseudoMersenneMul` + `Fp64ModAddSub`, asserting equality
-///    to `stage_a.akita_terminal_claim`.
+///    + canonical `h_lat,i < p` + 62-bit `W'` packing (`SlotPack62`).
+/// 2. v1.1 WBIND chain `D(W')` (`1 + N + N/8` `BLAKE3` rows) asserted equal to the public `D`;
+///    the in-circuit Stage-A Keccak transcript starts from `session = WBIND || N || D`.
+/// 3. Factored $\hat{W}'(\boldsymbol{\zeta}_1), \hat{W}'(\boldsymbol{\zeta}_2)$ over
+///    `K_active = 65` (`Fp64SlotDot` + `Fp64TailDot` + `log2 N`-level `Fp64Ext2Fold` slot tree),
+///    asserted equal to the Stage-A public `(ŷ1, ŷ2)`. The `ζ` wires are WITNESS wires that are
+///    constrained equal to the `ζ` derived in-circuit from the Stage-A transcript.
+/// 4. Full in-circuit Stage-A verifier: batch sumchecks SC1..SC5 + `FLUXE-PQ-LINK-V1`
+///    (`verify_stage_a_sumchecks_circuit`) and the complete Akita PCS verifier
+///    (`verify_akita_proof_circuit`).
 pub fn build_stage_b_trace_with_wcrt(
     wcrt: &WeightCrtTable,
     slots: &[SlotInput],
-    stage_a: &StageATranscriptInput,
-    zeta_1: &[Fp64Ext2],
-    zeta_2: &[Fp64Ext2],
+    st: &StageBStatement<'_>,
+    mode: BuildMode,
 ) -> PqTrace {
+    let pa = st.stage_a_pub;
     let n = slots.len();
-    assert!(n.is_power_of_two() && n > 0);
-    assert_eq!(stage_a.num_slots, n);
+    assert!(n.is_power_of_two() && n >= 8);
+    assert_eq!(pa.n_slots, n, "statement n_slots != number of slots");
     let log_n = n.trailing_zeros() as usize;
-    assert!(zeta_1.len() >= 7 + log_n && zeta_2.len() >= 7 + log_n);
 
-    let mut tb = TraceBuilder::new(wcrt);
+    let mut tb = TraceBuilder::new_with_mode(wcrt, mode);
 
-    // Public inputs: zeta_1[0..7+log_n], zeta_2[0..7+log_n], setup_digest[0..4], y1, y2, transcript_seed, terminal_claim
-    let z1_wires: Vec<[WireId; 2]> = zeta_1[..7 + log_n]
-        .iter()
-        .map(|z| [tb.pub_input(F128::new(z.c0, 0)), tb.pub_input(F128::new(z.c1, 0))])
-        .collect();
-    let z2_wires: Vec<[WireId; 2]> = zeta_2[..7 + log_n]
-        .iter()
-        .map(|z| [tb.pub_input(F128::new(z.c0, 0)), tb.pub_input(F128::new(z.c1, 0))])
-        .collect();
+    // ---- Public inputs (all derived from the public statement) ----
+    let seed_wires: [WireId; 4] = std::array::from_fn(|i| {
+        tb.pub_input(F128::new(
+            u64::from_le_bytes(st.matrices.matrix_seed[i * 8..(i + 1) * 8].try_into().unwrap()),
+            0,
+        ))
+    });
+    let y1_pub = CircuitExt2::from_public(&mut tb, pq_to_ext2(pa.hat_w_1));
+    let y2_pub = CircuitExt2::from_public(&mut tb, pq_to_ext2(pa.hat_w_2));
+    let d = &st.batch_digest;
+    let d_pub = [
+        tb.pub_input(F128::new(
+            u64::from_le_bytes(d[0..8].try_into().unwrap()),
+            u64::from_le_bytes(d[8..16].try_into().unwrap()),
+        )),
+        tb.pub_input(F128::new(
+            u64::from_le_bytes(d[16..24].try_into().unwrap()),
+            u64::from_le_bytes(d[24..32].try_into().unwrap()),
+        )),
+    ];
 
-    let setup_w0 = tb.pub_input(F128::new(
-        stage_a.setup_commitment_digest[0],
-        stage_a.setup_commitment_digest[1],
-    ));
-    let setup_w1 = tb.pub_input(F128::new(
-        stage_a.setup_commitment_digest[2],
-        stage_a.setup_commitment_digest[3],
-    ));
-    let y1_pub = tb.pub_input(F128::new(stage_a.y1.c0, stage_a.y1.c1));
-    let y2_pub = tb.pub_input(F128::new(stage_a.y2.c0, stage_a.y2.c1));
-    let seed_w0 = tb.pub_input(F128::new(
-        u64::from_le_bytes(stage_a.transcript_seed[0..8].try_into().unwrap()),
-        u64::from_le_bytes(stage_a.transcript_seed[8..16].try_into().unwrap()),
-    ));
-    let seed_w1 = tb.pub_input(F128::new(
-        u64::from_le_bytes(stage_a.transcript_seed[16..24].try_into().unwrap()),
-        u64::from_le_bytes(stage_a.transcript_seed[24..32].try_into().unwrap()),
-    ));
-    let term_pub = tb.pub_input(F128::new(
-        stage_a.akita_terminal_claim[0],
-        stage_a.akita_terminal_claim[1],
-    ));
+    // In-circuit Stage-A Keccak transcript, initialised with the WBIND session (binds `D`).
+    let session = stage_a_session(n, d);
+    let mut ks = KeccakSpongeCircuit::new_standalone_verifier(&mut tb, &session);
+
+    // ζ witness wires (constrained == in-circuit derived ζ by the Stage-A verifier below).
+    let to_ext = |z: &pq_ring::Fp64Ext2| pq_to_ext2(*z);
+    let z1_c: Vec<CircuitExt2> = pa.zeta_1.iter().map(|z| CircuitExt2::from_witness(&mut tb, to_ext(z))).collect();
+    let z2_c: Vec<CircuitExt2> = pa.zeta_2.iter().map(|z| CircuitExt2::from_witness(&mut tb, to_ext(z))).collect();
+    assert!(z1_c.len() >= 7 + log_n && z2_c.len() >= 7 + log_n);
+    let z1_wires: Vec<[WireId; 2]> = z1_c.iter().map(|z| [z.c0, z.c1]).collect();
+    let z2_wires: Vec<[WireId; 2]> = z2_c.iter().map(|z| [z.c0, z.c1]).collect();
+    let zeta_1: Vec<Fp64Ext2> = pa.zeta_1.iter().map(to_ext).collect();
+    let zeta_2: Vec<Fp64Ext2> = pa.zeta_2.iter().map(to_ext).collect();
 
     let zero_w = tb.pub_const(F128::ZERO);
     let one_w = tb.pub_const(F128::ONE);
@@ -1173,7 +1347,18 @@ pub fn build_stage_b_trace_with_wcrt(
         u64::from_le_bytes(DOMAIN_CHAL[8..16].try_into().unwrap()),
     ));
 
-    // Precompute CRT & 4x29 weight/bias wires across the 4 chunks (15 full 62-bit words each) + 5 tail words.
+    // WBIND chain: domain-tag block.
+    let tag = wbind_tag_block(n);
+    let tag_words: [WireId; 4] = std::array::from_fn(|j| {
+        tb.pub_const(F128::new(
+            u64::from_le_bytes(tag[16 * j..16 * j + 8].try_into().unwrap()),
+            u64::from_le_bytes(tag[16 * j + 8..16 * j + 16].try_into().unwrap()),
+        ))
+    });
+    let (mut chain_cv, _) =
+        tb.emit_blake3_block([iv_0, iv_1], tag_words, WBIND_COUNTER, WBIND_BLOCK_LEN, WBIND_FLAGS);
+
+    // Precompute CRT & 4x29 weight/bias wires across the 2 chunks (30 full 62-bit words each) + 5 tail words.
     let native_eq1 = crate::coupling::eval_eq_word(&zeta_1[0..7].try_into().unwrap());
     let native_eq2 = crate::coupling::eval_eq_word(&zeta_2[0..7].try_into().unwrap());
 
@@ -1253,8 +1438,9 @@ pub fn build_stage_b_trace_with_wcrt(
 
     let mut slot_evals_1: Vec<WireId> = Vec::with_capacity(n);
     let mut slot_evals_2: Vec<WireId> = Vec::with_capacity(n);
+    let mut header_wires: Vec<WireId> = Vec::with_capacity(n);
 
-    // 1. Per-slot client FS + Ternary + SlotPack62 + Fp64SlotDot x 4 + Fp64TailDot x 1
+    // Per-slot client FS + Ternary + SlotPack62 + WBIND chain + Fp64SlotDot x 2 + Fp64TailDot x 1
     for slot in slots {
         let mut preimage448 = [0u8; 448];
         let pre438 = fs_preimage(&slot.pub_inputs, &slot.h_lat);
@@ -1315,10 +1501,9 @@ pub fn build_stage_b_trace_with_wcrt(
         tb.bind_gate(chal_w1, TableKind::TernaryFsDerive, tern_row, 8);
 
         // SlotPack62
-        let hdr_val = (slot.slot_valid as u64)
-            | ((slot.is_dummy_noop as u64) << 1)
-            | ((PROTOCOL_VERSION as u64) << 2);
+        let hdr_val = slot_header_word(slot);
         let hdr_w = tb.new_wire(F128::new(hdr_val, 0));
+        header_wires.push(hdr_w);
         let zd0 = tb.new_wire(F128::new(
             u64::from_le_bytes(slot.z_digest[0..8].try_into().unwrap()),
             u64::from_le_bytes(slot.z_digest[8..16].try_into().unwrap()),
@@ -1327,6 +1512,16 @@ pub fn build_stage_b_trace_with_wcrt(
             u64::from_le_bytes(slot.z_digest[16..24].try_into().unwrap()),
             u64::from_le_bytes(slot.z_digest[24..32].try_into().unwrap()),
         ));
+
+        // WBIND chain step: h_fs_i || z_digest_i
+        let (next_cv, _) = tb.emit_blake3_block(
+            chain_cv,
+            [h_fs_wires[0], h_fs_wires[1], zd0, zd1],
+            WBIND_COUNTER,
+            WBIND_BLOCK_LEN,
+            WBIND_FLAGS,
+        );
+        chain_cv = next_cv;
 
         let pack_row = tb.slot_pack_rows.len();
         tb.slot_pack_rows.push(SlotPackRowData {
@@ -1412,18 +1607,8 @@ pub fn build_stage_b_trace_with_wcrt(
                     Fp64SlotDotTable::WGT_MOD29_START + m,
                 );
             }
-            tb.bind_gate(
-                acc_wires[0],
-                TableKind::Fp64SlotDot,
-                dot_row,
-                Fp64SlotDotTable::ACC_IN_START,
-            );
-            tb.bind_gate(
-                acc_wires[1],
-                TableKind::Fp64SlotDot,
-                dot_row,
-                Fp64SlotDotTable::ACC_IN_START + 1,
-            );
+            tb.bind_gate(acc_wires[0], TableKind::Fp64SlotDot, dot_row, Fp64SlotDotTable::ACC_IN_START);
+            tb.bind_gate(acc_wires[1], TableKind::Fp64SlotDot, dot_row, Fp64SlotDotTable::ACC_IN_START + 1);
             for r in 0..4 {
                 tb.bind_gate(
                     chunk_bias_crt_wires[chunk][r],
@@ -1441,18 +1626,8 @@ pub fn build_stage_b_trace_with_wcrt(
 
             let out0 = tb.new_wire(F128::new(next_acc[0][0], next_acc[0][1]));
             let out1 = tb.new_wire(F128::new(next_acc[1][0], next_acc[1][1]));
-            tb.bind_gate(
-                out0,
-                TableKind::Fp64SlotDot,
-                dot_row,
-                Fp64SlotDotTable::ACC_OUT_START,
-            );
-            tb.bind_gate(
-                out1,
-                TableKind::Fp64SlotDot,
-                dot_row,
-                Fp64SlotDotTable::ACC_OUT_START + 1,
-            );
+            tb.bind_gate(out0, TableKind::Fp64SlotDot, dot_row, Fp64SlotDotTable::ACC_OUT_START);
+            tb.bind_gate(out1, TableKind::Fp64SlotDot, dot_row, Fp64SlotDotTable::ACC_OUT_START + 1);
             acc_nat = next_acc;
             acc_wires = [out0, out1];
         }
@@ -1469,50 +1644,29 @@ pub fn build_stage_b_trace_with_wcrt(
         });
         tb.bind_gate(w_tail_wire, TableKind::Fp64TailDot, tail_row, 0);
         for t in 0..5 {
-            tb.bind_gate(
-                tail_w1_wires[t],
-                TableKind::Fp64TailDot,
-                tail_row,
-                Fp64TailDotTable::W1_START + t,
-            );
-            tb.bind_gate(
-                tail_w2_wires[t],
-                TableKind::Fp64TailDot,
-                tail_row,
-                Fp64TailDotTable::W2_START + t,
-            );
+            tb.bind_gate(tail_w1_wires[t], TableKind::Fp64TailDot, tail_row, Fp64TailDotTable::W1_START + t);
+            tb.bind_gate(tail_w2_wires[t], TableKind::Fp64TailDot, tail_row, Fp64TailDotTable::W2_START + t);
         }
-        tb.bind_gate(
-            acc_wires[0],
-            TableKind::Fp64TailDot,
-            tail_row,
-            Fp64TailDotTable::ACC_IN_START,
-        );
-        tb.bind_gate(
-            acc_wires[1],
-            TableKind::Fp64TailDot,
-            tail_row,
-            Fp64TailDotTable::ACC_IN_START + 1,
-        );
+        tb.bind_gate(acc_wires[0], TableKind::Fp64TailDot, tail_row, Fp64TailDotTable::ACC_IN_START);
+        tb.bind_gate(acc_wires[1], TableKind::Fp64TailDot, tail_row, Fp64TailDotTable::ACC_IN_START + 1);
         let eval1 = tb.new_wire(F128::new(final_acc[0][0], final_acc[0][1]));
         let eval2 = tb.new_wire(F128::new(final_acc[1][0], final_acc[1][1]));
-        tb.bind_gate(
-            eval1,
-            TableKind::Fp64TailDot,
-            tail_row,
-            Fp64TailDotTable::ACC_OUT_START,
-        );
-        tb.bind_gate(
-            eval2,
-            TableKind::Fp64TailDot,
-            tail_row,
-            Fp64TailDotTable::ACC_OUT_START + 1,
-        );
+        tb.bind_gate(eval1, TableKind::Fp64TailDot, tail_row, Fp64TailDotTable::ACC_OUT_START);
+        tb.bind_gate(eval2, TableKind::Fp64TailDot, tail_row, Fp64TailDotTable::ACC_OUT_START + 1);
         slot_evals_1.push(eval1);
         slot_evals_2.push(eval2);
     }
 
-    // 2. log_n-level F_{p^2} slot folding tree via 1-row Fp64Ext2Fold
+    // WBIND chain: header blocks (8 header words per block), then assert chain == public D.
+    for hdrs in header_wires.chunks(8) {
+        let m: [WireId; 4] = std::array::from_fn(|t| tb.emit_pair_pack(hdrs[2 * t], hdrs[2 * t + 1]));
+        let (next_cv, _) = tb.emit_blake3_block(chain_cv, m, WBIND_COUNTER, WBIND_BLOCK_LEN, WBIND_FLAGS);
+        chain_cv = next_cv;
+    }
+    tb.assert_eq_wires(chain_cv[0], d_pub[0]);
+    tb.assert_eq_wires(chain_cv[1], d_pub[1]);
+
+    // log_n-level F_{p^2} slot folding tree via 1-row Fp64Ext2Fold
     let mut cur1 = slot_evals_1;
     let mut cur2 = slot_evals_2;
     for level in 0..log_n {
@@ -1529,69 +1683,55 @@ pub fn build_stage_b_trace_with_wcrt(
         cur2 = next2;
     }
 
-    // Enforce slot tree outputs == Stage-A public (y1, y2) AND bind them to Akita block 0!
-    let y1_eval = cur1[0];
-    let y2_eval = cur2[0];
-    tb.assert_eq_public(y1_eval, y1_pub);
-    tb.assert_eq_public(y2_eval, y2_pub);
+    // Ŵ'(ζ1) == ŷ1, Ŵ'(ζ2) == ŷ2 (Stage-A public claims).
+    let y1_packed = tb.emit_pair_pack(y1_pub.c0, y1_pub.c1);
+    let y2_packed = tb.emit_pair_pack(y2_pub.c0, y2_pub.c1);
+    tb.assert_eq_public(cur1[0], y1_packed);
+    tb.assert_eq_public(cur2[0], y2_packed);
 
-    // 3. Replay Akita Spongefish & verifier arithmetic (`KeccakF1600`, `Word64Xor`, `Mul`, `AddSub`)
-    let mut k_state = [zero_w; 13];
-    let mut last_mul = zero_w;
-    let mut last_add = zero_w;
-    for (step_idx, step) in stage_a.akita_steps.iter().enumerate() {
-        // Absorb 17 u64 rate words into k_state[0..9]
-        let mut abs_wires = [zero_w; 9];
-        if step_idx == 0 {
-            // Bind block 0 directly to setup_digest, y1, y2, transcript_seed!
-            abs_wires[0] = setup_w0;
-            abs_wires[1] = setup_w1;
-            abs_wires[2] = y1_eval;
-            abs_wires[3] = y2_eval;
-            abs_wires[4] = seed_w0;
-            abs_wires[5] = seed_w1;
-            for w in 6..9 {
-                let lo = step.absorb_words[2 * w];
-                let hi = if 2 * w + 1 < 17 {
-                    step.absorb_words[2 * w + 1]
-                } else {
-                    0
-                };
-                abs_wires[w] = tb.pub_input(F128::new(lo, hi));
-            }
-        } else {
-            for w in 0..9 {
-                let lo = step.absorb_words[2 * w];
-                let hi = if 2 * w + 1 < 17 {
-                    step.absorb_words[2 * w + 1]
-                } else {
-                    0
-                };
-                abs_wires[w] = tb.new_wire(F128::new(lo, hi));
-            }
-        }
-        for w in 0..9 {
-            k_state[w] = tb.emit_xor(k_state[w], abs_wires[w]);
-        }
-        k_state = tb.emit_keccak(&k_state);
-
-        // Replay verifier field multiplications & additions
-        for &(a, b) in &step.mul_pairs {
-            let aw = tb.new_wire(F128::new(a, 0));
-            let bw = tb.new_wire(F128::new(b, 0));
-            last_mul = tb.emit_mul(aw, bw);
-        }
-        for &(a, b, is_sub) in &step.add_pairs {
-            let aw = tb.new_wire(F128::new(a, 0));
-            let bw = tb.new_wire(F128::new(b, 0));
-            last_add = tb.emit_add_sub(aw, bw, is_sub);
-        }
-    }
-
-    // Bind Akita terminal Keccak state & field ops to public akita_terminal_claim
-    let pair_term = tb.emit_pair_pack(last_mul, last_add);
-    let term_chk = tb.emit_xor(k_state[0], pair_term);
-    tb.assert_eq_public(term_chk, term_pub);
+    // Full in-circuit Stage-A verifier (batch sumchecks + LINK + Akita PCS).
+    let proof = st.stage_a_proof;
+    let out = verify_stage_a_sumchecks_circuit(
+        &mut tb,
+        &mut ks,
+        st.matrices,
+        pa,
+        &proof.embedded_transcript,
+        &z1_c,
+        &z2_c,
+        y1_pub,
+        y2_pub,
+        &seed_wires,
+    );
+    let cursor = ks.proof_cursor;
+    tb.soft_assert(cursor == proof.sumcheck_proof_bytes, || {
+        format!("Stage-A sumcheck transcript length {cursor} != {}", proof.sumcheck_proof_bytes)
+    });
+    let setup_seed_bytes = st.verifier_setup.expanded().descriptor().setup_seed.seed;
+    let setup_seed_wires: [WireId; 4] = std::array::from_fn(|i| {
+        tb.pub_const(F128::new(
+            u64::from_le_bytes(setup_seed_bytes[i * 8..(i + 1) * 8].try_into().unwrap()),
+            0,
+        ))
+    });
+    verify_akita_proof_circuit(
+        &mut tb,
+        &mut ks,
+        wcrt,
+        &setup_seed_wires,
+        st.verifier_setup,
+        pa,
+        proof,
+        &out.r_akita,
+        out.v_akita,
+    );
+    let cursor = ks.proof_cursor;
+    tb.soft_assert(cursor == proof.embedded_transcript.len(), || {
+        format!(
+            "Stage-A transcript has {} trailing unread bytes",
+            proof.embedded_transcript.len().saturating_sub(cursor)
+        )
+    });
 
     let _ = (CHALLENGE_HAMMING_WEIGHT, SLOT_K_ACTIVE);
     tb.finish(n, chunk_precomp.to_vec())

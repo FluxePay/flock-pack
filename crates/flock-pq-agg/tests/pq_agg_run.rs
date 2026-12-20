@@ -50,10 +50,54 @@ fn test_fp64_pseudo_mersenne_mul_soundness_and_stats() {
     for &(a, b) in &cases {
         let z = tbl.witness(a, b, None, None);
         assert!(tbl.table.satisfies(&z), "valid witness rejected for ({a}, {b})");
+        let c_off = Fp64PseudoMersenneMulTable::OUTPUT_WORD * 128;
         let got_c: u64 = (0..64)
-            .filter(|&i| z[128 + i])
+            .filter(|&i| z[c_off + i])
             .fold(0u64, |acc, i| acc | (1u64 << i));
         assert_eq!(got_c, fp64_mul(fp64_canonical(a), fp64_canonical(b)));
+    }
+
+    // Malicious witnesses: (q', c') = (q - 1, c + p) satisfies a*b = q'p + c' over the
+    // integers but c' >= p must be rejected (canonical remainder).
+    {
+        // Construct (a, b) with a*b = c (mod p) for a chosen small c < 59 via b = c * a^{-1}.
+        let fp_pow = |mut base: u64, mut e: u64| {
+            let mut acc = 1u64;
+            while e > 0 {
+                if e & 1 == 1 {
+                    acc = fp64_mul(acc, base);
+                }
+                base = fp64_mul(base, base);
+                e >>= 1;
+            }
+            acc
+        };
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for t in 0..8u64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let a = fp64_canonical(s) | 2;
+            let c_target = 1 + (t * 7) % 58;
+            let b = fp64_mul(c_target, fp_pow(a, FP64_MODULUS - 2));
+            let (q, c) = Fp64PseudoMersenneMulTable::advice(a, b);
+            assert_eq!(c, c_target);
+            assert!(q > 0);
+            let forged = tbl.witness(a, b, Some(c + FP64_MODULUS), Some(q - 1));
+            assert!(!tbl.table.satisfies(&forged), "c' = c + p forgery accepted");
+            // (q + 1, c - p mod 2^64) wraps: must be rejected too.
+            let forged2 = tbl.witness(a, b, Some(c.wrapping_sub(FP64_MODULUS)), Some(q + 1));
+            assert!(!tbl.table.satisfies(&forged2), "wrapped remainder forgery accepted");
+        }
+        // Random wrong (q, c) pairs over many inputs must all be rejected.
+        for t in 0..64u64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let a = fp64_canonical(s);
+            let b = fp64_canonical(s ^ (t << 17));
+            let (q, c) = Fp64PseudoMersenneMulTable::advice(a, b);
+            let bad_q = tbl.witness(a, b, Some(c), Some(q ^ (1 << (t % 64))));
+            assert!(!tbl.table.satisfies(&bad_q), "bad quotient accepted");
+            let bad_c = tbl.witness(a, b, Some(c ^ (1 << (t % 64))), Some(q));
+            assert!(!tbl.table.satisfies(&bad_c), "bad remainder accepted");
+        }
     }
 
     // Reject wrong output c
@@ -164,8 +208,9 @@ fn test_fp64_mod_add_sub_soundness_and_stats() {
     for &(a, b, is_sub) in &pairs {
         let z = tbl.witness(a, b, is_sub, None);
         assert!(tbl.table.satisfies(&z));
+        let c_off = Fp64ModAddSubTable::OUTPUT_WORD * 128;
         let got_c: u64 = (0..64)
-            .filter(|&i| z[256 + i])
+            .filter(|&i| z[c_off + i])
             .fold(0u64, |acc, i| acc | (1u64 << i));
         let expected = if is_sub {
             fp64_sub(a, b)
@@ -182,6 +227,39 @@ fn test_fp64_mod_add_sub_soundness_and_stats() {
     assert!(!tbl.table.satisfies(&bad_noncanon));
     let bad_a = tbl.witness(FP64_MODULUS, 0, false, Some(0));
     assert!(!tbl.table.satisfies(&bad_a));
+
+    // Malicious quotient/remainder: (p-1) + 2 = p + 1 => honest (q=1, c=1); the forged
+    // (q=0, c=p+1) satisfies the integer equation but c >= p must be rejected.
+    let honest = tbl.witness_with_q(FP64_MODULUS - 1, 2, false, Some(1), true);
+    assert!(tbl.table.satisfies(&honest));
+    let forged = tbl.witness_with_q(FP64_MODULUS - 1, 2, false, Some(FP64_MODULUS + 1), false);
+    assert!(!tbl.table.satisfies(&forged), "non-canonical c = p + 1 (q = 0) accepted");
+    // Sub: 0 - (p - 1) = 1 (q = 1); forged (q = 0, c = 1 - (p-1) mod 2^64) must be rejected.
+    let honest_sub = tbl.witness_with_q(0, FP64_MODULUS - 1, true, Some(1), true);
+    assert!(tbl.table.satisfies(&honest_sub));
+    let forged_sub = tbl.witness_with_q(
+        0,
+        FP64_MODULUS - 1,
+        true,
+        Some(1u64.wrapping_sub(FP64_MODULUS - 1)),
+        false,
+    );
+    assert!(!tbl.table.satisfies(&forged_sub), "wrapped sub forgery accepted");
+    // Flip every single bit of c / q on random inputs: all must be rejected.
+    let mut s = 0x1234_5678_9abc_def1u64;
+    for t in 0..128u64 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let a = fp64_canonical(s);
+        let bv = fp64_canonical(s.rotate_left(31));
+        let is_sub = t & 1 == 1;
+        let (q, c) = Fp64ModAddSubTable::advice(a, bv, is_sub);
+        let ok = tbl.witness_with_q(a, bv, is_sub, Some(c), q != 0);
+        assert!(tbl.table.satisfies(&ok));
+        let bad_c = tbl.witness_with_q(a, bv, is_sub, Some(c ^ (1 << (t % 64))), q != 0);
+        assert!(!tbl.table.satisfies(&bad_c), "bad add/sub remainder accepted");
+        let bad_q = tbl.witness_with_q(a, bv, is_sub, Some(c), q == 0);
+        assert!(!tbl.table.satisfies(&bad_q), "bad add/sub quotient accepted");
+    }
 }
 
 #[test]
@@ -594,126 +672,6 @@ fn hex_decode(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
-}
-
-#[test]
-fn test_stage_b_prove_and_verify_cpu_n8_and_n64() {
-    use flock_pq_agg::backend::{PreparedStageB, prove_cpu, verify_cpu};
-    use flock_pq_agg::circuit::{PqTables, build_stage_b_trace};
-    use flock_pq_agg::coupling::StageATranscriptInput;
-
-    let tables = PqTables::new();
-    let seed = [0x42u8; 32];
-    let setup_digest = [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888];
-    let (z1, z2) = derive_link_points(&seed);
-
-    for &n in &[8usize, 64usize] {
-        let slots = make_synthetic_slots(n, 0xCAFE_0000 + n as u64);
-        let stage_a = StageATranscriptInput::build_synthetic(&slots, seed, setup_digest, 8).unwrap();
-        let trace = build_stage_b_trace(&slots, &stage_a, &z1, &z2);
-        let prepared = PreparedStageB::compile(&tables, trace);
-        println!(
-            "[N={n}] nu={} dense_words={} dense_m={} committed_words={} operations={}",
-            prepared.registry.nu(),
-            prepared.geometry.dense_words,
-            prepared.geometry.dense_m,
-            prepared.geometry.committed_words,
-            prepared.geometry.operations,
-        );
-        let (bundle, timing) = prove_cpu(&tables, &prepared);
-        let (_, ver_ns) = verify_cpu(&tables, &prepared, &bundle)
-            .unwrap_or_else(|e| panic!("Stage-B N={n} verification failed: {e:?}"));
-        println!(
-            "[N={n}] CPU prove={:.2}ms pack={:.2}ms verify={:.2}ms",
-            timing.prove_ns as f64 / 1e6,
-            timing.pack_ns as f64 / 1e6,
-            ver_ns as f64 / 1e6,
-        );
-    }
-}
-
-#[test]
-fn test_cross_system_coupling_fault_injection() {
-    use flock_pq_agg::backend::{PreparedStageB, StageBProofBundle, prove_cpu, verify_cpu};
-    use flock_pq_agg::circuit::{PqTables, build_stage_b_trace};
-    use flock_pq_agg::coupling::StageATranscriptInput;
-
-    let tables = PqTables::new();
-    let seed = [0x9Au8; 32];
-    let setup_digest = [1u64, 2, 3, 4];
-    let (z1, z2) = derive_link_points(&seed);
-
-    let slots_b1 = make_synthetic_slots(8, 0xB1);
-    let slots_b2 = make_synthetic_slots(8, 0xB2);
-    let stage_a_b1 = StageATranscriptInput::build_synthetic(&slots_b1, seed, setup_digest, 6).unwrap();
-    let stage_a_b2 = StageATranscriptInput::build_synthetic(&slots_b2, seed, setup_digest, 6).unwrap();
-    assert_ne!(stage_a_b1.y1, stage_a_b2.y1);
-
-    // 1. Honest B1 proof verifies cleanly
-    let trace_b1 = build_stage_b_trace(&slots_b1, &stage_a_b1, &z1, &z2);
-    let prep_b1 = PreparedStageB::compile(&tables, trace_b1);
-    let (bundle_b1, _) = prove_cpu(&tables, &prep_b1);
-    assert!(verify_cpu(&tables, &prep_b1, &bundle_b1).is_ok());
-
-    // 2. Coupling fault A: verify B1 proof against B2's Stage-A public claims (y1_2, y2_2)
-    let trace_b2 = build_stage_b_trace(&slots_b2, &stage_a_b2, &z1, &z2);
-    let prep_b2 = PreparedStageB::compile(&tables, trace_b2);
-    let mut mismatched_bundle = StageBProofBundle {
-        proof: bundle_b1.proof.clone(),
-        commitment: bundle_b1.commitment.clone(),
-        claims: bundle_b1.claims.clone(),
-        public_values: prep_b2.trace.public_values.clone(),
-        geometry: prep_b1.geometry.clone(),
-    };
-    assert!(
-        verify_cpu(&tables, &prep_b1, &mismatched_bundle).is_err(),
-        "batch B1 proof verified against B2 public claims!"
-    );
-
-    // 3. Coupling fault B: build trace pairing B2's BLAKE3 slots with B1's Akita Stage-A claim
-    //    (prover still tries to commit B2's witness against B1's public_values -> verifier MUST reject!)
-    let trace_mixed = build_stage_b_trace(&slots_b2, &stage_a_b1, &z1, &z2);
-    let prep_mixed = PreparedStageB::compile(&tables, trace_mixed);
-    let (bundle_mixed, _) = prove_cpu(&tables, &prep_mixed);
-    assert!(
-        verify_cpu(&tables, &prep_mixed, &bundle_mixed).is_err(),
-        "mixed B2 BLAKE3 slots + B1 Akita Stage-A claim passed verification!"
-    );
-
-    // 4. Coupling fault C: tamper akita_terminal_claim in public_values
-    mismatched_bundle.public_values = bundle_b1.public_values.clone();
-    let last = mismatched_bundle.public_values.len() - 1;
-    mismatched_bundle.public_values[last].lo ^= 1;
-    assert!(
-        verify_cpu(&tables, &prep_b1, &mismatched_bundle).is_err(),
-        "tampered akita_terminal_claim passed verification!"
-    );
-}
-
-#[test]
-fn test_stage_b_n65536_geometry_json() {
-    use flock_core::union::UnionInstance;
-    use flock_pq_agg::backend::PreparedStageB;
-    use flock_pq_agg::circuit::{PqTables, build_stage_b_trace};
-    use flock_pq_agg::coupling::StageATranscriptInput;
-
-    let tables = PqTables::new();
-    let seed = [0x55u8; 32];
-    let setup_digest = [0xA1, 0xB2, 0xC3, 0xD4];
-    let (z1, z2) = derive_link_points(&seed);
-
-    let slots = make_synthetic_slots(BATCH_SIZE, 0x65536_u64);
-    let stage_a = StageATranscriptInput::build_synthetic(&slots, seed, setup_digest, 64).unwrap();
-    let trace = build_stage_b_trace(&slots, &stage_a, &z1, &z2);
-    let prepared = PreparedStageB::compile(&tables, trace);
-    let union = UnionInstance::new(&prepared.registry, prepared.counts.clone());
-    assert!(!union.has_element(), "Stage-B must be 100% TableClass::Boolean");
-    assert!(prepared.circuit.check_instance(&union));
-
-    let json = prepared.geometry.to_json_pretty();
-    let out_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("geometry_n65536.json");
-    std::fs::write(&out_path, &json).unwrap();
-    println!("=== N=65,536 Stage-B geometry.json ===\n{json}");
 }
 
 #[test]

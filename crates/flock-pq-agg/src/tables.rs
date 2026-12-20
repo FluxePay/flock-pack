@@ -1907,7 +1907,21 @@ impl Fp64ModAddSubTable {
     }
 
     pub fn witness(&self, a: u64, b: u64, is_sub: bool, c_override: Option<u64>) -> Vec<bool> {
-        let (q, c_adv) = Self::advice(a, b, is_sub);
+        let (q, _) = Self::advice(a, b, is_sub);
+        self.witness_with_q(a, b, is_sub, c_override, q != 0)
+    }
+
+    /// Raw witness with explicit (possibly malicious) remainder `c` and quotient bit `q`.
+    pub fn witness_with_q(
+        &self,
+        a: u64,
+        b: u64,
+        is_sub: bool,
+        c_override: Option<u64>,
+        q_bit: bool,
+    ) -> Vec<bool> {
+        let (_, c_adv) = Self::advice(a, b, is_sub);
+        let q = u64::from(q_bit);
         let c = c_override.unwrap_or(c_adv);
         let mut z = vec![false; self.table.r1cs.k()];
         for bit in 0..64 {

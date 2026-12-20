@@ -938,6 +938,7 @@ dependencies = [
  "num-bigint",
  "pq-lnps-zk",
  "pq-ring",
+ "pq-spend-circuit",
  "pq-wire",
  "rayon",
  "serde",

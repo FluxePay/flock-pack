@@ -230,6 +230,14 @@ pub(crate) fn verify_stage_a_sumchecks_circuit(
     let (commit_digest_words, tag_plus_commit_words) =
         commitment_digest_circuit(tb, &pub_inputs.commitment_bytes);
     // tag_plus_commit_words[0..4] = COMMITMENT_DIGEST_TAG; [4..] = commitment_bytes words!
+    // Bind every absorbed commitment word to the PUBLIC Stage-A commitment (statement), so the
+    // in-circuit transcript (and hence ζ and all challenges) is over the public commitment C.
+    for (idx, chunk) in pub_inputs.commitment_bytes.chunks(8).enumerate() {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let pub_w = tb.pub_input(F128::new(u64::from_le_bytes(buf), 0));
+        tb.assert_eq_wires(tag_plus_commit_words[4 + idx], pub_w);
+    }
     ks.absorb_padded_u64_wires(
         tb,
         &tag_plus_commit_words[4..],
