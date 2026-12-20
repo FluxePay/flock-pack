@@ -1,0 +1,1598 @@
+//! Stage-B Circuit Trace Builder, cross-system coupling + `akita-verifier`
+//! typed-table graph, and `geometry.json` telemetry.
+
+use std::collections::HashMap;
+
+use flock_core::{
+    circuit::{Cell, Circuit},
+    schedule::{Registry, TableType},
+    union::UnionInstance,
+};
+use flock_field::F128;
+use flock_hash::blake3_compress;
+use flock_prover::r1cs_hashes::blake3 as hash;
+use serde::{Deserialize, Serialize};
+
+use crate::coupling::{
+    CHALLENGE_HAMMING_WEIGHT, DOMAIN_CHAL, Fp64Ext2, PROTOCOL_VERSION, SLOT_K_ACTIVE, SlotInput,
+    StageATranscriptInput, compute_fs_hash, fs_preimage,
+};
+use crate::tables::{
+    Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSubTable, Fp64PseudoMersenneMulTable,
+    Fp64SlotDotTable, Fp64TailDotTable, GolombStepTable, KeccakF1600Table, Pack4x29Table,
+    PairPack64Table, SlotPack62Table, TernaryFsDeriveTable, WeightCrtTable, Word64CheckTable,
+    Word64XorTable, fp64_add, fp64_mul, fp64_sub, keccak_f1600_native,
+};
+
+pub const NUM_TABLE_KINDS: usize = 16;
+
+#[repr(usize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum TableKind {
+    Blake3 = 0,
+    TernaryFsDerive = 1,
+    SlotPack62 = 2,
+    Fp64SlotDot = 3,
+    Fp64TailDot = 4,
+    Fp64Ext2Fold = 5,
+    WeightCrt = 6,
+    Pack4x29 = 7,
+    Fp64PseudoMersenneMul = 8,
+    Fp64ModAddSub = 9,
+    KeccakF1600 = 10,
+    Word64Xor = 11,
+    PairPack64 = 12,
+    Word64Check = 13,
+    GolombStep = 14,
+    Fp64Ext2Mul = 15,
+}
+
+impl TableKind {
+    pub const ALL: [Self; NUM_TABLE_KINDS] = [
+        Self::Blake3,
+        Self::TernaryFsDerive,
+        Self::SlotPack62,
+        Self::Fp64SlotDot,
+        Self::Fp64TailDot,
+        Self::Fp64Ext2Fold,
+        Self::WeightCrt,
+        Self::Pack4x29,
+        Self::Fp64PseudoMersenneMul,
+        Self::Fp64ModAddSub,
+        Self::KeccakF1600,
+        Self::Word64Xor,
+        Self::PairPack64,
+        Self::Word64Check,
+        Self::GolombStep,
+        Self::Fp64Ext2Mul,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Blake3 => "Blake3",
+            Self::TernaryFsDerive => "TernaryFsDerive",
+            Self::SlotPack62 => "SlotPack62",
+            Self::Fp64SlotDot => "Fp64SlotDot",
+            Self::Fp64TailDot => "Fp64TailDot",
+            Self::Fp64Ext2Fold => "Fp64Ext2Fold",
+            Self::WeightCrt => "WeightCrt",
+            Self::Pack4x29 => "Pack4x29",
+            Self::Fp64PseudoMersenneMul => "Fp64PseudoMersenneMul",
+            Self::Fp64ModAddSub => "Fp64ModAddSub",
+            Self::KeccakF1600 => "KeccakF1600",
+            Self::Word64Xor => "Word64Xor",
+            Self::PairPack64 => "PairPack64",
+            Self::Word64Check => "Word64Check",
+            Self::GolombStep => "GolombStep",
+            Self::Fp64Ext2Mul => "Fp64Ext2Mul",
+        }
+    }
+}
+
+/// Shared instantiated `TableClass::Boolean` table definitions.
+pub struct PqTables {
+    pub blake3_r1cs: flock_core::r1cs::BlockR1cs,
+    pub ternary: TernaryFsDeriveTable,
+    pub slot_pack: SlotPack62Table,
+    pub slot_dot: Fp64SlotDotTable,
+    pub tail_dot: Fp64TailDotTable,
+    pub ext2_fold: Fp64Ext2FoldTable,
+    pub ext2_mul: Fp64Ext2MulTable,
+    pub weight_crt: WeightCrtTable,
+    pub pack_4x29: Pack4x29Table,
+    pub mul: Fp64PseudoMersenneMulTable,
+    pub add_sub: Fp64ModAddSubTable,
+    pub keccak: KeccakF1600Table,
+    pub xor: Word64XorTable,
+    pub pair_pack: PairPack64Table,
+    pub word_check: Word64CheckTable,
+    pub golomb_step: GolombStepTable,
+}
+
+impl PqTables {
+    pub fn new() -> Self {
+        Self {
+            blake3_r1cs: hash::build_block_r1cs(3),
+            ternary: TernaryFsDeriveTable::new(),
+            slot_pack: SlotPack62Table::new(),
+            slot_dot: Fp64SlotDotTable::new(),
+            tail_dot: Fp64TailDotTable::new(),
+            ext2_fold: Fp64Ext2FoldTable::new(),
+            ext2_mul: Fp64Ext2MulTable::new(),
+            weight_crt: WeightCrtTable::new(),
+            pack_4x29: Pack4x29Table::new(),
+            mul: Fp64PseudoMersenneMulTable::new(),
+            add_sub: Fp64ModAddSubTable::new(),
+            keccak: KeccakF1600Table::new(),
+            xor: Word64XorTable::new(),
+            pair_pack: PairPack64Table::new(),
+            word_check: Word64CheckTable::new(),
+            golomb_step: GolombStepTable::new(),
+        }
+    }
+
+    pub fn ordered_kinds(&self) -> [TableKind; NUM_TABLE_KINDS] {
+        let raw_types = self.raw_table_types();
+        let mut order = TableKind::ALL;
+        order.sort_by_key(|&k| std::cmp::Reverse(raw_types[k as usize].k_log));
+        order
+    }
+
+    pub fn raw_table_types(&self) -> Vec<TableType> {
+        vec![
+            TableType::from_block_r1cs(&self.blake3_r1cs).with_io_schema(hash::io_schema()),
+            self.ternary
+                .table
+                .to_table_type(TernaryFsDeriveTable::io_schema()),
+            self.slot_pack
+                .table
+                .to_table_type(SlotPack62Table::io_schema()),
+            self.slot_dot
+                .table
+                .to_table_type(Fp64SlotDotTable::io_schema()),
+            self.tail_dot
+                .table
+                .to_table_type(Fp64TailDotTable::io_schema()),
+            self.ext2_fold
+                .table
+                .to_table_type(Fp64Ext2FoldTable::io_schema()),
+            self.weight_crt
+                .table
+                .to_table_type(self.weight_crt.io_schema()),
+            self.pack_4x29
+                .table
+                .to_table_type(Pack4x29Table::io_schema()),
+            self.mul
+                .table
+                .to_table_type(Fp64PseudoMersenneMulTable::io_schema()),
+            self.add_sub
+                .table
+                .to_table_type(Fp64ModAddSubTable::io_schema()),
+            self.keccak
+                .table
+                .to_table_type(self.keccak.io_schema()),
+            self.xor.table.to_table_type(Word64XorTable::io_schema()),
+            self.pair_pack
+                .table
+                .to_table_type(PairPack64Table::io_schema()),
+            self.word_check
+                .table
+                .to_table_type(Word64CheckTable::io_schema()),
+            self.golomb_step
+                .table
+                .to_table_type(GolombStepTable::io_schema()),
+            self.ext2_mul
+                .table
+                .to_table_type(Fp64Ext2MulTable::io_schema()),
+        ]
+    }
+
+    pub fn table_types(&self) -> Vec<TableType> {
+        let raw = self.raw_table_types();
+        self.ordered_kinds()
+            .into_iter()
+            .map(|k| raw[k as usize].clone())
+            .collect()
+    }
+}
+
+impl Default for PqTables {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct WireId(pub u32);
+
+#[derive(Copy, Clone, Debug)]
+pub enum CellRef {
+    Gate {
+        kind: TableKind,
+        row: u32,
+        io_idx: u16,
+    },
+    Public {
+        idx: u32,
+    },
+}
+
+pub(crate) struct WireEntry {
+    pub(crate) val: F128,
+    cells: Vec<CellRef>,
+}
+
+/// Per-table row payload stored compactly for `GateProgram` & `Blake3` witness generation.
+#[derive(Clone, Debug)]
+pub struct Blake3RowData {
+    pub cv: [u32; 8],
+    pub m: [u32; 16],
+    pub counter: u64,
+    pub block_len: u32,
+    pub flags: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct TernaryRowData {
+    pub xof_bytes: [u8; 112],
+}
+
+#[derive(Clone, Debug)]
+pub struct SlotPackRowData {
+    pub fs_preimage: [u8; 448],
+    pub header: u64,
+    pub c_trits: [i8; 64],
+    pub z_digest: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct SlotDotRowData {
+    pub chunk: u32,
+    pub w: [u64; Fp64SlotDotTable::M_WORDS],
+    pub acc_in: [[u64; 2]; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct SlotDotChunkPrecomp {
+    pub w1: [[u64; 2]; Fp64SlotDotTable::M_WORDS],
+    pub w2: [[u64; 2]; Fp64SlotDotTable::M_WORDS],
+    pub bias: [u64; 4],
+    pub wgt_crt: [[[u128; 2]; Fp64SlotDotTable::M_WORDS]; 2],
+    pub bias_crt: [u128; 4],
+    pub wgt_mod29: [u128; Fp64SlotDotTable::M_WORDS],
+    pub bias_mod29: u128,
+}
+
+#[derive(Clone, Debug)]
+pub struct TailDotRowData {
+    pub w: [u64; 5],
+    pub w1: [[u64; 2]; 5],
+    pub w2: [[u64; 2]; 5],
+    pub acc_in: [[u64; 2]; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct Ext2FoldRowData {
+    pub a: [u64; 2],
+    pub b: [u64; 2],
+    pub r: [u64; 2],
+}
+
+#[derive(Clone, Debug)]
+pub struct Ext2MulRowData {
+    pub a0: u64,
+    pub a1: u64,
+    pub b0: u64,
+    pub b1: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct WeightCrtRowData {
+    pub x: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Pack4x29RowData {
+    pub v: [u64; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct MulRowData {
+    pub a: u64,
+    pub b: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AddSubRowData {
+    pub a: u64,
+    pub b: u64,
+    pub is_sub: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct KeccakRowData {
+    pub state_in: [u64; 25],
+}
+
+#[derive(Clone, Debug)]
+pub struct XorRowData {
+    pub x: F128,
+    pub y: F128,
+}
+
+#[derive(Clone, Debug)]
+pub struct PairPackRowData {
+    pub a: u64,
+    pub b: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Word64CheckRowData {
+    pub val: u64,
+    pub mask: u64,
+    pub flags: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct GolombStepRowData {
+    pub w0: u64,
+    pub w1: u64,
+    pub bit_pos: u8,
+    pub q_acc: u8,
+    pub is_active: bool,
+    pub acc_l2_in: u64,
+}
+
+/// Complete Stage-B witness trace + structural wiring ready to compile into `Circuit` / `UnionInstance`.
+pub struct PqTrace {
+    pub num_slots: usize,
+    pub blake3_rows: Vec<Blake3RowData>,
+    pub ternary_rows: Vec<TernaryRowData>,
+    pub slot_pack_rows: Vec<SlotPackRowData>,
+    pub slot_dot_rows: Vec<SlotDotRowData>,
+    pub slot_dot_chunks: Vec<SlotDotChunkPrecomp>,
+    pub tail_dot_rows: Vec<TailDotRowData>,
+    pub ext2_fold_rows: Vec<Ext2FoldRowData>,
+    pub ext2_mul_rows: Vec<Ext2MulRowData>,
+    pub weight_crt_rows: Vec<WeightCrtRowData>,
+    pub pack_4x29_rows: Vec<Pack4x29RowData>,
+    pub mul_rows: Vec<MulRowData>,
+    pub add_sub_rows: Vec<AddSubRowData>,
+    pub keccak_rows: Vec<KeccakRowData>,
+    pub xor_rows: Vec<XorRowData>,
+    pub pair_pack_rows: Vec<PairPackRowData>,
+    pub word_check_rows: Vec<Word64CheckRowData>,
+    pub golomb_step_rows: Vec<GolombStepRowData>,
+    pub fixed_public: Vec<Option<F128>>,
+    pub public_values: Vec<F128>,
+    pub wire_classes: Vec<Vec<CellRef>>,
+    pub wire_values: Vec<F128>,
+    pub terminal_equations: usize,
+}
+
+impl PqTrace {
+    pub fn raw_counts(&self) -> [usize; NUM_TABLE_KINDS] {
+        [
+            self.blake3_rows.len(),
+            self.ternary_rows.len(),
+            self.slot_pack_rows.len(),
+            self.slot_dot_rows.len(),
+            self.tail_dot_rows.len(),
+            self.ext2_fold_rows.len(),
+            self.weight_crt_rows.len(),
+            self.pack_4x29_rows.len(),
+            self.mul_rows.len(),
+            self.add_sub_rows.len(),
+            self.keccak_rows.len(),
+            self.xor_rows.len(),
+            self.pair_pack_rows.len(),
+            self.word_check_rows.len(),
+            self.golomb_step_rows.len(),
+            self.ext2_mul_rows.len(),
+        ]
+    }
+
+    pub fn counts_for(&self, tables: &PqTables) -> Vec<usize> {
+        let raw = self.raw_counts();
+        tables
+            .ordered_kinds()
+            .into_iter()
+            .map(|k| raw[k as usize])
+            .collect()
+    }
+
+    pub fn min_nu(&self) -> usize {
+        let max_count = self.raw_counts().into_iter().max().unwrap_or(1).max(1);
+        max_count.next_power_of_two().trailing_zeros().max(1) as usize
+    }
+
+    pub fn to_circuit_and_registry(&self, tables: &PqTables) -> (Registry, Circuit) {
+        let order = tables.ordered_kinds();
+        let counts = self.counts_for(tables);
+        let nu = self.min_nu();
+        let registry = Registry::new(tables.table_types(), nu);
+
+        let mut slot_base = [0usize; NUM_TABLE_KINDS];
+        let mut cur_slot = 0usize;
+        for (&kind, ty) in order.iter().zip(registry.types().iter()) {
+            slot_base[kind as usize] = cur_slot;
+            cur_slot += ty.io_schema.len();
+        }
+        let num_gate_slots = cur_slot;
+        let row_mask = (1usize << nu) - 1;
+
+        let mut wires: Vec<Vec<Cell>> = Vec::new();
+        for class in &self.wire_classes {
+            if class.len() <= 1 {
+                continue;
+            }
+            let cells: Vec<Cell> = class
+                .iter()
+                .map(|c| match *c {
+                    CellRef::Gate { kind, row, io_idx } => Cell {
+                        slot: slot_base[kind as usize] + io_idx as usize,
+                        row: row as usize,
+                    },
+                    CellRef::Public { idx } => Cell {
+                        slot: num_gate_slots + ((idx as usize) >> nu),
+                        row: (idx as usize) & row_mask,
+                    },
+                })
+                .collect();
+            wires.push(cells);
+        }
+
+        let circuit = Circuit::new_with_fixed_public(
+            &registry,
+            counts,
+            self.fixed_public.clone(),
+            wires,
+        )
+        .expect("Stage-B circuit must be acyclic and well-formed")
+        .with_unwired_pruned()
+        .with_public_columns_opened()
+        .with_live_slots_packed();
+
+        (registry, circuit)
+    }
+
+    pub fn geometry(&self, tables: &PqTables) -> GeometryReport {
+        let order = tables.ordered_kinds();
+        let (registry, circuit) = self.to_circuit_and_registry(tables);
+        let counts = self.counts_for(tables);
+        let union = UnionInstance::new(&registry, counts.clone());
+        let dense_words = union.dense_words();
+        let committed_words = union.committed_words();
+        let dense_m = union.dense_m();
+        let nu = registry.nu();
+
+        let table_geoms: Vec<TableGeometry> = order
+            .iter()
+            .zip(registry.types())
+            .zip(&counts)
+            .map(|((&kind, ty), &rows)| TableGeometry {
+                kind: kind.name().to_string(),
+                operations: rows,
+                pack: 1,
+                ports: ty.io_schema.len(),
+                rows,
+                useful_bits: ty.useful_bits,
+                width: 1usize << ty.k_log,
+            })
+            .collect();
+
+        let total_ops: usize = counts.iter().sum();
+        let width_sum: usize = table_geoms.iter().map(|t| t.width).sum();
+        let copy_classes = circuit.wires().len();
+        let wired_cells: usize = circuit.wires().iter().map(|c| c.len()).sum();
+
+        GeometryReport {
+            capacity: 1usize << nu,
+            committed_words,
+            copy_cells: 1usize << circuit.cells().mu(),
+            copy_classes,
+            dense_words,
+            dense_m,
+            miller_terms: 0,
+            mixed: union.has_element(),
+            n: self.num_slots,
+            operations: total_ops,
+            padded_bits: 1usize << dense_m,
+            public_words: self.public_values.len().next_power_of_two(),
+            separate_g1: false,
+            tables: table_geoms,
+            terminal_equations: self.terminal_equations,
+            width_sum,
+            wired_cells,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TableGeometry {
+    pub kind: String,
+    pub operations: usize,
+    pub pack: usize,
+    pub ports: usize,
+    pub rows: usize,
+    pub useful_bits: usize,
+    pub width: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeometryReport {
+    pub capacity: usize,
+    pub committed_words: usize,
+    pub copy_cells: usize,
+    pub copy_classes: usize,
+    pub dense_words: usize,
+    pub dense_m: usize,
+    pub miller_terms: usize,
+    pub mixed: bool,
+    pub n: usize,
+    pub operations: usize,
+    pub padded_bits: usize,
+    pub public_words: usize,
+    pub separate_g1: bool,
+    pub tables: Vec<TableGeometry>,
+    pub terminal_equations: usize,
+    pub width_sum: usize,
+    pub wired_cells: usize,
+}
+
+impl GeometryReport {
+    pub fn to_json_pretty(&self) -> String {
+        serde_json::to_string_pretty(self).expect("serialize geometry")
+    }
+}
+
+pub(crate) struct TraceBuilder<'a> {
+    pub(crate) wcrt: &'a WeightCrtTable,
+    pub(crate) wires: Vec<WireEntry>,
+    uf_parent: Vec<u32>,
+    const_cache: HashMap<F128, WireId>,
+    sink_const_cache: HashMap<F128, WireId>,
+    is_shared_const: Vec<bool>,
+    fixed_public: Vec<Option<F128>>,
+    public_values: Vec<F128>,
+    pub(crate) blake3_rows: Vec<Blake3RowData>,
+    pub(crate) ternary_rows: Vec<TernaryRowData>,
+    pub(crate) slot_pack_rows: Vec<SlotPackRowData>,
+    pub(crate) slot_dot_rows: Vec<SlotDotRowData>,
+    pub(crate) slot_dot_chunks: Vec<SlotDotChunkPrecomp>,
+    pub(crate) tail_dot_rows: Vec<TailDotRowData>,
+    pub(crate) ext2_fold_rows: Vec<Ext2FoldRowData>,
+    pub(crate) weight_crt_rows: Vec<WeightCrtRowData>,
+    pub(crate) pack_4x29_rows: Vec<Pack4x29RowData>,
+    pub(crate) mul_rows: Vec<MulRowData>,
+    pub(crate) add_sub_rows: Vec<AddSubRowData>,
+    pub(crate) keccak_rows: Vec<KeccakRowData>,
+    pub(crate) xor_rows: Vec<XorRowData>,
+    pub(crate) pair_pack_rows: Vec<PairPackRowData>,
+    pub(crate) word_check_rows: Vec<Word64CheckRowData>,
+    pub(crate) golomb_step_rows: Vec<GolombStepRowData>,
+    pub(crate) ext2_mul_rows: Vec<Ext2MulRowData>,
+    pub(crate) terminal_equations: usize,
+}
+
+impl<'a> TraceBuilder<'a> {
+    pub(crate) fn new(wcrt: &'a WeightCrtTable) -> Self {
+        Self {
+            wcrt,
+            wires: Vec::new(),
+            uf_parent: Vec::new(),
+            const_cache: HashMap::new(),
+            sink_const_cache: HashMap::new(),
+            is_shared_const: Vec::new(),
+            fixed_public: Vec::new(),
+            public_values: Vec::new(),
+            blake3_rows: Vec::new(),
+            ternary_rows: Vec::new(),
+            slot_pack_rows: Vec::new(),
+            slot_dot_rows: Vec::new(),
+            slot_dot_chunks: Vec::new(),
+            tail_dot_rows: Vec::new(),
+            ext2_fold_rows: Vec::new(),
+            ext2_mul_rows: Vec::new(),
+            weight_crt_rows: Vec::new(),
+            pack_4x29_rows: Vec::new(),
+            mul_rows: Vec::new(),
+            add_sub_rows: Vec::new(),
+            keccak_rows: Vec::new(),
+            xor_rows: Vec::new(),
+            pair_pack_rows: Vec::new(),
+            word_check_rows: Vec::new(),
+            golomb_step_rows: Vec::new(),
+            terminal_equations: 0,
+        }
+    }
+
+    pub(crate) fn new_wire(&mut self, val: F128) -> WireId {
+        let id = self.wires.len() as u32;
+        self.wires.push(WireEntry {
+            val,
+            cells: Vec::new(),
+        });
+        self.uf_parent.push(id);
+        self.is_shared_const.push(false);
+        WireId(id)
+    }
+
+    fn uf_find(&mut self, mut x: u32) -> u32 {
+        while self.uf_parent[x as usize] != x {
+            let p = self.uf_parent[x as usize];
+            let gp = self.uf_parent[p as usize];
+            self.uf_parent[x as usize] = gp;
+            x = p;
+        }
+        x
+    }
+
+    pub(crate) fn bind_gate(&mut self, w: WireId, kind: TableKind, row: usize, io_idx: usize) {
+        self.wires[w.0 as usize].cells.push(CellRef::Gate {
+            kind,
+            row: row as u32,
+            io_idx: io_idx as u16,
+        });
+    }
+
+    pub(crate) fn pub_const(&mut self, val: F128) -> WireId {
+        if let Some(&w) = self.const_cache.get(&val) {
+            return w;
+        }
+        let pub_idx = self.public_values.len() as u32;
+        self.fixed_public.push(Some(val));
+        self.public_values.push(val);
+        let w = self.new_wire(val);
+        self.wires[w.0 as usize]
+            .cells
+            .push(CellRef::Public { idx: pub_idx });
+        self.is_shared_const[w.0 as usize] = true;
+        self.const_cache.insert(val, w);
+        w
+    }
+
+    fn sink_const(&mut self, val: F128) -> WireId {
+        if let Some(&w) = self.sink_const_cache.get(&val) {
+            return w;
+        }
+        let pub_idx = self.public_values.len() as u32;
+        self.fixed_public.push(Some(val));
+        self.public_values.push(val);
+        let w = self.new_wire(val);
+        self.wires[w.0 as usize]
+            .cells
+            .push(CellRef::Public { idx: pub_idx });
+        self.sink_const_cache.insert(val, w);
+        w
+    }
+
+    pub(crate) fn pub_input(&mut self, val: F128) -> WireId {
+        let pub_idx = self.public_values.len() as u32;
+        self.fixed_public.push(None);
+        self.public_values.push(val);
+        let w = self.new_wire(val);
+        self.wires[w.0 as usize]
+            .cells
+            .push(CellRef::Public { idx: pub_idx });
+        w
+    }
+
+    pub(crate) fn assert_eq_wires(&mut self, a: WireId, b: WireId) {
+        // Redirect any shared read-only `pub_const` wire to `sink_const_cache` (which has
+        // zero `In` gate cells) so asserting equality against `0`/`1` never creates a cycle
+        // back into unrelated downstream gates sharing the same `pub_const` wire.
+        let a = if self.is_shared_const[a.0 as usize] {
+            let v = self.wires[a.0 as usize].val;
+            self.sink_const(v)
+        } else {
+            a
+        };
+        let b = if self.is_shared_const[b.0 as usize] {
+            let v = self.wires[b.0 as usize].val;
+            self.sink_const(v)
+        } else {
+            b
+        };
+        let ra = self.uf_find(a.0);
+        let rb = self.uf_find(b.0);
+        if self.wires[ra as usize].val != self.wires[rb as usize].val {
+            panic!(
+                "assert_eq_wires mismatch: {:?} ({:?}) != {:?} ({:?}) at term_eq={}",
+                a, self.wires[ra as usize].val, b, self.wires[rb as usize].val, self.terminal_equations
+            );
+        }
+        if ra != rb {
+            self.uf_parent[rb as usize] = ra;
+        }
+        self.terminal_equations += 1;
+    }
+
+    pub(crate) fn assert_eq_public(&mut self, w: WireId, expected_public: WireId) {
+        self.assert_eq_wires(w, expected_public);
+    }
+
+    #[inline]
+    fn u64_wire_val(w: &WireEntry) -> u64 {
+        w.val.lo
+    }
+
+    #[inline]
+    fn pair_wire_val(w: &WireEntry) -> [u64; 2] {
+        [w.val.lo, w.val.hi]
+    }
+
+    pub(crate) fn emit_mul(&mut self, a: WireId, b: WireId) -> WireId {
+        let av = Self::u64_wire_val(&self.wires[a.0 as usize]);
+        let bv = Self::u64_wire_val(&self.wires[b.0 as usize]);
+        let cv = fp64_mul(av, bv);
+        let row = self.mul_rows.len();
+        self.mul_rows.push(MulRowData { a: av, b: bv });
+        let c = self.new_wire(F128::new(cv, 0));
+        self.bind_gate(a, TableKind::Fp64PseudoMersenneMul, row, 0);
+        self.bind_gate(b, TableKind::Fp64PseudoMersenneMul, row, 1);
+        self.bind_gate(c, TableKind::Fp64PseudoMersenneMul, row, 2);
+        c
+    }
+
+    pub(crate) fn emit_add_sub(&mut self, a: WireId, b: WireId, is_sub: bool) -> WireId {
+        let av = Self::u64_wire_val(&self.wires[a.0 as usize]);
+        let bv = Self::u64_wire_val(&self.wires[b.0 as usize]);
+        let cv = if is_sub {
+            fp64_sub(av, bv)
+        } else {
+            fp64_add(av, bv)
+        };
+        let flag_val = F128::new(u64::from(is_sub), 0);
+        let flag = self.pub_const(flag_val);
+        let row = self.add_sub_rows.len();
+        self.add_sub_rows.push(AddSubRowData { a: av, b: bv, is_sub });
+        let c = self.new_wire(F128::new(cv, 0));
+        self.bind_gate(a, TableKind::Fp64ModAddSub, row, 0);
+        self.bind_gate(b, TableKind::Fp64ModAddSub, row, 1);
+        self.bind_gate(flag, TableKind::Fp64ModAddSub, row, 2);
+        self.bind_gate(c, TableKind::Fp64ModAddSub, row, 3);
+        c
+    }
+
+    pub(crate) fn emit_ext2_sub(&mut self, a: [WireId; 2], b: [WireId; 2]) -> [WireId; 2] {
+        [
+            self.emit_add_sub(a[0], b[0], true),
+            self.emit_add_sub(a[1], b[1], true),
+        ]
+    }
+
+    /// 3-mul Karatsuba multiplication in $\mathbb{F}_{p^2} = \mathbb{F}_p[V]/(V^2 - 2)$.
+    pub(crate) fn emit_ext2_mul(&mut self, a: [WireId; 2], b: [WireId; 2]) -> [WireId; 2] {
+        let p0 = self.emit_mul(a[0], b[0]);
+        let p1 = self.emit_mul(a[1], b[1]);
+        let sa = self.emit_add_sub(a[0], a[1], false);
+        let sb = self.emit_add_sub(b[0], b[1], false);
+        let p2 = self.emit_mul(sa, sb);
+        let two_p1 = self.emit_add_sub(p1, p1, false);
+        let c0 = self.emit_add_sub(p0, two_p1, false);
+        let t1 = self.emit_add_sub(p2, p0, true);
+        let c1 = self.emit_add_sub(t1, p1, true);
+        [c0, c1]
+    }
+
+    pub(crate) fn emit_ext2_mul_u64(
+        &mut self,
+        a0: WireId,
+        a1: WireId,
+        b0: WireId,
+        b1: WireId,
+    ) -> (WireId, WireId) {
+        let a0v = Self::u64_wire_val(&self.wires[a0.0 as usize]);
+        let a1v = Self::u64_wire_val(&self.wires[a1.0 as usize]);
+        let b0v = Self::u64_wire_val(&self.wires[b0.0 as usize]);
+        let b1v = Self::u64_wire_val(&self.wires[b1.0 as usize]);
+        let (_, _, c0v, c1v) = Fp64Ext2MulTable::advice(a0v, a1v, b0v, b1v);
+        let row = self.ext2_mul_rows.len();
+        self.ext2_mul_rows.push(Ext2MulRowData {
+            a0: a0v,
+            a1: a1v,
+            b0: b0v,
+            b1: b1v,
+        });
+        let c0 = self.new_wire(F128::new(c0v, 0));
+        let c1 = self.new_wire(F128::new(c1v, 0));
+        self.bind_gate(a0, TableKind::Fp64Ext2Mul, row, 0);
+        self.bind_gate(a1, TableKind::Fp64Ext2Mul, row, 1);
+        self.bind_gate(b0, TableKind::Fp64Ext2Mul, row, 2);
+        self.bind_gate(b1, TableKind::Fp64Ext2Mul, row, 3);
+        self.bind_gate(c0, TableKind::Fp64Ext2Mul, row, 4);
+        self.bind_gate(c1, TableKind::Fp64Ext2Mul, row, 5);
+        (c0, c1)
+    }
+
+    /// Evaluates `a + r * (b - a)` on packed `F128(c0, c1)` wires in one `Fp64Ext2Fold` row.
+    pub(crate) fn emit_ext2_fold(&mut self, a: WireId, b: WireId, r: WireId) -> WireId {
+        let av = Self::pair_wire_val(&self.wires[a.0 as usize]);
+        let bv = Self::pair_wire_val(&self.wires[b.0 as usize]);
+        let rv = Self::pair_wire_val(&self.wires[r.0 as usize]);
+        let (_, _, _, _, cv) = Fp64Ext2FoldTable::advice(av, bv, rv);
+        let row = self.ext2_fold_rows.len();
+        self.ext2_fold_rows
+            .push(Ext2FoldRowData { a: av, b: bv, r: rv });
+        let out = self.new_wire(F128::new(cv[0], cv[1]));
+        self.bind_gate(a, TableKind::Fp64Ext2Fold, row, 0);
+        self.bind_gate(b, TableKind::Fp64Ext2Fold, row, 1);
+        self.bind_gate(r, TableKind::Fp64Ext2Fold, row, 2);
+        self.bind_gate(out, TableKind::Fp64Ext2Fold, row, 3);
+        out
+    }
+
+    pub(crate) fn emit_weight_crt(&mut self, x: WireId) -> WireId {
+        let xv = Self::u64_wire_val(&self.wires[x.0 as usize]);
+        let crt = self.wcrt.eval_crt_109(xv);
+        let row = self.weight_crt_rows.len();
+        self.weight_crt_rows.push(WeightCrtRowData { x: xv });
+        let out = self.new_wire(F128::new(crt as u64, (crt >> 64) as u64));
+        self.bind_gate(x, TableKind::WeightCrt, row, 0);
+        self.bind_gate(out, TableKind::WeightCrt, row, 1);
+        out
+    }
+
+    pub(crate) fn emit_pack_4x29(&mut self, v: [WireId; 4]) -> WireId {
+        let vals = [
+            Self::u64_wire_val(&self.wires[v[0].0 as usize]),
+            Self::u64_wire_val(&self.wires[v[1].0 as usize]),
+            Self::u64_wire_val(&self.wires[v[2].0 as usize]),
+            Self::u64_wire_val(&self.wires[v[3].0 as usize]),
+        ];
+        let packed = Fp64SlotDotTable::pack_4x29(vals);
+        let row = self.pack_4x29_rows.len();
+        self.pack_4x29_rows.push(Pack4x29RowData { v: vals });
+        let out = self.new_wire(F128::new(packed as u64, (packed >> 64) as u64));
+        for (i, &w) in v.iter().enumerate() {
+            self.bind_gate(w, TableKind::Pack4x29, row, i);
+        }
+        self.bind_gate(out, TableKind::Pack4x29, row, 4);
+        out
+    }
+
+    pub(crate) fn emit_xor(&mut self, x: WireId, y: WireId) -> WireId {
+        let xv = self.wires[x.0 as usize].val;
+        let yv = self.wires[y.0 as usize].val;
+        let zv = F128::new(xv.lo ^ yv.lo, xv.hi ^ yv.hi);
+        let row = self.xor_rows.len();
+        self.xor_rows.push(XorRowData { x: xv, y: yv });
+        let z = self.new_wire(zv);
+        self.bind_gate(x, TableKind::Word64Xor, row, 0);
+        self.bind_gate(y, TableKind::Word64Xor, row, 1);
+        self.bind_gate(z, TableKind::Word64Xor, row, 2);
+        z
+    }
+
+    pub(crate) fn emit_pair_pack(&mut self, a: WireId, b: WireId) -> WireId {
+        let av = Self::u64_wire_val(&self.wires[a.0 as usize]);
+        let bv = Self::u64_wire_val(&self.wires[b.0 as usize]);
+        let row = self.pair_pack_rows.len();
+        self.pair_pack_rows.push(PairPackRowData { a: av, b: bv });
+        let out = self.new_wire(F128::new(av, bv));
+        self.bind_gate(a, TableKind::PairPack64, row, 0);
+        self.bind_gate(b, TableKind::PairPack64, row, 1);
+        self.bind_gate(out, TableKind::PairPack64, row, 2);
+        out
+    }
+
+    pub(crate) fn emit_keccak(&mut self, state_in: &[WireId; 13]) -> [WireId; 13] {
+        let mut st = [0u64; 25];
+        for lane in 0..25 {
+            let v = self.wires[state_in[lane / 2].0 as usize].val;
+            st[lane] = if lane % 2 == 0 { v.lo } else { v.hi };
+        }
+        let mut st_out = st;
+        keccak_f1600_native(&mut st_out);
+        let row = self.keccak_rows.len();
+        self.keccak_rows.push(KeccakRowData { state_in: st });
+        for i in 0..13 {
+            self.bind_gate(state_in[i], TableKind::KeccakF1600, row, i);
+        }
+        let mut out_wires = [WireId(0); 13];
+        for i in 0..13 {
+            let lo = st_out[2 * i];
+            let hi = if 2 * i + 1 < 25 { st_out[2 * i + 1] } else { 0 };
+            let w = self.new_wire(F128::new(lo, hi));
+            self.bind_gate(w, TableKind::KeccakF1600, row, 13 + i);
+            out_wires[i] = w;
+        }
+        out_wires
+    }
+
+    pub(crate) fn emit_blake3_block(
+        &mut self,
+        cv: [WireId; 2],
+        m: [WireId; 4],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    ) -> ([WireId; 2], [WireId; 2]) {
+        let f128_to_u32s = |v: F128| -> [u32; 4] {
+            [
+                v.lo as u32,
+                (v.lo >> 32) as u32,
+                v.hi as u32,
+                (v.hi >> 32) as u32,
+            ]
+        };
+        let c0 = f128_to_u32s(self.wires[cv[0].0 as usize].val);
+        let c1 = f128_to_u32s(self.wires[cv[1].0 as usize].val);
+        let cv_u32: [u32; 8] = [c0[0], c0[1], c0[2], c0[3], c1[0], c1[1], c1[2], c1[3]];
+        let mut m_u32 = [0u32; 16];
+        for j in 0..4 {
+            let parts = f128_to_u32s(self.wires[m[j].0 as usize].val);
+            m_u32[j * 4..(j + 1) * 4].copy_from_slice(&parts);
+        }
+
+        let params_val = F128::new(counter, (block_len as u64) | ((flags as u64) << 32));
+        let params_w = self.pub_const(params_val);
+        let out_state = blake3_compress(&cv_u32, &m_u32, counter, block_len, flags);
+
+        let u32s_to_f128 = |s: &[u32]| -> F128 {
+            let lo = (s[0] as u64) | ((s[1] as u64) << 32);
+            let hi = (s[2] as u64) | ((s[3] as u64) << 32);
+            F128::new(lo, hi)
+        };
+        let out_lo_0 = self.new_wire(u32s_to_f128(&out_state[0..4]));
+        let out_lo_1 = self.new_wire(u32s_to_f128(&out_state[4..8]));
+        let out_hi_0 = self.new_wire(u32s_to_f128(&out_state[8..12]));
+        let out_hi_1 = self.new_wire(u32s_to_f128(&out_state[12..16]));
+
+        let row = self.blake3_rows.len();
+        self.blake3_rows.push(Blake3RowData {
+            cv: cv_u32,
+            m: m_u32,
+            counter,
+            block_len,
+            flags,
+        });
+
+        self.bind_gate(cv[0], TableKind::Blake3, row, hash::IO_CV0);
+        self.bind_gate(cv[1], TableKind::Blake3, row, hash::IO_CV0 + 1);
+        for j in 0..4 {
+            self.bind_gate(m[j], TableKind::Blake3, row, hash::IO_M0 + j);
+        }
+        self.bind_gate(params_w, TableKind::Blake3, row, hash::IO_PARAMS);
+        self.bind_gate(out_lo_0, TableKind::Blake3, row, hash::IO_OUT_LO0);
+        self.bind_gate(out_lo_1, TableKind::Blake3, row, hash::IO_OUT_LO0 + 1);
+        self.bind_gate(out_hi_0, TableKind::Blake3, row, hash::IO_OUT_HI0);
+        self.bind_gate(out_hi_1, TableKind::Blake3, row, hash::IO_OUT_HI0 + 1);
+
+        ([out_lo_0, out_lo_1], [out_hi_0, out_hi_1])
+    }
+
+    pub(crate) fn emit_word_check(
+        &mut self,
+        val: WireId,
+        mask: WireId,
+        flags: u64,
+    ) -> (WireId, WireId) {
+        let vv = Self::u64_wire_val(&self.wires[val.0 as usize]);
+        let mv = Self::u64_wire_val(&self.wires[mask.0 as usize]);
+        let (canon, is_canon) = Word64CheckTable::advice(vv);
+        let vm_w = self.emit_pair_pack(val, mask);
+        let flags_w = self.pub_const(F128::new(flags, 0));
+        let out_w = self.new_wire(F128::new(canon, is_canon));
+        let row = self.word_check_rows.len();
+        self.word_check_rows.push(Word64CheckRowData {
+            val: vv,
+            mask: mv,
+            flags,
+        });
+        self.bind_gate(vm_w, TableKind::Word64Check, row, 0);
+        self.bind_gate(flags_w, TableKind::Word64Check, row, 1);
+        self.bind_gate(out_w, TableKind::Word64Check, row, 2);
+        let canon_w = self.new_wire(F128::new(canon, 0));
+        let is_canon_w = self.new_wire(F128::new(is_canon, 0));
+        let pair_out = self.emit_pair_pack(canon_w, is_canon_w);
+        self.assert_eq_wires(out_w, pair_out);
+        (canon_w, is_canon_w)
+    }
+
+    pub(crate) fn emit_golomb_step(
+        &mut self,
+        w0: WireId,
+        w1: WireId,
+        bit_pos: u8,
+        q_acc: u8,
+        is_active: bool,
+        acc_l2_in: u64,
+        state_in_w: WireId,
+        acc_l2_in_w: WireId,
+    ) -> (WireId, WireId, WireId) {
+        let w0v = Self::u64_wire_val(&self.wires[w0.0 as usize]);
+        let w1v = Self::u64_wire_val(&self.wires[w1.0 as usize]);
+        let (z_fp64, acc_l2_out, st_out) =
+            GolombStepTable::advice(w0v, w1v, bit_pos, q_acc, is_active, acc_l2_in);
+        let win_w = self.emit_pair_pack(w0, w1);
+        let in1_w = self.emit_pair_pack(state_in_w, acc_l2_in_w);
+        let z_w = self.new_wire(F128::new(z_fp64, 0));
+        let acc_l2_out_w = self.new_wire(F128::new(acc_l2_out, 0));
+        let out2_w = self.emit_pair_pack(z_w, acc_l2_out_w);
+        let st_out_w = self.new_wire(F128::new(st_out, 0));
+        let row = self.golomb_step_rows.len();
+        self.golomb_step_rows.push(GolombStepRowData {
+            w0: w0v,
+            w1: w1v,
+            bit_pos,
+            q_acc,
+            is_active,
+            acc_l2_in,
+        });
+        self.bind_gate(win_w, TableKind::GolombStep, row, 0);
+        self.bind_gate(in1_w, TableKind::GolombStep, row, 1);
+        self.bind_gate(out2_w, TableKind::GolombStep, row, 2);
+        self.bind_gate(st_out_w, TableKind::GolombStep, row, 3);
+        (z_w, acc_l2_out_w, st_out_w)
+    }
+
+    pub(crate) fn finish(mut self, num_slots: usize, mut extra_slot_dot_chunks: Vec<SlotDotChunkPrecomp>) -> PqTrace {
+        let mut all_chunks = std::mem::take(&mut self.slot_dot_chunks);
+        all_chunks.append(&mut extra_slot_dot_chunks);
+        let n_wires = self.wires.len();
+        for i in 0..n_wires {
+            let root = self.uf_find(i as u32) as usize;
+            if root != i {
+                let cells = std::mem::take(&mut self.wires[i].cells);
+                self.wires[root].cells.extend(cells);
+            }
+        }
+        let wire_values: Vec<F128> = self.wires.iter().map(|w| w.val).collect();
+        let wire_classes: Vec<Vec<CellRef>> = self.wires.into_iter().map(|w| w.cells).collect();
+        PqTrace {
+            num_slots,
+            blake3_rows: self.blake3_rows,
+            ternary_rows: self.ternary_rows,
+            slot_pack_rows: self.slot_pack_rows,
+            slot_dot_rows: self.slot_dot_rows,
+            slot_dot_chunks: all_chunks,
+            tail_dot_rows: self.tail_dot_rows,
+            ext2_fold_rows: self.ext2_fold_rows,
+            ext2_mul_rows: self.ext2_mul_rows,
+            weight_crt_rows: self.weight_crt_rows,
+            pack_4x29_rows: self.pack_4x29_rows,
+            mul_rows: self.mul_rows,
+            add_sub_rows: self.add_sub_rows,
+            keccak_rows: self.keccak_rows,
+            xor_rows: self.xor_rows,
+            pair_pack_rows: self.pair_pack_rows,
+            word_check_rows: self.word_check_rows,
+            golomb_step_rows: self.golomb_step_rows,
+            fixed_public: self.fixed_public,
+            public_values: self.public_values,
+            wire_classes,
+            wire_values,
+            terminal_equations: self.terminal_equations,
+        }
+    }
+}
+
+static GLOBAL_WEIGHT_CRT: std::sync::OnceLock<WeightCrtTable> = std::sync::OnceLock::new();
+
+pub fn build_stage_b_trace(
+    slots: &[SlotInput],
+    stage_a: &StageATranscriptInput,
+    zeta_1: &[Fp64Ext2],
+    zeta_2: &[Fp64Ext2],
+) -> PqTrace {
+    let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
+    build_stage_b_trace_with_wcrt(wcrt, slots, stage_a, zeta_1, zeta_2)
+}
+
+/// Builds the full Stage-B `PqTrace` binding:
+/// 1. All `N` client `BLAKE3` Fiat-Shamir checks (`7` FS blocks + `2` XOF blocks/slot)
+///    + deterministic 24-weight sparse ternary `c_i` check (`TernaryFsDerive`)
+///    + canonical `h_lat,i < p` + 62-bit `W_packed` (`SlotPack62`).
+/// 2. Factored $\hat{W}_{\text{Flock}}(\boldsymbol{\zeta}_1), \hat{W}_{\text{Flock}}(\boldsymbol{\zeta}_2)$
+///    over `K_active = 65` (`Fp64SlotDot` x 4 + `Fp64TailDot` x 1 + `Fp64Ext2Fold` $\log_2 N$-level slot tree),
+///    asserting equality to Stage-A's public `(y_1, y_2)`.
+/// 3. Typed-table `akita-verifier` replay over `Keccak` Spongefish (`KeccakF1600`,
+///    `Word64Xor`) + `Fp64PseudoMersenneMul` + `Fp64ModAddSub`, asserting equality
+///    to `stage_a.akita_terminal_claim`.
+pub fn build_stage_b_trace_with_wcrt(
+    wcrt: &WeightCrtTable,
+    slots: &[SlotInput],
+    stage_a: &StageATranscriptInput,
+    zeta_1: &[Fp64Ext2],
+    zeta_2: &[Fp64Ext2],
+) -> PqTrace {
+    let n = slots.len();
+    assert!(n.is_power_of_two() && n > 0);
+    assert_eq!(stage_a.num_slots, n);
+    let log_n = n.trailing_zeros() as usize;
+    assert!(zeta_1.len() >= 7 + log_n && zeta_2.len() >= 7 + log_n);
+
+    let mut tb = TraceBuilder::new(wcrt);
+
+    // Public inputs: zeta_1[0..7+log_n], zeta_2[0..7+log_n], setup_digest[0..4], y1, y2, transcript_seed, terminal_claim
+    let z1_wires: Vec<[WireId; 2]> = zeta_1[..7 + log_n]
+        .iter()
+        .map(|z| [tb.pub_input(F128::new(z.c0, 0)), tb.pub_input(F128::new(z.c1, 0))])
+        .collect();
+    let z2_wires: Vec<[WireId; 2]> = zeta_2[..7 + log_n]
+        .iter()
+        .map(|z| [tb.pub_input(F128::new(z.c0, 0)), tb.pub_input(F128::new(z.c1, 0))])
+        .collect();
+
+    let setup_w0 = tb.pub_input(F128::new(
+        stage_a.setup_commitment_digest[0],
+        stage_a.setup_commitment_digest[1],
+    ));
+    let setup_w1 = tb.pub_input(F128::new(
+        stage_a.setup_commitment_digest[2],
+        stage_a.setup_commitment_digest[3],
+    ));
+    let y1_pub = tb.pub_input(F128::new(stage_a.y1.c0, stage_a.y1.c1));
+    let y2_pub = tb.pub_input(F128::new(stage_a.y2.c0, stage_a.y2.c1));
+    let seed_w0 = tb.pub_input(F128::new(
+        u64::from_le_bytes(stage_a.transcript_seed[0..8].try_into().unwrap()),
+        u64::from_le_bytes(stage_a.transcript_seed[8..16].try_into().unwrap()),
+    ));
+    let seed_w1 = tb.pub_input(F128::new(
+        u64::from_le_bytes(stage_a.transcript_seed[16..24].try_into().unwrap()),
+        u64::from_le_bytes(stage_a.transcript_seed[24..32].try_into().unwrap()),
+    ));
+    let term_pub = tb.pub_input(F128::new(
+        stage_a.akita_terminal_claim[0],
+        stage_a.akita_terminal_claim[1],
+    ));
+
+    let zero_w = tb.pub_const(F128::ZERO);
+    let one_w = tb.pub_const(F128::ONE);
+
+    // Precompute eq_word_1[0..128], eq_word_2[0..128] in F_{p^2} via binary tree over word vars [0..7]
+    let compute_eq_word_wires = |tb: &mut TraceBuilder<'_>, z_vars: &[[WireId; 2]]| -> Vec<[WireId; 2]> {
+        let mut cur = vec![[one_w, zero_w]];
+        for &r in z_vars {
+            let one_minus_r = tb.emit_ext2_sub([one_w, zero_w], r);
+            let mut next = vec![[zero_w, zero_w]; cur.len() * 2];
+            let half = cur.len();
+            for j in 0..half {
+                next[j] = tb.emit_ext2_mul(cur[j], one_minus_r);
+                next[j + half] = tb.emit_ext2_mul(cur[j], r);
+            }
+            cur = next;
+        }
+        cur
+    };
+    let eq_word_1 = compute_eq_word_wires(&mut tb, &z1_wires[0..7]);
+    let eq_word_2 = compute_eq_word_wires(&mut tb, &z2_wires[0..7]);
+
+    let iv_0 = tb.pub_const(F128::new(
+        (hash::BLAKE3_IV[0] as u64) | ((hash::BLAKE3_IV[1] as u64) << 32),
+        (hash::BLAKE3_IV[2] as u64) | ((hash::BLAKE3_IV[3] as u64) << 32),
+    ));
+    let iv_1 = tb.pub_const(F128::new(
+        (hash::BLAKE3_IV[4] as u64) | ((hash::BLAKE3_IV[5] as u64) << 32),
+        (hash::BLAKE3_IV[6] as u64) | ((hash::BLAKE3_IV[7] as u64) << 32),
+    ));
+    let domain_chal_w = tb.pub_const(F128::new(
+        u64::from_le_bytes(DOMAIN_CHAL[0..8].try_into().unwrap()),
+        u64::from_le_bytes(DOMAIN_CHAL[8..16].try_into().unwrap()),
+    ));
+
+    // Precompute CRT & 4x29 weight/bias wires across the 4 chunks (15 full 62-bit words each) + 5 tail words.
+    let native_eq1 = crate::coupling::eval_eq_word(&zeta_1[0..7].try_into().unwrap());
+    let native_eq2 = crate::coupling::eval_eq_word(&zeta_2[0..7].try_into().unwrap());
+
+    let mut chunk_wgt_crt_wires = [[[WireId(0); Fp64SlotDotTable::M_WORDS]; 4]; 2];
+    let mut chunk_wgt_mod29_wires = [[WireId(0); Fp64SlotDotTable::M_WORDS]; 2];
+    let mut chunk_bias_crt_wires = [[WireId(0); 4]; 2];
+    let mut chunk_bias_mod29_wires = [WireId(0); 2];
+
+    let chunk_precomp: [SlotDotChunkPrecomp; 2] = std::array::from_fn(|chunk| {
+        let mut w1 = [[0u64; 2]; Fp64SlotDotTable::M_WORDS];
+        let mut w2 = [[0u64; 2]; Fp64SlotDotTable::M_WORDS];
+        let mut wgt_crt = [[[0u128; 2]; Fp64SlotDotTable::M_WORDS]; 2];
+        let mut wgt_mod29 = [0u128; Fp64SlotDotTable::M_WORDS];
+
+        for m in 0..Fp64SlotDotTable::M_WORDS {
+            let k = SlotPack62Table::FULL_WORD_INDICES[chunk * Fp64SlotDotTable::M_WORDS + m];
+            w1[m] = native_eq1[k].as_pair();
+            w2[m] = native_eq2[k].as_pair();
+            let coords = [
+                eq_word_1[k][0],
+                eq_word_1[k][1],
+                eq_word_2[k][0],
+                eq_word_2[k][1],
+            ];
+            for (r, &cw) in coords.iter().enumerate() {
+                chunk_wgt_crt_wires[chunk][r][m] = tb.emit_weight_crt(cw);
+            }
+            wgt_crt[0][m] = [wcrt.eval_crt_109(w1[m][0]), wcrt.eval_crt_109(w1[m][1])];
+            wgt_crt[1][m] = [wcrt.eval_crt_109(w2[m][0]), wcrt.eval_crt_109(w2[m][1])];
+            chunk_wgt_mod29_wires[chunk][m] = tb.emit_pack_4x29(coords);
+            wgt_mod29[m] = Fp64SlotDotTable::pack_4x29([w1[m][0], w1[m][1], w2[m][0], w2[m][1]]);
+        }
+
+        let bias = Fp64SlotDotTable::compute_bias(&w1, &w2);
+        let mut b_acc = [zero_w; 4];
+        for r in 0..4 {
+            for m in 0..15 {
+                let k0 = SlotPack62Table::FULL_WORD_INDICES[chunk * Fp64SlotDotTable::M_WORDS + 2 * m];
+                let k1 = SlotPack62Table::FULL_WORD_INDICES[chunk * Fp64SlotDotTable::M_WORDS + 2 * m + 1];
+                let coord = r % 2;
+                let u = if r < 2 { eq_word_1[k0][coord] } else { eq_word_2[k0][coord] };
+                let v = if r < 2 { eq_word_1[k1][coord] } else { eq_word_2[k1][coord] };
+                let prod = tb.emit_mul(u, v);
+                b_acc[r] = tb.emit_add_sub(b_acc[r], prod, false);
+            }
+            chunk_bias_crt_wires[chunk][r] = tb.emit_weight_crt(b_acc[r]);
+        }
+        chunk_bias_mod29_wires[chunk] = tb.emit_pack_4x29(b_acc);
+        let bias_crt = std::array::from_fn(|r| wcrt.eval_crt_109(bias[r]));
+        let bias_mod29 = Fp64SlotDotTable::pack_4x29(bias);
+
+        SlotDotChunkPrecomp {
+            w1,
+            w2,
+            bias,
+            wgt_crt,
+            bias_crt,
+            wgt_mod29,
+            bias_mod29,
+        }
+    });
+
+    let tail_w1_nat: [[u64; 2]; 5] = std::array::from_fn(|t| {
+        native_eq1[Fp64TailDotTable::TAIL_INDICES[t]].as_pair()
+    });
+    let tail_w2_nat: [[u64; 2]; 5] = std::array::from_fn(|t| {
+        native_eq2[Fp64TailDotTable::TAIL_INDICES[t]].as_pair()
+    });
+    let tail_w1_wires: [WireId; 5] = std::array::from_fn(|t| {
+        let k = Fp64TailDotTable::TAIL_INDICES[t];
+        tb.emit_pair_pack(eq_word_1[k][0], eq_word_1[k][1])
+    });
+    let tail_w2_wires: [WireId; 5] = std::array::from_fn(|t| {
+        let k = Fp64TailDotTable::TAIL_INDICES[t];
+        tb.emit_pair_pack(eq_word_2[k][0], eq_word_2[k][1])
+    });
+
+    let mut slot_evals_1: Vec<WireId> = Vec::with_capacity(n);
+    let mut slot_evals_2: Vec<WireId> = Vec::with_capacity(n);
+
+    // 1. Per-slot client FS + Ternary + SlotPack62 + Fp64SlotDot x 4 + Fp64TailDot x 1
+    for slot in slots {
+        let mut preimage448 = [0u8; 448];
+        let pre438 = fs_preimage(&slot.pub_inputs, &slot.h_lat);
+        preimage448[0..438].copy_from_slice(&pre438);
+        let msg_wires: [WireId; 28] = std::array::from_fn(|w| {
+            let b = w * 16;
+            let lo = u64::from_le_bytes(preimage448[b..b + 8].try_into().unwrap());
+            let hi = u64::from_le_bytes(preimage448[b + 8..b + 16].try_into().unwrap());
+            tb.new_wire(F128::new(lo, hi))
+        });
+
+        // 7 BLAKE3 FS blocks
+        let mut cv = [iv_0, iv_1];
+        for blk in 0..7 {
+            let m: [WireId; 4] = std::array::from_fn(|j| msg_wires[blk * 4 + j]);
+            let block_len = if blk < 6 { 64 } else { 54 };
+            let flags = match blk {
+                0 => 1u32,      // CHUNK_START
+                6 => 2u32 | 8,  // CHUNK_END | ROOT
+                _ => 0u32,
+            };
+            let (out_lo, _) = tb.emit_blake3_block(cv, m, 0, block_len, flags);
+            cv = out_lo;
+        }
+        let h_fs_wires = cv;
+
+        // 2 BLAKE3-XOF blocks for c_i
+        let xof_m = [domain_chal_w, h_fs_wires[0], h_fs_wires[1], zero_w];
+        let (xof0_lo, xof0_hi) = tb.emit_blake3_block([iv_0, iv_1], xof_m, 0, 48, 1 | 2 | 8);
+        let (xof1_lo, xof1_hi) = tb.emit_blake3_block([iv_0, iv_1], xof_m, 1, 48, 1 | 2 | 8);
+
+        let xof_7_wires = [
+            xof0_lo[0],
+            xof0_lo[1],
+            xof0_hi[0],
+            xof0_hi[1],
+            xof1_lo[0],
+            xof1_lo[1],
+            xof1_hi[0],
+        ];
+        let mut xof_bytes = [0u8; 112];
+        let h_fs = compute_fs_hash(&slot.pub_inputs, &slot.h_lat);
+        {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(DOMAIN_CHAL);
+            hasher.update(&h_fs);
+            hasher.finalize_xof().fill(&mut xof_bytes);
+        }
+        let c_packed = TernaryFsDeriveTable::pack_trits_62(&slot.c_trits);
+        let tern_row = tb.ternary_rows.len();
+        tb.ternary_rows.push(TernaryRowData { xof_bytes });
+        for i in 0..7 {
+            tb.bind_gate(xof_7_wires[i], TableKind::TernaryFsDerive, tern_row, i);
+        }
+        let chal_w0 = tb.new_wire(F128::new(c_packed[0], c_packed[1]));
+        let chal_w1 = tb.new_wire(F128::new(c_packed[2], 0));
+        tb.bind_gate(chal_w0, TableKind::TernaryFsDerive, tern_row, 7);
+        tb.bind_gate(chal_w1, TableKind::TernaryFsDerive, tern_row, 8);
+
+        // SlotPack62
+        let hdr_val = (slot.slot_valid as u64)
+            | ((slot.is_dummy_noop as u64) << 1)
+            | ((PROTOCOL_VERSION as u64) << 2);
+        let hdr_w = tb.new_wire(F128::new(hdr_val, 0));
+        let zd0 = tb.new_wire(F128::new(
+            u64::from_le_bytes(slot.z_digest[0..8].try_into().unwrap()),
+            u64::from_le_bytes(slot.z_digest[8..16].try_into().unwrap()),
+        ));
+        let zd1 = tb.new_wire(F128::new(
+            u64::from_le_bytes(slot.z_digest[16..24].try_into().unwrap()),
+            u64::from_le_bytes(slot.z_digest[24..32].try_into().unwrap()),
+        ));
+
+        let pack_row = tb.slot_pack_rows.len();
+        tb.slot_pack_rows.push(SlotPackRowData {
+            fs_preimage: preimage448,
+            header: hdr_val,
+            c_trits: slot.c_trits,
+            z_digest: slot.z_digest,
+        });
+        for i in 0..28 {
+            tb.bind_gate(msg_wires[i], TableKind::SlotPack62, pack_row, i);
+        }
+        tb.bind_gate(hdr_w, TableKind::SlotPack62, pack_row, 28);
+        tb.bind_gate(chal_w0, TableKind::SlotPack62, pack_row, 29);
+        tb.bind_gate(chal_w1, TableKind::SlotPack62, pack_row, 30);
+        tb.bind_gate(zd0, TableKind::SlotPack62, pack_row, 31);
+        tb.bind_gate(zd1, TableKind::SlotPack62, pack_row, 32);
+
+        let slot_words = slot.pack_words().expect("valid canonical slot");
+        let mut w_chunk_wires = [[WireId(0); Fp64SlotDotTable::PACKED_W_WORDS]; 2];
+        for chunk in 0..2 {
+            for j in 0..Fp64SlotDotTable::PACKED_W_WORDS {
+                let p0 = chunk * Fp64SlotDotTable::M_WORDS + 2 * j;
+                let lo = slot_words[SlotPack62Table::FULL_WORD_INDICES[p0]];
+                let hi = slot_words[SlotPack62Table::FULL_WORD_INDICES[p0 + 1]];
+                let wire = tb.new_wire(F128::new(lo, hi));
+                tb.bind_gate(
+                    wire,
+                    TableKind::SlotPack62,
+                    pack_row,
+                    SlotPack62Table::OUT_WORD_START + chunk * Fp64SlotDotTable::PACKED_W_WORDS + j,
+                );
+                w_chunk_wires[chunk][j] = wire;
+            }
+        }
+        let tail_vals: [u64; 5] =
+            std::array::from_fn(|t| slot_words[Fp64TailDotTable::TAIL_INDICES[t]]);
+        let tail_packed = Fp64TailDotTable::pack_tail_words(tail_vals);
+        let w_tail_wire = tb.new_wire(F128::new(tail_packed as u64, (tail_packed >> 64) as u64));
+        tb.bind_gate(
+            w_tail_wire,
+            TableKind::SlotPack62,
+            pack_row,
+            SlotPack62Table::OUT_WORD_START + 30,
+        );
+
+        // 2 Fp64SlotDot chunks chaining acc_in -> acc_out
+        let mut acc_nat = [[0u64; 2]; 2];
+        let mut acc_wires = [zero_w, zero_w];
+        for chunk in 0..2 {
+            let w_slice: [u64; Fp64SlotDotTable::M_WORDS] = std::array::from_fn(|m| {
+                slot_words[SlotPack62Table::FULL_WORD_INDICES[chunk * Fp64SlotDotTable::M_WORDS + m]]
+            });
+            let (_, _, next_acc) = Fp64SlotDotTable::advice(
+                &w_slice,
+                &chunk_precomp[chunk].w1,
+                &chunk_precomp[chunk].w2,
+                &acc_nat,
+            );
+            let dot_row = tb.slot_dot_rows.len();
+            tb.slot_dot_rows.push(SlotDotRowData {
+                chunk: chunk as u32,
+                w: w_slice,
+                acc_in: acc_nat,
+            });
+            for j in 0..Fp64SlotDotTable::PACKED_W_WORDS {
+                tb.bind_gate(w_chunk_wires[chunk][j], TableKind::Fp64SlotDot, dot_row, j);
+            }
+            for r in 0..4 {
+                for m in 0..Fp64SlotDotTable::M_WORDS {
+                    tb.bind_gate(
+                        chunk_wgt_crt_wires[chunk][r][m],
+                        TableKind::Fp64SlotDot,
+                        dot_row,
+                        Fp64SlotDotTable::WGT_CRT_START + r * Fp64SlotDotTable::M_WORDS + m,
+                    );
+                }
+            }
+            for m in 0..Fp64SlotDotTable::M_WORDS {
+                tb.bind_gate(
+                    chunk_wgt_mod29_wires[chunk][m],
+                    TableKind::Fp64SlotDot,
+                    dot_row,
+                    Fp64SlotDotTable::WGT_MOD29_START + m,
+                );
+            }
+            tb.bind_gate(
+                acc_wires[0],
+                TableKind::Fp64SlotDot,
+                dot_row,
+                Fp64SlotDotTable::ACC_IN_START,
+            );
+            tb.bind_gate(
+                acc_wires[1],
+                TableKind::Fp64SlotDot,
+                dot_row,
+                Fp64SlotDotTable::ACC_IN_START + 1,
+            );
+            for r in 0..4 {
+                tb.bind_gate(
+                    chunk_bias_crt_wires[chunk][r],
+                    TableKind::Fp64SlotDot,
+                    dot_row,
+                    Fp64SlotDotTable::BIAS_CRT_START + r,
+                );
+            }
+            tb.bind_gate(
+                chunk_bias_mod29_wires[chunk],
+                TableKind::Fp64SlotDot,
+                dot_row,
+                Fp64SlotDotTable::BIAS_MOD29_WORD,
+            );
+
+            let out0 = tb.new_wire(F128::new(next_acc[0][0], next_acc[0][1]));
+            let out1 = tb.new_wire(F128::new(next_acc[1][0], next_acc[1][1]));
+            tb.bind_gate(
+                out0,
+                TableKind::Fp64SlotDot,
+                dot_row,
+                Fp64SlotDotTable::ACC_OUT_START,
+            );
+            tb.bind_gate(
+                out1,
+                TableKind::Fp64SlotDot,
+                dot_row,
+                Fp64SlotDotTable::ACC_OUT_START + 1,
+            );
+            acc_nat = next_acc;
+            acc_wires = [out0, out1];
+        }
+
+        // Final 5-word Fp64TailDot row -> packed (z1, z2) slot evals
+        let (_, final_acc) =
+            Fp64TailDotTable::advice(tail_vals, &tail_w1_nat, &tail_w2_nat, &acc_nat);
+        let tail_row = tb.tail_dot_rows.len();
+        tb.tail_dot_rows.push(TailDotRowData {
+            w: tail_vals,
+            w1: tail_w1_nat,
+            w2: tail_w2_nat,
+            acc_in: acc_nat,
+        });
+        tb.bind_gate(w_tail_wire, TableKind::Fp64TailDot, tail_row, 0);
+        for t in 0..5 {
+            tb.bind_gate(
+                tail_w1_wires[t],
+                TableKind::Fp64TailDot,
+                tail_row,
+                Fp64TailDotTable::W1_START + t,
+            );
+            tb.bind_gate(
+                tail_w2_wires[t],
+                TableKind::Fp64TailDot,
+                tail_row,
+                Fp64TailDotTable::W2_START + t,
+            );
+        }
+        tb.bind_gate(
+            acc_wires[0],
+            TableKind::Fp64TailDot,
+            tail_row,
+            Fp64TailDotTable::ACC_IN_START,
+        );
+        tb.bind_gate(
+            acc_wires[1],
+            TableKind::Fp64TailDot,
+            tail_row,
+            Fp64TailDotTable::ACC_IN_START + 1,
+        );
+        let eval1 = tb.new_wire(F128::new(final_acc[0][0], final_acc[0][1]));
+        let eval2 = tb.new_wire(F128::new(final_acc[1][0], final_acc[1][1]));
+        tb.bind_gate(
+            eval1,
+            TableKind::Fp64TailDot,
+            tail_row,
+            Fp64TailDotTable::ACC_OUT_START,
+        );
+        tb.bind_gate(
+            eval2,
+            TableKind::Fp64TailDot,
+            tail_row,
+            Fp64TailDotTable::ACC_OUT_START + 1,
+        );
+        slot_evals_1.push(eval1);
+        slot_evals_2.push(eval2);
+    }
+
+    // 2. log_n-level F_{p^2} slot folding tree via 1-row Fp64Ext2Fold
+    let mut cur1 = slot_evals_1;
+    let mut cur2 = slot_evals_2;
+    for level in 0..log_n {
+        let r1 = tb.emit_pair_pack(z1_wires[7 + level][0], z1_wires[7 + level][1]);
+        let r2 = tb.emit_pair_pack(z2_wires[7 + level][0], z2_wires[7 + level][1]);
+        let half = cur1.len() / 2;
+        let mut next1 = Vec::with_capacity(half);
+        let mut next2 = Vec::with_capacity(half);
+        for j in 0..half {
+            next1.push(tb.emit_ext2_fold(cur1[2 * j], cur1[2 * j + 1], r1));
+            next2.push(tb.emit_ext2_fold(cur2[2 * j], cur2[2 * j + 1], r2));
+        }
+        cur1 = next1;
+        cur2 = next2;
+    }
+
+    // Enforce slot tree outputs == Stage-A public (y1, y2) AND bind them to Akita block 0!
+    let y1_eval = cur1[0];
+    let y2_eval = cur2[0];
+    tb.assert_eq_public(y1_eval, y1_pub);
+    tb.assert_eq_public(y2_eval, y2_pub);
+
+    // 3. Replay Akita Spongefish & verifier arithmetic (`KeccakF1600`, `Word64Xor`, `Mul`, `AddSub`)
+    let mut k_state = [zero_w; 13];
+    let mut last_mul = zero_w;
+    let mut last_add = zero_w;
+    for (step_idx, step) in stage_a.akita_steps.iter().enumerate() {
+        // Absorb 17 u64 rate words into k_state[0..9]
+        let mut abs_wires = [zero_w; 9];
+        if step_idx == 0 {
+            // Bind block 0 directly to setup_digest, y1, y2, transcript_seed!
+            abs_wires[0] = setup_w0;
+            abs_wires[1] = setup_w1;
+            abs_wires[2] = y1_eval;
+            abs_wires[3] = y2_eval;
+            abs_wires[4] = seed_w0;
+            abs_wires[5] = seed_w1;
+            for w in 6..9 {
+                let lo = step.absorb_words[2 * w];
+                let hi = if 2 * w + 1 < 17 {
+                    step.absorb_words[2 * w + 1]
+                } else {
+                    0
+                };
+                abs_wires[w] = tb.pub_input(F128::new(lo, hi));
+            }
+        } else {
+            for w in 0..9 {
+                let lo = step.absorb_words[2 * w];
+                let hi = if 2 * w + 1 < 17 {
+                    step.absorb_words[2 * w + 1]
+                } else {
+                    0
+                };
+                abs_wires[w] = tb.new_wire(F128::new(lo, hi));
+            }
+        }
+        for w in 0..9 {
+            k_state[w] = tb.emit_xor(k_state[w], abs_wires[w]);
+        }
+        k_state = tb.emit_keccak(&k_state);
+
+        // Replay verifier field multiplications & additions
+        for &(a, b) in &step.mul_pairs {
+            let aw = tb.new_wire(F128::new(a, 0));
+            let bw = tb.new_wire(F128::new(b, 0));
+            last_mul = tb.emit_mul(aw, bw);
+        }
+        for &(a, b, is_sub) in &step.add_pairs {
+            let aw = tb.new_wire(F128::new(a, 0));
+            let bw = tb.new_wire(F128::new(b, 0));
+            last_add = tb.emit_add_sub(aw, bw, is_sub);
+        }
+    }
+
+    // Bind Akita terminal Keccak state & field ops to public akita_terminal_claim
+    let pair_term = tb.emit_pair_pack(last_mul, last_add);
+    let term_chk = tb.emit_xor(k_state[0], pair_term);
+    tb.assert_eq_public(term_chk, term_pub);
+
+    let _ = (CHALLENGE_HAMMING_WEIGHT, SLOT_K_ACTIVE);
+    tb.finish(n, chunk_precomp.to_vec())
+}

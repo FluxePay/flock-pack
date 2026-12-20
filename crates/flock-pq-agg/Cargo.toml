@@ -1,0 +1,50 @@
+[package]
+name = "flock-pq-agg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Stage-B typed boolean tables, akita-verifier circuit, and W_w coupling for SPEC-PQ-FLUXE-AGG"
+
+[features]
+default = []
+gpu = ["flock-cuda-ffi/gpu"]
+
+[dependencies]
+flock-core = { path = "../flock-core" }
+flock-field = { workspace = true }
+flock-hash = { workspace = true }
+flock-prover = { path = "../flock-prover" }
+flock-transcript = { workspace = true }
+flock-cuda-ffi = { path = "../flock-cuda-ffi", optional = true }
+bincode.workspace = true
+blake3.workspace = true
+keccak = "0.1.6"
+mimalloc = "0.1"
+num-bigint = "0.4.8"
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Stage-A & Akita verifier types (strictly one-way DAG: fluxe-pq-client <- fluxe-akita-agg <- flock-pack)
+pq-wire = { path = "../../../fluxe-pq-client/crates/pq-wire" }
+pq-ring = { path = "../../../fluxe-pq-client/crates/pq-ring" }
+fluxe-batch-statement = { path = "../../../fluxe-akita-agg/crates/fluxe-batch-statement" }
+fluxe-stage-a-prover = { path = "../../../fluxe-akita-agg/crates/fluxe-stage-a-prover" }
+akita-algebra = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-algebra", default-features = false, features = ["parallel"] }
+akita-challenges = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-challenges", default-features = false, features = ["transcript-keccak"] }
+akita-config = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-config", default-features = false, features = ["transcript-keccak"] }
+akita-error = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-error" }
+akita-params = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-params", default-features = false, features = ["parallel", "transcript-keccak"] }
+akita-serialization = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-serialization" }
+akita-transcript = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-transcript", default-features = false, features = ["transcript-keccak", "logging-transcript"] }
+akita-types = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-types", default-features = false, features = ["parallel", "transcript-keccak"] }
+akita-verifier = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-verifier", default-features = false, features = ["parallel", "transcript-keccak"] }
+jolt-field = { version = "=0.1.0", git = "https://github.com/a16z/jolt", rev = "25d87ba68bde9f4a85ac986f5487b2e7b7db2699", default-features = false, features = ["asm", "solinas", "parallel"] }
+jolt-transcript = { version = "=0.1.0", git = "https://github.com/a16z/jolt", rev = "25d87ba68bde9f4a85ac986f5487b2e7b7db2699", default-features = false }
+spongefish = { version = "0.8.0", default-features = false, features = ["keccak"] }
+
+[dev-dependencies]
+pq-lnps-zk = { path = "../../../fluxe-pq-client/crates/pq-lnps-zk" }
+
+[lints]
+workspace = true

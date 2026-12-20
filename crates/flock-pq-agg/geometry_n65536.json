@@ -1,0 +1,164 @@
+{
+  "capacity": 1048576,
+  "committed_words": 536870912,
+  "copy_cells": 536870912,
+  "copy_classes": 5904687,
+  "dense_words": 506820844,
+  "dense_m": 36,
+  "miller_terms": 0,
+  "mixed": false,
+  "n": 65536,
+  "operations": 1054856,
+  "padded_bits": 68719476736,
+  "public_words": 128,
+  "separate_g1": false,
+  "tables": [
+    {
+      "kind": "Fp64SlotDot",
+      "operations": 131072,
+      "pack": 1,
+      "ports": 174,
+      "rows": 131072,
+      "useful_bits": 391728,
+      "width": 524288
+    },
+    {
+      "kind": "Fp64TailDot",
+      "operations": 65536,
+      "pack": 1,
+      "ports": 15,
+      "rows": 65536,
+      "useful_bits": 35053,
+      "width": 65536
+    },
+    {
+      "kind": "KeccakF1600",
+      "operations": 64,
+      "pack": 1,
+      "ports": 26,
+      "rows": 64,
+      "useful_bits": 57088,
+      "width": 65536
+    },
+    {
+      "kind": "Fp64Ext2Fold",
+      "operations": 131070,
+      "pack": 1,
+      "ports": 4,
+      "rows": 131070,
+      "useful_bits": 20384,
+      "width": 32768
+    },
+    {
+      "kind": "Fp64Ext2Mul",
+      "operations": 0,
+      "pack": 1,
+      "ports": 6,
+      "rows": 0,
+      "useful_bits": 19654,
+      "width": 32768
+    },
+    {
+      "kind": "Blake3",
+      "operations": 589824,
+      "pack": 1,
+      "ports": 11,
+      "rows": 589824,
+      "useful_bits": 11707,
+      "width": 16384
+    },
+    {
+      "kind": "TernaryFsDerive",
+      "operations": 65536,
+      "pack": 1,
+      "ports": 9,
+      "rows": 65536,
+      "useful_bits": 13410,
+      "width": 16384
+    },
+    {
+      "kind": "SlotPack62",
+      "operations": 65536,
+      "pack": 1,
+      "ports": 64,
+      "rows": 65536,
+      "useful_bits": 10442,
+      "width": 16384
+    },
+    {
+      "kind": "Fp64PseudoMersenneMul",
+      "operations": 1964,
+      "pack": 1,
+      "ports": 3,
+      "rows": 1964,
+      "useful_bits": 6638,
+      "width": 8192
+    },
+    {
+      "kind": "GolombStep",
+      "operations": 0,
+      "pack": 1,
+      "ports": 4,
+      "rows": 0,
+      "useful_bits": 2490,
+      "width": 4096
+    },
+    {
+      "kind": "WeightCrt",
+      "operations": 248,
+      "pack": 1,
+      "ports": 2,
+      "rows": 248,
+      "useful_bits": 1152,
+      "width": 2048
+    },
+    {
+      "kind": "Pack4x29",
+      "operations": 62,
+      "pack": 1,
+      "ports": 5,
+      "rows": 62,
+      "useful_bits": 641,
+      "width": 1024
+    },
+    {
+      "kind": "Fp64ModAddSub",
+      "operations": 3324,
+      "pack": 1,
+      "ports": 4,
+      "rows": 3324,
+      "useful_bits": 968,
+      "width": 1024
+    },
+    {
+      "kind": "Word64Check",
+      "operations": 0,
+      "pack": 1,
+      "ports": 3,
+      "rows": 0,
+      "useful_bits": 836,
+      "width": 1024
+    },
+    {
+      "kind": "Word64Xor",
+      "operations": 577,
+      "pack": 1,
+      "ports": 3,
+      "rows": 577,
+      "useful_bits": 385,
+      "width": 512
+    },
+    {
+      "kind": "PairPack64",
+      "operations": 43,
+      "pack": 1,
+      "ports": 3,
+      "rows": 43,
+      "useful_bits": 385,
+      "width": 512
+    }
+  ],
+  "terminal_equations": 3,
+  "width_sum": 788480,
+  "wired_cells": 34427849
+}
