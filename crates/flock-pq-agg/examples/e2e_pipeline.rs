@@ -245,13 +245,15 @@ fn run_pipeline(n: usize, path: PathBuf, use_gpu: bool) {
         (bundle_b, t_stage_b)
     };
     drop(prepared);
+    let stage_b_proof_bytes = bincode::serialized_size(&(&bundle_b.proof, &bundle_b.commitment)).unwrap_or(0);
 
     // ---- Outer verify (verifier rebuilds circuit + public values from the statement) ----
     let (_, vt) = verify_stage_b(&tables, &st, &bundle_b).expect("outer flock-pack verify");
     println!(
-        "[verify] Ok(()) rebuild={:.3}s flock_verify={:.3}ms",
+        "[verify] Ok(()) rebuild={:.3}s flock_verify={:.3}ms | Stage-B proof={} B",
         vt.rebuild_ns as f64 / 1e9,
-        vt.flock_verify_ns as f64 / 1e6
+        vt.flock_verify_ns as f64 / 1e6,
+        stage_b_proof_bytes
     );
     println!(
         "[e2e {} N={n}] Stage-A + Stage-B = {:.3}s (excl. client-proof sanitize {t_sanitize:.3}s) | peak RSS {} MiB",
