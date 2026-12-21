@@ -283,20 +283,60 @@ pub(crate) fn verify_stage_a_sumchecks_circuit(
     let v_sc1 = ks.receive_ext2_group(tb, proof_bytes, 1)[0];
 
     let eq_sc1 = eval_eq_circuit(tb, &tau_sc1, &r_sc1);
-    let eq_r_local = build_eq_table_circuit(tb, &r_sc1[..layout.local_vars]);
+    // Compute tag indicator sums over `layout.local_tags` via dyadic interval decomposition
+    // (O(log(2^14) * num_runs) ~ 150 Ext2Muls instead of 32,768 for a full 2^14 eq table!).
+    let r_loc = &r_sc1[..layout.local_vars];
+    let one_m_r_loc: Vec<CircuitExt2> = r_loc.iter().map(|&ri| CircuitExt2::sub(tb, one_c, ri)).collect();
+    let eval_dyadic_eq = |tb: &mut TraceBuilder<'_>, base: usize, low_bits: usize| -> CircuitExt2 {
+        let mut prod = one_c;
+        let idx = base >> low_bits;
+        for bit in 0..(r_loc.len() - low_bits) {
+            let factor = if (idx >> bit) & 1 == 1 {
+                r_loc[low_bits + bit]
+            } else {
+                one_m_r_loc[low_bits + bit]
+            };
+            prod = CircuitExt2::mul(tb, prod, factor);
+        }
+        prod
+    };
     let mut s_zero_loc = zero_c;
     let mut s_trit_loc = zero_c;
     let mut s_bit2_loc = zero_c;
     let mut s_bit4_loc = zero_c;
-    for (k, &tag) in layout.local_tags.iter().enumerate() {
-        let w = eq_r_local[k];
-        match tag {
-            LocalConstraintTag::None => {}
-            LocalConstraintTag::Zero => s_zero_loc = CircuitExt2::add(tb, s_zero_loc, w),
-            LocalConstraintTag::Trit => s_trit_loc = CircuitExt2::add(tb, s_trit_loc, w),
-            LocalConstraintTag::Bit2 => s_bit2_loc = CircuitExt2::add(tb, s_bit2_loc, w),
-            LocalConstraintTag::Bit4 => s_bit4_loc = CircuitExt2::add(tb, s_bit4_loc, w),
+    let mut pos = 0usize;
+    let tags_len = layout.local_tags.len();
+    while pos < tags_len {
+        let tag = layout.local_tags[pos];
+        let mut end = pos + 1;
+        while end < tags_len && layout.local_tags[end] == tag {
+            end += 1;
         }
+        if tag != LocalConstraintTag::None {
+            let mut cur = pos;
+            let mut run_sum = zero_c;
+            while cur < end {
+                let mut b = if cur == 0 {
+                    layout.local_vars
+                } else {
+                    cur.trailing_zeros() as usize
+                };
+                while (1usize << b) > (end - cur) {
+                    b -= 1;
+                }
+                let term = eval_dyadic_eq(tb, cur, b);
+                run_sum = CircuitExt2::add(tb, run_sum, term);
+                cur += 1usize << b;
+            }
+            match tag {
+                LocalConstraintTag::None => {}
+                LocalConstraintTag::Zero => s_zero_loc = CircuitExt2::add(tb, s_zero_loc, run_sum),
+                LocalConstraintTag::Trit => s_trit_loc = CircuitExt2::add(tb, s_trit_loc, run_sum),
+                LocalConstraintTag::Bit2 => s_bit2_loc = CircuitExt2::add(tb, s_bit2_loc, run_sum),
+                LocalConstraintTag::Bit4 => s_bit4_loc = CircuitExt2::add(tb, s_bit4_loc, run_sum),
+            }
+        }
+        pos = end;
     }
     let mut i_pad_zero = one_c;
     for &rp in &r_sc1[layout.active_nv..] {
@@ -618,27 +658,28 @@ pub(crate) fn verify_stage_a_sumchecks_circuit(
         wl_eval = CircuitExt2::add(tb, wl_eval, term);
     }
 
-    // w_ca_eval, w_ua_eval via 10 Karatsuba ring products (1 per row) dotted with P_rho
+    // w_ca_eval, w_ua_eval: linearly combine all 10 `eq_u_row`s first, then run 1 Karatsuba ring product!
     let mut w_ca_eval = zero_c;
     let eq_ra_64: [CircuitExt2; 64] = std::array::from_fn(|a| eq_ra[a]);
     for a in 0..CHALLENGE_TRITS {
         let term = CircuitExt2::mul(tb, eq_ra[a], eq_local4[BatchLayout::OFF_C + a]);
         w_ca_eval = CircuitExt2::add(tb, w_ca_eval, term);
     }
-    let mut w_ua_eval = zero_c;
+    let mut u_comb = [zero_c; 64];
     for row in 0..CLIENT_CM_RANK {
         let r_row = rho_pows[alpha_cm_base + row * RING_DEGREE];
-        let eq_u_row: [CircuitExt2; 64] =
-            std::array::from_fn(|b| eq_local4[BatchLayout::OFF_U + row * RING_DEGREE + b]);
-        let prod_u = karatsuba_negacyclic_64(tb, &eq_ra_64, &eq_u_row);
-        let mut row_dot = zero_c;
-        for k in 0..64 {
-            let term = CircuitExt2::mul(tb, prod_u[k], p_rho[k]);
-            row_dot = CircuitExt2::add(tb, row_dot, term);
+        for b in 0..64 {
+            let t = CircuitExt2::mul(tb, r_row, eq_local4[BatchLayout::OFF_U + row * RING_DEGREE + b]);
+            u_comb[b] = CircuitExt2::add(tb, u_comb[b], t);
         }
-        let r_row_dot = CircuitExt2::mul(tb, r_row, row_dot);
-        w_ua_eval = CircuitExt2::sub(tb, w_ua_eval, r_row_dot);
     }
+    let prod_u = karatsuba_negacyclic_64(tb, &eq_ra_64, &u_comb);
+    let mut u_dot = zero_c;
+    for k in 0..64 {
+        let term = CircuitExt2::mul(tb, prod_u[k], p_rho[k]);
+        u_dot = CircuitExt2::add(tb, u_dot, term);
+    }
+    let w_ua_eval = CircuitExt2::sub(tb, zero_c, u_dot);
 
     let mut w_zj_eval = zero_c;
     for j in 0..CLIENT_Z_LEN {

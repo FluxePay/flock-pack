@@ -9,6 +9,7 @@ use crate::akita_verifier_circuit::{
 use crate::circuit::WireId;
 use crate::sponge_circuit::{
     CircuitExt2, dot_dual_with_slot_dot, dot_many_x_shared_weights_with_slot_dot,
+    dot_public_matrix_with_ext2_slot_dot,
 };
 use akita_algebra::offset_eq::EqPairTensorWeights;
 use akita_params::{
@@ -1596,10 +1597,8 @@ pub(crate) fn evaluate_compression_oracle_circuit(
     let _ = tau1;
 
     // 1. Evaluate linear compression events (`CompressionRelationWeights` linear part):
-    // Build `CircuitTensorFamily`s or direct `CircuitEqLookup` for all linear events + map column events!
-    // Wait: we can extract exact linear event tuples using `build_compression_relation_weights_linear`:
     let mut linear_eval = ctx.zero();
-    let eq_lookup = CircuitEqLookup::new(ctx, point);
+    let mut hi_eq_lookups: BTreeMap<usize, CircuitEqLookup> = BTreeMap::new();
 
     let max_dim = row_families
         .iter()
@@ -1609,32 +1608,33 @@ pub(crate) fn evaluate_compression_oracle_circuit(
     let alpha_pows = scalar_powers_circuit(ctx, alpha, max_dim);
 
     // Helper closure for linear event `scalar * sum_{k=0..count-1} alpha^{alpha_start+k} * eq(point, phys+k)`
-    // Note `phys` is aligned to `count` (power of 2) in initial recompositions!
     let mut low_cache: BTreeMap<(usize, usize), CircuitExt2> = BTreeMap::new();
-    let eval_linear_event = |ctx: &mut AkitaCtx<'_, '_>,
-                             low_cache: &mut BTreeMap<(usize, usize), CircuitExt2>,
-                             phys_start: usize,
-                             count: usize,
-                             alpha_start: usize,
-                             scalar: CircuitExt2|
+    let eval_eq_hi_cached = |ctx: &mut AkitaCtx<'_, '_>,
+                             hi_eq_lookups: &mut BTreeMap<usize, CircuitEqLookup>,
+                             low_bits: usize,
+                             high_idx: usize|
      -> CircuitExt2 {
-        debug_assert!(count.is_power_of_two() && phys_start % count == 0);
+        if !hi_eq_lookups.contains_key(&low_bits) {
+            let lu = CircuitEqLookup::new(ctx, &point[low_bits..]);
+            hi_eq_lookups.insert(low_bits, lu);
+        }
+        hi_eq_lookups[&low_bits].eval(ctx, high_idx)
+    };
+    let get_low_val = |ctx: &mut AkitaCtx<'_, '_>,
+                       low_cache: &mut BTreeMap<(usize, usize), CircuitExt2>,
+                       alpha_start: usize,
+                       count: usize|
+     -> CircuitExt2 {
+        debug_assert!(count.is_power_of_two());
         let low_bits = count.trailing_zeros() as usize;
-        let low_val = *low_cache.entry((alpha_start, count)).or_insert_with(|| {
-            // `sum_{k=0..count-1} alpha^{alpha_start+k} * eq(point[..low_bits], k)`
-            // = `alpha^{alpha_start} * evaluate_power_sequence_mle(alpha, &point[..low_bits])`
+        *low_cache.entry((alpha_start, count)).or_insert_with(|| {
             let seq = evaluate_power_sequence_mle_circuit(ctx, alpha, &point[..low_bits]);
             ctx.mul(alpha_pows[alpha_start], seq)
-        });
-        // High part: eq(point[low_bits..], phys_start >> low_bits)
-        // We compute via `eq_eval_at_index`:
-        let high_idx = phys_start >> low_bits;
-        let eq_hi = ctx.eq_eval_at_index(&point[low_bits..], high_idx);
-        let prod = ctx.mul(low_val, eq_hi);
-        ctx.mul(scalar, prod)
+        })
     };
 
-    // Push initial recompositions (same for QuotientLift and ReducedEvaluation!):
+    // Push initial recompositions (factor `rw` and `low_val` out of `bit in 0..64`!):
+    let scalars = gadget_row_scalars::<FluxeBaseField>(64, 1);
     for rel_g in 0..relation_layout.groups.len() {
         let (group_index, plan) = relation_layout.group_compression_plan(rel_g).unwrap();
         let b_range = lp.commitment_row_range(opening_batch, group_index).unwrap();
@@ -1647,34 +1647,30 @@ pub(crate) fn evaluate_compression_oracle_circuit(
             .find_map(|(c, s)| (*c == group_index).then_some(s))
             .unwrap();
         let digit_ring_dim = stage.map().ring_dimension();
+        let low_bits = digit_ring_dim.trailing_zeros() as usize;
         let source_coeffs = plan.source_coefficients();
         let source_ring_dim = relation_layout.groups[rel_g].role_dims.d_b();
-        let scalars = gadget_row_scalars::<FluxeBaseField>(64, 1);
-        for (bit, &pwr) in scalars.iter().enumerate() {
-            let pwr_ext = ctx.from_u64(pwr.to_canonical_u64());
-            for s_row in 0..b_range.len() {
-                let rw = eq_tau1[b_range.start + s_row];
-                let neg_rw_pwr = {
-                    let t = ctx.mul(rw, pwr_ext);
-                    let z = ctx.zero();
-                    ctx.sub(z, t)
-                };
-                for c_start in (0..source_ring_dim).step_by(digit_ring_dim) {
+        for s_row in 0..b_range.len() {
+            let rw = eq_tau1[b_range.start + s_row];
+            let mut row_acc = ctx.zero();
+            for c_start in (0..source_ring_dim).step_by(digit_ring_dim) {
+                let low_val = get_low_val(ctx, &mut low_cache, c_start, digit_ring_dim);
+                let mut bit_sum = ctx.zero();
+                for (bit, &pwr) in scalars.iter().enumerate() {
                     let phys = stage.range().start
                         + bit * source_coeffs
                         + s_row * source_ring_dim
                         + c_start;
-                    let ev = eval_linear_event(
-                        ctx,
-                        &mut low_cache,
-                        phys,
-                        digit_ring_dim,
-                        c_start,
-                        neg_rw_pwr,
-                    );
-                    linear_eval = ctx.add(linear_eval, ev);
+                    let eq_hi = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, low_bits, phys >> low_bits);
+                    let pwr_w = ctx.tb.pub_const(F128::new(pwr.to_canonical_u64(), 0));
+                    let term = ctx.mul_scalar(eq_hi, pwr_w);
+                    bit_sum = ctx.add(bit_sum, term);
                 }
+                let scaled = ctx.mul(low_val, bit_sum);
+                row_acc = ctx.add(row_acc, scaled);
             }
+            let rw_term = ctx.mul(rw, row_acc);
+            linear_eval = ctx.sub(linear_eval, rw_term);
         }
     }
     let d_start = row_families
@@ -1683,37 +1679,32 @@ pub(crate) fn evaluate_compression_oracle_circuit(
         .unwrap();
     let opening_plan = relation_layout.opening_compression_plan().unwrap();
     let opening_stage = witness_layout.compression_layers().first().unwrap().h_span();
-    let scalars = gadget_row_scalars::<FluxeBaseField>(64, 1);
-    for (bit, &pwr) in scalars.iter().enumerate() {
-        let pwr_ext = ctx.from_u64(pwr.to_canonical_u64());
-        for s_row in 0..relation_layout.n_d {
-            let rw = eq_tau1[d_start + s_row];
-            let neg_rw_pwr = {
-                let t = ctx.mul(rw, pwr_ext);
-                let z = ctx.zero();
-                ctx.sub(z, t)
-            };
-            for c_start in (0..relation_layout.d_ring_dimension).step_by(opening_stage.map().ring_dimension()) {
+    let open_rd = opening_stage.map().ring_dimension();
+    let open_low_bits = open_rd.trailing_zeros() as usize;
+    for s_row in 0..relation_layout.n_d {
+        let rw = eq_tau1[d_start + s_row];
+        let mut row_acc = ctx.zero();
+        for c_start in (0..relation_layout.d_ring_dimension).step_by(open_rd) {
+            let low_val = get_low_val(ctx, &mut low_cache, c_start, open_rd);
+            let mut bit_sum = ctx.zero();
+            for (bit, &pwr) in scalars.iter().enumerate() {
                 let phys = opening_stage.range().start
                     + bit * opening_plan.source_coefficients()
                     + s_row * relation_layout.d_ring_dimension
                     + c_start;
-                let ev = eval_linear_event(
-                    ctx,
-                    &mut low_cache,
-                    phys,
-                    opening_stage.map().ring_dimension(),
-                    c_start,
-                    neg_rw_pwr,
-                );
-                linear_eval = ctx.add(linear_eval, ev);
+                let eq_hi = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, open_low_bits, phys >> open_low_bits);
+                let pwr_w = ctx.tb.pub_const(F128::new(pwr.to_canonical_u64(), 0));
+                let term = ctx.mul_scalar(eq_hi, pwr_w);
+                bit_sum = ctx.add(bit_sum, term);
             }
+            let scaled = ctx.mul(low_val, bit_sum);
+            row_acc = ctx.add(row_acc, scaled);
         }
+        let rw_term = ctx.mul(rw, row_acc);
+        linear_eval = ctx.sub(linear_eval, rw_term);
     }
 
     // 2. CompressionF / CompressionH map rows:
-    // Recomposition events on successor layers (`map_index + 1 < COMPRESSION_MAP_COUNT`) + setup map column events!
-    // Check successor recomposition for F & H (`push_recomposition`):
     let mut map_rows: Vec<(usize, akita_params::CompressionWitnessSpan, CircuitExt2)> = Vec::new();
     for (row_idx, family) in row_families.iter().enumerate() {
         match *family {
@@ -1729,7 +1720,6 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                     .unwrap()
                     .clone();
                 let rw = eq_tau1[row_idx];
-                // Push recomposition into successor layer if `map_index + 1 < COMPRESSION_MAP_COUNT`
                 if map_index + 1 < COMPRESSION_MAP_COUNT {
                     let succ = witness_layout.compression_layers()[map_index + 1]
                         .f_spans()
@@ -1739,26 +1729,23 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                     let source_ring_dim = span.map().ring_dimension();
                     let source_coeffs = span.map().output_coefficients();
                     let succ_ring_dim = succ.map().ring_dimension();
-                    let neg_rw = {
-                        let z = ctx.zero();
-                        ctx.sub(z, rw)
-                    };
-                    for (bit, &pwr) in scalars.iter().enumerate() {
-                        let pwr_ext = ctx.from_u64(pwr.to_canonical_u64());
-                        let sc = ctx.mul(neg_rw, pwr_ext);
-                        for c_start in (0..source_ring_dim).step_by(succ_ring_dim) {
+                    let succ_low_bits = succ_ring_dim.trailing_zeros() as usize;
+                    let mut row_acc = ctx.zero();
+                    for c_start in (0..source_ring_dim).step_by(succ_ring_dim) {
+                        let low_val = get_low_val(ctx, &mut low_cache, c_start, succ_ring_dim);
+                        let mut bit_sum = ctx.zero();
+                        for (bit, &pwr) in scalars.iter().enumerate() {
                             let phys = succ.range().start + bit * source_coeffs + c_start;
-                            let ev = eval_linear_event(
-                                ctx,
-                                &mut low_cache,
-                                phys,
-                                succ_ring_dim,
-                                c_start,
-                                sc,
-                            );
-                            linear_eval = ctx.add(linear_eval, ev);
+                            let eq_hi = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, succ_low_bits, phys >> succ_low_bits);
+                            let pwr_w = ctx.tb.pub_const(F128::new(pwr.to_canonical_u64(), 0));
+                            let term = ctx.mul_scalar(eq_hi, pwr_w);
+                            bit_sum = ctx.add(bit_sum, term);
                         }
+                        let scaled = ctx.mul(low_val, bit_sum);
+                        row_acc = ctx.add(row_acc, scaled);
                     }
+                    let rw_term = ctx.mul(rw, row_acc);
+                    linear_eval = ctx.sub(linear_eval, rw_term);
                 }
                 map_rows.push((map_index, span, rw));
             }
@@ -1770,26 +1757,23 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                     let source_ring_dim = span.map().ring_dimension();
                     let source_coeffs = span.map().output_coefficients();
                     let succ_ring_dim = succ.map().ring_dimension();
-                    let neg_rw = {
-                        let z = ctx.zero();
-                        ctx.sub(z, rw)
-                    };
-                    for (bit, &pwr) in scalars.iter().enumerate() {
-                        let pwr_ext = ctx.from_u64(pwr.to_canonical_u64());
-                        let sc = ctx.mul(neg_rw, pwr_ext);
-                        for c_start in (0..source_ring_dim).step_by(succ_ring_dim) {
+                    let succ_low_bits = succ_ring_dim.trailing_zeros() as usize;
+                    let mut row_acc = ctx.zero();
+                    for c_start in (0..source_ring_dim).step_by(succ_ring_dim) {
+                        let low_val = get_low_val(ctx, &mut low_cache, c_start, succ_ring_dim);
+                        let mut bit_sum = ctx.zero();
+                        for (bit, &pwr) in scalars.iter().enumerate() {
                             let phys = succ.range().start + bit * source_coeffs + c_start;
-                            let ev = eval_linear_event(
-                                ctx,
-                                &mut low_cache,
-                                phys,
-                                succ_ring_dim,
-                                c_start,
-                                sc,
-                            );
-                            linear_eval = ctx.add(linear_eval, ev);
+                            let eq_hi = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, succ_low_bits, phys >> succ_low_bits);
+                            let pwr_w = ctx.tb.pub_const(F128::new(pwr.to_canonical_u64(), 0));
+                            let term = ctx.mul_scalar(eq_hi, pwr_w);
+                            bit_sum = ctx.add(bit_sum, term);
                         }
+                        let scaled = ctx.mul(low_val, bit_sum);
+                        row_acc = ctx.add(row_acc, scaled);
                     }
+                    let rw_term = ctx.mul(rw, row_acc);
+                    linear_eval = ctx.sub(linear_eval, rw_term);
                 }
                 map_rows.push((map_index, span, rw));
             }
@@ -1801,13 +1785,6 @@ pub(crate) fn evaluate_compression_oracle_circuit(
     let mut map_eval = ctx.zero();
     match lp.ring_relation_mode {
         RingRelationMode::QuotientLift => {
-            // Note: quotient tail recomposition of `R` rows for CompressionF/CompressionH?
-            //Wait: `QuotientLift` compression weights ALSO include `evaluate_quotient_tail` on `CompressionF` / `CompressionH`?
-            // Wait: remember in `compression_relation_weights.rs:728-810`:
-            // Wait — DOES `CompressionRelationWeights` have `R` (quotient) events for CompressionF/CompressionH?!
-            // Yes, `push_column_group` pushes setup columns AND wait: what about quotient rows for CompressionF/CompressionH?
-            // Let's check `compression_relation_weights.rs:780-835` via `read_file`? Wait — remember we read 681-780 of `compression_relation_weights.rs`.
-            // Actually `push_column_group` is lines 777-810, and `push_quotient_tail` if any! Let's check when we test `QuotientLift` in `test_akita_verifier_wires_fast`!
             let mut cached_cols: Vec<(usize, usize, Vec<CircuitExt2>)> = Vec::new();
             for (_m_idx, span, rw) in map_rows {
                 let map = span.map();
@@ -1819,12 +1796,20 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                     v.clone()
                 } else {
                     let pows_rd = &alpha_pows[..rd];
-                    let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
-                    let mut v = Vec::with_capacity(iw);
-                    for col in 0..iw {
-                        let slice = &setup_wires[col * rd..(col + 1) * rd];
-                        v.push(dot_wires_ext2(ctx, slice, pows_rd));
-                    }
+                    let v = if let Some(setup_nat) = ctx.setup.get_native_slice(0, iw * rd) {
+                        let cols: Vec<Vec<u64>> = (0..iw)
+                            .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
+                            .collect();
+                        dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, pows_rd, &cols)
+                    } else {
+                        let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
+                        let mut v = Vec::with_capacity(iw);
+                        for col in 0..iw {
+                            let slice = &setup_wires[col * rd..(col + 1) * rd];
+                            v.push(dot_wires_ext2(ctx, slice, pows_rd));
+                        }
+                        v
+                    };
                     cached_cols.push((iw, rd, v.clone()));
                     v
                 };
@@ -1840,7 +1825,7 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                 let mut row_sum = ctx.zero();
                 for (j, &ce) in cols_eval.iter().enumerate() {
                     let phys = span.range().start + j * rd;
-                    let eq_hi = ctx.eq_eval_at_index(&point[low_bits..], phys >> low_bits);
+                    let eq_hi = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, low_bits, phys >> low_bits);
                     let t = ctx.mul(ce, eq_hi);
                     row_sum = ctx.add(row_sum, t);
                 }
@@ -1856,6 +1841,7 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                     *family
                 {
                     let rd = family.geometry().polynomial_modulus_dimension();
+                    let low_bits = rd.trailing_zeros() as usize;
                     let rw = eq_tau1[row_idx];
                     let denom = *denom_cache.entry(rd).or_insert_with(|| {
                         let last = ctx.mul(alpha_pows[rd - 1], alpha);
@@ -1863,17 +1849,18 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                         ctx.add(last, one)
                     });
                     let rw_denom = ctx.mul(rw, denom);
-                    let neg_rwd = {
-                        let z = ctx.zero();
-                        ctx.sub(z, rw_denom)
-                    };
+                    let low_val = get_low_val(ctx, &mut low_cache, 0, rd);
+                    let mut dig_sum = ctx.zero();
                     for (digit, &gd) in q_scalars.iter().enumerate() {
-                        let gd_ext = ctx.from_u64(gd.to_canonical_u64());
-                        let sc = ctx.mul(neg_rwd, gd_ext);
                         let phys = witness_layout.r_coefficient_index(row_idx, digit, 0, 0).unwrap();
-                        let ev = eval_linear_event(ctx, &mut low_cache, phys, rd, 0, sc);
-                        linear_eval = ctx.add(linear_eval, ev);
+                        let eq_hi = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, low_bits, phys >> low_bits);
+                        let gd_w = ctx.tb.pub_const(F128::new(gd.to_canonical_u64(), 0));
+                        let t = ctx.mul_scalar(eq_hi, gd_w);
+                        dig_sum = ctx.add(dig_sum, t);
                     }
+                    let scaled = ctx.mul(low_val, dig_sum);
+                    let term = ctx.mul(rw_denom, scaled);
+                    linear_eval = ctx.sub(linear_eval, term);
                 }
             }
         }
@@ -1893,13 +1880,21 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                 } else {
                     let coeff_bits = rd.trailing_zeros() as usize;
                     let low_eq = ctx.build_eq(&point[..coeff_bits]);
-                    let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
                     if low_off == 0 {
                         let kernel = residue_field_kernel_circuit(ctx, alpha, &low_eq);
-                        let mut aligned = Vec::with_capacity(iw);
-                        for col in 0..iw {
-                            aligned.push(dot_wires_ext2(ctx, &setup_wires[col * rd..(col + 1) * rd], &kernel));
-                        }
+                        let aligned = if let Some(setup_nat) = ctx.setup.get_native_slice(0, iw * rd) {
+                            let cols: Vec<Vec<u64>> = (0..iw)
+                                .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
+                                .collect();
+                            dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &kernel, &cols)
+                        } else {
+                            let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
+                            let mut aligned = Vec::with_capacity(iw);
+                            for col in 0..iw {
+                                aligned.push(dot_wires_ext2(ctx, &setup_wires[col * rd..(col + 1) * rd], &kernel));
+                            }
+                            aligned
+                        };
                         cached.push((iw, rd, low_off, Vec::new(), aligned.clone(), true));
                         (aligned, Vec::new())
                     } else {
@@ -1911,22 +1906,32 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                         second_eq[first_len..].copy_from_slice(&low_eq[..low_off]);
                         let k1 = residue_field_kernel_circuit(ctx, alpha, &first_eq);
                         let k2 = residue_field_kernel_circuit(ctx, alpha, &second_eq);
-                        let mut split = Vec::with_capacity(iw);
-                        for col in 0..iw {
-                            let s = &setup_wires[col * rd..(col + 1) * rd];
-                            split.push([dot_wires_ext2(ctx, s, &k1), dot_wires_ext2(ctx, s, &k2)]);
-                        }
+                        let split = if let Some(setup_nat) = ctx.setup.get_native_slice(0, iw * rd) {
+                            let cols: Vec<Vec<u64>> = (0..iw)
+                                .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
+                                .collect();
+                            let d1 = dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &k1, &cols);
+                            let d2 = dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &k2, &cols);
+                            d1.into_iter().zip(d2).map(|(a, b)| [a, b]).collect()
+                        } else {
+                            let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
+                            let mut split = Vec::with_capacity(iw);
+                            for col in 0..iw {
+                                let s = &setup_wires[col * rd..(col + 1) * rd];
+                                split.push([dot_wires_ext2(ctx, s, &k1), dot_wires_ext2(ctx, s, &k2)]);
+                            }
+                            split
+                        };
                         cached.push((iw, rd, low_off, split.clone(), Vec::new(), false));
                         (Vec::new(), split)
                     }
                 };
                 let coeff_bits = rd.trailing_zeros() as usize;
-                let high_pt = &point[coeff_bits..];
                 let mut sum = ctx.zero();
                 if low_off == 0 {
                     let base_hi = span.range().start >> coeff_bits;
                     for (col, &ce) in c_aligned.iter().enumerate() {
-                        let eq_hi = ctx.eq_eval_at_index(high_pt, base_hi + col);
+                        let eq_hi = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, coeff_bits, base_hi + col);
                         let t = ctx.mul(ce, eq_hi);
                         sum = ctx.add(sum, t);
                     }
@@ -1934,8 +1939,8 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                     for (col, &[c1, c2]) in c_split.iter().enumerate() {
                         let phys = span.range().start + col * rd;
                         let hi0 = phys >> coeff_bits;
-                        let e0 = ctx.eq_eval_at_index(high_pt, hi0);
-                        let e1 = ctx.eq_eval_at_index(high_pt, hi0 + 1);
+                        let e0 = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, coeff_bits, hi0);
+                        let e1 = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, coeff_bits, hi0 + 1);
                         let t0 = ctx.mul(c1, e0);
                         let t1 = ctx.mul(c2, e1);
                         let t = ctx.add(t0, t1);
@@ -1947,7 +1952,6 @@ pub(crate) fn evaluate_compression_oracle_circuit(
             }
         }
     }
-    let _ = eq_lookup;
     let relation_weight = ctx.add(linear_eval, map_eval);
 
     // 4. Negative binary support term:
@@ -2006,9 +2010,10 @@ pub(crate) fn evaluate_relation_matrix_circuit(
     let coeff_bits = rel_addr_geom.relation_coefficient_variable_count();
     let (coeff_point, lane_col_point) = point.split_at(coeff_bits);
 
-    // Prepare `SetupContributionGroupInputs` for every group (deterministic from schedule):
-    let mut group_inputs = Vec::with_capacity(opening_batch.num_groups());
-    for g in 0..opening_batch.num_groups() {
+    // Prepare `SetupContributionGroupInputs` in canonical `root_group_order` (matching WitnessLayout):
+    let group_order = opening_batch.root_group_order().unwrap();
+    let mut group_inputs = Vec::with_capacity(group_order.len());
+    for g in group_order {
         let g_lp = lp.group_params(opening_batch, g).unwrap();
         let glayout = opening_batch.group_layout(g).unwrap();
         group_inputs.push(SetupContributionGroupInputs {
@@ -2052,18 +2057,49 @@ pub(crate) fn evaluate_relation_matrix_circuit(
             let common_alpha_eval = evaluate_power_sequence_mle_circuit(ctx, alpha, coeff_point);
             let t1 = std::time::Instant::now();
             let w1 = ctx.tb.wires.len();
-            let structured = evaluate_lifted_structured_circuit(
-                ctx,
-                lp,
-                opening_batch,
-                &witness_layout,
-                &plan_geom_only,
-                eq_tau1,
-                lane_col_point,
-                alpha,
-                group_challenges,
-                group_openings,
-            );
+            let (structured, group_etz_opt) = if deferred_setup_claim.is_some() {
+                // Stage 3 offloads setup scan: evaluate `structured` in closed form via
+                // `eval_affine_digit_intervals_circuit` without materializing E/T/Z column tables!
+                let st = evaluate_lifted_structured_closed_form_circuit(
+                    ctx,
+                    &plan_geom_only,
+                    eq_tau1,
+                    lane_col_point,
+                    alpha,
+                    group_challenges,
+                    group_openings,
+                );
+                (st, None)
+            } else {
+                // Compute `(e_w, t_w, z_w)` ONCE per group and share across structured + direct scan!
+                let group_etz: Vec<(Vec<CircuitExt2>, Vec<CircuitExt2>, Vec<CircuitExt2>)> =
+                    (0..plan_geom_only.groups().len())
+                        .map(|g_idx| {
+                            build_group_etz_weights_lifted(
+                                ctx,
+                                &plan_geom_only,
+                                g_idx,
+                                eq_tau1,
+                                lane_col_point,
+                                alpha,
+                                false,
+                            )
+                        })
+                        .collect();
+                let st = evaluate_lifted_structured_circuit(
+                    ctx,
+                    lp,
+                    opening_batch,
+                    &witness_layout,
+                    &plan_geom_only,
+                    &group_etz,
+                    eq_tau1,
+                    alpha,
+                    group_challenges,
+                    group_openings,
+                );
+                (st, Some(group_etz))
+            };
             let w2 = ctx.tb.wires.len();
             let dt_st = t1.elapsed().as_millis();
             let q_tail = evaluate_quotient_tail_circuit(
@@ -2081,12 +2117,14 @@ pub(crate) fn evaluate_relation_matrix_circuit(
             let setup_part = if let Some(s3_claim) = deferred_setup_claim {
                 s3_claim
             } else {
+                let group_etz = group_etz_opt.as_ref().unwrap();
                 evaluate_direct_scan_lifted_circuit(
                     ctx,
                     lp,
                     opening_batch,
                     &witness_layout,
                     &plan_geom_only,
+                    group_etz,
                     eq_tau1,
                     lane_col_point,
                     alpha,
@@ -2352,8 +2390,8 @@ fn evaluate_lifted_structured_circuit(
     opening_batch: &OpeningClaimsLayout,
     witness_layout: &WitnessLayout,
     plan: &SetupContributionPlan<fluxe_batch_statement::config::FluxeExtField>,
+    group_etz: &[(Vec<CircuitExt2>, Vec<CircuitExt2>, Vec<CircuitExt2>)],
     eq_tau1: &[CircuitExt2],
-    lane_col_point: &[CircuitExt2],
     alpha: CircuitExt2,
     group_challenges: &[Vec<CircuitSparseChallenge>],
     group_openings: &[OpeningMethodCircuit],
@@ -2361,9 +2399,8 @@ fn evaluate_lifted_structured_circuit(
     let _ = (lp, opening_batch, witness_layout);
     let mut total = ctx.zero();
     for (g_idx, g) in plan.groups().iter().enumerate() {
-        let (e_w, t_w, z_w) =
-            build_group_etz_weights_lifted(ctx, plan, g_idx, eq_tau1, lane_col_point, alpha, false);
-        let chals = &group_challenges[g_idx];
+        let (e_w, t_w, z_w) = &group_etz[g_idx];
+        let chals = &group_challenges[g.group_id()];
         let d_a = g.role_dims().d_a();
         let alpha_pows_a = scalar_powers_circuit(ctx, alpha, d_a);
         let ambient_pows: Vec<CircuitExt2> = match g.opening_method() {
@@ -2473,7 +2510,7 @@ fn evaluate_lifted_structured_circuit(
 
         let mut res = et;
         if uses_et {
-            let opening_a_evals: Vec<CircuitExt2> = match &group_openings[g_idx] {
+            let opening_a_evals: Vec<CircuitExt2> = match &group_openings[g.group_id()] {
                 OpeningMethodCircuit::Packing { opening_a_evals } => opening_a_evals.clone(),
                 OpeningMethodCircuit::EvaluationTrace { multiplier } => (0..g
                     .num_positions_per_block())
@@ -2495,6 +2532,325 @@ fn evaluate_lifted_structured_circuit(
             res = ctx.add(res, cz);
         }
         total = ctx.add(total, res);
+    }
+    total
+}
+
+/// Closed-form `evaluate_structured_group` (mirroring `akita-verifier/src/setup_contribution/structured.rs:308-634`)
+/// via `eval_affine_digit_intervals_circuit`, avoiding materialization of E/T/Z column tables when Stage 3 offloads setup.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_lifted_structured_closed_form_circuit(
+    ctx: &mut AkitaCtx<'_, '_>,
+    plan: &SetupContributionPlan<fluxe_batch_statement::config::FluxeExtField>,
+    eq_tau1: &[CircuitExt2],
+    lane_col_point: &[CircuitExt2],
+    alpha: CircuitExt2,
+    group_challenges: &[Vec<CircuitSparseChallenge>],
+    group_openings: &[OpeningMethodCircuit],
+) -> CircuitExt2 {
+    let base_ring_dim = plan
+        .relation_address_geometry()
+        .relation_coefficient_block_len();
+    let mut total = ctx.zero();
+    for g in plan.groups().iter() {
+        let gid = g.group_id();
+        let chals = &group_challenges[gid];
+        let d_a = g.role_dims().d_a();
+        let alpha_pows_a = scalar_powers_circuit(ctx, alpha, d_a);
+        let ambient_pows: Vec<CircuitExt2> = match g.opening_method() {
+            OpeningMethod::SubringCoefficientPacking {
+                challenge_subring_dimension,
+            } => {
+                let stride = d_a / challenge_subring_dimension;
+                (0..challenge_subring_dimension)
+                    .map(|j| alpha_pows_a[j * stride])
+                    .collect()
+            }
+            OpeningMethod::EvaluationTrace => alpha_pows_a.clone(),
+        };
+        let block_chals: Vec<CircuitExt2> = chals
+            .iter()
+            .map(|c| eval_sparse_challenge_circuit(ctx, c, &ambient_pows))
+            .collect();
+
+        let open_g: Vec<CircuitExt2> =
+            gadget_row_scalars::<FluxeBaseField>(g.depth_open(), g.log_basis_open())
+                .into_iter()
+                .map(|v| ctx.from_u64(v.to_canonical_u64()))
+                .collect();
+        let comm_g: Vec<CircuitExt2> =
+            gadget_row_scalars::<FluxeBaseField>(g.depth_commit(), g.log_basis_outer())
+                .into_iter()
+                .map(|v| ctx.from_u64(v.to_canonical_u64()))
+                .collect();
+        let wit_g: Vec<CircuitExt2> =
+            gadget_row_scalars::<FluxeBaseField>(g.depth_witness(), g.log_basis_inner())
+                .into_iter()
+                .map(|v| ctx.from_u64(v.to_canonical_u64()))
+                .collect();
+
+        let (outer_sub, _) =
+            akita_params::SetupProjectionGeometry::native_role_subcolumn_counts(g.role_dims())
+                .unwrap();
+        let opening_sub = g.opening_subcolumns();
+        let opening_low: Vec<CircuitExt2> = if opening_sub != 1 {
+            scalar_powers_with_stride_circuit(ctx, alpha, g.role_dims().d_d(), opening_sub)
+        } else {
+            Vec::new()
+        };
+        let outer_low: Vec<CircuitExt2> = if outer_sub != 1 {
+            scalar_powers_with_stride_circuit(ctx, alpha, g.role_dims().d_b(), outer_sub)
+        } else {
+            Vec::new()
+        };
+
+        let project_digits = |ctx: &mut AkitaCtx<'_, '_>, gadget: &[CircuitExt2], ratio: usize| -> Vec<CircuitExt2> {
+            if ratio == 1 {
+                return gadget.to_vec();
+            }
+            let lanes = scalar_powers_with_stride_circuit(ctx, alpha, base_ring_dim, ratio);
+            let mut out = Vec::with_capacity(gadget.len() * lanes.len());
+            for &dg in gadget {
+                for &ln in &lanes {
+                    out.push(ctx.mul(dg, ln));
+                }
+            }
+            out
+        };
+        let opening_digits = project_digits(ctx, &open_g, g.d_relation_ratio());
+        let commitment_digits = project_digits(ctx, &comm_g, g.b_relation_ratio());
+
+        let a_row_w: Vec<CircuitExt2> = g
+            .a_row_weights()
+            .iter()
+            .map(|c| eq_tau1[(c.c0().to_canonical_u64() as usize) - 1])
+            .collect();
+        let consistency_w = eq_tau1[(g.consistency_weight().c0().to_canonical_u64() as usize) - 1];
+        let uses_et = matches!(g.opening_method(), OpeningMethod::EvaluationTrace);
+        let has_b = g.physical_b().logical_rows().unwrap() != 0;
+
+        let outer_eff_len = outer_low.len().max(1);
+        let t_low_combined: Vec<CircuitExt2> = if outer_low.is_empty() {
+            a_row_w.clone()
+        } else {
+            let mut v = Vec::with_capacity(a_row_w.len() * outer_low.len());
+            for &rw in &a_row_w {
+                for &ol in &outer_low {
+                    v.push(ctx.mul(rw, ol));
+                }
+            }
+            v
+        };
+        let t_block_stride = t_low_combined.len() * commitment_digits.len();
+        let t_fused_digits: Option<Vec<CircuitExt2>> =
+            if has_b && t_block_stride.is_power_of_two() && t_block_stride <= 4096 {
+                let mut v = Vec::with_capacity(t_block_stride);
+                for &tl in &t_low_combined {
+                    for &cd in &commitment_digits {
+                        v.push(ctx.mul(tl, cd));
+                    }
+                }
+                Some(v)
+            } else {
+                None
+            };
+
+        let e_block_stride = opening_sub * opening_digits.len();
+        let e_fused_digits: Option<Vec<CircuitExt2>> =
+            if uses_et && e_block_stride.is_power_of_two() && e_block_stride <= 4096 {
+                if opening_low.is_empty() {
+                    Some(opening_digits.clone())
+                } else {
+                    let mut v = Vec::with_capacity(e_block_stride);
+                    for &ol in &opening_low {
+                        for &od in &opening_digits {
+                            v.push(ctx.mul(ol, od));
+                        }
+                    }
+                    Some(v)
+                }
+            } else {
+                None
+            };
+
+        let active_units = g.active_units();
+        let mut group_eval = ctx.zero();
+        for claim in 0..g.num_claims() {
+            let claim_start = claim * g.num_live_blocks();
+            let claim_chals = &block_chals[claim_start..claim_start + g.num_live_blocks()];
+            for (u_idx, unit) in active_units.iter().enumerate() {
+                let tensor_idx = u_idx * g.num_claims() + claim;
+                let gbs = unit.global_block_start();
+                let u_blks = unit.num_live_blocks();
+
+                if uses_et {
+                    let d_off = g.d_tensors()[tensor_idx].right_offset;
+                    let e_part = if let Some(ref ef) = e_fused_digits {
+                        eval_affine_digit_intervals_circuit(
+                            ctx,
+                            lane_col_point,
+                            &[d_off],
+                            gbs,
+                            u_blks,
+                            e_block_stride,
+                            1,
+                            ef,
+                            claim_chals,
+                            &[],
+                            &[],
+                        )
+                    } else {
+                        eval_affine_digit_intervals_circuit(
+                            ctx,
+                            lane_col_point,
+                            &[d_off],
+                            gbs * opening_sub,
+                            u_blks * opening_sub,
+                            opening_digits.len(),
+                            1,
+                            &opening_digits,
+                            claim_chals,
+                            &opening_low,
+                            &[],
+                        )
+                    };
+                    let ce = ctx.mul(consistency_w, e_part);
+                    group_eval = ctx.add(group_eval, ce);
+                }
+
+                if has_b {
+                    let b_off = g.physical_b().relation_tensors()[tensor_idx].right_offset;
+                    let t_part = if let Some(ref tf) = t_fused_digits {
+                        eval_affine_digit_intervals_circuit(
+                            ctx,
+                            lane_col_point,
+                            &[b_off],
+                            gbs,
+                            u_blks,
+                            t_block_stride,
+                            1,
+                            tf,
+                            claim_chals,
+                            &[],
+                            &[],
+                        )
+                    } else {
+                        eval_affine_digit_intervals_circuit(
+                            ctx,
+                            lane_col_point,
+                            &[b_off],
+                            gbs * g.n_a() * outer_eff_len,
+                            u_blks * g.n_a() * outer_eff_len,
+                            commitment_digits.len(),
+                            1,
+                            &commitment_digits,
+                            claim_chals,
+                            &t_low_combined,
+                            &[],
+                        )
+                    };
+                    group_eval = ctx.add(group_eval, t_part);
+                }
+            }
+        }
+
+        if uses_et {
+            let opening_a_evals: Vec<CircuitExt2> = match &group_openings[gid] {
+                OpeningMethodCircuit::Packing { opening_a_evals } => opening_a_evals.clone(),
+                OpeningMethodCircuit::EvaluationTrace { multiplier } => (0..g
+                    .num_positions_per_block())
+                    .map(|p| multiplier.eval_position_at(ctx, p, &alpha_pows_a))
+                    .collect(),
+            };
+            let proj_lanes = (g.a_relation_ratio() != 1)
+                .then(|| scalar_powers_with_stride_circuit(ctx, alpha, base_ring_dim, g.a_relation_ratio()));
+            let zero = ctx.zero();
+            let fold_digits: Vec<CircuitExt2> = if let Some(ref lanes) = proj_lanes {
+                let mut v = Vec::with_capacity(g.fold_gadget().len() * lanes.len());
+                for &fg in g.fold_gadget() {
+                    let fg_ext = ctx.from_ext(fg);
+                    let neg_fg = ctx.sub(zero, fg_ext);
+                    for &ln in lanes {
+                        v.push(ctx.mul(neg_fg, ln));
+                    }
+                }
+                v
+            } else {
+                g.fold_gadget()
+                    .iter()
+                    .map(|&fg| {
+                        let fg_ext = ctx.from_ext(fg);
+                        ctx.sub(zero, fg_ext)
+                    })
+                    .collect()
+            };
+            let a_bases: Vec<usize> = g.a_tensors().iter().map(|t| t.right_offset).collect();
+            let z_cols = g.num_positions_per_block() * g.depth_witness();
+            let z_part = if wit_g.len().is_power_of_two()
+                && (wit_g.len() * fold_digits.len()).is_power_of_two()
+                && wit_g.len() * fold_digits.len() <= 4096
+            {
+                let mut z_fused = Vec::with_capacity(wit_g.len() * fold_digits.len());
+                for &wg in &wit_g {
+                    for &fd in &fold_digits {
+                        z_fused.push(ctx.mul(wg, fd));
+                    }
+                }
+                eval_affine_digit_intervals_circuit(
+                    ctx,
+                    lane_col_point,
+                    &a_bases,
+                    0,
+                    g.num_positions_per_block(),
+                    z_fused.len(),
+                    1,
+                    &z_fused,
+                    &opening_a_evals,
+                    &[],
+                    &[],
+                )
+            } else if wit_g.len().is_power_of_two() {
+                eval_affine_digit_intervals_circuit(
+                    ctx,
+                    lane_col_point,
+                    &a_bases,
+                    0,
+                    z_cols,
+                    fold_digits.len(),
+                    1,
+                    &fold_digits,
+                    &opening_a_evals,
+                    &wit_g,
+                    &[],
+                )
+            } else {
+                let mut wb = Vec::with_capacity(opening_a_evals.len() * a_bases.len());
+                let mut bs = Vec::with_capacity(opening_a_evals.len() * a_bases.len());
+                for (pos, &oa) in opening_a_evals.iter().enumerate() {
+                    let poff = pos * g.depth_witness() * fold_digits.len();
+                    for &base in &a_bases {
+                        wb.push(base + poff);
+                        bs.push(oa);
+                    }
+                }
+                eval_affine_digit_intervals_circuit(
+                    ctx,
+                    lane_col_point,
+                    &wb,
+                    0,
+                    g.depth_witness(),
+                    fold_digits.len(),
+                    1,
+                    &fold_digits,
+                    &wit_g,
+                    &[],
+                    &bs,
+                )
+            };
+            let cz = ctx.mul(consistency_w, z_part);
+            group_eval = ctx.add(group_eval, cz);
+        }
+        total = ctx.add(total, group_eval);
     }
     total
 }
@@ -2576,11 +2932,12 @@ fn evaluate_direct_scan_lifted_circuit(
     opening_batch: &OpeningClaimsLayout,
     witness_layout: &WitnessLayout,
     plan: &SetupContributionPlan<fluxe_batch_statement::config::FluxeExtField>,
+    group_etz: &[(Vec<CircuitExt2>, Vec<CircuitExt2>, Vec<CircuitExt2>)],
     eq_tau1: &[CircuitExt2],
     lane_col_point: &[CircuitExt2],
     alpha: CircuitExt2,
 ) -> CircuitExt2 {
-    let _ = (lp, opening_batch, witness_layout);
+    let _ = (lp, opening_batch, witness_layout, lane_col_point);
     let geom = plan.projection_geometry();
     let base_d = geom.base_ring_dim();
     let required = geom.required();
@@ -2588,8 +2945,7 @@ fn evaluate_direct_scan_lifted_circuit(
 
     let mut ring_weights = vec![ctx.zero(); required];
     for (g_idx, g) in plan.groups().iter().enumerate() {
-        let (e_w, t_w, z_w) =
-            build_group_etz_weights_lifted(ctx, plan, g_idx, eq_tau1, lane_col_point, alpha, false);
+        let (e_w, t_w, z_w) = &group_etz[g_idx];
         // Project D/B/A weights onto `ring_weights[0..required]`!
         let a_proj = scalar_powers_with_stride_circuit(ctx, alpha, base_d, g.a_ratio());
         let b_proj = scalar_powers_with_stride_circuit(ctx, alpha, base_d, g.b_ratio());
@@ -2684,41 +3040,31 @@ fn evaluate_direct_scan_lifted_circuit(
         }
         eprintln!("[debug] ring_weights[0..{required}] MATCHED rw_nat 100%!");
     }
-    let setup_wires = ctx.setup.get_slice(ctx.tb, 0, required * base_d);
-    let zeros = vec![ctx.zero(); required];
-    let cols: Vec<Vec<WireId>> = (0..base_d)
-        .map(|c| (0..required).map(|b| setup_wires[b * base_d + c]).collect())
-        .collect();
-    let col_refs: Vec<&[WireId]> = cols.iter().map(|v| v.as_slice()).collect();
-    let dots = dot_many_x_shared_weights_with_slot_dot(
-        ctx.tb,
-        ctx.wcrt,
-        &col_refs,
-        &ring_weights,
-        &zeros,
-    );
-    #[cfg(debug_assertions)]
-    {
-        let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> fluxe_batch_statement::config::FluxeExtField {
-            let v = c.val(tb);
-            fluxe_batch_statement::config::FluxeExtField::new(FluxeBaseField::from_u64(v.c0), FluxeBaseField::from_u64(v.c1))
-        };
-        let mut exp_dot0 = fluxe_batch_statement::config::FluxeExtField::zero();
-        for b in 0..required {
-            let s = fluxe_batch_statement::config::FluxeExtField::new(
-                FluxeBaseField::from_u64(ctx.tb.wires[cols[0][b].0 as usize].val.lo),
-                FluxeBaseField::zero(),
-            );
-            exp_dot0 += to_fe(ctx.tb, ring_weights[b]) * s;
-        }
-        let got_dot0 = to_fe(ctx.tb, dots[0].0);
-        if got_dot0 != exp_dot0 {
-            ctx.tb.record_violation(format!("dot_many_x_shared_weights MISMATCH on col 0! got={got_dot0:?} exp={exp_dot0:?}"));
-        }
-        eprintln!("[debug] dot_many col 0 MATCHED naive dot 100%!");
-    }
+    let dots = if let Some(setup_nat) = ctx.setup.get_native_slice(0, required * base_d) {
+        let cols: Vec<Vec<u64>> = (0..base_d)
+            .map(|c| (0..required).map(|b| setup_nat[b * base_d + c]).collect())
+            .collect();
+        dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &ring_weights, &cols)
+    } else {
+        let setup_wires = ctx.setup.get_slice(ctx.tb, 0, required * base_d);
+        let zeros = vec![ctx.zero(); required];
+        let cols: Vec<Vec<WireId>> = (0..base_d)
+            .map(|c| (0..required).map(|b| setup_wires[b * base_d + c]).collect())
+            .collect();
+        let col_refs: Vec<&[WireId]> = cols.iter().map(|v| v.as_slice()).collect();
+        dot_many_x_shared_weights_with_slot_dot(
+            ctx.tb,
+            ctx.wcrt,
+            &col_refs,
+            &ring_weights,
+            &zeros,
+        )
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect()
+    };
     let mut total = ctx.zero();
-    for (c, (dot_ext, _)) in dots.into_iter().enumerate() {
+    for (c, dot_ext) in dots.into_iter().enumerate() {
         let term = ctx.mul(base_pows[c], dot_ext);
         total = ctx.add(total, term);
     }
@@ -2822,7 +3168,7 @@ fn evaluate_reduced_relation_and_scan_circuit(
         let _ = &a_eq;
 
         // Structured reduced contraction:
-        let chals = &group_challenges[g_idx];
+        let chals = &group_challenges[g.group_id()];
         let open_g: Vec<CircuitExt2> = gadget_row_scalars::<FluxeBaseField>(g.depth_open(), g.log_basis_open())
             .into_iter()
             .map(|v| ctx.from_u64(v.to_canonical_u64()))
@@ -2892,7 +3238,7 @@ fn evaluate_reduced_relation_and_scan_circuit(
             et = ctx.add(et, sum);
         }
 
-        let mult = match &group_openings[g_idx] {
+        let mult = match &group_openings[g.group_id()] {
             OpeningMethodCircuit::EvaluationTrace { multiplier } => multiplier,
             OpeningMethodCircuit::Packing { .. } => {
                 panic!("ReducedEvaluation requires EvaluationTrace")
@@ -2964,51 +3310,79 @@ fn evaluate_reduced_relation_and_scan_circuit(
         }
     }
 
-    // Evaluate setup scan for each functional class using `dot_dual_with_slot_dot`!
-    let setup_wires = ctx.setup.get_slice(ctx.tb, 0, required * base_d);
+    // Evaluate setup scan for each functional class using `dot_public_matrix_with_ext2_slot_dot`!
     let mut scan_total = ctx.zero();
-    for ((ratio, func), rw) in classes.iter().zip(&ring_weights_per_class) {
-        if *ratio == 1 {
-            let zeros = vec![ctx.zero(); required];
-            let cols: Vec<Vec<WireId>> = (0..base_d)
-                .map(|c| (0..required).map(|b| setup_wires[b * base_d + c]).collect())
-                .collect();
-            let col_refs: Vec<&[WireId]> = cols.iter().map(|v| v.as_slice()).collect();
-            let dots = dot_many_x_shared_weights_with_slot_dot(
-                ctx.tb,
-                ctx.wcrt,
-                &col_refs,
-                rw,
-                &zeros,
-            );
-            for (c, (dot_ext, _)) in dots.into_iter().enumerate() {
-                let term = ctx.mul(func[c], dot_ext);
-                scan_total = ctx.add(scan_total, term);
+    if let Some(setup_nat) = ctx.setup.get_native_slice(0, required * base_d).map(|s| s.to_vec()) {
+        for ((ratio, func), rw) in classes.iter().zip(&ring_weights_per_class) {
+            if *ratio == 1 {
+                let cols: Vec<Vec<u64>> = (0..base_d)
+                    .map(|c| (0..required).map(|b| setup_nat[b * base_d + c]).collect())
+                    .collect();
+                let dots = dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, rw, &cols);
+                for (c, dot_ext) in dots.into_iter().enumerate() {
+                    let term = ctx.mul(func[c], dot_ext);
+                    scan_total = ctx.add(scan_total, term);
+                }
+            } else {
+                for chunk in 0..*ratio {
+                    let sub_rings: Vec<usize> = (chunk..required).step_by(*ratio).collect();
+                    let sub_rw: Vec<CircuitExt2> = sub_rings.iter().map(|&b| rw[b]).collect();
+                    let cols: Vec<Vec<u64>> = (0..base_d)
+                        .map(|c| sub_rings.iter().map(|&b| setup_nat[b * base_d + c]).collect())
+                        .collect();
+                    let dots = dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &sub_rw, &cols);
+                    for (c, dot_ext) in dots.into_iter().enumerate() {
+                        let term = ctx.mul(func[chunk * base_d + c], dot_ext);
+                        scan_total = ctx.add(scan_total, term);
+                    }
+                }
             }
-        } else {
-            for chunk in 0..*ratio {
-                let sub_rings: Vec<usize> = (chunk..required).step_by(*ratio).collect();
-                let sub_rw: Vec<CircuitExt2> = sub_rings.iter().map(|&b| rw[b]).collect();
-                let zeros = vec![ctx.zero(); sub_rings.len()];
+        }
+    } else {
+        let setup_wires = ctx.setup.get_slice(ctx.tb, 0, required * base_d);
+        for ((ratio, func), rw) in classes.iter().zip(&ring_weights_per_class) {
+            if *ratio == 1 {
+                let zeros = vec![ctx.zero(); required];
                 let cols: Vec<Vec<WireId>> = (0..base_d)
-                    .map(|c| {
-                        sub_rings
-                            .iter()
-                            .map(|&b| setup_wires[b * base_d + c])
-                            .collect()
-                    })
+                    .map(|c| (0..required).map(|b| setup_wires[b * base_d + c]).collect())
                     .collect();
                 let col_refs: Vec<&[WireId]> = cols.iter().map(|v| v.as_slice()).collect();
                 let dots = dot_many_x_shared_weights_with_slot_dot(
                     ctx.tb,
                     ctx.wcrt,
                     &col_refs,
-                    &sub_rw,
+                    rw,
                     &zeros,
                 );
                 for (c, (dot_ext, _)) in dots.into_iter().enumerate() {
-                    let term = ctx.mul(func[chunk * base_d + c], dot_ext);
+                    let term = ctx.mul(func[c], dot_ext);
                     scan_total = ctx.add(scan_total, term);
+                }
+            } else {
+                for chunk in 0..*ratio {
+                    let sub_rings: Vec<usize> = (chunk..required).step_by(*ratio).collect();
+                    let sub_rw: Vec<CircuitExt2> = sub_rings.iter().map(|&b| rw[b]).collect();
+                    let zeros = vec![ctx.zero(); sub_rings.len()];
+                    let cols: Vec<Vec<WireId>> = (0..base_d)
+                        .map(|c| {
+                            sub_rings
+                                .iter()
+                                .map(|&b| setup_wires[b * base_d + c])
+                                .collect()
+                        })
+                        .collect();
+                    let col_refs: Vec<&[WireId]> = cols.iter().map(|v| v.as_slice()).collect();
+                    let dots = dot_many_x_shared_weights_with_slot_dot(
+                        ctx.tb,
+                        ctx.wcrt,
+                        &col_refs,
+                        &sub_rw,
+                        &zeros,
+                    );
+                    for (c, (dot_ext, _)) in dots.into_iter().enumerate() {
+                        let term = ctx.mul(func[chunk * base_d + c], dot_ext);
+                        scan_total = ctx.add(scan_total, term);
+                    }
                 }
             }
         }
@@ -3725,8 +4099,9 @@ pub(crate) fn verify_stage3_circuit(
     let coeff_bits = rel_addr_geom.relation_coefficient_variable_count();
     let setup_x_chals = &stage2_challenges[coeff_bits..];
 
-    let mut group_inputs = Vec::with_capacity(opening_batch.num_groups());
-    for g in 0..opening_batch.num_groups() {
+    let group_order = opening_batch.root_group_order().unwrap();
+    let mut group_inputs = Vec::with_capacity(group_order.len());
+    for g in group_order {
         let g_lp = lp.group_params(opening_batch, g).unwrap();
         let glayout = opening_batch.group_layout(g).unwrap();
         group_inputs.push(SetupContributionGroupInputs {
@@ -3813,108 +4188,126 @@ pub(crate) fn verify_stage3_circuit(
     );
 
     let mut idx_weight = ctx.zero();
-    for g in plan.groups().iter() {
-        let eval_role_tensors_stage3 =
-            |ctx: &mut AkitaCtx<'_, '_>,
-             ratio: usize,
-             fam_list: &[akita_algebra::offset_eq::EqPairTensorFamily<
-                fluxe_batch_statement::config::FluxeExtField,
-             >],
-             row_stride: usize,
-             col_offset: usize,
-             row_tags: &[fluxe_batch_statement::config::FluxeExtField]|
-             -> CircuitExt2 {
-                if fam_list.is_empty() || row_tags.is_empty() {
-                    return ctx.zero();
-                }
-                let log_r = ratio.trailing_zeros() as usize;
-                let (idx_lo, idx_hi) = idx_ch.split_at(log_r);
-                let (rel_lo, rel_hi) = setup_rel_pt.split_at(log_r);
-                let setup_proj = evaluate_role_projection_circuit(ctx, alpha, ring_d, idx_lo);
-                let rel_proj = evaluate_role_projection_circuit(ctx, alpha, ring_d, rel_lo);
-                let aligned = ratio == 1
-                    || (akita_types::role_tensors_are_aligned(fam_list, ratio)
-                        && row_stride % ratio == 0
-                        && col_offset % ratio == 0);
-                if aligned {
-                    let mut conv = Vec::new();
-                    for (row_idx, &rw_tag) in row_tags.iter().enumerate() {
-                        let rw = eq_tau1[(rw_tag.c0().to_canonical_u64() as usize) - 1];
-                        let row_base = row_idx * row_stride + col_offset;
-                        for tf in fam_list {
-                            let s_ext = ctx.from_ext(tf.scalar);
-                            let base_sc = ctx.mul(rw, s_ext);
-                            let axes: Vec<CircuitTensorAxis> = tf
-                                .axes
-                                .iter()
-                                .map(|ax| CircuitTensorAxis {
-                                    len: ax.len,
-                                    left_stride: ax.left_stride / ratio,
-                                    right_stride: ax.right_stride >> (bridge_bits + log_r),
-                                    weights: convert_eq_weights(ctx, ax.len, &ax.weights),
-                                })
-                                .collect();
-                            conv.push(CircuitTensorFamily {
-                                left_offset: (row_base + tf.left_offset) / ratio,
-                                right_offset: tf.right_offset >> (bridge_bits + log_r),
-                                scalar: base_sc,
-                                axes,
-                            });
-                        }
+    let eval_projected_batch = |ctx: &mut AkitaCtx<'_, '_>,
+                                ratio: usize,
+                                fams: Vec<CircuitTensorFamily>|
+     -> CircuitExt2 {
+        if fams.is_empty() {
+            return ctx.zero();
+        }
+        if ratio == 1 {
+            return eval_circuit_tensor_families(ctx, idx_ch, setup_rel_pt, &fams);
+        }
+        let log_r = ratio.trailing_zeros() as usize;
+        let (idx_lo, idx_hi) = idx_ch.split_at(log_r);
+        let setup_proj = evaluate_role_projection_circuit(ctx, alpha, ring_d, idx_lo);
+        let aligned = fams.iter().all(|tf| {
+            tf.right_offset % ratio == 0 && tf.axes.iter().all(|ax| ax.right_stride % ratio == 0)
+        });
+        if aligned {
+            let (rel_lo, rel_hi) = setup_rel_pt.split_at(log_r);
+            let rel_proj = evaluate_role_projection_circuit(ctx, alpha, ring_d, rel_lo);
+            let factored: Vec<CircuitTensorFamily> = fams
+                .into_iter()
+                .map(|mut tf| {
+                    tf.right_offset >>= log_r;
+                    for ax in &mut tf.axes {
+                        ax.right_stride >>= log_r;
                     }
-                    let inner = eval_circuit_tensor_families(ctx, idx_hi, rel_hi, &conv);
-                    let p1 = ctx.mul(setup_proj, rel_proj);
-                    ctx.mul(p1, inner)
-                } else {
-                    let lane_pows = scalar_powers_with_stride_circuit(ctx, alpha, ring_d, ratio);
-                    let mut conv = Vec::new();
-                    for (row_idx, &rw_tag) in row_tags.iter().enumerate() {
-                        let rw = eq_tau1[(rw_tag.c0().to_canonical_u64() as usize) - 1];
-                        let row_base = row_idx * row_stride + col_offset;
-                        for tf in fam_list {
-                            let s_ext = ctx.from_ext(tf.scalar);
-                            let base_sc = ctx.mul(rw, s_ext);
-                            let mut axes: Vec<CircuitTensorAxis> = tf
-                                .axes
-                                .iter()
-                                .map(|ax| CircuitTensorAxis {
-                                    len: ax.len,
-                                    left_stride: ax.left_stride,
-                                    right_stride: ax.right_stride >> bridge_bits,
-                                    weights: convert_eq_weights(ctx, ax.len, &ax.weights),
-                                })
-                                .collect();
-                            axes.push(CircuitTensorAxis {
-                                len: ratio,
-                                left_stride: 0,
-                                right_stride: 1,
-                                weights: CircuitTensorWeights::Dense(lane_pows.clone()),
-                            });
-                            conv.push(CircuitTensorFamily {
-                                left_offset: (row_base + tf.left_offset) / ratio,
-                                right_offset: tf.right_offset >> bridge_bits,
-                                scalar: base_sc,
-                                axes,
-                            });
-                        }
-                    }
-                    let raw = eval_circuit_tensor_families(ctx, idx_hi, setup_rel_pt, &conv);
-                    ctx.mul(setup_proj, raw)
-                }
-            };
+                    tf
+                })
+                .collect();
+            let inner = eval_circuit_tensor_families(ctx, idx_hi, rel_hi, &factored);
+            let p1 = ctx.mul(setup_proj, rel_proj);
+            ctx.mul(p1, inner)
+        } else {
+            let lane_pows = scalar_powers_with_stride_circuit(ctx, alpha, ring_d, ratio);
+            let projected: Vec<CircuitTensorFamily> = fams
+                .into_iter()
+                .map(|mut tf| {
+                    tf.axes.push(CircuitTensorAxis {
+                        len: ratio,
+                        left_stride: 0,
+                        right_stride: 1,
+                        weights: CircuitTensorWeights::Dense(lane_pows.clone()),
+                    });
+                    tf
+                })
+                .collect();
+            let raw = eval_circuit_tensor_families(ctx, idx_hi, setup_rel_pt, &projected);
+            ctx.mul(setup_proj, raw)
+        }
+    };
 
-        // 1. D role (`d_rows` x `d_physical_cols`):
-        let d_val = eval_role_tensors_stage3(
+    let build_lifted_role_fams =
+        |ctx: &mut AkitaCtx<'_, '_>,
+         fam_list: &[akita_algebra::offset_eq::EqPairTensorFamily<
+            fluxe_batch_statement::config::FluxeExtField,
+        >],
+         row_stride: usize,
+         col_offset: usize,
+         row_tags: &[fluxe_batch_statement::config::FluxeExtField]|
+         -> Vec<CircuitTensorFamily> {
+            if fam_list.is_empty() || row_tags.is_empty() {
+                return Vec::new();
+            }
+            let rw_vec: Vec<CircuitExt2> = row_tags
+                .iter()
+                .map(|rw_tag| eq_tau1[(rw_tag.c0().to_canonical_u64() as usize) - 1])
+                .collect();
+            let mut conv = Vec::with_capacity(fam_list.len());
+            for tf in fam_list {
+                assert_eq!(tf.right_offset % bridge_ratio, 0, "stage3 right_offset not bridge-aligned");
+                let s_ext = ctx.from_ext(tf.scalar);
+                let mut axes: Vec<CircuitTensorAxis> = tf
+                    .axes
+                    .iter()
+                    .map(|ax| {
+                        assert_eq!(ax.right_stride % bridge_ratio, 0, "stage3 right_stride not bridge-aligned");
+                        CircuitTensorAxis {
+                            len: ax.len,
+                            left_stride: ax.left_stride,
+                            right_stride: ax.right_stride >> bridge_bits,
+                            weights: convert_eq_weights(ctx, ax.len, &ax.weights),
+                        }
+                    })
+                    .collect();
+                axes.push(CircuitTensorAxis {
+                    len: rw_vec.len(),
+                    left_stride: row_stride,
+                    right_stride: 0,
+                    weights: CircuitTensorWeights::Dense(rw_vec.clone()),
+                });
+                conv.push(CircuitTensorFamily {
+                    left_offset: col_offset + tf.left_offset,
+                    right_offset: tf.right_offset >> bridge_bits,
+                    scalar: s_ext,
+                    axes,
+                });
+            }
+            conv
+        };
+
+    for g in plan.groups().iter() {
+        // 1. D role (`d_rows` x `d_physical_cols`), including any D randomness tensors:
+        let mut d_fams = build_lifted_role_fams(
             ctx,
-            g.d_ratio(),
-            &g.d_column_tensors(),
+            g.d_tensors(),
             plan.d_physical_cols(),
             g.d_col_range().start,
             plan.d_weights(),
         );
+        d_fams.extend(build_lifted_role_fams(
+            ctx,
+            g.d_randomness_tensors(),
+            plan.d_physical_cols(),
+            g.d_col_range().start,
+            plan.d_weights(),
+        ));
+        let d_val = eval_projected_batch(ctx, g.d_ratio(), d_fams);
         idx_weight = ctx.add(idx_weight, d_val);
 
-        // 2. B role (`build_group_b_setup_tensors` verbatim from `setup_index_weight.rs:330-465`):
+        // 2. B role (`build_group_b_setup_tensors` verbatim from `setup_index_weight.rs:330-496`):
         let pb = g.physical_b();
         if pb.physical_rows() > 0 {
             let pb_geom = pb.geometry();
@@ -3929,11 +4322,6 @@ pub(crate) fn verify_stage3_circuit(
             let block_rel_stride = g.n_a() * a_row_rel_stride;
             let claim_setup_stride = pb_geom.max_blocks_per_slice() * block_setup_stride;
             let row_setup_stride = pb_geom.physical_input_width();
-            let log_br = g.b_ratio().trailing_zeros() as usize;
-            let (b_idx_lo, b_idx_hi) = idx_ch.split_at(log_br);
-            let (b_rel_lo, b_rel_hi) = setup_rel_pt.split_at(log_br);
-            let b_setup_proj = evaluate_role_projection_circuit(ctx, alpha, ring_d, b_idx_lo);
-            let b_rel_proj = evaluate_role_projection_circuit(ctx, alpha, ring_d, b_rel_lo);
 
             let mut b_fams = Vec::new();
             for unit in g.active_units().iter() {
@@ -3974,37 +4362,37 @@ pub(crate) fn verify_stage3_circuit(
                             .unwrap();
                         let rel_lane_start = wit_coeff / rel_addr_geom.relation_coefficient_block_len();
                         b_fams.push(CircuitTensorFamily {
-                            left_offset: setup_col / g.b_ratio(),
-                            right_offset: rel_lane_start >> (bridge_bits + log_br),
+                            left_offset: setup_col,
+                            right_offset: rel_lane_start >> bridge_bits,
                             scalar: ctx.one(),
                             axes: vec![
                                 CircuitTensorAxis {
                                     len: g.depth_commit(),
-                                    left_stride: 1 / g.b_ratio(),
-                                    right_stride: g.b_relation_ratio() >> (bridge_bits + log_br),
+                                    left_stride: 1,
+                                    right_stride: g.b_relation_ratio() >> bridge_bits,
                                     weights: CircuitTensorWeights::Unit,
                                 },
                                 CircuitTensorAxis {
                                     len: b_subcols,
-                                    left_stride: g.depth_commit() / g.b_ratio(),
-                                    right_stride: subcol_rel_stride >> (bridge_bits + log_br),
+                                    left_stride: g.depth_commit(),
+                                    right_stride: subcol_rel_stride >> bridge_bits,
                                     weights: CircuitTensorWeights::Unit,
                                 },
                                 CircuitTensorAxis {
                                     len: g.n_a(),
-                                    left_stride: a_row_setup_stride / g.b_ratio(),
-                                    right_stride: a_row_rel_stride >> (bridge_bits + log_br),
+                                    left_stride: a_row_setup_stride,
+                                    right_stride: a_row_rel_stride >> bridge_bits,
                                     weights: CircuitTensorWeights::Unit,
                                 },
                                 CircuitTensorAxis {
                                     len: isect_len,
-                                    left_stride: block_setup_stride / g.b_ratio(),
-                                    right_stride: block_rel_stride >> (bridge_bits + log_br),
+                                    left_stride: block_setup_stride,
+                                    right_stride: block_rel_stride >> bridge_bits,
                                     weights: CircuitTensorWeights::Unit,
                                 },
                                 CircuitTensorAxis {
                                     len: pb.physical_rows(),
-                                    left_stride: row_setup_stride / g.b_ratio(),
+                                    left_stride: row_setup_stride,
                                     right_stride: 0,
                                     weights: CircuitTensorWeights::Dense(row_weights.clone()),
                                 },
@@ -4013,21 +4401,48 @@ pub(crate) fn verify_stage3_circuit(
                     }
                 }
             }
-            let b_inner = eval_circuit_tensor_families(ctx, b_idx_hi, b_rel_hi, &b_fams);
-            let b_p = ctx.mul(b_setup_proj, b_rel_proj);
-            let b_val = ctx.mul(b_p, b_inner);
+            for (slice_idx, randomness) in pb.randomness_tensors().iter().enumerate() {
+                let row_start = pb_geom
+                    .logical_row_index(slice_idx, 0, pb.physical_rows())
+                    .unwrap();
+                let row_weights: Vec<CircuitExt2> = pb.logical_row_weights()
+                    [row_start..row_start + pb.physical_rows()]
+                    .iter()
+                    .map(|rw_tag| eq_tau1[(rw_tag.c0().to_canonical_u64() as usize) - 1])
+                    .collect();
+                b_fams.push(CircuitTensorFamily {
+                    left_offset: pb_geom.message_input_width(),
+                    right_offset: randomness.right_offset >> bridge_bits,
+                    scalar: ctx.one(),
+                    axes: vec![
+                        CircuitTensorAxis {
+                            len: pb_geom.blinding_cols(),
+                            left_stride: 1,
+                            right_stride: g.b_relation_ratio() >> bridge_bits,
+                            weights: CircuitTensorWeights::Unit,
+                        },
+                        CircuitTensorAxis {
+                            len: pb.physical_rows(),
+                            left_stride: row_setup_stride,
+                            right_stride: 0,
+                            weights: CircuitTensorWeights::Dense(row_weights),
+                        },
+                    ],
+                });
+            }
+            let b_val = eval_projected_batch(ctx, g.b_ratio(), b_fams);
             idx_weight = ctx.add(idx_weight, b_val);
         }
 
         // 3. A role (`n_a` rows of `z_cols`):
-        let a_val = eval_role_tensors_stage3(
+        let a_fams = build_lifted_role_fams(
             ctx,
-            g.a_ratio(),
             g.a_tensors(),
             g.z_cols(),
             0,
             g.a_row_weights(),
         );
+        let a_val = eval_projected_batch(ctx, g.a_ratio(), a_fams);
         idx_weight = ctx.add(idx_weight, a_val);
     }
     idx_weight = ctx.mul(idx_weight, bridge_proj);
@@ -4035,6 +4450,15 @@ pub(crate) fn verify_stage3_circuit(
     let w_pow = ctx.mul(pow_seq, idx_weight);
     let weight = ctx.mul(w_pow, high_factor);
     let expected_out = ctx.mul(prefix_eval, weight);
+    if output_claim.val(ctx.tb) != expected_out.val(ctx.tb) {
+        ctx.tb.record_violation(format!(
+            "[Stage3 L={level}] mismatch: out={:?} exp={:?} prefix_eval={:?} weight={:?}",
+            output_claim.val(ctx.tb),
+            expected_out.val(ctx.tb),
+            prefix_eval.val(ctx.tb),
+            weight.val(ctx.tb),
+        ));
+    }
     ctx.assert_eq(output_claim, expected_out);
 
     Stage3CircuitOutput {

@@ -17,7 +17,7 @@ use crate::akita_stage2_circuit::{
 use crate::circuit::{TraceBuilder, WireId};
 use crate::sponge_circuit::{
     CachedSetupPages, CircuitExt2, KeccakSpongeCircuit, commitment_digest_circuit,
-    dot_dual_with_slot_dot, dot_many_x_shared_weights_with_slot_dot, field_digest_circuit,
+    dot_dual_with_slot_dot, dot_public_matrix_with_ext2_slot_dot, field_digest_circuit,
     verify_akita_compressed_sumcheck_circuit, verify_akita_eq_factored_sumcheck_circuit,
 };
 use crate::tables::{FP64_MODULUS, WeightCrtTable, fp64_add, fp64_mul, fp64_sub};
@@ -1583,30 +1583,46 @@ fn verify_terminal_suffix_circuit(
         .iter()
         .map(|zr| poly_eval_wires_ext2(ctx, zr, &sz_pows[..64]))
         .collect();
-    let zeros = vec![ctx.zero(); n_a_cols];
 
-    let setup_a_slice = &setup_a_wires;
-    let cols: Vec<Vec<WireId>> = (0..n_a)
-        .flat_map(|row| {
-            (0..d_a).map(move |k| {
-                (0..n_a_cols)
-                    .map(|col| setup_a_slice[(row * n_a_cols + col) * d_a + k])
-                    .collect()
+    let dots = if let Some(setup_nat) = ctx.setup.get_native_slice(0, n_a * n_a_cols * d_a) {
+        let cols: Vec<Vec<u64>> = (0..n_a)
+            .flat_map(|row| {
+                (0..d_a).map(move |k| {
+                    (0..n_a_cols)
+                        .map(|col| setup_nat[(row * n_a_cols + col) * d_a + k])
+                        .collect()
+                })
             })
-        })
-        .collect();
-    let col_refs: Vec<&[WireId]> = cols.iter().map(|v| v.as_slice()).collect();
-    let dots = dot_many_x_shared_weights_with_slot_dot(
-        ctx.tb,
-        ctx.wcrt,
-        &col_refs,
-        &z_evals,
-        &zeros,
-    );
+            .collect();
+        dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &z_evals, &cols)
+    } else {
+        let zeros = vec![ctx.zero(); n_a_cols];
+        let setup_a_slice = &setup_a_wires;
+        let cols: Vec<Vec<WireId>> = (0..n_a)
+            .flat_map(|row| {
+                (0..d_a).map(move |k| {
+                    (0..n_a_cols)
+                        .map(|col| setup_a_slice[(row * n_a_cols + col) * d_a + k])
+                        .collect()
+                })
+            })
+            .collect();
+        let col_refs: Vec<&[WireId]> = cols.iter().map(|v| v.as_slice()).collect();
+        crate::sponge_circuit::dot_many_x_shared_weights_with_slot_dot(
+            ctx.tb,
+            ctx.wcrt,
+            &col_refs,
+            &z_evals,
+            &zeros,
+        )
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect()
+    };
     for row in 0..n_a {
         let mut lhs_eval = ctx.zero();
         for k in 0..d_a {
-            let (k_dot, _) = dots[row * d_a + k];
+            let k_dot = dots[row * d_a + k];
             let term = ctx.mul(sz_pows[k], k_dot);
             lhs_eval = ctx.add(lhs_eval, term);
         }
@@ -2024,7 +2040,7 @@ fn verify_fold_level_circuit(
             let (_, lane_pt) = pt_nat.split_at(coeff_bits);
             let eq_t1_nat: std::sync::Arc<[FluxeExtField]> = to_fe_vec(ctx.tb, &eq_tau1).into();
             let mut group_inputs = Vec::with_capacity(opening_batch.num_groups());
-            for g in 0..opening_batch.num_groups() {
+            for g in opening_batch.root_group_order().unwrap() {
                 let g_lp = lp.group_params(opening_batch, g).unwrap();
                 let glayout = opening_batch.group_layout(g).unwrap();
                 group_inputs.push(akita_types::SetupContributionGroupInputs {
@@ -2227,18 +2243,15 @@ pub(crate) fn verify_akita_proof_circuit(
     )
     .unwrap();
 
-    let mut setup_pages = CachedSetupPages::new(tb, setup_seed_wires);
-    {
-        let got_s0 = setup_pages.get_slice(tb, 0, 16);
-        let exp_s0 = setup.expanded().shared_matrix.as_field_slice();
-        for i in 0..16 {
-            assert_eq!(
-                tb.wires[got_s0[i].0 as usize].val.lo,
-                exp_s0[i].to_canonical_u64(),
-                "CachedSetupPages mismatch at {i}"
-            );
-        }
-    }
+    let _ = setup_seed_wires;
+    let setup_u64s: Vec<u64> = setup
+        .expanded()
+        .shared_matrix
+        .as_field_slice()
+        .iter()
+        .map(|c| c.to_canonical_u64())
+        .collect();
+    let mut setup_pages = CachedSetupPages::from_public_setup(setup_u64s);
     let mut ctx = AkitaCtx {
         tb,
         ks,

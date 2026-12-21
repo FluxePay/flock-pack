@@ -769,7 +769,26 @@ impl<'a> TraceBuilder<'a> {
         [w.val.lo, w.val.hi]
     }
 
+    #[inline]
+    pub(crate) fn const_u64(&self, w: WireId) -> Option<u64> {
+        let idx = w.0 as usize;
+        if self.is_shared_const[idx] && self.wires[idx].val.hi == 0 {
+            Some(self.wires[idx].val.lo)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn emit_mul(&mut self, a: WireId, b: WireId) -> WireId {
+        match (self.const_u64(a), self.const_u64(b)) {
+            (Some(av), Some(bv)) => return self.pub_const(F128::new(fp64_mul(av, bv), 0)),
+            (Some(0), _) | (_, Some(0)) => return self.pub_const(F128::ZERO),
+            (Some(1), _) => return b,
+            (_, Some(1)) => return a,
+            (Some(2), _) => return self.emit_add_sub(b, b, false),
+            (_, Some(2)) => return self.emit_add_sub(a, a, false),
+            _ => {}
+        }
         let av = Self::u64_wire_val(&self.wires[a.0 as usize]);
         let bv = Self::u64_wire_val(&self.wires[b.0 as usize]);
         let cv = fp64_mul(av, bv);
@@ -783,6 +802,15 @@ impl<'a> TraceBuilder<'a> {
     }
 
     pub(crate) fn emit_add_sub(&mut self, a: WireId, b: WireId, is_sub: bool) -> WireId {
+        match (self.const_u64(a), self.const_u64(b)) {
+            (Some(av), Some(bv)) => {
+                let cv = if is_sub { fp64_sub(av, bv) } else { fp64_add(av, bv) };
+                return self.pub_const(F128::new(cv, 0));
+            }
+            (Some(0), _) if !is_sub => return b,
+            (_, Some(0)) => return a,
+            _ => {}
+        }
         let av = Self::u64_wire_val(&self.wires[a.0 as usize]);
         let bv = Self::u64_wire_val(&self.wires[b.0 as usize]);
         let cv = if is_sub {
@@ -1371,16 +1399,16 @@ pub fn build_stage_b_trace_with_wcrt(
     let zero_w = tb.pub_const(F128::ZERO);
     let one_w = tb.pub_const(F128::ONE);
 
-    // Precompute eq_word_1[0..128], eq_word_2[0..128] in F_{p^2} via binary tree over word vars [0..7]
+    // Precompute eq_word_1[0..128], eq_word_2[0..128] in F_{p^2} via 1-mul binary tree over word vars [0..7]
     let compute_eq_word_wires = |tb: &mut TraceBuilder<'_>, z_vars: &[[WireId; 2]]| -> Vec<[WireId; 2]> {
         let mut cur = vec![[one_w, zero_w]];
         for &r in z_vars {
-            let one_minus_r = tb.emit_ext2_sub([one_w, zero_w], r);
             let mut next = vec![[zero_w, zero_w]; cur.len() * 2];
             let half = cur.len();
             for j in 0..half {
-                next[j] = tb.emit_ext2_mul(cur[j], one_minus_r);
-                next[j + half] = tb.emit_ext2_mul(cur[j], r);
+                let hi = tb.emit_ext2_mul(cur[j], r);
+                next[j + half] = hi;
+                next[j] = tb.emit_ext2_sub(cur[j], hi);
             }
             cur = next;
         }
