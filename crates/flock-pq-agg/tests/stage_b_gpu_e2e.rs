@@ -4,13 +4,15 @@
 //!   - Cross-system coupling fault injection on GPU -> `verify_stage_b` deterministically rejects
 //!   - v1.1 WBIND tampered-tx attack on GPU -> `verify_stage_b` deterministically rejects
 
-use flock_pq_agg::backend::{PreparedStageB, StageBVerifyError, verify_stage_b};
+use flock_pq_agg::backend::{
+    PreparedStageB, StageBCompiledShape, StageBVerifyError, verify_stage_b, verify_with_shape,
+};
 use flock_pq_agg::circuit::{
-    BuildMode, PqTables, StageBStatement, build_stage_b_trace, compute_batch_digest,
-    slot_from_w_words, stage_a_session,
+    BuildMode, PqTables, StageBStatement, build_stage_b_trace, build_stage_b_witness_only,
+    compute_batch_digest, slot_from_w_words, stage_a_session,
 };
 use flock_pq_agg::coupling::{SlotInput, derive_fs_challenge};
-use flock_pq_agg::gpu::prove_gpu;
+use flock_pq_agg::gpu::{StageBGpuSession, prove_gpu};
 use fluxe_batch_statement::config::DEFAULT_BZ_SQ;
 use fluxe_batch_statement::witness::{
     BatchPublicMatrices, BatchWitnessData, ClientSlotWitness, synthesize_valid_client_slot,
@@ -201,4 +203,45 @@ fn test_stage_b_gpu_wbind_attack_rejected() {
         Err(StageBVerifyError::Flock(e)) => println!("[GPU wbind b] rejected (flock): {e:?}"),
         Ok(_) => panic!("GPU WBIND forged witness with D' accepted!"),
     }
+}
+
+/// Multi-batch GPU reuse of ONE `StageBCompiledShape` + ONE `StageBGpuSession` (with `Blake3Gpu`)
+/// across two distinct real Stage-A batches (`B1 != B2`) using `build_stage_b_witness_only` and
+/// `verify_with_shape` (`0 ms` rebuild).
+#[test]
+fn test_stage_b_gpu_batch_invariant_session_reuse_n64() {
+    let n = 64;
+    let tables = PqTables::new();
+    let prover = StageAProver::from_pinned_catalog(21).unwrap();
+    let matrices = BatchPublicMatrices::from_seed([0x17u8; 32]);
+    let b1 = prove_stage_a(&prover, &matrices, n, 0x301);
+    let b2 = prove_stage_a(&prover, &matrices, n, 0x302);
+    let st1 = statement(&prover, &matrices, &b1);
+    let st2 = statement(&prover, &matrices, &b2);
+
+    // Compile shape & create GPU session ONCE on B1
+    let full1 = build_stage_b_trace(&b1.slots, &st1, BuildMode::Honest);
+    let shape = StageBCompiledShape::compile(&tables, full1);
+    let mut sess = StageBGpuSession::from_shape(&tables, &shape)
+        .expect("StageBGpuSession::from_shape");
+
+    // Prove B1 and B2 with witness-only traces on the SAME GPU session!
+    let wit1 = build_stage_b_witness_only(&b1.slots, &st1, BuildMode::Honest);
+    let wit2 = build_stage_b_witness_only(&b2.slots, &st2, BuildMode::Honest);
+    let (p1, gt1) = sess.prove_trace(&tables, &wit1).expect("GPU prove B1");
+    let (p2, gt2) = sess.prove_trace(&tables, &wit2).expect("GPU prove B2");
+
+    let (_, v1_ns) = verify_with_shape(&tables, &shape, &st1, &p1).expect("B1 GPU proof must verify");
+    let (_, v2_ns) = verify_with_shape(&tables, &shape, &st2, &p2).expect("B2 GPU proof must verify");
+    assert!(verify_with_shape(&tables, &shape, &st2, &p1).is_err());
+    assert!(verify_with_shape(&tables, &shape, &st1, &p2).is_err());
+    println!(
+        "[GPU session-reuse N=64] B1: pack={:.1}ms prove={:.1}ms verify={:.1}ms | B2: pack={:.1}ms prove={:.1}ms verify={:.1}ms",
+        gt1.pack_ns as f64 / 1e6,
+        gt1.prove_ns as f64 / 1e6,
+        v1_ns as f64 / 1e6,
+        gt2.pack_ns as f64 / 1e6,
+        gt2.prove_ns as f64 / 1e6,
+        v2_ns as f64 / 1e6,
+    );
 }

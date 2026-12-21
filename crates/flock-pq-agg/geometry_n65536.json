@@ -1,25 +1,25 @@
 {
-  "capacity": 2097152,
+  "capacity": 1048576,
   "committed_words": 1073741824,
-  "copy_cells": 1073741824,
-  "copy_classes": 13467353,
-  "dense_words": 914041043,
+  "copy_cells": 536870912,
+  "copy_classes": 14871456,
+  "dense_words": 804122259,
   "dense_m": 37,
   "miller_terms": 0,
   "mixed": false,
   "n": 65536,
-  "operations": 5750872,
+  "operations": 6567594,
   "padded_bits": 137438953472,
-  "public_words": 2097152,
+  "public_words": 1048576,
   "separate_g1": false,
   "tables": [
     {
       "kind": "Fp64SlotDot",
-      "operations": 195184,
+      "operations": 159822,
       "pack": 1,
       "ports": 174,
-      "rows": 195184,
-      "useful_bits": 391728,
+      "rows": 159822,
+      "useful_bits": 342945,
       "width": 524288
     },
     {
@@ -33,10 +33,10 @@
     },
     {
       "kind": "KeccakF1600",
-      "operations": 2510,
+      "operations": 1391,
       "pack": 1,
       "ports": 26,
-      "rows": 2510,
+      "rows": 1391,
       "useful_bits": 57088,
       "width": 65536
     },
@@ -51,19 +51,28 @@
     },
     {
       "kind": "Fp64Ext2Mul",
-      "operations": 795019,
+      "operations": 805322,
       "pack": 1,
       "ports": 6,
-      "rows": 795019,
+      "rows": 805322,
       "useful_bits": 19654,
       "width": 32768
     },
     {
+      "kind": "SparseToDense64",
+      "operations": 2041,
+      "pack": 1,
+      "ports": 70,
+      "rows": 2041,
+      "useful_bits": 23745,
+      "width": 32768
+    },
+    {
       "kind": "Blake3",
-      "operations": 663565,
+      "operations": 703939,
       "pack": 1,
       "ports": 11,
-      "rows": 663565,
+      "rows": 703939,
       "useful_bits": 11707,
       "width": 16384
     },
@@ -86,79 +95,106 @@
       "width": 16384
     },
     {
+      "kind": "Fp64Mul2",
+      "operations": 625416,
+      "pack": 1,
+      "ports": 6,
+      "rows": 625416,
+      "useful_bits": 13275,
+      "width": 16384
+    },
+    {
       "kind": "Fp64PseudoMersenneMul",
-      "operations": 1177421,
+      "operations": 749180,
       "pack": 1,
       "ports": 3,
-      "rows": 1177421,
+      "rows": 749180,
       "useful_bits": 6638,
       "width": 8192
     },
     {
       "kind": "GolombStep",
-      "operations": 16384,
+      "operations": 32768,
       "pack": 1,
-      "ports": 4,
-      "rows": 16384,
-      "useful_bits": 2490,
+      "ports": 5,
+      "rows": 32768,
+      "useful_bits": 2635,
       "width": 4096
     },
     {
       "kind": "WeightCrt",
-      "operations": 65720,
+      "operations": 140864,
       "pack": 1,
       "ports": 2,
-      "rows": 65720,
-      "useful_bits": 1152,
+      "rows": 140864,
+      "useful_bits": 1280,
+      "width": 2048
+    },
+    {
+      "kind": "Fp64ModAddSub2",
+      "operations": 1047601,
+      "pack": 1,
+      "ports": 7,
+      "rows": 1047601,
+      "useful_bits": 1807,
+      "width": 2048
+    },
+    {
+      "kind": "Select256",
+      "operations": 79286,
+      "pack": 1,
+      "ports": 7,
+      "rows": 79286,
+      "useful_bits": 1409,
       "width": 2048
     },
     {
       "kind": "Pack4x29",
-      "operations": 16430,
+      "operations": 35216,
       "pack": 1,
       "ports": 5,
-      "rows": 16430,
+      "rows": 35216,
       "useful_bits": 641,
       "width": 1024
     },
     {
       "kind": "Fp64ModAddSub",
-      "operations": 2089451,
+      "operations": 942048,
       "pack": 1,
       "ports": 4,
-      "rows": 2089451,
+      "rows": 942048,
       "useful_bits": 968,
       "width": 1024
     },
     {
       "kind": "Word64Check",
-      "operations": 77959,
+      "operations": 221136,
       "pack": 1,
       "ports": 3,
-      "rows": 77959,
+      "rows": 221136,
       "useful_bits": 836,
       "width": 1024
     },
     {
       "kind": "Word64Xor",
-      "operations": 9791,
+      "operations": 29545,
       "pack": 1,
       "ports": 3,
-      "rows": 9791,
+      "rows": 29545,
       "useful_bits": 385,
       "width": 512
     },
     {
       "kind": "PairPack64",
-      "operations": 313760,
+      "operations": 664341,
       "pack": 1,
       "ports": 3,
-      "rows": 313760,
+      "rows": 664341,
       "useful_bits": 385,
       "width": 512
     }
   ],
-  "terminal_equations": 152860,
-  "width_sum": 788480,
-  "wired_cells": 66179864
+  "terminal_equations": 387558,
+  "width_sum": 841728,
+  "wired_cells": 66644761
 }

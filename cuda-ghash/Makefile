@@ -59,7 +59,7 @@ test_blake3_witness: test_blake3_witness.cu blake3_witness.cuh
 # Host-only witness-layout check (no GPU/nvcc): the serial builder + stripe
 # transpose vs the same B3WT oracle. Validate layout moves locally before
 # they cost a Blackwell CI run.
-test_blake3_witness_host: test_blake3_witness_host.cpp blake3_witness.cuh
+test_blake3_witness_host: test_blake3_witness_host.cpp blake3_witness.cuh union_ffi.h
 	$(CXX) -O2 -std=c++17 test_blake3_witness_host.cpp -o $@
 
 # Throughput for the BLAKE3 witness kernels (random inputs, no oracle).
@@ -379,8 +379,8 @@ fast_affine_pcs.o: fast_affine_pcs.cu fast_affine_pcs.cuh fast_affine_ntt.cuh \
 
 union_prove_ffi.o: union_prove_ffi.cu zerocheck_union.cuh lincheck_union.cuh \
                    product_gkr.cuh open_merged_union.cuh fast_affine_pcs.cuh \
-                   fast_affine_ntt.cuh blake3_challenger.hpp f128.cuh \
-                   ntt_host.hpp phi8_table.cuh union_ffi.h
+                   fast_affine_ntt.cuh blake3_challenger.hpp blake3_witness.cuh \
+                   gpu_pack.cuh f128.cuh ntt_host.hpp phi8_table.cuh union_ffi.h
 	$(NVCC) $(NVCCFLAGS) -rdc=true -Xcompiler -fPIC -dc union_prove_ffi.cu -o $@
 
 bn254_msm_pairing.o: bn254_msm_pairing.cu bn254_field.cuh bn254_ffi.h

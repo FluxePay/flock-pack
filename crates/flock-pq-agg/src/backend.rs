@@ -33,10 +33,10 @@ use crate::circuit::{
     build_stage_b_verifier_trace,
 };
 use crate::tables::{
-    Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSubTable, Fp64PseudoMersenneMulTable,
-    Fp64SlotDotTable, Fp64TailDotTable, GateProgram, NO_REG_WIDE, Plane, ROWS,
-    TernaryFsDeriveTable, fill_z_dense_from_program, fill_zab_slot_from_program, stage_const_one,
-    stream_ab_tiles_from_program,
+    Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSub2Table, Fp64ModAddSubTable, Fp64Mul2Table,
+    Fp64PseudoMersenneMulTable, Fp64SlotDotTable, Fp64TailDotTable, GateProgram, NO_REG_WIDE,
+    Plane, ROWS, TernaryFsDeriveTable, fill_z_dense_from_program, fill_zab_slot_from_program,
+    stage_const_one, stream_ab_tiles_from_program,
 };
 
 pub const STAGE_B_DOMAIN: &[u8] = b"fluxe-pq-stage-b-v1";
@@ -73,6 +73,133 @@ pub struct StageBTiming {
     pub pack_ns: u128,
     pub prove_ns: u128,
     pub verify_ns: u128,
+}
+
+/// Batch-invariant precompiled Stage-B circuit shape (compiled ONCE per `(N, schedule)` and reused
+/// across arbitrary batches for both proving and verification with zero recompilation).
+pub struct StageBCompiledShape {
+    pub num_slots: usize,
+    pub order: [TableKind; NUM_TABLE_KINDS],
+    pub registry: Registry,
+    pub circuit: Circuit,
+    pub counts: Vec<usize>,
+    pub fixed_public: Vec<Option<F128>>,
+    pub public_template: Vec<F128>,
+    pub pub_input_indices: Vec<usize>,
+    pub geometry: GeometryReport,
+}
+
+impl StageBCompiledShape {
+    pub fn from_prepared(prepared: PreparedStageB) -> Self {
+        let pub_input_indices: Vec<usize> = prepared
+            .trace
+            .fixed_public
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, opt)| opt.is_none().then_some(idx))
+            .collect();
+        Self {
+            num_slots: prepared.trace.num_slots,
+            order: prepared.order,
+            registry: prepared.registry,
+            circuit: prepared.circuit,
+            counts: prepared.counts,
+            fixed_public: prepared.trace.fixed_public,
+            public_template: prepared.trace.public_values,
+            pub_input_indices,
+            geometry: prepared.geometry,
+        }
+    }
+
+    pub fn compile(tables: &PqTables, trace: PqTrace) -> Self {
+        Self::from_prepared(PreparedStageB::compile(tables, trace))
+    }
+
+    /// Reconstructs the exact Stage-B public-value vector for any batch statement `st` in `< 1 ms`
+    /// without rebuilding the circuit or reading `stage_a_proof`.
+    pub fn extract_public_values(
+        &self,
+        st: &StageBStatement<'_>,
+    ) -> Result<Vec<F128>, StageBVerifyError> {
+        use akita_serialization::{AkitaDeserialize, Compress, Validate};
+        use akita_types::CommittedGroup;
+        use fluxe_batch_statement::config::FluxeBaseField;
+
+        if st.stage_a_pub.n_slots != self.num_slots {
+            return Err(StageBVerifyError::MalformedStatement(format!(
+                "statement n_slots {} != shape num_slots {}",
+                st.stage_a_pub.n_slots, self.num_slots
+            )));
+        }
+        let committed_group = CommittedGroup::<FluxeBaseField>::deserialize_with_mode(
+            &st.stage_a_pub.commitment_bytes[..],
+            Compress::Yes,
+            Validate::Yes,
+            &(),
+        )
+        .map_err(|e| StageBVerifyError::MalformedStatement(format!("invalid commitment: {e}")))?;
+
+        let mut dyn_vals = Vec::with_capacity(self.pub_input_indices.len());
+        // 1. matrices.matrix_seed (4 u64s)
+        for i in 0..4 {
+            dyn_vals.push(F128::new(
+                u64::from_le_bytes(st.matrices.matrix_seed[i * 8..(i + 1) * 8].try_into().unwrap()),
+                0,
+            ));
+        }
+        // 2. y1_pub, y2_pub (4 u64s)
+        let y1 = crate::sponge_circuit::pq_to_ext2(st.stage_a_pub.hat_w_1);
+        let y2 = crate::sponge_circuit::pq_to_ext2(st.stage_a_pub.hat_w_2);
+        dyn_vals.push(F128::new(y1.c0, 0));
+        dyn_vals.push(F128::new(y1.c1, 0));
+        dyn_vals.push(F128::new(y2.c0, 0));
+        dyn_vals.push(F128::new(y2.c1, 0));
+        // 3. batch_digest D (2 F128s)
+        let d = &st.batch_digest;
+        dyn_vals.push(F128::new(
+            u64::from_le_bytes(d[0..8].try_into().unwrap()),
+            u64::from_le_bytes(d[8..16].try_into().unwrap()),
+        ));
+        dyn_vals.push(F128::new(
+            u64::from_le_bytes(d[16..24].try_into().unwrap()),
+            u64::from_le_bytes(d[24..32].try_into().unwrap()),
+        ));
+        // 4. Stage-A verifier header: n_slots, nv, bz_sq, commitment_bytes chunks (stage_a_verifier.rs:215-240)
+        dyn_vals.push(F128::new(st.stage_a_pub.n_slots as u64, 0));
+        dyn_vals.push(F128::new(st.stage_a_pub.commit_num_vars as u64, 0));
+        dyn_vals.push(F128::new(st.stage_a_pub.bz_sq, 0));
+        for chunk in st.stage_a_pub.commitment_bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            dyn_vals.push(F128::new(u64::from_le_bytes(buf), 0));
+        }
+        // 5. committed_group.digest() (4 u64s)
+        let dig_bytes = committed_group.digest().as_bytes();
+        for k in 0..4 {
+            dyn_vals.push(F128::new(
+                u64::from_le_bytes(dig_bytes[k * 8..(k + 1) * 8].try_into().unwrap()),
+                0,
+            ));
+        }
+        // 6. committed_group.commitment().rows().coeffs()
+        for c in committed_group.commitment().rows().coeffs() {
+            dyn_vals.push(F128::new(c.to_canonical_u64(), 0));
+        }
+
+        if dyn_vals.len() != self.pub_input_indices.len() {
+            return Err(StageBVerifyError::MalformedStatement(format!(
+                "dynamic pub_input count {} != shape pub_input_indices {}",
+                dyn_vals.len(),
+                self.pub_input_indices.len()
+            )));
+        }
+
+        let mut pub_vals = self.public_template.clone();
+        for (&idx, val) in self.pub_input_indices.iter().zip(dyn_vals) {
+            pub_vals[idx] = val;
+        }
+        Ok(pub_vals)
+    }
 }
 
 pub struct PreparedStageB {
@@ -266,10 +393,20 @@ pub(crate) fn program_for_kind(tables: &PqTables, kind: TableKind) -> (&GateProg
             tables.mul.table.one,
             tables.mul.table.gates.len(),
         ),
+        TableKind::Fp64Mul2 => (
+            &tables.mul2.program,
+            tables.mul2.table.one,
+            tables.mul2.table.gates.len(),
+        ),
         TableKind::Fp64ModAddSub => (
             &tables.add_sub.program,
             tables.add_sub.table.one,
             tables.add_sub.table.gates.len(),
+        ),
+        TableKind::Fp64ModAddSub2 => (
+            &tables.add_sub2.program,
+            tables.add_sub2.table.one,
+            tables.add_sub2.table.gates.len(),
         ),
         TableKind::KeccakF1600 => (
             &tables.keccak.program,
@@ -295,6 +432,16 @@ pub(crate) fn program_for_kind(tables: &PqTables, kind: TableKind) -> (&GateProg
             &tables.golomb_step.program,
             tables.golomb_step.table.one,
             tables.golomb_step.table.gates.len(),
+        ),
+        TableKind::Select256 => (
+            &tables.select256.program,
+            tables.select256.table.one,
+            tables.select256.table.gates.len(),
+        ),
+        TableKind::SparseToDense64 => (
+            &tables.sparse_to_dense64.program,
+            tables.sparse_to_dense64.table.one,
+            tables.sparse_to_dense64.table.gates.len(),
         ),
         TableKind::Blake3 => unreachable!("Blake3 uses hash::generate_z_dense_into_indexed"),
     }
@@ -356,7 +503,7 @@ pub(crate) fn stage_rows_for_kind(
                         stage_bits_u128(
                             prog,
                             w_idx * 128,
-                            109,
+                            Fp64SlotDotTable::CRT_TOTAL_BITS,
                             pre.wgt_crt[r / 2][k][r % 2],
                             lane,
                             bp,
@@ -366,7 +513,7 @@ pub(crate) fn stage_rows_for_kind(
                     stage_bits_u128(
                         prog,
                         (Fp64SlotDotTable::WGT_MOD29_START + k) * 128,
-                        116,
+                        Fp64SlotDotTable::CRT_POW2_PACK_BITS,
                         pre.wgt_mod29[k],
                         lane,
                         bp,
@@ -385,7 +532,7 @@ pub(crate) fn stage_rows_for_kind(
                     stage_bits_u128(
                         prog,
                         (Fp64SlotDotTable::BIAS_CRT_START + r) * 128,
-                        109,
+                        Fp64SlotDotTable::CRT_TOTAL_BITS,
                         pre.bias_crt[r],
                         lane,
                         bp,
@@ -395,7 +542,7 @@ pub(crate) fn stage_rows_for_kind(
                 stage_bits_u128(
                     prog,
                     Fp64SlotDotTable::BIAS_MOD29_WORD * 128,
-                    116,
+                    Fp64SlotDotTable::CRT_POW2_PACK_BITS,
                     pre.bias_mod29,
                     lane,
                     bp,
@@ -531,6 +678,23 @@ pub(crate) fn stage_rows_for_kind(
                 );
             }
         }
+        TableKind::Fp64Mul2 => {
+            for r_off in 0..live {
+                let row = &trace.mul2_rows[start_row + r_off];
+                let lane = r_off / 64;
+                let bp = r_off % 64;
+                let (q0, c0) = Fp64PseudoMersenneMulTable::advice(row.a0, row.b0);
+                let (q1, c1) = Fp64PseudoMersenneMulTable::advice(row.a1, row.b1);
+                stage_bits(prog, 0, 64, row.a0, lane, bp, regs);
+                stage_bits(prog, 128, 64, row.b0, lane, bp, regs);
+                stage_bits(prog, 256, 64, row.a1, lane, bp, regs);
+                stage_bits(prog, 384, 64, row.b1, lane, bp, regs);
+                stage_bits(prog, 512, 64, c0, lane, bp, regs);
+                stage_bits(prog, 640, 64, c1, lane, bp, regs);
+                stage_bits(prog, Fp64Mul2Table::QUOTIENT0_BIT, 64, q0, lane, bp, regs);
+                stage_bits(prog, Fp64Mul2Table::QUOTIENT1_BIT, 64, q1, lane, bp, regs);
+            }
+        }
         TableKind::Fp64ModAddSub => {
             for r_off in 0..live {
                 let row = &trace.add_sub_rows[start_row + r_off];
@@ -550,6 +714,25 @@ pub(crate) fn stage_rows_for_kind(
                     bp,
                     regs,
                 );
+            }
+        }
+        TableKind::Fp64ModAddSub2 => {
+            for r_off in 0..live {
+                let row = &trace.add_sub2_rows[start_row + r_off];
+                let lane = r_off / 64;
+                let bp = r_off % 64;
+                let (q0, c0) = Fp64ModAddSubTable::advice(row.a0, row.b0, row.is_sub0);
+                let (q1, c1) = Fp64ModAddSubTable::advice(row.a1, row.b1, row.is_sub1);
+                let flags = u64::from(row.is_sub0) | (u64::from(row.is_sub1) << 1);
+                stage_bits(prog, 0, 64, row.a0, lane, bp, regs);
+                stage_bits(prog, 128, 64, row.b0, lane, bp, regs);
+                stage_bits(prog, 256, 64, row.a1, lane, bp, regs);
+                stage_bits(prog, 384, 64, row.b1, lane, bp, regs);
+                stage_bits(prog, 512, 2, flags, lane, bp, regs);
+                stage_bits(prog, 640, 64, c0, lane, bp, regs);
+                stage_bits(prog, 768, 64, c1, lane, bp, regs);
+                stage_bits(prog, Fp64ModAddSub2Table::QUOTIENT0_BIT, 1, q0, lane, bp, regs);
+                stage_bits(prog, Fp64ModAddSub2Table::QUOTIENT1_BIT, 1, q1, lane, bp, regs);
             }
         }
         TableKind::KeccakF1600 => {
@@ -615,6 +798,17 @@ pub(crate) fn stage_rows_for_kind(
                     row.is_active,
                     row.acc_l2_in,
                 );
+                let bit_pos_out = (st_out & 63) as u8;
+                let q_acc_out = ((st_out >> 6) & 0xff) as u8;
+                let is_cont_out = ((st_out >> 15) & 1) != 0;
+                let word_adv = ((st_out >> 17) & 1) != 0;
+                let (next_st_in, chain_flags) = crate::tables::GolombStepTable::pack_chain_out(
+                    bit_pos_out,
+                    q_acc_out,
+                    row.is_active,
+                    word_adv,
+                    is_cont_out,
+                );
                 stage_bits(prog, 0, 64, row.w0, lane, bp, regs);
                 stage_bits(prog, 64, 64, row.w1, lane, bp, regs);
                 stage_bits(prog, 128, 64, st_in, lane, bp, regs);
@@ -622,6 +816,56 @@ pub(crate) fn stage_rows_for_kind(
                 stage_bits(prog, 256, 64, z_fp64, lane, bp, regs);
                 stage_bits(prog, 320, 64, acc_l2_out, lane, bp, regs);
                 stage_bits(prog, 384, 64, st_out, lane, bp, regs);
+                stage_bits(prog, 512, 64, next_st_in, lane, bp, regs);
+                stage_bits(prog, 576, 64, chain_flags, lane, bp, regs);
+            }
+        }
+        TableKind::Select256 => {
+            for r_off in 0..live {
+                let row = &trace.select256_rows[start_row + r_off];
+                let lane = r_off / 64;
+                let bp = r_off % 64;
+                let o0 = if row.cond { row.a0 } else { row.b0 };
+                let o1 = if row.cond { row.a1 } else { row.b1 };
+                stage_bits(prog, 0, 1, u64::from(row.cond), lane, bp, regs);
+                stage_bits(prog, 128, 64, row.a0.lo, lane, bp, regs);
+                stage_bits(prog, 192, 64, row.a0.hi, lane, bp, regs);
+                stage_bits(prog, 256, 64, row.a1.lo, lane, bp, regs);
+                stage_bits(prog, 320, 64, row.a1.hi, lane, bp, regs);
+                stage_bits(prog, 384, 64, row.b0.lo, lane, bp, regs);
+                stage_bits(prog, 448, 64, row.b0.hi, lane, bp, regs);
+                stage_bits(prog, 512, 64, row.b1.lo, lane, bp, regs);
+                stage_bits(prog, 576, 64, row.b1.hi, lane, bp, regs);
+                stage_bits(prog, 640, 64, o0.lo, lane, bp, regs);
+                stage_bits(prog, 704, 64, o0.hi, lane, bp, regs);
+                stage_bits(prog, 768, 64, o1.lo, lane, bp, regs);
+                stage_bits(prog, 832, 64, o1.hi, lane, bp, regs);
+            }
+        }
+        TableKind::SparseToDense64 => {
+            for r_off in 0..live {
+                let row = &trace.sparse_to_dense64_rows[start_row + r_off];
+                let lane = r_off / 64;
+                let bp = r_off % 64;
+                let dense = crate::tables::SparseToDense64Table::advice(
+                    row.pos_u64,
+                    row.signs,
+                    row.active_mask,
+                    row.pm2_mask,
+                    row.block_idx,
+                );
+                for chunk in 0..8usize {
+                    let base = (chunk / 2) * 128 + (chunk % 2) * 64;
+                    stage_bits(prog, base, 48, row.pos_u64[chunk], lane, bp, regs);
+                }
+                stage_bits(prog, 4 * 128, 48, row.signs, lane, bp, regs);
+                stage_bits(prog, 4 * 128 + 64, 48, row.active_mask, lane, bp, regs);
+                stage_bits(prog, 5 * 128, 48, row.pm2_mask, lane, bp, regs);
+                stage_bits(prog, 5 * 128 + 64, 2, u64::from(row.block_idx), lane, bp, regs);
+                for j in 0..64usize {
+                    let base = (crate::tables::SparseToDense64Table::OUT_WORD_START + j) * 128;
+                    stage_bits(prog, base, 64, dense[j], lane, bp, regs);
+                }
             }
         }
         TableKind::Blake3 => unreachable!(),
@@ -788,12 +1032,18 @@ pub fn bool_lincheck_circuits<'a>(
                 TableKind::WeightCrt => tables.weight_crt.table.r1cs.csc_lincheck_circuit(),
                 TableKind::Pack4x29 => tables.pack_4x29.table.r1cs.csc_lincheck_circuit(),
                 TableKind::Fp64PseudoMersenneMul => tables.mul.table.r1cs.csc_lincheck_circuit(),
+                TableKind::Fp64Mul2 => tables.mul2.table.r1cs.csc_lincheck_circuit(),
                 TableKind::Fp64ModAddSub => tables.add_sub.table.r1cs.csc_lincheck_circuit(),
+                TableKind::Fp64ModAddSub2 => tables.add_sub2.table.r1cs.csc_lincheck_circuit(),
                 TableKind::KeccakF1600 => tables.keccak.table.r1cs.csc_lincheck_circuit(),
                 TableKind::Word64Xor => tables.xor.table.r1cs.csc_lincheck_circuit(),
                 TableKind::PairPack64 => tables.pair_pack.table.r1cs.csc_lincheck_circuit(),
                 TableKind::Word64Check => tables.word_check.table.r1cs.csc_lincheck_circuit(),
                 TableKind::GolombStep => tables.golomb_step.table.r1cs.csc_lincheck_circuit(),
+                TableKind::Select256 => tables.select256.table.r1cs.csc_lincheck_circuit(),
+                TableKind::SparseToDense64 => {
+                    tables.sparse_to_dense64.table.r1cs.csc_lincheck_circuit()
+                }
             }
         })
         .collect()
@@ -803,12 +1053,59 @@ pub fn prove_cpu(
     tables: &PqTables,
     prepared: &PreparedStageB,
 ) -> (StageBProofBundle, StageBTiming) {
+    prove_cpu_parts(
+        tables,
+        &prepared.order,
+        &prepared.registry,
+        &prepared.circuit,
+        &prepared.counts,
+        &prepared.geometry,
+        &prepared.trace,
+    )
+}
+
+/// Per-batch CPU Stage-B prove reusing a precompiled [`StageBCompiledShape`] and a fast
+/// witness-only `PqTrace` (zero circuit recompilation).
+pub fn prove_cpu_with_shape(
+    tables: &PqTables,
+    shape: &StageBCompiledShape,
+    trace: &PqTrace,
+) -> (StageBProofBundle, StageBTiming) {
+    let raw_counts = trace.raw_counts();
+    for (t_idx, &kind) in shape.order.iter().enumerate() {
+        assert_eq!(
+            raw_counts[kind as usize],
+            shape.counts[t_idx],
+            "StageBCompiledShape row count mismatch for {}",
+            kind.name()
+        );
+    }
+    prove_cpu_parts(
+        tables,
+        &shape.order,
+        &shape.registry,
+        &shape.circuit,
+        &shape.counts,
+        &shape.geometry,
+        trace,
+    )
+}
+
+fn prove_cpu_parts(
+    tables: &PqTables,
+    order: &[TableKind; NUM_TABLE_KINDS],
+    registry: &Registry,
+    circuit: &Circuit,
+    counts: &[usize],
+    geometry: &GeometryReport,
+    trace: &PqTrace,
+) -> (StageBProofBundle, StageBTiming) {
     let t0 = Instant::now();
-    let union = UnionInstance::new(&prepared.registry, prepared.counts.clone());
+    let union = UnionInstance::new(registry, counts.to_vec());
     let params = pcs_params(&union);
-    let nu = prepared.registry.nu();
-    let public = &prepared.trace.public_values;
-    let bool_circuits = bool_lincheck_circuits(tables, &prepared.order);
+    let nu = registry.nu();
+    let public = &trace.public_values;
+    let bool_circuits = bool_lincheck_circuits(tables, order);
 
     let (pack_ns, prove_ns, proof, commitment, claims) = if nu >= 8 {
         let dense_words = union.dense_words();
@@ -827,18 +1124,17 @@ pub fn prove_cpu(
         let pack_start = Instant::now();
         {
             let q_slots = union.boolean_dense_slot_slices(&mut q);
-            prepared
-                .order
+            (*order)
                 .into_par_iter()
                 .zip(q_slots)
-                .zip(&prepared.counts)
+                .zip(counts)
                 .for_each(|((kind, q_slot), &n_t)| {
                     if n_t == 0 {
                         return;
                     }
                     if kind == TableKind::Blake3 {
                         hash::generate_z_dense_into_indexed(n_t, q_slot, |idx| {
-                            let r = &prepared.trace.blake3_rows[idx];
+                            let r = &trace.blake3_rows[idx];
                             (r.cv, r.m, r.counter, r.block_len, r.flags)
                         });
                     } else {
@@ -846,7 +1142,7 @@ pub fn prove_cpu(
                         let real_used_words = gates_len.div_ceil(128);
                         fill_z_dense_from_program(prog, gates_len, real_used_words, n_t, q_slot, |start_row, live, regs| {
                             stage_const_one(prog, one_gate, live, regs);
-                            stage_rows_for_kind(tables, &prepared.trace, kind, start_row, live, regs);
+                            stage_rows_for_kind(tables, trace, kind, start_row, live, regs);
                         });
                     }
                 });
@@ -855,15 +1151,15 @@ pub fn prove_cpu(
         let dense_slots = union.boolean_dense_slots();
         let ab_stream = PqAbTileStream {
             tables,
-            trace: &prepared.trace,
-            order: &prepared.order,
+            trace,
+            order,
             dense_slots: &dense_slots,
             nu,
         };
         let prove_start = Instant::now();
         let (proof, commitment, claims) = prove_fast_ligerito_union_circuit_streaming(
             &union,
-            &prepared.circuit,
+            circuit,
             public,
             &params,
             q,
@@ -875,15 +1171,13 @@ pub fn prove_cpu(
         (pack_ns, prove_ns, proof, commitment, claims)
     } else {
         let pack_start = Instant::now();
-        let trace = &prepared.trace;
-        let inputs: Vec<UnionSlotProverInput<'_>> = prepared
-            .order
+        let inputs: Vec<UnionSlotProverInput<'_>> = order
             .iter()
             .zip(bool_circuits.iter())
             .enumerate()
             .map(|(slot_idx, (&kind, &circ))| {
-                let n_t = prepared.counts[slot_idx];
-                let k_words = 1usize << (prepared.registry.types()[slot_idx].k_log - 7);
+                let n_t = counts[slot_idx];
+                let k_words = 1usize << (registry.types()[slot_idx].k_log - 7);
                 UnionSlotProverInput::in_place(
                     move |dst| {
                         if kind == TableKind::Blake3 {
@@ -920,7 +1214,7 @@ pub fn prove_cpu(
         let prove_start = Instant::now();
         let (proof, commitment, claims) = prove_fast_ligerito_union_circuit(
             &union,
-            &prepared.circuit,
+            circuit,
             public,
             &params,
             inputs,
@@ -937,7 +1231,7 @@ pub fn prove_cpu(
         commitment,
         claims,
         public_values: public.clone(),
-        geometry: prepared.geometry.clone(),
+        geometry: geometry.clone(),
     };
     let timing = StageBTiming {
         prepare_ns,
@@ -1031,6 +1325,33 @@ pub fn verify_stage_b(
             flock_verify_ns,
         },
     ))
+}
+
+/// Verifies `bundle` against a precompiled [`StageBCompiledShape`], extracting the batch's
+/// public values directly from `st` in `< 1 ms` (zero circuit rebuild).
+pub fn verify_with_shape(
+    tables: &PqTables,
+    shape: &StageBCompiledShape,
+    st: &StageBStatement<'_>,
+    bundle: &StageBProofBundle,
+) -> Result<(UnionClassClaims, u128), StageBVerifyError> {
+    let public_values = shape.extract_public_values(st)?;
+    let t0 = Instant::now();
+    let union = UnionInstance::new(&shape.registry, shape.counts.clone());
+    let params = pcs_params(&union);
+    let circuits = bool_lincheck_circuits(tables, &shape.order);
+    let claims = verify_ligerito_union_circuit(
+        &union,
+        &shape.circuit,
+        &public_values,
+        &circuits,
+        &bundle.commitment,
+        &bundle.proof,
+        &params,
+        &mut FsChallenger::new(STAGE_B_DOMAIN),
+    )
+    .map_err(StageBVerifyError::Flock)?;
+    Ok((claims, t0.elapsed().as_nanos()))
 }
 
 /// Verifies `bundle` against an already verifier-rebuilt circuit (`rebuild_verifier_circuit`),

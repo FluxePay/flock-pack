@@ -343,16 +343,33 @@ typedef enum FlockGpuPackMode {
     FLOCK_PACK_SKIP       = 0,
     FLOCK_PACK_GPU        = 1,
     FLOCK_PACK_HOST_WORDS = 2,
+    FLOCK_PACK_BLAKE3_GPU = 3,
 } FlockGpuPackMode;
+
+// Compact BLAKE3 compression input for FLOCK_PACK_BLAKE3_GPU (112 bytes/row).
+// Matches Option-F BLAKE3 witness inputs: (cv[8], m[16], counter, block_len, flags).
+typedef struct FlockBlake3Input {
+    uint32_t cv[8];
+    uint32_t m[16];
+    uint64_t counter;
+    uint32_t block_len;
+    uint32_t flags;
+} FlockBlake3Input;
 
 typedef struct FlockGpuPackTableInput {
     uint32_t mode;
     uint32_t _pad0;
     uint64_t dense_word_start;
+    // Meaning of `len` / `data` by mode:
+    //   FLOCK_PACK_SKIP:       unused (0 / NULL)
+    //   FLOCK_PACK_GPU:        `len` u32 input words (`n_t * input_u32s`), `data` = const uint32_t*
+    //   FLOCK_PACK_HOST_WORDS: `len` F128 words (`used_cols * n_t`), `data` = const FlockF128*
+    //   FLOCK_PACK_BLAKE3_GPU: `len` BLAKE3 rows (`n_t`), `data` = const FlockBlake3Input*
     uint64_t len;
     const void* data;
     // Optional precomputed dense `(A_0 * z, B_0 * z)` for FLOCK_PACK_HOST_WORDS tables
     // (length `len` F128 words each, nullable). Eliminates sparse-matrix `eval_ab` in zerocheck.
+    // Unused (NULL) for FLOCK_PACK_GPU and FLOCK_PACK_BLAKE3_GPU (computed directly on GPU).
     const void* a_data;
     const void* b_data;
 } FlockGpuPackTableInput;
@@ -386,6 +403,13 @@ void flock_cuda_free_union_proof(FlockUnionProofOutput* out);
 }
 // Compile-time ABI layout guards (paired with const assertions in union_ffi.rs).
 static_assert(sizeof(FlockPackGate) == 10, "FlockPackGate size mismatch");
+static_assert(sizeof(FlockBlake3Input) == 112, "FlockBlake3Input size mismatch");
+static_assert(alignof(FlockBlake3Input) == 8, "FlockBlake3Input align mismatch");
+static_assert(offsetof(FlockBlake3Input, cv) == 0, "FlockBlake3Input::cv offset");
+static_assert(offsetof(FlockBlake3Input, m) == 32, "FlockBlake3Input::m offset");
+static_assert(offsetof(FlockBlake3Input, counter) == 96, "FlockBlake3Input::counter offset");
+static_assert(offsetof(FlockBlake3Input, block_len) == 104, "FlockBlake3Input::block_len offset");
+static_assert(offsetof(FlockBlake3Input, flags) == 108, "FlockBlake3Input::flags offset");
 static_assert(sizeof(void*) != 8 || sizeof(FlockPackProgramDesc) == 48, "FlockPackProgramDesc size mismatch");
 static_assert(sizeof(void*) != 8 || sizeof(FlockGpuPackTableInput) == 48, "FlockGpuPackTableInput size mismatch");
 static_assert(sizeof(FlockF128) == 16, "FlockF128 size mismatch");

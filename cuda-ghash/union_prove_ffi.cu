@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "blake3_challenger.hpp"
+#include "blake3_witness.cuh"
 #include "f128.cuh"
 #include "fast_affine_ntt.cuh"
 #include "fast_affine_pcs.cuh"
@@ -335,6 +336,10 @@ struct FlockUnionGpuContext {
     uint64_t pinned_q_cap = 0;
     uint8_t* h_pinned_pack = nullptr;
     size_t pinned_pack_bytes = 0;
+    FlockBlake3Input* h_pinned_b3 = nullptr;
+    uint64_t pinned_b3_cap = 0;
+    flock_union::DevBuf<FlockBlake3Input> d_b3_in;
+    uint64_t d_b3_in_cap = 0;
 
     struct PackProgramBufs {
         flock_union::DevBuf<flock_union::PackedGate16> gates;
@@ -904,6 +909,13 @@ void flock_cuda_union_ctx_free(FlockUnionGpuContext* ctx) {
     if (!ctx) return;
     ctx->pack_progs.clear();
     ctx->pack_prog_bufs.clear();
+    ctx->d_b3_in.reset();
+    ctx->d_b3_in_cap = 0;
+    if (ctx->h_pinned_b3) {
+        cudaFreeHost(ctx->h_pinned_b3);
+        ctx->h_pinned_b3 = nullptr;
+        ctx->pinned_b3_cap = 0;
+    }
     if (ctx->h_pinned_pack) {
         cudaFreeHost(ctx->h_pinned_pack);
         ctx->h_pinned_pack = nullptr;
@@ -1317,7 +1329,11 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         write_err(out->error_msg, FLOCK_ERR_MSG_LEN, "num_public_words does not match circuit");
         return FLOCK_CUDA_ERR_INVALID_ARG;
     }
-    if (num_tables != ctx->pack_progs.size()) {
+    if (num_tables != ctx->tables.size()) {
+        write_err(out->error_msg, FLOCK_ERR_MSG_LEN, "num_tables does not match circuit tables");
+        return FLOCK_CUDA_ERR_INVALID_ARG;
+    }
+    if (!ctx->pack_progs.empty() && num_tables != ctx->pack_progs.size()) {
         write_err(out->error_msg, FLOCK_ERR_MSG_LEN, "num_tables does not match registered pack programs");
         return FLOCK_CUDA_ERR_INVALID_ARG;
     }
@@ -1375,9 +1391,18 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         uint32_t t;
         uint64_t work;
     };
+    struct Blake3GpuJob {
+        uint32_t t;
+        uint64_t dense_word_start;
+        uint64_t n_t;
+        uint32_t used_cols;
+        uint64_t in_off;
+    };
     std::vector<GpuPackJob> gpu_jobs;
+    std::vector<Blake3GpuJob> b3_jobs;
     std::vector<uint64_t> gpu_in_off(num_tables, 0ull);
     uint64_t total_in_u32s = 0ull;
+    uint64_t total_b3_rows = 0ull;
     uint64_t host_ab_total = 0ull;
     std::vector<uint64_t> host_ab_off(num_tables, 0ull);
     std::vector<uint8_t> has_partial_ab(num_tables, 0u);
@@ -1391,10 +1416,10 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             return fail_with(FLOCK_CUDA_ERR_NULL_PTR, "null table_inputs[t].data");
         }
         if (ti.mode == FLOCK_PACK_GPU) {
-            const auto& prog = ctx->pack_progs[t];
-            if (!prog.enabled) {
+            if (t >= ctx->pack_progs.size() || !ctx->pack_progs[t].enabled) {
                 return fail_with(FLOCK_CUDA_ERR_INVALID_ARG, "FLOCK_PACK_GPU requested for unregistered table");
             }
+            const auto& prog = ctx->pack_progs[t];
             const uint64_t expect_u32s = (uint64_t)prog.n_t * (uint64_t)prog.input_u32s;
             if (ti.len != expect_u32s) {
                 return fail_with(FLOCK_CUDA_ERR_INVALID_ARG, "GPU pack input_u32s length mismatch");
@@ -1406,12 +1431,41 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             total_in_u32s += (ti.len + 3ull) & ~3ull;
             uint64_t tiles = ((uint64_t)prog.n_t + 1023ull) >> 10;
             gpu_jobs.push_back(GpuPackJob{t, (uint64_t)prog.gates_len * tiles});
+        } else if (ti.mode == FLOCK_PACK_BLAKE3_GPU) {
+            const auto& tbl = ctx->tables[t];
+            if (tbl.k_log != B3_K_LOG || tbl.useful_bits != B3_USEFUL_BITS ||
+                tbl.used_cols < B3_USEFUL_F128 || tbl.used_cols > B3_F128_PER_BLOCK) {
+                return fail_with(FLOCK_CUDA_ERR_INVALID_ARG,
+                                 "FLOCK_PACK_BLAKE3_GPU table geometry does not match Option-F BLAKE3");
+            }
+            if (ti.len != tbl.n_t) {
+                return fail_with(FLOCK_CUDA_ERR_INVALID_ARG,
+                                 "FLOCK_PACK_BLAKE3_GPU len does not match table n_t");
+            }
+            if (ti.dense_word_start != tbl.dense_word_start) {
+                return fail_with(FLOCK_CUDA_ERR_INVALID_ARG,
+                                 "FLOCK_PACK_BLAKE3_GPU dense_word_start does not match table");
+            }
+            const uint64_t t_words = (uint64_t)tbl.used_cols * ti.len;
+            if (ti.dense_word_start + t_words > q_len) {
+                return fail_with(FLOCK_CUDA_ERR_INVALID_ARG, "FLOCK_PACK_BLAKE3_GPU range exceeds q_len");
+            }
+            b3_jobs.push_back(Blake3GpuJob{t, ti.dense_word_start, ti.len, tbl.used_cols, total_b3_rows});
+            total_b3_rows += ti.len;
+            if (!precompute_full_ab && ctx->nu >= 6u) {
+                // Prioritize 48.3M-nnz Blake3 tables first in partial AB cache so zerocheck skips eval_ab.
+                if (t_words > 0 && 2ull * (host_ab_total + t_words) * sizeof(F128) <= partial_ab_budget) {
+                    host_ab_off[t] = host_ab_total;
+                    host_ab_total += t_words;
+                    has_partial_ab[t] = 1u;
+                }
+            }
         } else if (ti.mode == FLOCK_PACK_HOST_WORDS) {
             if (ti.dense_word_start + ti.len > q_len) {
                 return fail_with(FLOCK_CUDA_ERR_INVALID_ARG, "HOST_WORDS range exceeds q_len");
             }
             if (!precompute_full_ab && ti.a_data && ti.b_data) {
-                // Prioritize host-packed tables (e.g. 48.3M-nnz Blake3) first in partial AB cache.
+                // Prioritize host-packed tables first in partial AB cache.
                 if (2ull * (host_ab_total + ti.len) * sizeof(F128) <= partial_ab_budget) {
                     host_ab_off[t] = host_ab_total;
                     host_ab_total += ti.len;
@@ -1579,6 +1633,69 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             }
             if (cudaEventRecord(ctx->pack_done_ev[s], ctx->pack_streams[s]) != cudaSuccess) {
                 return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaEventRecord failed on pack_stream");
+            }
+        }
+
+        // 2b. Upload compact BLAKE3 inputs into reusable pinned/device staging buffers
+        // (zero cudaMalloc/cudaFree on repeated proves) and launch direct-to-dense GPU
+        // Option-F witness packing on ctx->stream (overlapped with pack_streams + copy_stream).
+        if (total_b3_rows > 0) {
+            if (ctx->pinned_b3_cap < total_b3_rows) {
+                if (ctx->h_pinned_b3) {
+                    cudaFreeHost(ctx->h_pinned_b3);
+                    ctx->h_pinned_b3 = nullptr;
+                    ctx->pinned_b3_cap = 0;
+                }
+                if (cudaHostAlloc(&ctx->h_pinned_b3,
+                                  (size_t)total_b3_rows * sizeof(FlockBlake3Input),
+                                  cudaHostAllocWriteCombined) != cudaSuccess) {
+                    return fail_with(FLOCK_CUDA_ERR_OOM, "cudaHostAlloc failed for h_pinned_b3");
+                }
+                ctx->pinned_b3_cap = total_b3_rows;
+            }
+            if (ctx->d_b3_in_cap < total_b3_rows) {
+                ctx->d_b3_in.reset();
+                ctx->d_b3_in_cap = 0;
+                if (int rc = ctx->d_b3_in.allocate(ctx->alloc, total_b3_rows)) {
+                    return fail_with(rc, "GPU OOM allocating d_b3_in");
+                }
+                ctx->d_b3_in_cap = total_b3_rows;
+            }
+            for (const auto& bj : b3_jobs) {
+                const auto& ti = table_inputs[bj.t];
+                std::memcpy(ctx->h_pinned_b3 + bj.in_off,
+                            ti.data,
+                            (size_t)bj.n_t * sizeof(FlockBlake3Input));
+            }
+            if (cudaMemcpyAsync(ctx->d_b3_in.ptr, ctx->h_pinned_b3,
+                                (size_t)total_b3_rows * sizeof(FlockBlake3Input),
+                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading pinned BLAKE3 inputs");
+            }
+            for (const auto& bj : b3_jobs) {
+                F128* a_slot = nullptr;
+                F128* b_slot = nullptr;
+                if (precompute_full_ab) {
+                    a_slot = d_a_pre.ptr + bj.dense_word_start;
+                    b_slot = d_b_pre.ptr + bj.dense_word_start;
+                } else if (use_table_pre && d_a_table_pre[bj.t] && d_b_table_pre[bj.t]) {
+                    a_slot = const_cast<F128*>(d_a_table_pre[bj.t]);
+                    b_slot = const_cast<F128*>(d_b_table_pre[bj.t]);
+                }
+                cudaError_t le = launch_blake3_gpu_pack_dense(
+                    ctx->d_b3_in.ptr + bj.in_off,
+                    bj.n_t,
+                    bj.used_cols,
+                    d_q.ptr + bj.dense_word_start,
+                    a_slot,
+                    b_slot,
+                    ctx->stream);
+                if (le != cudaSuccess) {
+                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
+                }
+                if (precompute_full_ab) {
+                    pre_full_ready[bj.t] = 1u;
+                }
             }
         }
 

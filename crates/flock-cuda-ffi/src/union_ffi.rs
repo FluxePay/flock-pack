@@ -419,6 +419,19 @@ pub enum FlockGpuPackMode {
     Skip = 0,
     Gpu = 1,
     HostWords = 2,
+    Blake3Gpu = 3,
+}
+
+/// Compact BLAKE3 compression input for [`FlockGpuPackMode::Blake3Gpu`]
+/// (112 bytes/row, 42x smaller PCIe H2D transfer than dense `(z, a, b)` words).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlockBlake3Input {
+    pub cv: [u32; 8],
+    pub m: [u32; 16],
+    pub counter: u64,
+    pub block_len: u32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -731,6 +744,13 @@ const _: () = {
     assert!(size_of::<FlockF128>() == 16);
     assert!(align_of::<FlockF128>() == 8);
     assert!(size_of::<FlockPackGate>() == 10);
+    assert!(size_of::<FlockBlake3Input>() == 112);
+    assert!(align_of::<FlockBlake3Input>() == 8);
+    assert!(offset_of!(FlockBlake3Input, cv) == 0);
+    assert!(offset_of!(FlockBlake3Input, m) == 32);
+    assert!(offset_of!(FlockBlake3Input, counter) == 96);
+    assert!(offset_of!(FlockBlake3Input, block_len) == 104);
+    assert!(offset_of!(FlockBlake3Input, flags) == 108);
     assert!(size_of::<FlockPaddingRun>() == 24);
     assert!(size_of::<FlockLiveInterval>() == 16);
     assert!(size_of::<FlockCellSlotDesc>() == 56);
@@ -772,11 +792,12 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use core::mem::{align_of, size_of};
+    use core::mem::{align_of, offset_of, size_of};
     use std::ffi::c_char;
 
     use super::{
-        FLOCK_ERR_MSG_LEN, FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FlockCellSlotDesc, FlockF128,
+        FLOCK_ERR_MSG_LEN, FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FLOCK_UNION_ABI_VERSION,
+        FlockBlake3Input, FlockCellSlotDesc, FlockF128, FlockGpuPackMode, FlockGpuPackTableInput,
         FlockGrindingConfig, FlockLevelSchedule, FlockLiveInterval, FlockPaddingRun,
         FlockPcsConfig, FlockQInput, FlockTableDesc, FlockUnionCtxConfig, FlockUnionProofOutput,
         FlockWiringDesc, cstr_buf_to_string,
@@ -809,6 +830,26 @@ mod tests {
                     + FLOCK_MAX_LADDERS * size_of::<FlockLevelSchedule>()
             );
             assert_eq!(size_of::<FlockUnionCtxConfig>(), 5264);
+        }
+    }
+
+    #[test]
+    fn blake3_gpu_pack_abi_layout_matches_c_header() {
+        assert_eq!(FLOCK_UNION_ABI_VERSION, 1);
+        assert_eq!(FlockGpuPackMode::Skip as u32, 0);
+        assert_eq!(FlockGpuPackMode::Gpu as u32, 1);
+        assert_eq!(FlockGpuPackMode::HostWords as u32, 2);
+        assert_eq!(FlockGpuPackMode::Blake3Gpu as u32, 3);
+
+        assert_eq!(size_of::<FlockBlake3Input>(), 112);
+        assert_eq!(align_of::<FlockBlake3Input>(), 8);
+        assert_eq!(offset_of!(FlockBlake3Input, cv), 0);
+        assert_eq!(offset_of!(FlockBlake3Input, m), 32);
+        assert_eq!(offset_of!(FlockBlake3Input, counter), 96);
+        assert_eq!(offset_of!(FlockBlake3Input, block_len), 104);
+        assert_eq!(offset_of!(FlockBlake3Input, flags), 108);
+        if size_of::<usize>() == 8 {
+            assert_eq!(size_of::<FlockGpuPackTableInput>(), 48);
         }
     }
 

@@ -200,21 +200,13 @@ pub(crate) fn eval_sparse_challenge_circuit(
     ch: &CircuitSparseChallenge,
     functional: &[CircuitExt2],
 ) -> CircuitExt2 {
+    debug_assert_eq!(ch.dense_wires.len(), functional.len());
     let mut acc = ctx.zero();
-    for (&pw, &cw) in ch.pos_wires.iter().zip(&ch.coeff_fp64_wires) {
-        let pos = ctx.tb.wires[pw.0 as usize].val.lo as usize;
-        // Constrain pos lookup: actually `ch` positions are derived in-circuit from sponge!
-        // Note `ch.pos_wires` was ALREADY checked equal to `ch.native.positions` via colex rank!
-        debug_assert_eq!(pos as u32, ch.native.positions[acc_idx_check(&ch.pos_wires, pw)]);
-        let val = functional[pos];
-        let term = ctx.mul_scalar(val, cw);
+    for (&cw, &fv) in ch.dense_wires.iter().zip(functional.iter()) {
+        let term = ctx.mul_scalar(fv, cw);
         acc = ctx.add(acc, term);
     }
     acc
-}
-
-fn acc_idx_check(wires: &[WireId], w: WireId) -> usize {
-    wires.iter().position(|&x| x == w).unwrap_or(0)
 }
 
 /// Evaluates `ResidueKernelPoint::field_kernel(alpha, weights)` in `O(d)` Ext2 ops.

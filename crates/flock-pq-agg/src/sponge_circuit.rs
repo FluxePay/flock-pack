@@ -156,27 +156,21 @@ impl CircuitExt2 {
 
     #[inline]
     pub(crate) fn add(tb: &mut TraceBuilder<'_>, a: Self, b: Self) -> Self {
-        Self {
-            c0: tb.emit_add_sub(a.c0, b.c0, false),
-            c1: tb.emit_add_sub(a.c1, b.c1, false),
-        }
+        let (c0, c1) = tb.emit_add_sub_pair(a.c0, b.c0, false, a.c1, b.c1, false);
+        Self { c0, c1 }
     }
 
     #[inline]
     pub(crate) fn sub(tb: &mut TraceBuilder<'_>, a: Self, b: Self) -> Self {
-        Self {
-            c0: tb.emit_add_sub(a.c0, b.c0, true),
-            c1: tb.emit_add_sub(a.c1, b.c1, true),
-        }
+        let (c0, c1) = tb.emit_add_sub_pair(a.c0, b.c0, true, a.c1, b.c1, true);
+        Self { c0, c1 }
     }
 
     #[inline]
     pub(crate) fn neg(tb: &mut TraceBuilder<'_>, a: Self) -> Self {
         let z = tb.pub_const(F128::ZERO);
-        Self {
-            c0: tb.emit_add_sub(z, a.c0, true),
-            c1: tb.emit_add_sub(z, a.c1, true),
-        }
+        let (c0, c1) = tb.emit_add_sub_pair(z, a.c0, true, z, a.c1, true);
+        Self { c0, c1 }
     }
 
     /// `Fp64Ext2` multiplication via a single `Fp64Ext2Mul` typed table row (`u^2 = 2`),
@@ -221,10 +215,8 @@ impl CircuitExt2 {
 
     #[inline]
     pub(crate) fn mul_scalar(tb: &mut TraceBuilder<'_>, a: Self, s: WireId) -> Self {
-        Self {
-            c0: tb.emit_mul(a.c0, s),
-            c1: tb.emit_mul(a.c1, s),
-        }
+        let (c0, c1) = tb.emit_mul_pair(a.c0, s, a.c1, s);
+        Self { c0, c1 }
     }
 
     #[inline]
@@ -845,6 +837,95 @@ pub(crate) struct KeccakSpongeCircuit {
 impl KeccakSpongeCircuit {
     pub const RATE_BYTES: usize = 136;
     pub const RATE_WORDS: usize = 17;
+
+    /// Batch-invariant WBIND initializer matching `stage_a_session(n, batch_digest)`:
+    /// binds `d_pub` (`[F128; 2]` public inputs) directly into the sponge without `pub_const`s,
+    /// handling the exact 1-byte shift introduced by `DOMAIN_WBIND` (`17` bytes) + `n: u64` (`8` bytes).
+    pub(crate) fn new_standalone_verifier_with_wbind(
+        tb: &mut TraceBuilder<'_>,
+        n: usize,
+        d_pub: [WireId; 2],
+    ) -> Self {
+        let zero_w = tb.pub_const(F128::ZERO);
+        let mut s = Self {
+            pairs: [zero_w; 13],
+            lanes: [KeccakLaneSlot::Wire(zero_w); 25],
+            pair_dirty: [false; 13],
+            absorb_pos: 0,
+            squeeze_pos: Self::RATE_BYTES,
+            proof_cursor: 0,
+        };
+        let session_id =
+            spongefish::derive_session_id::<jolt_transcript::Shake128>(&STANDALONE_SESSION_TAG);
+        let dom = crate::circuit::DOMAIN_WBIND;
+        let n_bytes = (n as u64).to_le_bytes();
+        let session_len = dom.len() + 8 + 32; // 57 bytes
+        assert_eq!(dom.len(), 17, "DOMAIN_WBIND must be 17 bytes");
+
+        // Bytes 0..64 (8 u64 words): session_id (32) || session_len (8) || dom (17) || n[0..7] (7)
+        let mut prefix64 = [0u8; 64];
+        prefix64[0..32].copy_from_slice(session_id.as_bytes());
+        prefix64[32..40].copy_from_slice(&(session_len as u64).to_le_bytes());
+        prefix64[40..57].copy_from_slice(dom);
+        prefix64[57..64].copy_from_slice(&n_bytes[0..7]);
+        s.absorb_public_bytes(tb, &prefix64);
+
+        // Bytes 64..104 (5 u64 words): n[7] (1) || d[0..32] (32) || 0u8 * 7 (7)
+        // Split each 64-bit limb of d_pub into `(lo56, hi8)` with `d_k == lo56_k + 2^56 * hi8_k`.
+        let (d0, d1) = unpack_pair64(tb, d_pub[0]);
+        let (d2, d3) = unpack_pair64(tb, d_pub[1]);
+        let d_limbs = [d0, d1, d2, d3];
+        let mask_hi8 = tb.pub_const(F128::new(!0xFFu64, 0));
+        let mask_lo56 = tb.pub_const(F128::new(!((1u64 << 56) - 1), 0));
+        let pow56 = tb.pub_const(F128::new(1u64 << 56, 0));
+        let pow8 = tb.pub_const(F128::new(256, 0));
+
+        let mut lo56s = [zero_w; 4];
+        let mut hi8s = [zero_w; 4];
+        for (i, &dw) in d_limbs.iter().enumerate() {
+            let dv = tb.wires[dw.0 as usize].val.lo;
+            let lo56_v = dv & ((1u64 << 56) - 1);
+            let hi8_v = dv >> 56;
+            let lo56_w = tb.new_wire(F128::new(lo56_v, 0));
+            let hi8_w = tb.new_wire(F128::new(hi8_v, 0));
+            tb.emit_word_check(lo56_w, mask_lo56, 1);
+            tb.emit_word_check(hi8_w, mask_hi8, 1);
+            // Reconstruct `lo56 + 2^56 * hi8 == dw` in Fp64 (note `dw` can be in `[p, 2^64-1]`,
+            // so compare `(lo56 + 2^56 * hi8) == dw` via XOR on disjoint bit ranges:
+            // `lo56` has bits 56..64 = 0, `hi8 * 2^56` has bits 0..56 = 0!).
+            //Wait: `hi8 * 2^56 < p` ONLY when `hi8 < 255` (since `255 * 2^56 < p` IS true:
+            // `255 * 2^56 = 0xFF00_0000_0000_0000 < 0xFFFF_FFFF_FFFF_FFC5 = p`!!).
+            // So `hi8 * 2^56` NEVER overflows `p`! And XORing `lo56 ^ (hi8 << 56)` equals `dw`
+            // over ALL `u64` values `[0, 2^64 - 1]` with ZERO mod-p ambiguity!
+            let hi_shifted = tb.emit_mul(hi8_w, pow56);
+            let recon = tb.emit_xor(lo56_w, hi_shifted);
+            tb.assert_eq_wires(recon, dw);
+            lo56s[i] = lo56_w;
+            hi8s[i] = hi8_w;
+        }
+        // Build the 5 shifted u64 words using disjoint-bit XOR (exact for ALL 64-bit values!):
+        // `lo56 * 256` has bits 0..8 = 0 and `< 2^64 - 256 < p` (exact in Fp64!).
+        let n7_w = tb.pub_const(F128::new(u64::from(n_bytes[7]), 0));
+        let w8 = {
+            let s = tb.emit_mul(lo56s[0], pow8);
+            tb.emit_xor(n7_w, s)
+        };
+        let w9 = {
+            let s = tb.emit_mul(lo56s[1], pow8);
+            tb.emit_xor(hi8s[0], s)
+        };
+        let w10 = {
+            let s = tb.emit_mul(lo56s[2], pow8);
+            tb.emit_xor(hi8s[1], s)
+        };
+        let w11 = {
+            let s = tb.emit_mul(lo56s[3], pow8);
+            tb.emit_xor(hi8s[2], s)
+        };
+        let w12 = hi8s[3];
+        s.absorb_u64_wires(tb, &[w8, w9, w10, w11, w12]);
+        s
+    }
 
     /// Initializes the standalone Akita/Stage-A verifier channel matching
     /// `akita_transcript::new_verifier_channel(session, proof)`.

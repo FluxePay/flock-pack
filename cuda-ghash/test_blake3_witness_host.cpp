@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include "union_ffi.h"
 #include "blake3_witness.cuh"
 
 static uint32_t rd_u32(FILE* f) { uint32_t v; if (fread(&v, 4, 1, f) != 1) { printf("short u32\n"); exit(1); } return v; }
@@ -100,6 +101,87 @@ int main(int argc, char** argv) {
         }
     }
     printf("z_lincheck OK: stripe transpose matches\n");
+
+    // Direct-to-dense column-major Option-F packer check (`b3_pack_row_dense`, Win S4):
+    // Verify BOTH WRITE_AB=true (z, a, b) and WRITE_AB=false (z only) against the
+    // Rust B3WT oracle on non-power-of-two n_t = n_blocks (24) as well as n_total (32),
+    // checking column-major `col * n_t + row` layout, used_cols=92, and padding bits 11707..11775 = 0.
+    for (int test_case = 0; test_case < 2; ++test_case) {
+        const uint64_t n_t = (test_case == 0) ? (uint64_t)n_blocks : (uint64_t)n_total;
+        const uint32_t used_cols = (test_case == 0) ? B3_USEFUL_F128 : (B3_USEFUL_F128 + 3u);
+        std::vector<FlockF128> dq((size_t)used_cols * (size_t)n_t, FlockF128{0xDEADull, 0xBEEFull});
+        std::vector<FlockF128> da((size_t)used_cols * (size_t)n_t, FlockF128{0xDEADull, 0xBEEFull});
+        std::vector<FlockF128> db((size_t)used_cols * (size_t)n_t, FlockF128{0xDEADull, 0xBEEFull});
+        std::vector<FlockF128> dq_only((size_t)used_cols * (size_t)n_t, FlockF128{0xCAFEull, 0xBABEull});
+
+        for (uint64_t row = 0; row < n_t; ++row) {
+            Cmp pad{};
+            const Cmp& c = (row < (uint64_t)n_blocks) ? blocks[row] : pad;
+            FlockBlake3Input inp{};
+            memcpy(inp.cv, c.cv, sizeof(inp.cv));
+            memcpy(inp.m, c.m, sizeof(inp.m));
+            inp.counter = c.ctr;
+            inp.block_len = c.blen;
+            inp.flags = c.flags;
+
+            b3_pack_row_dense<FlockF128, true>(
+                inp.cv, inp.m, (b3u64)inp.counter, inp.block_len, inp.flags,
+                dq.data(), da.data(), db.data(), (b3u64)n_t, (b3u64)row, used_cols);
+            b3_pack_row_dense<FlockF128, false>(
+                inp.cv, inp.m, (b3u64)inp.counter, inp.block_len, inp.flags,
+                dq_only.data(), nullptr, nullptr, (b3u64)n_t, (b3u64)row, used_cols);
+        }
+
+        for (uint32_t col = 0; col < used_cols; ++col) {
+            for (uint64_t row = 0; row < n_t; ++row) {
+                const size_t idx = (size_t)col * (size_t)n_t + (size_t)row;
+                const uint64_t ez_lo = ez[row * B3_U64_PER_BLOCK + 2 * col];
+                const uint64_t ez_hi = ez[row * B3_U64_PER_BLOCK + 2 * col + 1];
+                const uint64_t ea_lo = ea[row * B3_U64_PER_BLOCK + 2 * col];
+                const uint64_t ea_hi = ea[row * B3_U64_PER_BLOCK + 2 * col + 1];
+                const uint64_t eb_lo = eb[row * B3_U64_PER_BLOCK + 2 * col];
+                const uint64_t eb_hi = eb[row * B3_U64_PER_BLOCK + 2 * col + 1];
+
+                if (dq[idx].lo != ez_lo || dq[idx].hi != ez_hi ||
+                    dq_only[idx].lo != ez_lo || dq_only[idx].hi != ez_hi) {
+                    printf("DENSE z FAIL case=%d col=%u row=%llu\n",
+                           test_case, col, (unsigned long long)row);
+                    return 1;
+                }
+                if (da[idx].lo != ea_lo || da[idx].hi != ea_hi) {
+                    printf("DENSE a FAIL case=%d col=%u row=%llu\n",
+                           test_case, col, (unsigned long long)row);
+                    return 1;
+                }
+                if (db[idx].lo != eb_lo || db[idx].hi != eb_hi) {
+                    printf("DENSE b FAIL case=%d col=%u row=%llu\n",
+                           test_case, col, (unsigned long long)row);
+                    return 1;
+                }
+                if (col == B3_USEFUL_F128 - 1u) {
+                    // Bit 58 is Z_CONST_POS (11,706); bits 59..127 (11,707..11,775) must be 0.
+                    if (((dq[idx].lo >> 58) & 1ull) != 1ull || (dq[idx].lo >> 59) != 0ull || dq[idx].hi != 0ull ||
+                        ((da[idx].lo >> 58) & 1ull) != 1ull || (da[idx].lo >> 59) != 0ull || da[idx].hi != 0ull ||
+                        ((db[idx].lo >> 58) & 1ull) != 1ull || (db[idx].lo >> 59) != 0ull || db[idx].hi != 0ull) {
+                        printf("DENSE col 91 const/padding FAIL case=%d row=%llu\n",
+                               test_case, (unsigned long long)row);
+                        return 1;
+                    }
+                }
+                if (col >= B3_USEFUL_F128) {
+                    if (dq[idx].lo != 0ull || dq[idx].hi != 0ull ||
+                        da[idx].lo != 0ull || da[idx].hi != 0ull ||
+                        db[idx].lo != 0ull || db[idx].hi != 0ull) {
+                        printf("DENSE extra col %u non-zero FAIL case=%d row=%llu\n",
+                               col, test_case, (unsigned long long)row);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    printf("dense column-major Option-F (z, a, b) OK: bit-for-bit match (used_cols=92 & 95, n_t=%d & %lld)\n",
+           n_blocks, n_total);
     printf("BLAKE3 WITNESS HOST CHECK OK\n");
     return 0;
 }

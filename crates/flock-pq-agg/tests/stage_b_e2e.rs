@@ -4,11 +4,13 @@
 //! geometry report.
 
 use flock_pq_agg::backend::{
-    PreparedStageB, StageBVerifyError, prove_cpu, rebuild_verifier_circuit, verify_stage_b,
+    PreparedStageB, StageBCompiledShape, StageBVerifyError, prove_cpu, prove_cpu_with_shape,
+    rebuild_verifier_circuit, verify_stage_b, verify_with_shape,
 };
 use flock_pq_agg::circuit::{
-    BuildMode, PqTables, StageBStatement, build_stage_b_trace, compute_batch_digest,
-    slot_from_w_words, stage_a_session,
+    BuildMode, PqTables, StageBStatement, build_stage_b_trace, build_stage_b_witness_only,
+    compute_batch_digest, compute_batch_digest_from_client_slots, slot_from_w_words,
+    stage_a_session,
 };
 use flock_pq_agg::coupling::{SlotInput, derive_fs_challenge};
 use fluxe_batch_statement::config::DEFAULT_BZ_SQ;
@@ -249,4 +251,94 @@ fn test_stage_b_n65536_geometry_json() {
     let out_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("geometry_n65536.json");
     std::fs::write(&out_path, &json).unwrap();
     println!("=== N=65,536 Stage-B geometry.json ===\n{json}");
+}
+
+/// Multi-batch reuse of ONE precompiled `StageBCompiledShape` + fast witness-only trace builder
+/// across two completely distinct real Stage-A batches (`B1 != B2`):
+/// 1. Verifies `counts`, `fixed_public`, and `circuit.wires()` are 100% identical between `B1` and `B2`.
+/// 2. Verifies `build_stage_b_witness_only` produces bit-identical rows & `public_values` to `build_stage_b_trace`.
+/// 3. Verifies `compute_batch_digest_from_client_slots` == `compute_batch_digest`.
+/// 4. Compiles `StageBCompiledShape` ONCE on `B1`, proves BOTH `B1` and `B2` with `prove_cpu_with_shape`,
+///    and verifies BOTH with `verify_with_shape` (`0 ms` rebuild) + rejects cross-batch & tampered statements!
+#[test]
+fn test_stage_b_batch_invariant_shape_reuse_cpu_n64() {
+    let n = 64;
+    let tables = PqTables::new();
+    let prover = StageAProver::from_pinned_catalog(21).unwrap();
+    let matrices = BatchPublicMatrices::from_seed([0x17u8; 32]);
+
+    let c1 = synth_client_slots(&matrices, n, 0x101);
+    let c2 = synth_client_slots(&matrices, n, 0x202);
+    let w1 = BatchWitnessData::pack(&c1, DEFAULT_BZ_SQ).unwrap();
+    let w2 = BatchWitnessData::pack(&c2, DEFAULT_BZ_SQ).unwrap();
+    let slots1: Vec<SlotInput> = w1.w_words.par_iter().map(slot_from_w_words).collect();
+    let slots2: Vec<SlotInput> = w2.w_words.par_iter().map(slot_from_w_words).collect();
+    let d1 = compute_batch_digest(&slots1);
+    let d2 = compute_batch_digest(&slots2);
+    assert_eq!(d1, compute_batch_digest_from_client_slots(&c1));
+    assert_eq!(d2, compute_batch_digest_from_client_slots(&c2));
+    assert_ne!(d1, d2);
+
+    let b1 = Batch {
+        bundle: prover
+            .prove_witness(&matrices, &w1, &stage_a_session(n, &d1))
+            .unwrap(),
+        slots: slots1,
+        digest: d1,
+    };
+    let b2 = Batch {
+        bundle: prover
+            .prove_witness(&matrices, &w2, &stage_a_session(n, &d2))
+            .unwrap(),
+        slots: slots2,
+        digest: d2,
+    };
+    let st1 = statement(&prover, &matrices, &b1);
+    let st2 = statement(&prover, &matrices, &b2);
+
+    // 1. Assert full compiled circuits for B1 and B2 are 100% IDENTICAL!
+    let full1 = build_stage_b_trace(&b1.slots, &st1, BuildMode::Honest);
+    let full2 = build_stage_b_trace(&b2.slots, &st2, BuildMode::Honest);
+    assert_eq!(full1.raw_counts(), full2.raw_counts(), "batch-invariant row counts diverged!");
+    assert_eq!(full1.fixed_public, full2.fixed_public, "batch-invariant fixed_public diverged!");
+    assert_eq!(full1.wire_classes.len(), full2.wire_classes.len(), "wire_classes len diverged!");
+    let prep1 = PreparedStageB::compile(&tables, full1);
+    let prep2 = PreparedStageB::compile(&tables, full2);
+    assert_eq!(prep1.circuit.wires(), prep2.circuit.wires(), "compiled circuit wiring diverged between B1 and B2!");
+    assert_eq!(prep1.circuit.digest(), prep2.circuit.digest(), "circuit digest diverged between B1 and B2!");
+
+    // 2. Assert witness-only builder is bit-identical to full builder for B2
+    let wit2 = build_stage_b_witness_only(&b2.slots, &st2, BuildMode::Honest);
+    assert_eq!(wit2.violations, 0);
+    assert_eq!(wit2.raw_counts(), prep2.trace.raw_counts());
+    assert_eq!(wit2.public_values, prep2.trace.public_values);
+    assert_eq!(wit2.blake3_rows.len(), prep2.trace.blake3_rows.len());
+    for (i, (a, b)) in wit2.blake3_rows.iter().zip(&prep2.trace.blake3_rows).enumerate() {
+        assert_eq!((a.cv, a.m, a.counter, a.block_len, a.flags), (b.cv, b.m, b.counter, b.block_len, b.flags), "blake3 row {i}");
+    }
+    for (i, (a, b)) in wit2.slot_dot_rows.iter().zip(&prep2.trace.slot_dot_rows).enumerate() {
+        assert_eq!((a.chunk, a.w, a.acc_in), (b.chunk, b.w, b.acc_in), "slot_dot row {i}");
+    }
+    drop(prep2);
+
+    // 3. Compile ONE shape from B1, prove & verify BOTH B1 and B2 with zero recompilation!
+    let shape = StageBCompiledShape::from_prepared(prep1);
+    assert_eq!(shape.extract_public_values(&st1).unwrap(), build_stage_b_witness_only(&b1.slots, &st1, BuildMode::Honest).public_values);
+    assert_eq!(shape.extract_public_values(&st2).unwrap(), wit2.public_values);
+
+    let wit1 = build_stage_b_witness_only(&b1.slots, &st1, BuildMode::Honest);
+    let (proof1, _) = prove_cpu_with_shape(&tables, &shape, &wit1);
+    let (proof2, _) = prove_cpu_with_shape(&tables, &shape, &wit2);
+
+    let (_, v1_ns) = verify_with_shape(&tables, &shape, &st1, &proof1).expect("B1 must verify with shared shape");
+    let (_, v2_ns) = verify_with_shape(&tables, &shape, &st2, &proof2).expect("B2 must verify with shared shape");
+    println!(
+        "[shape-reuse N=64] B1 verify={:.1}ms | B2 verify={:.1}ms (0.0ms rebuild!)",
+        v1_ns as f64 / 1e6,
+        v2_ns as f64 / 1e6
+    );
+
+    // 4. Cross-batch rejection still holds with shared shape!
+    assert!(verify_with_shape(&tables, &shape, &st2, &proof1).is_err(), "B1 proof verified against B2 statement!");
+    assert!(verify_with_shape(&tables, &shape, &st1, &proof2).is_err(), "B2 proof verified against B1 statement!");
 }

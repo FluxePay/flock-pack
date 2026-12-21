@@ -526,8 +526,7 @@ pub(crate) fn eq_pair_interval_sum(
 #[derive(Clone)]
 pub(crate) struct CircuitSparseChallenge {
     pub(crate) native: SparseChallenge,
-    pub(crate) pos_wires: Vec<WireId>,
-    pub(crate) coeff_fp64_wires: Vec<WireId>,
+    pub(crate) dense_wires: Vec<WireId>,
 }
 
 fn binomial_u128(n: usize, k: usize) -> u128 {
@@ -671,6 +670,494 @@ fn extract_candidate_bits_circuit(
     tb.emit_xor(part0, shifted1)
 }
 
+/// Extracts `(signs_w, r_lo0_w, r_lo1_w, r_hi_w)` for one candidate at fixed bit offset `start`.
+/// All three rank limbs are strictly `< 2^40 << p` (32b, 32b, `<= 40b`), avoiding any mod-`p`
+/// wrap-around when comparing 128-bit ranks against `rank_space`.
+fn extract_candidate_bits_3limb(
+    tb: &mut TraceBuilder<'_>,
+    msg_words: &[WireId],
+    msg_vals: &[u64],
+    start: usize,
+    weight: usize,
+    rank_bits: usize,
+) -> (WireId, WireId, WireId, WireId) {
+    let zero_w = tb.pub_const(F128::ZERO);
+    let signs_w = extract_candidate_bits_circuit(tb, msg_words, msg_vals, start, weight);
+    let b0 = rank_bits.min(32);
+    let r_lo0_w = extract_candidate_bits_circuit(tb, msg_words, msg_vals, start + weight, b0);
+    let r_lo1_w = if rank_bits > 32 {
+        let b1 = (rank_bits - 32).min(32);
+        extract_candidate_bits_circuit(tb, msg_words, msg_vals, start + weight + 32, b1)
+    } else {
+        zero_w
+    };
+    let r_hi_w = if rank_bits > 64 {
+        extract_candidate_bits_circuit(tb, msg_words, msg_vals, start + weight + 64, rank_bits - 64)
+    } else {
+        zero_w
+    };
+    (signs_w, r_lo0_w, r_lo1_w, r_hi_w)
+}
+
+/// Batch-invariant exact comparison `(h, m, l) < (rh, rm, rl)` where every limb is `< 2^40 << p`.
+/// Returns a constrained boolean `WireId` (`1` iff strictly less, `0` iff greater-or-equal).
+fn cmp_lt_3limb_circuit(
+    tb: &mut TraceBuilder<'_>,
+    h: WireId,
+    m: WireId,
+    l: WireId,
+    rh: u64,
+    rm: u64,
+    rl: u64,
+) -> WireId {
+    let one_w = tb.pub_const(F128::ONE);
+    let zero_w = tb.pub_const(F128::ZERO);
+    let bound40_w = tb.pub_const(F128::new((1u64 << 40) - 1, 0));
+
+    let cmp_one = |tb: &mut TraceBuilder<'_>, x_w: WireId, c: u64| -> (WireId, WireId) {
+        let xv = tb.wires[x_w.0 as usize].val.lo;
+        let lt_v = u64::from(xv < c);
+        let eq_v = u64::from(xv == c);
+        let gt_v = u64::from(xv > c);
+        let lt_w = tb.new_wire(F128::new(lt_v, 0));
+        let eq_w = tb.new_wire(F128::new(eq_v, 0));
+        let gt_w = tb.new_wire(F128::new(gt_v, 0));
+        // Booleanity of lt, eq, gt and partition of unity lt + eq + gt == 1
+        let (nl, ne) = tb.emit_add_sub_pair(one_w, lt_w, true, one_w, eq_w, true);
+        let ng = tb.emit_add_sub(one_w, gt_w, true);
+        let (bl, be) = tb.emit_mul_pair(lt_w, nl, eq_w, ne);
+        let bg = tb.emit_mul(gt_w, ng);
+        tb.assert_eq_wires(bl, zero_w);
+        tb.assert_eq_wires(be, zero_w);
+        tb.assert_eq_wires(bg, zero_w);
+        let s0 = tb.emit_add_sub(lt_w, eq_w, false);
+        let s1 = tb.emit_add_sub(s0, gt_w, false);
+        tb.assert_eq_wires(s1, one_w);
+
+        let cw = tb.pub_const(F128::new(c, 0));
+        let (c_m_x, x_m_c) = tb.emit_add_sub_pair(cw, x_w, true, x_w, cw, true);
+        let eq_chk = tb.emit_mul(eq_w, x_m_c);
+        tb.assert_eq_wires(eq_chk, zero_w);
+        let (c_m_x_m1, x_m_c_m1) = tb.emit_add_sub_pair(c_m_x, one_w, true, x_m_c, one_w, true);
+        let (t_lt, t_gt) = tb.emit_mul_pair(lt_w, c_m_x_m1, gt_w, x_m_c_m1);
+        let diff = tb.emit_add_sub(t_lt, t_gt, false);
+        tb.emit_word_check(diff, bound40_w, 4);
+        (lt_w, eq_w)
+    };
+
+    let (lt_h, eq_h) = cmp_one(tb, h, rh);
+    let (lt_m, eq_m) = cmp_one(tb, m, rm);
+    let (lt_l, _eq_l) = cmp_one(tb, l, rl);
+
+    let (eq_h_lt_m, eq_hm) = tb.emit_mul_pair(eq_h, lt_m, eq_h, eq_m);
+    let eq_hm_lt_l = tb.emit_mul(eq_hm, lt_l);
+    let p0 = tb.emit_add_sub(lt_h, eq_h_lt_m, false);
+    tb.emit_add_sub(p0, eq_hm_lt_l, false)
+}
+
+/// Decodes one candidate `(signs_w, r_lo0_w, r_lo1_w, r_hi_w)` into `d` dense `Fp64` wires
+/// with 100% batch-invariant wiring (`pm2` `lt` checks + `SparseToDense64Table`).
+/// When `gate_w_opt = Some(act_w)`, the final colex rank equality is gated by `act_w` so inactive
+/// padded pool slots pass cleanly with a dummy witness `0..weight`.
+#[allow(clippy::too_many_arguments)]
+fn decode_candidate_to_dense(
+    tb: &mut TraceBuilder<'_>,
+    d: usize,
+    a: usize,
+    b: usize,
+    pm1_space: u128,
+    signs_w: WireId,
+    r_lo0_w: WireId,
+    r_lo1_w: WireId,
+    r_hi_w: WireId,
+    positions: &[u32],
+    gate_w_opt: Option<WireId>,
+) -> Vec<WireId> {
+    let weight = a + b;
+    assert_eq!(positions.len(), weight);
+    assert!(weight <= crate::tables::SparseToDense64Table::MAX_W);
+    assert!(d == 64 || d == 128 || d == 256);
+
+    let zero_w = tb.pub_const(F128::ZERO);
+    let one_w = tb.pub_const(F128::ONE);
+    let two_w = tb.pub_const(F128::new(2, 0));
+    let pow32_w = tb.pub_const(F128::new(1u64 << 32, 0));
+    let pow64_mod_w = tb.pub_const(F128::new(59, 0)); // 2^64 == 59 mod (2^64 - 59)
+    let d_m1_w = tb.pub_const(F128::new((d - 1) as u64, 0));
+
+    // 1. Check pos[0..a] strictly increasing < d and compute colex sum `pm1_colex`
+    let mut pos_wires = Vec::with_capacity(weight);
+    let mut pm1_colex = zero_w;
+    for i in 0..a {
+        let p = positions[i] as u64;
+        let pw = tb.new_wire(F128::new(p, 0));
+        tb.emit_word_check(pw, d_m1_w, 4);
+        if i > 0 {
+            let prev = pos_wires[i - 1];
+            let diff = tb.emit_add_sub(pw, prev, true);
+            let diff_m1 = tb.emit_add_sub(diff, one_w, true);
+            tb.emit_word_check(diff_m1, d_m1_w, 4);
+        }
+        let c_term = binomial_poly_circuit(tb, pw, i + 1);
+        pm1_colex = tb.emit_add_sub(pm1_colex, c_term, false);
+        pos_wires.push(pw);
+    }
+
+    // 2. If b > 0, check pm2 complement indices with 100% batch-invariant `lt` checks
+    let mut pm2_colex = zero_w;
+    if b > 0 {
+        let dm_a1_w = tb.pub_const(F128::new((d - a - 1) as u64, 0));
+        let mut u_wires = Vec::with_capacity(b);
+        for i in 0..b {
+            let p = positions[a + i] as usize;
+            let skipped = positions[..a].iter().filter(|&&q| (q as usize) < p).count();
+            let u = p - skipped;
+            let pw = tb.new_wire(F128::new(p as u64, 0));
+            tb.emit_word_check(pw, d_m1_w, 4);
+            let uw = tb.new_wire(F128::new(u as u64, 0));
+            tb.emit_word_check(uw, dm_a1_w, 4);
+            if i > 0 {
+                let prev_u = u_wires[i - 1];
+                let du = tb.emit_add_sub(uw, prev_u, true);
+                let du_m1 = tb.emit_add_sub(du, one_w, true);
+                tb.emit_word_check(du_m1, dm_a1_w, 4);
+            }
+            // Batch-invariant skipped check: for every r in 0..a, witness lt[r] = 1[pos[r] < p],
+            // prove |p - pos[r]| - 1 in [0, d-1] with sign (2*lt[r] - 1), and sum(lt) == p - u.
+            let sk_w = tb.emit_add_sub(pw, uw, true);
+            let mut lt_sum = zero_w;
+            for r in 0..a {
+                let lt_bit = u64::from((positions[r] as usize) < p);
+                let lt_w = tb.new_wire(F128::new(lt_bit, 0));
+                let (one_m_lt, raw_diff) = tb.emit_add_sub_pair(one_w, lt_w, true, pw, pos_wires[r], true);
+                let (chk_b, two_lt) = tb.emit_mul_pair(lt_w, one_m_lt, two_w, lt_w);
+                tb.assert_eq_wires(chk_b, zero_w);
+                let sgn = tb.emit_add_sub(two_lt, one_w, true);
+                let signed_diff = tb.emit_mul(sgn, raw_diff);
+                let diff_m1 = tb.emit_add_sub(signed_diff, one_w, true);
+                tb.emit_word_check(diff_m1, d_m1_w, 4);
+                lt_sum = tb.emit_add_sub(lt_sum, lt_w, false);
+            }
+            tb.assert_eq_wires(lt_sum, sk_w);
+
+            let c_term = binomial_poly_circuit(tb, uw, i + 1);
+            pm2_colex = tb.emit_add_sub(pm2_colex, c_term, false);
+            u_wires.push(uw);
+            pos_wires.push(pw);
+        }
+    }
+
+    // 3. Constrain `pm1_colex + pm2_colex * C(d, a) == (r_lo0 + 2^32 * r_lo1 + 2^64 * r_hi) mod p`
+    let (lo1_s, hi_s) = tb.emit_mul_pair(r_lo1_w, pow32_w, r_hi_w, pow64_mod_w);
+    let r_lo_fp64 = tb.emit_add_sub(r_lo0_w, lo1_s, false);
+    let rank_fp64 = tb.emit_add_sub(r_lo_fp64, hi_s, false);
+    let pm1_space_fp64 = tb.pub_const(F128::new((pm1_space % u128::from(FP64_MODULUS)) as u64, 0));
+    let pm2_scaled = tb.emit_mul(pm2_colex, pm1_space_fp64);
+    let rank_comb = tb.emit_add_sub(pm1_colex, pm2_scaled, false);
+    if let Some(act_w) = gate_w_opt {
+        let diff = tb.emit_add_sub(rank_comb, rank_fp64, true);
+        let gated = tb.emit_mul(act_w, diff);
+        tb.assert_eq_wires(gated, zero_w);
+    } else {
+        tb.assert_eq_wires(rank_comb, rank_fp64);
+    }
+
+    // 4. Pack `pos_wires[0..weight]` into 8 x 48-bit chunks (`4` `F128` words) and map to
+    //    `d` dense canonical `Fp64` wires via `SparseToDense64Table`!
+    let mut pos_u64_wires = [zero_w; 8];
+    for c in 0..8usize {
+        let mut acc = zero_w;
+        for s in 0..6usize {
+            let idx = c * 6 + s;
+            if idx < weight {
+                let sh = tb.pub_const(F128::new(1u64 << (8 * s), 0));
+                let term = tb.emit_mul(pos_wires[idx], sh);
+                acc = tb.emit_add_sub(acc, term, false);
+            }
+        }
+        pos_u64_wires[c] = acc;
+    }
+    let pos_words: [WireId; 4] =
+        std::array::from_fn(|i| tb.emit_pair_pack(pos_u64_wires[2 * i], pos_u64_wires[2 * i + 1]));
+    let active_mask = (1u64 << weight) - 1;
+    let pm2_mask = ((1u64 << weight) - 1) ^ ((1u64 << a) - 1);
+    let active_mask_w = tb.pub_const(F128::new(active_mask, 0));
+    let signs_active_w = tb.emit_pair_pack(signs_w, active_mask_w);
+
+    let mut dense = Vec::with_capacity(d);
+    for blk in 0..(d / 64) {
+        let pm2_blk_w = tb.pub_const(F128::new(pm2_mask, blk as u64));
+        let chunk = tb.emit_sparse_to_dense64(pos_words, signs_active_w, pm2_blk_w);
+        dense.extend_from_slice(&chunk);
+    }
+    dense
+}
+
+/// 100% batch-invariant, exact 2-stage radix-4 + `s0`-symmetry fixed-point operator-norm check
+/// over `dense[0..d]` (`d in {64, 128}`). When `active_w == 1`:
+/// - `is_acc_w == 1` proves `norm2[k] <= cap_acc` for ALL `k in 0..d/2`.
+/// - `is_acc_w == 0` proves `norm2[k_fail] > cap_rej` for a witnessed `k_fail in 0..d/2`.
+/// When `active_w == 0`, returns `0` cleanly without failing either inequality.
+fn op_norm_is_accepted_circuit(
+    tb: &mut TraceBuilder<'_>,
+    d: usize,
+    dense: &[WireId],
+    threshold: u64,
+    is_acc_val: bool,
+    active_w: WireId,
+) -> WireId {
+    assert!(d == 64 || d == 128, "op_norm FFT supports d in {{64, 128}}");
+    const Q1: u32 = 24;
+    const Q2: u32 = 24;
+    const Q_OUT: u32 = 24;
+    let sc1 = (1u64 << Q1) as f64;
+    let sc2 = (1u64 << Q2) as f64;
+    let sc1_w = tb.pub_const(F128::new(1u64 << Q1, 0));
+    let sc2_w = tb.pub_const(F128::new(1u64 << Q2, 0));
+    let half_sc_w = tb.pub_const(F128::new(1u64 << (Q_OUT - 1), 0));
+    let rem_cap_w = tb.pub_const(F128::new(1u64 << Q_OUT, 0));
+    let bias30_w = tb.pub_const(F128::new(1u64 << 30, 0));
+    let cap31_w = tb.pub_const(F128::new(1u64 << 31, 0));
+
+    let thresh_sq = threshold * threshold * (1u64 << (2 * Q_OUT));
+    let slack = 1u64 << 40; // 2^{-8} = 3.91e-3 in 2^{48} units (>220x larger than max 2-stage error 1.7e-5)
+    let cap_acc = thresh_sq + slack;
+    let cap_rej = thresh_sq.saturating_sub(slack);
+    let half_d = d / 2;
+    let s0_cnt = d / 16; // 8 for d=128, 4 for d=64
+    let h0 = s0_cnt / 2; // 4 for d=128, 2 for d=64
+    let m_cnt = s0_cnt;  // 8 for d=128, 4 for d=64
+    let pi_over_d = std::f64::consts::PI / (d as f64);
+
+    let zero_w = tb.pub_const(F128::ZERO);
+    let one_w = tb.pub_const(F128::ONE);
+    let cap_acc_w = tb.pub_const(F128::new(cap_acc, 0));
+    let cap_rej_p1_w = tb.pub_const(F128::new(cap_rej + 1, 0));
+    let bound62_w = tb.pub_const(F128::new((1u64 << 62) - 1, 0));
+
+    let fp_signed = |v: i64| -> u64 {
+        if v >= 0 {
+            v as u64
+        } else {
+            FP64_MODULUS - ((-v) as u64)
+        }
+    };
+    let signed_from_fp = |v: u64| -> i128 {
+        if v <= FP64_MODULUS / 2 {
+            v as i128
+        } else {
+            (v as i128) - (FP64_MODULUS as i128)
+        }
+    };
+    let fp_from_i128 = |v: i128| -> u64 {
+        if v >= 0 {
+            v as u64
+        } else {
+            FP64_MODULUS - ((-v) as u64)
+        }
+    };
+
+    // Complex multiply (a + i*b) * (cw + i*sw) = (a*cw - b*sw) + i*(a*sw + b*cw)
+    let cmul_const = |tb: &mut TraceBuilder<'_>,
+                      ar: WireId,
+                      ai: WireId,
+                      cw: WireId,
+                      sw: WireId|
+     -> (WireId, WireId) {
+        let (ac, bs) = tb.emit_mul_pair(ar, cw, ai, sw);
+        let (as_, bc) = tb.emit_mul_pair(ar, sw, ai, cw);
+        tb.emit_add_sub_pair(ac, bs, true, as_, bc, false)
+    };
+
+    // Stage 1: B[par][s0][r] = sum_{m=0}^{M-1} (c[2(4m+r)+par] + i*c[...+d/2]) * round(2^Q1 * exp(i*pi*(4*s0+1)*8*m/d))
+    // Exploiting s0 vs s0 + H0 symmetry: exp(i*pi*4*H0*8*m/d) = (-1)^m.
+    let mut b_tbl = vec![vec![vec![(zero_w, zero_w); 4]; s0_cnt]; 2];
+    for par in 0..2 {
+        for s0 in 0..h0 {
+            for r in 0..4 {
+                let idx0 = 2 * r + par;
+                let (mut ev_r, mut ev_i) =
+                    tb.emit_mul_pair(dense[idx0], sc1_w, dense[idx0 + half_d], sc1_w);
+                let mut od_r = zero_w;
+                let mut od_i = zero_w;
+                let mut first_od = true;
+                for m in 1..m_cnt {
+                    let idx = 2 * (4 * m + r) + par;
+                    let ang = ((4 * s0 + 1) * (8 * m)) as f64 * pi_over_d;
+                    let cw = tb.pub_const(F128::new(fp_signed((ang.cos() * sc1).round() as i64), 0));
+                    let sw = tb.pub_const(F128::new(fp_signed((ang.sin() * sc1).round() as i64), 0));
+                    let (tr, ti) = cmul_const(tb, dense[idx], dense[idx + half_d], cw, sw);
+                    if m % 2 == 0 {
+                        let (nr, ni) = tb.emit_add_sub_pair(ev_r, tr, false, ev_i, ti, false);
+                        ev_r = nr;
+                        ev_i = ni;
+                    } else if first_od {
+                        od_r = tr;
+                        od_i = ti;
+                        first_od = false;
+                    } else {
+                        let (nr, ni) = tb.emit_add_sub_pair(od_r, tr, false, od_i, ti, false);
+                        od_r = nr;
+                        od_i = ni;
+                    }
+                }
+                let (br0, br1) = tb.emit_add_sub_pair(ev_r, od_r, false, ev_r, od_r, true);
+                let (bi0, bi1) = tb.emit_add_sub_pair(ev_i, od_i, false, ev_i, od_i, true);
+                b_tbl[par][s0][r] = (br0, bi0);
+                b_tbl[par][s0 + h0][r] = (br1, bi1);
+            }
+        }
+    }
+
+    // Stage 2: twiddles + exact radix-4 butterfly + sound integer rescale (2^{48} -> 2^{24}) + square
+    let mut norm2_wires = vec![zero_w; half_d];
+    let shift_half = 1i128 << (Q_OUT - 1);
+    let shift_full = 1i128 << Q_OUT;
+
+    for s0 in 0..s0_cnt {
+        // T0: r = 0 scales by 2^Q2; r = 1..4 multiply by exp(i*pi*(4*s0+1)*(2*r)/d)
+        let mut t0 = [(zero_w, zero_w); 4];
+        t0[0] = tb.emit_mul_pair(b_tbl[0][s0][0].0, sc2_w, b_tbl[0][s0][0].1, sc2_w);
+        for r in 1..4 {
+            let ang = ((4 * s0 + 1) * (2 * r)) as f64 * pi_over_d;
+            let cw = tb.pub_const(F128::new(fp_signed((ang.cos() * sc2).round() as i64), 0));
+            let sw = tb.pub_const(F128::new(fp_signed((ang.sin() * sc2).round() as i64), 0));
+            t0[r] = cmul_const(tb, b_tbl[0][s0][r].0, b_tbl[0][s0][r].1, cw, sw);
+        }
+
+        // T1_e (for s1 in {0, 2}) and T1_o (shifted by +pi/4, for s1 in {1, 3})
+        let mut t1_e = [(zero_w, zero_w); 4];
+        let mut t1_o = [(zero_w, zero_w); 4];
+        for r in 0..4 {
+            let (br, bi) = b_tbl[1][s0][r];
+            let ang_e = ((4 * s0 + 1) * (2 * r + 1)) as f64 * pi_over_d;
+            let cwe = tb.pub_const(F128::new(fp_signed((ang_e.cos() * sc2).round() as i64), 0));
+            let swe = tb.pub_const(F128::new(fp_signed((ang_e.sin() * sc2).round() as i64), 0));
+            t1_e[r] = cmul_const(tb, br, bi, cwe, swe);
+            let ang_o = ang_e + std::f64::consts::FRAC_PI_4;
+            let cwo = tb.pub_const(F128::new(fp_signed((ang_o.cos() * sc2).round() as i64), 0));
+            let swo = tb.pub_const(F128::new(fp_signed((ang_o.sin() * sc2).round() as i64), 0));
+            t1_o[r] = cmul_const(tb, br, bi, cwo, swo);
+        }
+
+        // Exact 4-point DFT on t0 -> ev[0..4]
+        let (p0r, m0r) = tb.emit_add_sub_pair(t0[0].0, t0[2].0, false, t0[0].0, t0[2].0, true);
+        let (p0i, m0i) = tb.emit_add_sub_pair(t0[0].1, t0[2].1, false, t0[0].1, t0[2].1, true);
+        let (p1r, m1r) = tb.emit_add_sub_pair(t0[1].0, t0[3].0, false, t0[1].0, t0[3].0, true);
+        let (p1i, m1i) = tb.emit_add_sub_pair(t0[1].1, t0[3].1, false, t0[1].1, t0[3].1, true);
+        let (ev0r, ev2r) = tb.emit_add_sub_pair(p0r, p1r, false, p0r, p1r, true);
+        let (ev0i, ev2i) = tb.emit_add_sub_pair(p0i, p1i, false, p0i, p1i, true);
+        let (ev1r, ev3r) = tb.emit_add_sub_pair(m0r, m1i, true, m0r, m1i, false);
+        let (ev1i, ev3i) = tb.emit_add_sub_pair(m0i, m1r, false, m0i, m1r, true);
+        let ev = [(ev0r, ev0i), (ev1r, ev1i), (ev2r, ev2i), (ev3r, ev3i)];
+
+        // Exact half-butterfly on t1_e -> od0, od2 (= i * (pe0 - pe1))
+        let (pe0r, pe0i) = tb.emit_add_sub_pair(t1_e[0].0, t1_e[2].0, false, t1_e[0].1, t1_e[2].1, false);
+        let (pe1r, pe1i) = tb.emit_add_sub_pair(t1_e[1].0, t1_e[3].0, false, t1_e[1].1, t1_e[3].1, false);
+        let (od0r, od2_pr) = tb.emit_add_sub_pair(pe0r, pe1r, false, pe0r, pe1r, true);
+        let (od0i, od2_pi) = tb.emit_add_sub_pair(pe0i, pe1i, false, pe0i, pe1i, true);
+        // od2 = (-od2_pi, od2_pr)
+        let (od2r, _) = tb.emit_add_sub_pair(zero_w, od2_pi, true, zero_w, zero_w, false);
+
+        // Exact half-butterfly on t1_o -> od1 (= mo0 + i*mo1), od3 (= i*(mo0 - i*mo1))
+        let (mo0r, mo0i) = tb.emit_add_sub_pair(t1_o[0].0, t1_o[2].0, true, t1_o[0].1, t1_o[2].1, true);
+        let (mo1r, mo1i) = tb.emit_add_sub_pair(t1_o[1].0, t1_o[3].0, true, t1_o[1].1, t1_o[3].1, true);
+        let (od1r, od3_pr) = tb.emit_add_sub_pair(mo0r, mo1i, true, mo0r, mo1i, false);
+        let (od1i, od3_pi) = tb.emit_add_sub_pair(mo0i, mo1r, false, mo0i, mo1r, true);
+        // od3 = (-od3_pi, od3_pr)
+        let (od3r, _) = tb.emit_add_sub_pair(zero_w, od3_pi, true, zero_w, zero_w, false);
+
+        let od = [
+            (od0r, od0i),
+            (od1r, od1i),
+            (od2r, od2_pr),
+            (od3r, od3_pr),
+        ];
+
+        for s1 in 0..4 {
+            let s = s0_cnt * s1 + s0;
+            let (er, ei) = ev[s1];
+            let (orr, ori) = od[s1];
+            let (raw_kr, raw_kpr) = tb.emit_add_sub_pair(er, orr, false, er, orr, true);
+            let (raw_ki, raw_kpi) = tb.emit_add_sub_pair(ei, ori, false, ei, ori, true);
+
+            // Rescale raw (2^{48}) -> rounded (2^{24}) with exact integer range checks on
+            // both quotient `q_s in [-2^30, 2^30]` and remainder `raw - q_s*2^24 + 2^23 in [0, 2^24]`.
+            for &(k_idx, rr_w, ii_w) in &[
+                (2 * s, raw_kr, raw_ki),
+                (half_d - 1 - 2 * s, raw_kpr, raw_kpi),
+            ] {
+                let rr_s_val =
+                    (signed_from_fp(tb.wires[rr_w.0 as usize].val.lo) + shift_half).div_euclid(shift_full);
+                let ii_s_val =
+                    (signed_from_fp(tb.wires[ii_w.0 as usize].val.lo) + shift_half).div_euclid(shift_full);
+                let qr_w = tb.new_wire(F128::new(fp_from_i128(rr_s_val), 0));
+                let qi_w = tb.new_wire(F128::new(fp_from_i128(ii_s_val), 0));
+
+                let (qr_b, qi_b) = tb.emit_add_sub_pair(qr_w, bias30_w, false, qi_w, bias30_w, false);
+                tb.emit_word_check(qr_b, cap31_w, 4);
+                tb.emit_word_check(qi_b, cap31_w, 4);
+
+                let (qr_sc, qi_sc) = tb.emit_mul_pair(qr_w, sc2_w, qi_w, sc2_w);
+                let (dr, di) = tb.emit_add_sub_pair(rr_w, qr_sc, true, ii_w, qi_sc, true);
+                let (rem_r, rem_i) =
+                    tb.emit_add_sub_pair(dr, half_sc_w, false, di, half_sc_w, false);
+                tb.emit_word_check(rem_r, rem_cap_w, 4);
+                tb.emit_word_check(rem_i, rem_cap_w, 4);
+
+                let (r2, i2) = tb.emit_mul_pair(qr_w, qr_w, qi_w, qi_w);
+                norm2_wires[k_idx] = tb.emit_add_sub(r2, i2, false);
+            }
+        }
+    }
+
+    let act_bool = tb.wires[active_w.0 as usize].val.lo != 0;
+    let acc_v = u64::from(act_bool && is_acc_val);
+    let is_acc_w = tb.new_wire(F128::new(acc_v, 0));
+    let one_m_acc = tb.emit_add_sub(one_w, is_acc_w, true);
+    let chk_b = tb.emit_mul(is_acc_w, one_m_acc);
+    tb.assert_eq_wires(chk_b, zero_w);
+
+    // Constrain `is_acc_w == 0` when `active_w == 0`: `(1 - active_w) * is_acc_w == 0`
+    let one_m_act = tb.emit_add_sub(one_w, active_w, true);
+    let (chk_inact, act_rej) = tb.emit_mul_pair(one_m_act, is_acc_w, active_w, one_m_acc);
+    tb.assert_eq_wires(chk_inact, zero_w);
+
+    // If accepted (`is_acc_w == 1`): every `norm2[k] <= cap_acc`
+    for k in (0..half_d).step_by(2) {
+        let (g0, g1) = tb.emit_mul_pair(is_acc_w, norm2_wires[k], is_acc_w, norm2_wires[k + 1]);
+        tb.emit_word_check(g0, cap_acc_w, 4);
+        tb.emit_word_check(g1, cap_acc_w, 4);
+    }
+
+    // If rejected (`act_rej == 1`): witness one-hot `oh[k_fail]` with `norm2[k_fail] >= cap_rej + 1`
+    let k_fail = if act_bool && !is_acc_val {
+        (0..half_d)
+            .max_by_key(|&k| tb.wires[norm2_wires[k].0 as usize].val.lo)
+            .unwrap()
+    } else {
+        0
+    };
+    let mut oh_sum = zero_w;
+    let mut sel_norm2 = zero_w;
+    for k in 0..half_d {
+        let ov = u64::from(k == k_fail);
+        let ow = tb.new_wire(F128::new(ov, 0));
+        let one_m_o = tb.emit_add_sub(one_w, ow, true);
+        let (ob, term) = tb.emit_mul_pair(ow, one_m_o, ow, norm2_wires[k]);
+        tb.assert_eq_wires(ob, zero_w);
+        let (ns, nn) = tb.emit_add_sub_pair(oh_sum, ow, false, sel_norm2, term, false);
+        oh_sum = ns;
+        sel_norm2 = nn;
+    }
+    tb.assert_eq_wires(oh_sum, one_w);
+    let excess = tb.emit_add_sub(sel_norm2, cap_rej_p1_w, true);
+    let gated_excess = tb.emit_mul(act_rej, excess);
+    tb.emit_word_check(gated_excess, bound62_w, 4);
+
+    is_acc_w
+}
+
 fn decode_fold_challenges_circuit(
     ctx: &mut AkitaCtx<'_, '_>,
     family: &FoldChallengeFamily,
@@ -707,244 +1194,332 @@ fn decode_fold_challenges_circuit(
     let pm2_space = binomial_u128(d - a, b);
     let rank_space = pm1_space * pm2_space;
 
-    // Identify accepted candidate indices in 0..stream.candidates()
-    let mut accepted_indices = Vec::with_capacity(total);
+    // Fast path: unfiltered family (`family.rejection().is_none()`), already 100% batch-invariant.
     if family.rejection().is_none() {
-        for j in 0..total {
-            accepted_indices.push(j);
-        }
-    } else {
-        let mut cursor = 0usize;
-        for cand_idx in 0..stream.candidates() {
-            if cursor == total {
-                break;
-            }
+        let mut out = Vec::with_capacity(total);
+        for (cand_idx, chal) in decoded.iter().enumerate() {
             let start = cand_idx * cbits;
-            let mut signs = 0u64;
-            for t in 0..weight {
-                let bit_i = start + t;
-                let bval = (msg_vals[bit_i / 64] >> (bit_i % 64)) & 1;
-                signs |= bval << t;
-            }
-            // Check if signs match `decoded[cursor].coeffs`
-            let mut expected_signs = 0u64;
-            for (t, &c) in decoded[cursor].coeffs.iter().enumerate() {
-                if c < 0 {
-                    expected_signs |= 1u64 << t;
-                }
-            }
-            if signs == expected_signs {
-                // Verify rank matches decoded[cursor] positions
-                let mut rank = 0u128;
-                for rbit in 0..rank_bits {
-                    let bit_i = start + weight + rbit;
-                    let bval = (msg_vals[bit_i / 64] >> (bit_i % 64)) & 1;
-                    rank |= u128::from(bval) << rbit;
-                }
-                if rank < rank_space {
-                    let pm2_r = if b == 0 { 0 } else { rank / pm1_space };
-                    let pm1_r = rank - pm2_r * pm1_space;
-                    let mut sum_pm1 = 0u128;
-                    for (i, &p) in decoded[cursor].positions[..a].iter().enumerate() {
-                        sum_pm1 += binomial_u128(p as usize, i + 1);
-                    }
-                    if sum_pm1 == pm1_r {
-                        accepted_indices.push(cand_idx);
-                        cursor += 1;
-                    }
-                }
-            }
+            let (signs_w, r_lo0_w, r_lo1_w, r_hi_w) =
+                extract_candidate_bits_3limb(ctx.tb, &msg_words, &msg_vals, start, weight, rank_bits);
+            let dense_wires = decode_candidate_to_dense(
+                ctx.tb,
+                d,
+                a,
+                b,
+                pm1_space,
+                signs_w,
+                r_lo0_w,
+                r_lo1_w,
+                r_hi_w,
+                &chal.positions,
+                None,
+            );
+            out.push(CircuitSparseChallenge {
+                native: chal.clone(),
+                dense_wires,
+            });
         }
-        assert_eq!(accepted_indices.len(), total, "failed to locate accepted candidates");
+        return out;
     }
+
+    // Operator-norm rejection path: 100% batch-invariant, zero-grinding deterministic selection.
+    // Size `k_inrange` purely from schedule constants `(total, m_cands)` with generous headroom
+    // (`total * 4 + 32`, capped at `m_cands`), and allow `pool.len() <= k_inrange` in Pass 2 via
+    // a monotone `real_w` gate so neither overflow nor underflow can occur on any honest proof.
+    let rej = family.rejection().unwrap();
+    let m_cands = stream.candidates();
+    let k_inrange: usize = (total * 2 + 24).min(m_cands);
+    assert!(k_inrange >= total && k_inrange <= m_cands);
+
+    let rs_lo0 = (rank_space & 0xFFFF_FFFF) as u64;
+    let rs_lo1 = ((rank_space >> 32) & 0xFFFF_FFFF) as u64;
+    let rs_hi = (rank_space >> 64) as u64;
 
     let zero_w = ctx.tb.pub_const(F128::ZERO);
     let one_w = ctx.tb.pub_const(F128::ONE);
-    let two_w = ctx.tb.pub_const(F128::new(2, 0));
-    let pow64_mod_w = ctx.tb.pub_const(F128::new(59, 0)); // 2^64 == 59 mod (2^64 - 59)
+    let k_inrange_w = ctx.tb.pub_const(F128::new(k_inrange as u64, 0));
+    let k_inrange_m1_w = ctx.tb.pub_const(F128::new((k_inrange - 1) as u64, 0));
+    let iv_0 = ctx.tb.pub_const(F128::new(
+        (flock_prover::r1cs_hashes::blake3::BLAKE3_IV[0] as u64)
+            | ((flock_prover::r1cs_hashes::blake3::BLAKE3_IV[1] as u64) << 32),
+        (flock_prover::r1cs_hashes::blake3::BLAKE3_IV[2] as u64)
+            | ((flock_prover::r1cs_hashes::blake3::BLAKE3_IV[3] as u64) << 32),
+    ));
+    let iv_1 = ctx.tb.pub_const(F128::new(
+        (flock_prover::r1cs_hashes::blake3::BLAKE3_IV[4] as u64)
+            | ((flock_prover::r1cs_hashes::blake3::BLAKE3_IV[5] as u64) << 32),
+        (flock_prover::r1cs_hashes::blake3::BLAKE3_IV[6] as u64)
+            | ((flock_prover::r1cs_hashes::blake3::BLAKE3_IV[7] as u64) << 32),
+    ));
 
-    let mut out = Vec::with_capacity(total);
-    for (chal_i, (&cand_idx, chal)) in accepted_indices.iter().zip(decoded.iter()).enumerate() {
-        let _ = chal_i;
+    // Precompute binomial table natively to decode in-range candidates into positions
+    let mut binom_tbl = vec![vec![0u128; weight.max(1) + 1]; d + 1];
+    for nn in 0..=d {
+        binom_tbl[nn][0] = 1;
+        for kk in 1..=nn.min(weight.max(1)) {
+            binom_tbl[nn][kk] = binom_tbl[nn - 1][kk - 1] + binom_tbl[nn - 1][kk];
+        }
+    }
+    let unrank_colex = |mut r: u128, n_dom: usize, k_cnt: usize| -> Vec<u32> {
+        let mut pos = vec![0u32; k_cnt];
+        let mut upper = n_dom;
+        for kk in (1..=k_cnt).rev() {
+            let mut x = kk - 1;
+            while x + 1 < upper && binom_tbl[x + 1][kk] <= r {
+                x += 1;
+            }
+            pos[kk - 1] = x as u32;
+            r -= binom_tbl[x][kk];
+            upper = x;
+        }
+        pos
+    };
+
+    // Pass 1: scan all `m_cands` candidates, hash the first `k_inrange` in-range candidates into `h_scan`.
+    struct PoolCand {
+        signs: u64,
+        r_lo0: u64,
+        r_lo1: u64,
+        r_hi: u64,
+        positions: Vec<u32>,
+        is_acc: bool,
+    }
+    let mut pool: Vec<PoolCand> = Vec::with_capacity(k_inrange);
+    let mut h_scan = [iv_0, iv_1];
+    let mut cnt_in_w = zero_w;
+    let mut cnt_in_val = 0usize;
+    let mut match_cursor = 0usize;
+
+    for cand_idx in 0..m_cands {
         let start = cand_idx * cbits;
-        let signs_w = extract_candidate_bits_circuit(ctx.tb, &msg_words, &msg_vals, start, weight);
-        let lo_w_bits = rank_bits.min(64);
-        let rank_lo_w =
-            extract_candidate_bits_circuit(ctx.tb, &msg_words, &msg_vals, start + weight, lo_w_bits);
-        let rank_hi_w = if rank_bits > 64 {
-            extract_candidate_bits_circuit(
-                ctx.tb,
-                &msg_words,
-                &msg_vals,
-                start + weight + 64,
-                rank_bits - 64,
+        let (signs_w, r_lo0_w, r_lo1_w, r_hi_w) =
+            extract_candidate_bits_3limb(ctx.tb, &msg_words, &msg_vals, start, weight, rank_bits);
+        let in_range_w =
+            cmp_lt_3limb_circuit(ctx.tb, r_hi_w, r_lo1_w, r_lo0_w, rs_hi, rs_lo1, rs_lo0);
+
+        let need_more_v = u64::from(cnt_in_val < k_inrange);
+        let need_more_w = ctx.tb.new_wire(F128::new(need_more_v, 0));
+        let one_m_need = ctx.tb.emit_add_sub(one_w, need_more_w, true);
+        let chk_nb = ctx.tb.emit_mul(need_more_w, one_m_need);
+        ctx.tb.assert_eq_wires(chk_nb, zero_w);
+        // If need_more == 1 -> k_inrange - 1 - cnt_in in [0, k_inrange - 1]
+        // If need_more == 0 -> cnt_in == k_inrange
+        let (rem_m1, eq_diff) =
+            ctx.tb
+                .emit_add_sub_pair(k_inrange_m1_w, cnt_in_w, true, cnt_in_w, k_inrange_w, true);
+        let (g_need, g_done) = ctx.tb.emit_mul_pair(need_more_w, rem_m1, one_m_need, eq_diff);
+        ctx.tb.emit_word_check(g_need, k_inrange_m1_w, 4);
+        ctx.tb.assert_eq_wires(g_done, zero_w);
+
+        let take_w = ctx.tb.emit_mul(in_range_w, need_more_w);
+        cnt_in_w = ctx.tb.emit_add_sub(cnt_in_w, take_w, false);
+
+        let m0 = ctx.tb.emit_pair_pack(signs_w, r_lo0_w);
+        let m1 = ctx.tb.emit_pair_pack(r_lo1_w, r_hi_w);
+        let (h_next, _) = ctx.tb.emit_blake3_block(h_scan, [m0, m1, zero_w, zero_w], 0, 32, 1 | 2 | 8);
+        h_scan = ctx.tb.emit_select256(take_w, h_next, h_scan);
+
+        if ctx.tb.wires[take_w.0 as usize].val.lo != 0 {
+            cnt_in_val += 1;
+            let sv = ctx.tb.wires[signs_w.0 as usize].val.lo;
+            let l0v = ctx.tb.wires[r_lo0_w.0 as usize].val.lo;
+            let l1v = ctx.tb.wires[r_lo1_w.0 as usize].val.lo;
+            let hiv = ctx.tb.wires[r_hi_w.0 as usize].val.lo;
+            let rank = u128::from(l0v) | (u128::from(l1v) << 32) | (u128::from(hiv) << 64);
+            let pm2_r = if b == 0 { 0 } else { rank / pm1_space };
+            let pm1_r = rank - pm2_r * pm1_space;
+            let mut pos = unrank_colex(pm1_r, d, a);
+            if b > 0 {
+                let u_vec = unrank_colex(pm2_r, d - a, b);
+                for u in u_vec {
+                    let mut p = u;
+                    for &q_pos in &pos[..a] {
+                        if q_pos <= p {
+                            p += 1;
+                        }
+                    }
+                    pos.push(p);
+                }
+            }
+            let is_acc = if match_cursor < total {
+                let target = &decoded[match_cursor];
+                let mut exp_signs = 0u64;
+                for (t, &c) in target.coeffs.iter().enumerate() {
+                    if c < 0 {
+                        exp_signs |= 1u64 << t;
+                    }
+                }
+                if sv == exp_signs && pos.as_slice() == target.positions.as_slice() {
+                    match_cursor += 1;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            pool.push(PoolCand {
+                signs: sv,
+                r_lo0: l0v,
+                r_lo1: l1v,
+                r_hi: hiv,
+                positions: pos,
+                is_acc,
+            });
+        }
+    }
+    assert_eq!(
+        match_cursor, total,
+        "failed to match all accepted candidates within k_inrange={k_inrange} (pool_len={}, m_cands={m_cands})",
+        pool.len()
+    );
+    assert!(pool.len() <= k_inrange);
+
+    // Pass 2: verify `h_pool == h_scan` and `pool_cnt == cnt_in_w`, decode & check operator norm
+    // on all `k_inrange` fixed pool slots (trailing slots gated off via monotone `real_w = 0`),
+    // and deterministically route the first `total` accepted challenges via DP.
+    let mut h_pool = [iv_0, iv_1];
+    let mut pool_cnt_w = zero_w;
+    let mut prev_real_w = one_w;
+    let mut dp = vec![zero_w; total + 1];
+    dp[0] = one_w;
+    // Route only the 4 compact candidate scalars `(signs, r_lo0, r_lo1, r_hi)` through the
+    // `k_inrange x total` DP instead of all `d` dense wires (32x smaller at d=128), then decode
+    // the `total` selected candidates to dense wires once after the DP.
+    let mut out_cands = vec![[zero_w; 4]; total];
+    let dummy_pos: Vec<u32> = (0..weight as u32).collect();
+
+    for slot_idx in 0..k_inrange {
+        let is_real = slot_idx < pool.len();
+        let real_w = ctx.tb.new_wire(F128::new(u64::from(is_real), 0));
+        let (one_m_real, one_m_prev) =
+            ctx.tb.emit_add_sub_pair(one_w, real_w, true, one_w, prev_real_w, true);
+        let (chk_rb, chk_mono) = ctx.tb.emit_mul_pair(real_w, one_m_real, real_w, one_m_prev);
+        ctx.tb.assert_eq_wires(chk_rb, zero_w);
+        ctx.tb.assert_eq_wires(chk_mono, zero_w);
+        prev_real_w = real_w;
+
+        let (signs_v, r_lo0_v, r_lo1_v, r_hi_v, cand_pos, cand_acc): (
+            u64,
+            u64,
+            u64,
+            u64,
+            &[u32],
+            bool,
+        ) = if let Some(cand) = pool.get(slot_idx) {
+            (
+                cand.signs,
+                cand.r_lo0,
+                cand.r_lo1,
+                cand.r_hi,
+                cand.positions.as_slice(),
+                cand.is_acc,
             )
         } else {
-            zero_w
+            (0, 0, 0, 0, dummy_pos.as_slice(), false)
         };
 
-        // 1. Decompose signs_w into sign bits s_t in {0, 1} and compute coeff_fp64_wires
-        let mut s_acc = zero_w;
-        let mut coeff_fp64_wires = Vec::with_capacity(weight);
-        for t in 0..weight {
-            let neg_bit = if chal.coeffs[t] < 0 { 1u64 } else { 0u64 };
-            let sw = ctx.tb.new_wire(F128::new(neg_bit, 0));
-            let one_m_sw = ctx.tb.emit_add_sub(one_w, sw, true);
-            let chk_bool = ctx.tb.emit_mul(sw, one_m_sw);
-            ctx.tb.assert_eq_wires(chk_bool, zero_w);
-            let p2t = ctx.tb.pub_const(F128::new(1u64 << t, 0));
-            let term = ctx.tb.emit_mul(sw, p2t);
-            s_acc = ctx.tb.emit_add_sub(s_acc, term, false);
+        let signs_w = ctx.tb.new_wire(F128::new(signs_v, 0));
+        let r_lo0_w = ctx.tb.new_wire(F128::new(r_lo0_v, 0));
+        let r_lo1_w = ctx.tb.new_wire(F128::new(r_lo1_v, 0));
+        let r_hi_w = ctx.tb.new_wire(F128::new(r_hi_v, 0));
+        let m0 = ctx.tb.emit_pair_pack(signs_w, r_lo0_w);
+        let m1 = ctx.tb.emit_pair_pack(r_lo1_w, r_hi_w);
+        let (hn, _) = ctx.tb.emit_blake3_block(h_pool, [m0, m1, zero_w, zero_w], 0, 32, 1 | 2 | 8);
+        h_pool = ctx.tb.emit_select256(real_w, hn, h_pool);
 
-            // coeff = (1 - 2 * sw) * mag
-            let two_sw = ctx.tb.emit_mul(two_w, sw);
-            let signed_one = ctx.tb.emit_add_sub(one_w, two_sw, true);
-            let cw = if t < a {
-                signed_one
-            } else {
-                ctx.tb.emit_mul(two_w, signed_one)
-            };
-            coeff_fp64_wires.push(cw);
+        let (new_pool_cnt, not_done_w) =
+            ctx.tb.emit_add_sub_pair(pool_cnt_w, real_w, false, one_w, dp[total], true);
+        pool_cnt_w = new_pool_cnt;
+        let active_w = ctx.tb.emit_mul(not_done_w, real_w);
+        let act_bool = ctx.tb.wires[active_w.0 as usize].val.lo != 0;
+        let use_pos: &[u32] = if act_bool { cand_pos } else { &dummy_pos };
+        let dense_u = decode_candidate_to_dense(
+            ctx.tb,
+            d,
+            a,
+            b,
+            pm1_space,
+            signs_w,
+            r_lo0_w,
+            r_lo1_w,
+            r_hi_w,
+            use_pos,
+            Some(active_w),
+        );
+        let is_acc_w = op_norm_is_accepted_circuit(
+            ctx.tb,
+            d,
+            &dense_u,
+            u64::from(rej.threshold),
+            cand_acc && act_bool,
+            active_w,
+        );
+
+        let mut dp_next = vec![zero_w; total + 1];
+        let (not_acc, dp_tot_next) =
+            ctx.tb.emit_add_sub_pair(one_w, is_acc_w, true, dp_next[total], dp[total], false);
+        dp_next[total] = dp_tot_next;
+        for t in 0..total {
+            let (stay, pick) = ctx.tb.emit_mul_pair(dp[t], not_acc, dp[t], is_acc_w);
+            let (dn0, dn1) =
+                ctx.tb.emit_add_sub_pair(dp_next[t], stay, false, dp_next[t + 1], pick, false);
+            dp_next[t] = dn0;
+            dp_next[t + 1] = dn1;
+            let (p0, p1) = ctx.tb.emit_mul_pair(pick, signs_w, pick, r_lo0_w);
+            let (o0, o1) = ctx.tb.emit_add_sub_pair(
+                out_cands[t][0],
+                p0,
+                false,
+                out_cands[t][1],
+                p1,
+                false,
+            );
+            out_cands[t][0] = o0;
+            out_cands[t][1] = o1;
+            let (p2, p3) = ctx.tb.emit_mul_pair(pick, r_lo1_w, pick, r_hi_w);
+            let (o2, o3) = ctx.tb.emit_add_sub_pair(
+                out_cands[t][2],
+                p2,
+                false,
+                out_cands[t][3],
+                p3,
+                false,
+            );
+            out_cands[t][2] = o2;
+            out_cands[t][3] = o3;
         }
-        ctx.tb.assert_eq_wires(s_acc, signs_w);
-
-        // 2. Check pos[0..a] strictly increasing < d and colex sum == pm1_rank
-        let d_m1_w = ctx.tb.pub_const(F128::new((d - 1) as u64, 0));
-        let mut pos_wires = Vec::with_capacity(weight);
-        let mut pm1_colex = zero_w;
-        for i in 0..a {
-            let p = chal.positions[i] as u64;
-            let pw = ctx.tb.new_wire(F128::new(p, 0));
-            ctx.tb.emit_word_check(pw, d_m1_w, 4);
-            if i > 0 {
-                let prev = pos_wires[i - 1];
-                let diff = ctx.tb.emit_add_sub(pw, prev, true);
-                let diff_m1 = ctx.tb.emit_add_sub(diff, one_w, true);
-                ctx.tb.emit_word_check(diff_m1, d_m1_w, 4);
-            }
-            let c_term = binomial_poly_circuit(ctx.tb, pw, i + 1);
-            pm1_colex = ctx.tb.emit_add_sub(pm1_colex, c_term, false);
-            pos_wires.push(pw);
-        }
-
-        // 3. If b > 0, check pm2 complement indices and map_to_complement
-        let mut pm2_colex = zero_w;
-        if b > 0 {
-            let dm_a1_w = ctx.tb.pub_const(F128::new((d - a - 1) as u64, 0));
-            let mut u_wires = Vec::with_capacity(b);
-            for i in 0..b {
-                let p = chal.positions[a + i] as usize;
-                let skipped = chal.positions[..a].iter().filter(|&&q| (q as usize) < p).count();
-                let u = p - skipped;
-                let pw = ctx.tb.new_wire(F128::new(p as u64, 0));
-                ctx.tb.emit_word_check(pw, d_m1_w, 4);
-                let uw = ctx.tb.new_wire(F128::new(u as u64, 0));
-                ctx.tb.emit_word_check(uw, dm_a1_w, 4);
-                if i > 0 {
-                    let prev_u = u_wires[i - 1];
-                    let du = ctx.tb.emit_add_sub(uw, prev_u, true);
-                    let du_m1 = ctx.tb.emit_add_sub(du, one_w, true);
-                    ctx.tb.emit_word_check(du_m1, dm_a1_w, 4);
-                }
-                // Check skipped: pm1[skipped - 1] < pw < pm1[skipped] and pw == uw + skipped
-                let sk_w = ctx.tb.pub_const(F128::new(skipped as u64, 0));
-                let exp_p = ctx.tb.emit_add_sub(uw, sk_w, false);
-                ctx.tb.assert_eq_wires(pw, exp_p);
-                if skipped > 0 {
-                    let diff = ctx.tb.emit_add_sub(pw, pos_wires[skipped - 1], true);
-                    let diff_m1 = ctx.tb.emit_add_sub(diff, one_w, true);
-                    ctx.tb.emit_word_check(diff_m1, d_m1_w, 4);
-                }
-                if skipped < a {
-                    let diff = ctx.tb.emit_add_sub(pos_wires[skipped], pw, true);
-                    let diff_m1 = ctx.tb.emit_add_sub(diff, one_w, true);
-                    ctx.tb.emit_word_check(diff_m1, d_m1_w, 4);
-                }
-                let c_term = binomial_poly_circuit(ctx.tb, uw, i + 1);
-                pm2_colex = ctx.tb.emit_add_sub(pm2_colex, c_term, false);
-                u_wires.push(uw);
-                pos_wires.push(pw);
-            }
-        }
-
-        // 4. Constrain pm1_colex + pm2_colex * C(d, a) == (rank_lo + 2^64 * rank_hi) mod p
-        let hi_scaled = ctx.tb.emit_mul(rank_hi_w, pow64_mod_w);
-        let rank_fp64 = ctx.tb.emit_add_sub(rank_lo_w, hi_scaled, false);
-        let pm1_space_fp64 = ctx
-            .tb
-            .pub_const(F128::new((pm1_space % u128::from(FP64_MODULUS)) as u64, 0));
-        let pm2_scaled = ctx.tb.emit_mul(pm2_colex, pm1_space_fp64);
-        let rank_comb = ctx.tb.emit_add_sub(pm1_colex, pm2_scaled, false);
-        ctx.tb.assert_eq_wires(rank_comb, rank_fp64);
-
-        // 5. Operator-norm rejection check if applicable (`R_k^2 + I_k^2 <= threshold^2 * 2^50`)
-        if let Some(rej) = family.rejection() {
-            const Q_SHIFT: u32 = 25;
-            let scale = (1u64 << Q_SHIFT) as f64;
-            let thresh_sq_scaled = u64::from(rej.threshold) * u64::from(rej.threshold) * (1u64 << (2 * Q_SHIFT)) + (1u64 << 42);
-            let cap_w = ctx.tb.pub_const(F128::new(thresh_sq_scaled, 0));
-            let half_d = d / 2;
-            let pi_over_d = std::f64::consts::PI / (d as f64);
-            for k in 0..half_d {
-                let mut re_w = zero_w;
-                let mut im_w = zero_w;
-                for t in 0..weight {
-                    let pos = chal.positions[t] as usize;
-                    let angle = ((2 * k + 1) * pos) as f64 * pi_over_d;
-                    let cs = (angle.cos() * scale).round() as i64;
-                    let sn = (angle.sin() * scale).round() as i64;
-                    let cs_fp = if cs >= 0 { cs as u64 } else { FP64_MODULUS - ((-cs) as u64) };
-                    let sn_fp = if sn >= 0 { sn as u64 } else { FP64_MODULUS - ((-sn) as u64) };
-                    let csw = ctx.tb.pub_const(F128::new(cs_fp, 0));
-                    let snw = ctx.tb.pub_const(F128::new(sn_fp, 0));
-                    let tc = ctx.tb.emit_mul(coeff_fp64_wires[t], csw);
-                    let ts = ctx.tb.emit_mul(coeff_fp64_wires[t], snw);
-                    re_w = ctx.tb.emit_add_sub(re_w, tc, false);
-                    im_w = ctx.tb.emit_add_sub(im_w, ts, false);
-                }
-                let re2 = ctx.tb.emit_mul(re_w, re_w);
-                let im2 = ctx.tb.emit_mul(im_w, im_w);
-                let norm2 = ctx.tb.emit_add_sub(re2, im2, false);
-                ctx.tb.emit_word_check(norm2, cap_w, 4);
-            }
-        }
-
-        out.push(CircuitSparseChallenge {
-            native: chal.clone(),
-            pos_wires,
-            coeff_fp64_wires,
-        });
+        dp = dp_next;
     }
 
-    out
-}
+    ctx.tb.assert_eq_wires(pool_cnt_w, cnt_in_w);
+    ctx.tb.assert_eq_wires(h_pool[0], h_scan[0]);
+    ctx.tb.assert_eq_wires(h_pool[1], h_scan[1]);
+    ctx.tb.assert_eq_wires(dp[total], one_w);
 
-/// Applies `sum_b challenge[b] * block[b]` in `F_p[X]/(X^D + 1)` on `WireId` slices.
-fn sparse_challenge_dot_wires(
-    tb: &mut TraceBuilder<'_>,
-    d: usize,
-    challenges: &[CircuitSparseChallenge],
-    blocks: &[&[WireId]],
-) -> Vec<WireId> {
-    assert_eq!(challenges.len(), blocks.len());
-    let zero_w = tb.pub_const(F128::ZERO);
-    let mut out = vec![zero_w; d];
-    for (chal, block) in challenges.iter().zip(blocks.iter()) {
-        assert_eq!(block.len(), d);
-        for (&pos, &cw) in chal.native.positions.iter().zip(&chal.coeff_fp64_wires) {
-            let p = pos as usize;
-            for k in 0..d {
-                let term = if k >= p {
-                    tb.emit_mul(block[k - p], cw)
-                } else {
-                    let prod = tb.emit_mul(block[k + d - p], cw);
-                    tb.emit_add_sub(zero_w, prod, true)
-                };
-                out[k] = tb.emit_add_sub(out[k], term, false);
+    decoded
+        .into_iter()
+        .zip(out_cands)
+        .map(|(native, [signs_w, r_lo0_w, r_lo1_w, r_hi_w])| {
+            let dense_wires = decode_candidate_to_dense(
+                ctx.tb,
+                d,
+                a,
+                b,
+                pm1_space,
+                signs_w,
+                r_lo0_w,
+                r_lo1_w,
+                r_hi_w,
+                &native.positions,
+                None,
+            );
+            CircuitSparseChallenge {
+                native,
+                dense_wires,
             }
-        }
-    }
-    out
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,145 +1806,278 @@ fn verify_terminal_suffix_circuit(
         level,
     );
 
-    // 5. TerminalZPayload (receive_bounded_bytes_circuit)
-    let (z_payload_bytes, _zp_words, _zp_len_w) =
-        ctx.ks
-            .receive_bounded_bytes_circuit(ctx.tb, ctx.proof, group.z_payload_bytes);
+    // 5. TerminalZPayload + GolombStep (100% batch-invariant fixed wiring):
+    //    - Read `len <= group.z_payload_bytes` (`max_zp_words = 3072`) from `ctx.proof`.
+    //    - Compute collision-resistant BLAKE3 tape hash `h_tape` over `zp_live[0 .. 2 + total_adv]`
+    //      (with `zp_live[i] == 0` enforced for all `i >= n_words`) and absorb `(len_w, h_tape)` into
+    //      `ctx.ks` (fixed 5 words; Akita has zero squeezes after TerminalZPayload).
+    //    - Chain `group.z_coords` (`16,384`) `GolombStep` rows with witness state wires, hashing
+    //      every word advance into `h_stream`, and assert `h_stream == h_tape` + exact bit length.
+    let z_len = u32::from_le_bytes(
+        ctx.proof[ctx.ks.proof_cursor..ctx.ks.proof_cursor + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    ctx.ks.proof_cursor += 4;
+    assert!(
+        z_len <= group.z_payload_bytes,
+        "terminal z payload {z_len} exceeds max {}",
+        group.z_payload_bytes
+    );
+    let z_payload_bytes = ctx.proof[ctx.ks.proof_cursor..ctx.ks.proof_cursor + z_len].to_vec();
+    ctx.ks.proof_cursor += z_len;
 
     let z_vals = decode_terminal_z_golomb_payload(&z_payload_bytes, group)
         .expect("valid terminal z Golomb payload");
     assert_eq!(z_vals.len(), group.z_coords);
 
-    eprintln!("[terminal] pre_golomb ms={} wires={}", t_term.elapsed().as_millis(), ctx.tb.wires.len());
+    eprintln!(
+        "[terminal] pre_golomb ms={} wires={}",
+        t_term.elapsed().as_millis(),
+        ctx.tb.wires.len()
+    );
     ctx.tb.profile("akita terminal: pre_golomb");
     t_term = std::time::Instant::now();
     let rice_k = group.z_rice_low_bits;
     assert_eq!(rice_k, 8);
-    let mut padded_z_bytes = z_payload_bytes.clone();
-    padded_z_bytes.resize(padded_z_bytes.len().next_multiple_of(8) + 16, 0);
-    let zp_u64_words: Vec<WireId> = padded_z_bytes
-        .chunks_exact(8)
-        .enumerate()
-        .map(|(wi, ch)| {
-            if wi < _zp_words.len() {
-                _zp_words[wi]
-            } else {
-                ctx.tb.pub_const(F128::new(u64::from_le_bytes(ch.try_into().unwrap()), 0))
-            }
-        })
-        .collect();
 
     let zero_w = ctx.tb.pub_const(F128::ZERO);
+    let one_w = ctx.tb.pub_const(F128::ONE);
+    let eight_w = ctx.tb.pub_const(F128::new(8, 0));
+    let seven_w = ctx.tb.pub_const(F128::new(7, 0));
+    let sixty_four_w = ctx.tb.pub_const(F128::new(64, 0));
     let p_m1_w = ctx.tb.pub_const(F128::new(FP64_MODULUS - 1, 0));
-    let mut bit_cursor = 0usize;
-    // Golomb step schedule (bit positions / unary-run lengths) is STRUCTURAL: it is fixed by the
-    // public statement's terminal payload. Each `GolombStep` row gets its input state as a public
-    // constant and its output state is asserted equal to the expected constant, which pins every
-    // step's (bit_pos_out, q_acc_out, is_cont, emit_z, word_adv, step_bits) to that schedule. The
-    // window bits themselves are witness wires (absorbed into the transcript) and the table
-    // enforces that they decode consistently with the pinned schedule.
+    let iv_0 = ctx.tb.pub_const(F128::new(
+        (flock_prover::r1cs_hashes::blake3::BLAKE3_IV[0] as u64)
+            | ((flock_prover::r1cs_hashes::blake3::BLAKE3_IV[1] as u64) << 32),
+        (flock_prover::r1cs_hashes::blake3::BLAKE3_IV[2] as u64)
+            | ((flock_prover::r1cs_hashes::blake3::BLAKE3_IV[3] as u64) << 32),
+    ));
+    let iv_1 = ctx.tb.pub_const(F128::new(
+        (flock_prover::r1cs_hashes::blake3::BLAKE3_IV[4] as u64)
+            | ((flock_prover::r1cs_hashes::blake3::BLAKE3_IV[5] as u64) << 32),
+        (flock_prover::r1cs_hashes::blake3::BLAKE3_IV[6] as u64)
+            | ((flock_prover::r1cs_hashes::blake3::BLAKE3_IV[7] as u64) << 32),
+    ));
+
+    let max_zp_words = group.z_payload_bytes / 8;
+    let tape_len = max_zp_words + 2;
+    let n_words_nat = z_len.div_ceil(8);
+    let mut padded_z_bytes = vec![0u8; tape_len * 8];
+    padded_z_bytes[..z_len].copy_from_slice(&z_payload_bytes);
     let zp_native: Vec<u64> = padded_z_bytes
         .chunks_exact(8)
         .map(|ch| u64::from_le_bytes(ch.try_into().unwrap()))
         .collect();
+
+    // Pre-scan exact native `total_adv` across all `group.z_coords` single-step decodes.
+    let mut total_adv_nat = 0usize;
+    {
+        let mut bit_c = 0usize;
+        for &z_i16 in &z_vals {
+            let abs_v = z_i16.unsigned_abs();
+            let u: u16 = if z_i16 >= 0 { abs_v * 2 } else { abs_v * 2 - 1 };
+            let q = (u >> rice_k) as usize;
+            assert!(
+                q < crate::tables::GolombStepTable::K_CONT,
+                "terminal z coordinate q={q} >= K_CONT={}",
+                crate::tables::GolombStepTable::K_CONT
+            );
+            let old_w = bit_c / 64;
+            bit_c += q + 9;
+            let new_w = bit_c / 64;
+            total_adv_nat += new_w - old_w;
+        }
+        assert_eq!((bit_c + 7) / 8, z_len, "exact Rice stream length");
+    }
+    assert!(2 + total_adv_nat <= tape_len);
+
+    // Constrain `z_len <= max_len` and `n_words = ceil(z_len / 8)` (`0 <= 8*n_words - z_len <= 7`).
+    let len_w = ctx.tb.new_wire(F128::new(z_len as u64, 0));
+    let max_len_w = ctx.tb.pub_const(F128::new(group.z_payload_bytes as u64, 0));
+    ctx.tb.emit_word_check(len_w, max_len_w, 4);
+    let n_words_w = ctx.tb.new_wire(F128::new(n_words_nat as u64, 0));
+    let max_nw_w = ctx.tb.pub_const(F128::new(max_zp_words as u64, 0));
+    ctx.tb.emit_word_check(n_words_w, max_nw_w, 4);
+    let nw_x8 = ctx.tb.emit_mul(n_words_w, eight_w);
+    let pad_bytes_w = ctx.tb.emit_add_sub(nw_x8, len_w, true);
+    ctx.tb.emit_word_check(pad_bytes_w, seven_w, 4);
+
+    // Build fixed-length tape `zp_live[0..tape_len]` and compute `h_tape` over `0..(2 + total_adv)`.
+    let mut zp_live = Vec::with_capacity(tape_len);
+    let mut h_tape = [iv_0, iv_1];
+    let mut live_sum_w = zero_w;
+    let mut live_ext_sum_w = zero_w;
+    let mut prev_live_w = one_w;
+    let mut prev_live_ext_w = one_w;
+    for i in 0..tape_len {
+        let raw_w = ctx.tb.new_wire(F128::new(zp_native[i], 0));
+        let lv = u64::from(i < n_words_nat);
+        let ev = u64::from(i < 2 + total_adv_nat);
+        let live_w = ctx.tb.new_wire(F128::new(lv, 0));
+        let live_ext_w = ctx.tb.new_wire(F128::new(ev, 0));
+
+        // Booleanity & monotonicity of `live_w` and `live_ext_w`
+        let (nl, ne) = ctx
+            .tb
+            .emit_add_sub_pair(one_w, live_w, true, one_w, live_ext_w, true);
+        let (bl, be) = ctx.tb.emit_mul_pair(live_w, nl, live_ext_w, ne);
+        ctx.tb.assert_eq_wires(bl, zero_w);
+        ctx.tb.assert_eq_wires(be, zero_w);
+        if i > 0 {
+            let (np_l, np_e) =
+                ctx.tb
+                    .emit_add_sub_pair(one_w, prev_live_w, true, one_w, prev_live_ext_w, true);
+            let (ml, me) = ctx.tb.emit_mul_pair(live_w, np_l, live_ext_w, np_e);
+            ctx.tb.assert_eq_wires(ml, zero_w);
+            ctx.tb.assert_eq_wires(me, zero_w);
+        }
+        prev_live_w = live_w;
+        prev_live_ext_w = live_ext_w;
+        let (ls, es) =
+            ctx.tb
+                .emit_add_sub_pair(live_sum_w, live_w, false, live_ext_sum_w, live_ext_w, false);
+        live_sum_w = ls;
+        live_ext_sum_w = es;
+
+        // Enforce `zp_live[i] == (live_w ? raw_w : 0)` via full-width bitwise Select256
+        let masked = ctx.tb.emit_select256(live_w, [raw_w, zero_w], [zero_w, zero_w])[0];
+        zp_live.push(masked);
+
+        let (hn, _) = ctx
+            .tb
+            .emit_blake3_block(h_tape, [masked, zero_w, zero_w, zero_w], 0, 8, 1 | 2 | 8);
+        h_tape = ctx.tb.emit_select256(live_ext_w, hn, h_tape);
+    }
+    ctx.tb.assert_eq_wires(live_sum_w, n_words_w);
+
+    // Absorb `(len_w, h_tape)` into `ctx.ks` (fixed 5 words) so `seed_ext` binds the full Z payload.
+    let unpack_f128 = |tb: &mut TraceBuilder<'_>, w: WireId| -> (WireId, WireId) {
+        let v = tb.wires[w.0 as usize].val;
+        let lo = tb.new_wire(F128::new(v.lo, 0));
+        let hi = tb.new_wire(F128::new(v.hi, 0));
+        let packed = tb.emit_pair_pack(lo, hi);
+        tb.assert_eq_wires(packed, w);
+        (lo, hi)
+    };
+    let (ht0, ht1) = unpack_f128(ctx.tb, h_tape[0]);
+    let (ht2, ht3) = unpack_f128(ctx.tb, h_tape[1]);
+    ctx.ks.absorb_u64_wires(ctx.tb, &[len_w, ht0, ht1, ht2, ht3]);
+
+    // Fixed `group.z_coords` chained `GolombStep` rows with `h_stream == h_tape` proof.
+    let mut w0_w = zp_live[0];
+    let mut w1_w = zp_live[1];
+    let (hs0, _) = ctx
+        .tb
+        .emit_blake3_block([iv_0, iv_1], [w0_w, zero_w, zero_w, zero_w], 0, 8, 1 | 2 | 8);
+    let (mut h_stream, _) = ctx
+        .tb
+        .emit_blake3_block(hs0, [w1_w, zero_w, zero_w, zero_w], 0, 8, 1 | 2 | 8);
+    let mut bit_cursor = 0usize;
     let mut acc_l2_in: u64 = 0;
     let mut acc_l2_w = zero_w;
+    let mut state_in_w = ctx.tb.pub_const(F128::new(
+        crate::tables::GolombStepTable::pack_state_in(0, 0, true),
+        0,
+    ));
+    let mut total_adv_w = zero_w;
     let mut z_fp64_wires = Vec::with_capacity(group.z_coords);
+
     for (zi, &z_i16) in z_vals.iter().enumerate() {
         let abs_v = z_i16.unsigned_abs();
-        let u: u16 = if z_i16 >= 0 {
-            abs_v * 2
-        } else {
-            abs_v * 2 - 1
-        };
-        let mut q = (u >> rice_k) as usize;
-        let mut q_acc = 0u8;
-        while q >= crate::tables::GolombStepTable::K_CONT {
-            let word_idx = bit_cursor / 64;
-            let bit_pos = (bit_cursor % 64) as u8;
-            let state_in_w = ctx.tb.pub_const(F128::new(
-                crate::tables::GolombStepTable::pack_state_in(bit_pos, q_acc, true),
-                0,
-            ));
-            let (_, next_l2_w, next_st_w) = ctx.tb.emit_golomb_step(
-                zp_u64_words[word_idx],
-                zp_u64_words[word_idx + 1],
-                bit_pos,
-                q_acc,
-                true,
-                acc_l2_in,
-                state_in_w,
-                acc_l2_w,
-            );
-            let (_, _, exp_st) = crate::tables::GolombStepTable::advice(
-                zp_native[word_idx],
-                zp_native[word_idx + 1],
-                bit_pos,
-                q_acc,
-                true,
-                acc_l2_in,
-            );
-            let exp_st_w = ctx.tb.pub_const(F128::new(exp_st, 0));
-            ctx.tb.assert_eq_wires(next_st_w, exp_st_w);
-            acc_l2_w = next_l2_w;
-            bit_cursor += crate::tables::GolombStepTable::K_CONT;
-            q -= crate::tables::GolombStepTable::K_CONT;
-            q_acc = q_acc.wrapping_add(crate::tables::GolombStepTable::K_CONT as u8);
-        }
+        let u: u16 = if z_i16 >= 0 { abs_v * 2 } else { abs_v * 2 - 1 };
+        let q = (u >> rice_k) as usize;
         let word_idx = bit_cursor / 64;
         let bit_pos = (bit_cursor % 64) as u8;
-        let state_in_w = ctx.tb.pub_const(F128::new(
-            crate::tables::GolombStepTable::pack_state_in(bit_pos, q_acc, true),
-            0,
-        ));
-        let (zw, next_l2_w, next_st_w) = ctx.tb.emit_golomb_step(
-            zp_u64_words[word_idx],
-            zp_u64_words[word_idx + 1],
+        let win_w = ctx.tb.emit_pair_pack(w0_w, w1_w);
+
+        let (zw, next_l2_w, _st_out_w, next_st_in_w, flags_w) = ctx.tb.emit_golomb_step_chained(
+            win_w,
             bit_pos,
-            q_acc,
+            0,
             true,
             acc_l2_in,
             state_in_w,
             acc_l2_w,
         );
-        let (_, _, exp_st) = crate::tables::GolombStepTable::advice(
-            zp_native[word_idx],
-            zp_native[word_idx + 1],
-            bit_pos,
-            q_acc,
-            true,
-            acc_l2_in,
+        // `flags_w = word_adv | (is_cont_out << 1)`. Asserting `flags_w * (1 - flags_w) == 0`
+        // proves BOTH `is_cont_out == 0` AND `word_adv_w = flags_w in {0, 1}`!
+        let one_m_f = ctx.tb.emit_add_sub(one_w, flags_w, true);
+        let chk_f = ctx.tb.emit_mul(flags_w, one_m_f);
+        ctx.tb.assert_eq_wires(chk_f, zero_w);
+        let word_adv_w = flags_w;
+        total_adv_w = ctx.tb.emit_add_sub(total_adv_w, word_adv_w, false);
+
+        let adv_bool = ctx.tb.wires[word_adv_w.0 as usize].val.lo != 0;
+        let next_tape_val = if adv_bool { zp_native[word_idx + 2] } else { 0 };
+        let next_tape_w = ctx.tb.new_wire(F128::new(next_tape_val, 0));
+
+        // Advance `(w0, w1)` and `h_stream` conditionally on `word_adv_w`
+        let next_pair = ctx
+            .tb
+            .emit_select256(word_adv_w, [w1_w, next_tape_w], [w0_w, w1_w]);
+        w0_w = next_pair[0];
+        w1_w = next_pair[1];
+        let (hs_adv, _) = ctx.tb.emit_blake3_block(
+            h_stream,
+            [next_tape_w, zero_w, zero_w, zero_w],
+            0,
+            8,
+            1 | 2 | 8,
         );
-        let exp_st_w = ctx.tb.pub_const(F128::new(exp_st, 0));
-        ctx.tb.assert_eq_wires(next_st_w, exp_st_w);
+        h_stream = ctx.tb.emit_select256(word_adv_w, hs_adv, h_stream);
+
         let expected_fp64 = if z_i16 >= 0 {
             z_i16 as u64
         } else {
             FP64_MODULUS - ((-i64::from(z_i16)) as u64)
         };
-        debug_assert_eq!(ctx.tb.wires[zw.0 as usize].val.lo, expected_fp64, "golomb z[{zi}]");
+        debug_assert_eq!(
+            ctx.tb.wires[zw.0 as usize].val.lo,
+            expected_fp64,
+            "golomb z[{zi}]"
+        );
         acc_l2_in += u64::from(abs_v) * u64::from(abs_v);
         acc_l2_w = next_l2_w;
+        state_in_w = next_st_in_w;
         z_fp64_wires.push(zw);
         bit_cursor += q + 9;
     }
-    assert_eq!((bit_cursor + 7) / 8, z_payload_bytes.len(), "exact Rice stream length");
+
+    // Bind `h_stream == h_tape`, `live_ext_sum == 2 + total_adv`, and exact bit length `ceil(total_bits/8) == z_len`.
+    ctx.tb.assert_eq_wires(h_stream[0], h_tape[0]);
+    ctx.tb.assert_eq_wires(h_stream[1], h_tape[1]);
+    let two_w = ctx.tb.pub_const(F128::new(2, 0));
+    let expected_ext_len = ctx.tb.emit_add_sub(total_adv_w, two_w, false);
+    ctx.tb.assert_eq_wires(live_ext_sum_w, expected_ext_len);
+    let act_flag_w = ctx.tb.pub_const(F128::new(1u64 << 14, 0));
+    let bit_pos_final_w = ctx.tb.emit_add_sub(state_in_w, act_flag_w, true);
+    let (adv_bits_w, len_bits_w) =
+        ctx.tb
+            .emit_mul_pair(total_adv_w, sixty_four_w, len_w, eight_w);
+    let total_bits_w = ctx.tb.emit_add_sub(adv_bits_w, bit_pos_final_w, false);
+    let trailing_bits_w = ctx.tb.emit_add_sub(len_bits_w, total_bits_w, true);
+    ctx.tb.emit_word_check(trailing_bits_w, seven_w, 4);
+
     if let Some(cap) = scheduled.response_l2_sq_cap() {
         assert!(u128::from(acc_l2_in) <= cap);
         let cap_w = ctx.tb.pub_const(F128::new(cap as u64, 0));
         ctx.tb.emit_word_check(acc_l2_w, cap_w, 4);
     }
 
-    eprintln!("[terminal] golomb ms={} wires={}", t_term.elapsed().as_millis(), ctx.tb.wires.len());
+    eprintln!(
+        "[terminal] golomb ms={} wires={}",
+        t_term.elapsed().as_millis(),
+        ctx.tb.wires.len()
+    );
     ctx.tb.profile("akita terminal: golomb");
     t_term = std::time::Instant::now();
-    // 6. Consistency fold on e_sent + c_last * e_last == reduced(z)
+
+    // 6. Prepare RingMultiplier from `protocol_point[alpha_bits..]` and compute `reduced_z`
     let (last_chal, sent_chals) = challenges.split_last().unwrap();
     let e_blocks: Vec<&[WireId]> = e_sent_wires.chunks_exact(d_a).collect();
     assert_eq!(e_blocks.len(), sent_chals.len());
-    let e_partial = sparse_challenge_dot_wires(ctx.tb, d_a, sent_chals, &e_blocks);
 
-    // Prepare RingMultiplier from `protocol_point[alpha_bits..]` (`PreparedRingMultiplierCircuit`):
     let num_positions = scheduled.blocks.positions_per_block;
     let num_live = scheduled.blocks.live_blocks;
     let num_digits_inner = scheduled.inner.digits.num_digits;
@@ -1388,69 +2096,107 @@ fn verify_terminal_suffix_circuit(
             .map(|g| ctx.tb.pub_const(F128::new(g.to_canonical_u64(), 0)))
             .collect();
 
-    // Compute reduced(z) in F_p[X]/(X^64 + 1) using `mult.pos_coords` (stride = 16 for K=2):
     let z_rings: Vec<&[WireId]> = z_fp64_wires.chunks_exact(d_a).collect();
-    let mut reduced_z = vec![zero_w; d_a];
+    let mut acc0 = vec![zero_w; d_a];
+    let mut acc1 = vec![zero_w; d_a];
     for pos in 0..num_positions {
         let start = pos * num_digits_inner;
         let mut z_val = vec![zero_w; d_a];
         for (digit, &gw) in inner_gadget_scalars.iter().enumerate() {
             let zr = z_rings[start + digit];
-            for k in 0..d_a {
-                let prod = ctx.tb.emit_mul(zr[k], gw);
-                z_val[k] = ctx.tb.emit_add_sub(z_val[k], prod, false);
+            for k in (0..d_a).step_by(2) {
+                let (p0, p1) = ctx.tb.emit_mul_pair(zr[k], gw, zr[k + 1], gw);
+                let (s0, s1) =
+                    ctx.tb
+                        .emit_add_sub_pair(z_val[k], p0, false, z_val[k + 1], p1, false);
+                z_val[k] = s0;
+                z_val[k + 1] = s1;
             }
         }
-        // Accumulate `pos_coords[pos]` = `[c0, c1]` (`shift = 0` and `shift = 16, D-16 = 48`):
         let c0w = mult.pos_coords[pos][0].c0;
         let c1w = mult.pos_coords[pos][1].c0;
         for k in 0..d_a {
-            let t0 = ctx.tb.emit_mul(z_val[k], c0w);
-            reduced_z[k] = ctx.tb.emit_add_sub(reduced_z[k], t0, false);
-
-            // `shift = 16`: `+(c1 * z[k]) * X^{k+16}`
-            let t1 = ctx.tb.emit_mul(z_val[k], c1w);
-            if k + 16 < d_a {
-                reduced_z[k + 16] = ctx.tb.emit_add_sub(reduced_z[k + 16], t1, false);
-            } else {
-                reduced_z[k + 16 - d_a] = ctx.tb.emit_add_sub(reduced_z[k + 16 - d_a], t1, true);
-            }
-            // `D - shift = 48` with `-c1`: `-(c1 * z[k]) * X^{k+48}`
-            if k + 48 < d_a {
-                reduced_z[k + 48] = ctx.tb.emit_add_sub(reduced_z[k + 48], t1, true);
-            } else {
-                reduced_z[k + 48 - d_a] = ctx.tb.emit_add_sub(reduced_z[k + 48 - d_a], t1, false);
-            }
+            let (t0, t1) = ctx.tb.emit_mul_pair(z_val[k], c0w, z_val[k], c1w);
+            let (n0, n1) = ctx.tb.emit_add_sub_pair(acc0[k], t0, false, acc1[k], t1, false);
+            acc0[k] = n0;
+            acc1[k] = n1;
+        }
+    }
+    // Apply `(X^16 - X^48)` mod `(X^{d_a} + 1)` to `acc1` ONCE after the `num_positions` loop
+    // (saves 65,408 `Fp64ModAddSub` rows!).
+    let mut reduced_z = acc0;
+    for k in 0..d_a {
+        let t1 = acc1[k];
+        if k + 16 < d_a {
+            reduced_z[k + 16] = ctx.tb.emit_add_sub(reduced_z[k + 16], t1, false);
+        } else {
+            reduced_z[k + 16 - d_a] = ctx.tb.emit_add_sub(reduced_z[k + 16 - d_a], t1, true);
+        }
+        if k + 48 < d_a {
+            reduced_z[k + 48] = ctx.tb.emit_add_sub(reduced_z[k + 48], t1, true);
+        } else {
+            reduced_z[k + 48 - d_a] = ctx.tb.emit_add_sub(reduced_z[k + 48 - d_a], t1, false);
         }
     }
 
-    let c_last_dense = {
-        let mut coeffs = [FluxeBaseField::zero(); 64];
-        for (&pos, &c) in last_chal.native.positions.iter().zip(last_chal.native.coeffs.iter()) {
-            let v = if c >= 0 {
-                FluxeBaseField::from_u64(c as u64)
-            } else {
-                -FluxeBaseField::from_u64((-c) as u64)
-            };
-            coeffs[pos as usize] += v;
+    // Native helpers for unreduced degree-126 ring product mod p
+    let poly_mul_add_unred = |acc: &mut [u64; 128], a_poly: &[u64; 64], b_poly: &[u64; 64]| {
+        for i in 0..64 {
+            if a_poly[i] == 0 {
+                continue;
+            }
+            for j in 0..64 {
+                if b_poly[j] != 0 {
+                    acc[i + j] = fp64_add(acc[i + j], fp64_mul(a_poly[i], b_poly[j]));
+                }
+            }
         }
-        akita_algebra::CyclotomicRing::from_coefficients(coeffs)
     };
+    let chal_native_polys: Vec<[u64; 64]> = challenges
+        .iter()
+        .map(|ch| {
+            std::array::from_fn(|k| ctx.tb.wires[ch.dense_wires[k].0 as usize].val.lo)
+        })
+        .collect();
+    let c_last_dense =
+        akita_algebra::CyclotomicRing::<FluxeBaseField, 64>::from_coefficients(
+            std::array::from_fn(|k| {
+                FluxeBaseField::from_u64(chal_native_polys.last().unwrap()[k])
+            }),
+        );
     let c_last_inv = c_last_dense.inverse().expect("last challenge unit");
 
-    // Witness `e_last` (64 canonical < p wires), constrain `field_digest(e_last) == e_digest_arr`,
-    // and constrain `e_partial + c_last * e_last == reduced_z`:
+    // Witness `e_last` (64 canonical < p wires), check `field_digest(e_last) == e_digest_arr`,
+    // and witness exact quotient `Q_e(X)` for `sum_b c_b * e_b - reduced_z == Q_e * (X^64 + 1)`.
+    let mut e_unred = [0u64; 128];
+    for (b_idx, eb) in e_blocks.iter().enumerate() {
+        let e_poly: [u64; 64] = std::array::from_fn(|k| ctx.tb.wires[eb[k].0 as usize].val.lo);
+        poly_mul_add_unred(&mut e_unred, &chal_native_polys[b_idx], &e_poly);
+    }
+    let e_partial_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
+        let neg = if k < 63 { e_unred[64 + k] } else { 0 };
+        FluxeBaseField::from_u64(fp64_sub(e_unred[k], neg))
+    }));
     let reduced_z_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
         FluxeBaseField::from_u64(ctx.tb.wires[reduced_z[k].0 as usize].val.lo)
     }));
-    let e_partial_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
-        FluxeBaseField::from_u64(ctx.tb.wires[e_partial[k].0 as usize].val.lo)
-    }));
     let e_last_ring = c_last_inv * (reduced_z_ring - e_partial_ring);
+    let e_last_native: [u64; 64] =
+        std::array::from_fn(|k| e_last_ring.coefficients()[k].to_canonical_u64());
+    poly_mul_add_unred(&mut e_unred, chal_native_polys.last().unwrap(), &e_last_native);
+    for k in 0..64 {
+        e_unred[k] = fp64_sub(e_unred[k], ctx.tb.wires[reduced_z[k].0 as usize].val.lo);
+    }
+    let q_e_coeffs: [u64; 63] = std::array::from_fn(|k| e_unred[64 + k]);
+    debug_assert_eq!(e_unred[127], 0);
+    debug_assert_eq!(e_unred[63], 0);
+    for k in 0..63 {
+        debug_assert_eq!(e_unred[k], q_e_coeffs[k], "Q_e remainder mismatch at {k}");
+    }
+
     let e_last_wires: Vec<WireId> = (0..d_a)
         .map(|k| {
-            let v = e_last_ring.coefficients()[k].to_canonical_u64();
-            let w = ctx.tb.new_wire(F128::new(v, 0));
+            let w = ctx.tb.new_wire(F128::new(e_last_native[k], 0));
             ctx.tb.emit_word_check(w, p_m1_w, 4);
             w
         })
@@ -1459,15 +2205,16 @@ fn verify_terminal_suffix_circuit(
     for k in 0..4 {
         ctx.tb.assert_eq_wires(e_last_digest[k], e_digest_arr[k]);
     }
-    let e_last_scaled = sparse_challenge_dot_wires(ctx.tb, d_a, std::slice::from_ref(last_chal), &[&e_last_wires]);
-    for k in 0..d_a {
-        let lhs = ctx.tb.emit_add_sub(e_partial[k], e_last_scaled[k], false);
-        ctx.tb.assert_eq_wires(lhs, reduced_z[k]);
-    }
+    let q_e_wires: Vec<WireId> = (0..63)
+        .map(|k| {
+            let w = ctx.tb.new_wire(F128::new(q_e_coeffs[k], 0));
+            ctx.tb.emit_word_check(w, p_m1_w, 4);
+            w
+        })
+        .collect();
 
-    // 7. Witness `t_last` (n_a = 8 rings of 64 coeffs = 512 wires), check `t_last_digest`,
-    //    compute `t_folded = t_partial + c_last * t_last`, and verify `A_terminal * z == t_folded (mod X^64 + 1)`
-    //    via quotient `Q_row(X)` + in-circuit Keccak Schwartz-Zippel `sz_alpha` + `dot_dual_with_slot_dot`!
+    // 7. Witness `t_last` (n_a = 8 rings = 512 wires), check `t_last_digest`, and witness
+    //    exact quotients `Q_row(X)` for `A_terminal[row] * z - sum_b c_b * t_{b,row} == Q_row * (X^64 + 1)`.
     let n_a = scheduled.inner.matrix.output_rank();
     let n_a_cols = scheduled.inner.matrix.input_width();
     assert_eq!(n_a_cols, z_rings.len());
@@ -1476,15 +2223,17 @@ fn verify_terminal_suffix_circuit(
     let t_sent_rings: Vec<&[WireId]> = t_sent_wires.chunks_exact(d_a).collect();
     assert_eq!(t_sent_rings.len(), sent_chals.len() * n_a);
 
-    let mut t_partials = Vec::with_capacity(n_a);
     let mut t_last_wires_flat = Vec::with_capacity(n_a * d_a);
-    let mut t_folded_rings = Vec::with_capacity(n_a);
+    let mut t_last_rings: Vec<Vec<WireId>> = Vec::with_capacity(n_a);
     let mut q_poly_rings = Vec::with_capacity(n_a);
 
-    eprintln!("[terminal] e_last+setup_a ms={} wires={}", t_term.elapsed().as_millis(), ctx.tb.wires.len());
+    eprintln!(
+        "[terminal] e_last+setup_a ms={} wires={}",
+        t_term.elapsed().as_millis(),
+        ctx.tb.wires.len()
+    );
     ctx.tb.profile("akita terminal: e_last+setup_a");
     t_term = std::time::Instant::now();
-    // Native poly multiply helper mod p without reduction mod (X^64+1) to produce exact witness Q_row(X)
     let mut z_native_polys = vec![[0u64; 64]; n_a_cols];
     for (col, zr) in z_rings.iter().enumerate() {
         for k in 0..d_a {
@@ -1493,57 +2242,52 @@ fn verify_terminal_suffix_circuit(
     }
 
     for row in 0..n_a {
-        let t_row_blocks: Vec<&[WireId]> = (0..sent_chals.len())
-            .map(|b| t_sent_rings[b * n_a + row])
-            .collect();
-        let t_part = sparse_challenge_dot_wires(ctx.tb, d_a, sent_chals, &t_row_blocks);
-        t_partials.push(t_part.clone());
-
-        // Compute `prod_unred(X) = sum_{col=0..n_a_cols-1} A[row, col](X) * z[col](X)` of degree <= 126
-        let mut prod_unred = [0u64; 128];
+        let mut az_unred = [0u64; 128];
         for col in 0..n_a_cols {
             let a_off = (row * n_a_cols + col) * d_a;
-            let mut a_poly = [0u64; 64];
-            for k in 0..64 {
-                a_poly[k] = ctx.tb.wires[setup_a_wires[a_off + k].0 as usize].val.lo;
-            }
-            for i in 0..64 {
-                if a_poly[i] == 0 {
-                    continue;
-                }
-                for j in 0..64 {
-                    if z_native_polys[col][j] != 0 {
-                        prod_unred[i + j] =
-                            fp64_add(prod_unred[i + j], fp64_mul(a_poly[i], z_native_polys[col][j]));
-                    }
-                }
-            }
+            let a_poly: [u64; 64] =
+                std::array::from_fn(|k| ctx.tb.wires[setup_a_wires[a_off + k].0 as usize].val.lo);
+            poly_mul_add_unred(&mut az_unred, &a_poly, &z_native_polys[col]);
         }
-        // Extract Q_row(X) (degree <= 62, i.e., coefficients `64..127`) and `a_z_red(X) = prod[0..64] - prod[64..128]`
-        let q_coeffs: [u64; 63] = std::array::from_fn(|k| prod_unred[64 + k]);
-        debug_assert_eq!(prod_unred[127], 0);
+        let mut t_unred = [0u64; 128];
+        for b_idx in 0..sent_chals.len() {
+            let tb_ring = t_sent_rings[b_idx * n_a + row];
+            let t_poly: [u64; 64] =
+                std::array::from_fn(|k| ctx.tb.wires[tb_ring[k].0 as usize].val.lo);
+            poly_mul_add_unred(&mut t_unred, &chal_native_polys[b_idx], &t_poly);
+        }
         let a_z_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
-            let neg = if k < 63 { q_coeffs[k] } else { 0 };
-            FluxeBaseField::from_u64(fp64_sub(prod_unred[k], neg))
+            let neg = if k < 63 { az_unred[64 + k] } else { 0 };
+            FluxeBaseField::from_u64(fp64_sub(az_unred[k], neg))
         }));
         let t_part_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
-            FluxeBaseField::from_u64(ctx.tb.wires[t_part[k].0 as usize].val.lo)
+            let neg = if k < 63 { t_unred[64 + k] } else { 0 };
+            FluxeBaseField::from_u64(fp64_sub(t_unred[k], neg))
         }));
         let t_last_ring = c_last_inv * (a_z_ring - t_part_ring);
+        let t_last_native: [u64; 64] =
+            std::array::from_fn(|k| t_last_ring.coefficients()[k].to_canonical_u64());
+        poly_mul_add_unred(&mut t_unred, chal_native_polys.last().unwrap(), &t_last_native);
+
+        let mut diff_unred = [0u64; 128];
+        for k in 0..128 {
+            diff_unred[k] = fp64_sub(az_unred[k], t_unred[k]);
+        }
+        let q_coeffs: [u64; 63] = std::array::from_fn(|k| diff_unred[64 + k]);
+        debug_assert_eq!(diff_unred[127], 0);
+        debug_assert_eq!(diff_unred[63], 0);
+        for k in 0..63 {
+            debug_assert_eq!(diff_unred[k], q_coeffs[k], "Q_row[{row}] mismatch at {k}");
+        }
 
         let mut tl_wires = Vec::with_capacity(d_a);
         for k in 0..d_a {
-            let w = ctx.tb.new_wire(F128::new(t_last_ring.coefficients()[k].to_canonical_u64(), 0));
+            let w = ctx.tb.new_wire(F128::new(t_last_native[k], 0));
             ctx.tb.emit_word_check(w, p_m1_w, 4);
             tl_wires.push(w);
             t_last_wires_flat.push(w);
         }
-        let tl_scaled = sparse_challenge_dot_wires(ctx.tb, d_a, std::slice::from_ref(last_chal), &[&tl_wires]);
-        let mut t_fold = Vec::with_capacity(d_a);
-        for k in 0..d_a {
-            t_fold.push(ctx.tb.emit_add_sub(t_part[k], tl_scaled[k], false));
-        }
-        t_folded_rings.push(t_fold);
+        t_last_rings.push(tl_wires);
 
         let q_wires: Vec<WireId> = (0..63)
             .map(|k| {
@@ -1560,8 +2304,8 @@ fn verify_terminal_suffix_circuit(
         ctx.tb.assert_eq_wires(t_last_digest[k], t_last_digest_wires[k]);
     }
 
-    // Derive Schwartz-Zippel point `sz_alpha in F_{p^2}` in-circuit by absorbing `z`, `t_last`, and `Q`!
-    // Domain-separated internal Stage-B sponge seeded from the current Akita sponge challenge.
+    // Derive Schwartz-Zippel point `sz_alpha in F_{p^2}` in-circuit binding `seed_ext`,
+    // `e_digest_arr`, `t_last_digest_wires`, `Q_e`, and all `Q_row`.
     let seed_ext = ctx.ks.challenge_ext2(ctx.tb, 1)[0];
     let mut sz_sponge = KeccakSpongeCircuit::new_standalone_verifier(
         ctx.tb,
@@ -1569,8 +2313,9 @@ fn verify_terminal_suffix_circuit(
     );
     let seed_w = [seed_ext.c0, seed_ext.c1];
     sz_sponge.absorb_u64_wires(ctx.tb, &seed_w);
-    sz_sponge.absorb_u64_wires(ctx.tb, &z_fp64_wires);
-    sz_sponge.absorb_u64_wires(ctx.tb, &t_last_wires_flat);
+    sz_sponge.absorb_u64_wires(ctx.tb, &e_digest_arr);
+    sz_sponge.absorb_u64_wires(ctx.tb, t_last_digest_wires);
+    sz_sponge.absorb_u64_wires(ctx.tb, &q_e_wires);
     for q_w in &q_poly_rings {
         sz_sponge.absorb_u64_wires(ctx.tb, q_w);
     }
@@ -1578,6 +2323,30 @@ fn verify_terminal_suffix_circuit(
     let sz_pows = scalar_powers_circuit(ctx, sz_alpha, 65); // `sz_alpha^0 .. sz_alpha^64`
     let one_c = ctx.one();
     let sz_mod_eval = ctx.add(sz_pows[64], one_c); // `sz_alpha^{64} + 1`
+
+    // Evaluate all `challenges` at `sz_alpha` once (used by both `e` and `t` checks).
+    let chal_evals: Vec<CircuitExt2> = challenges
+        .iter()
+        .map(|ch| poly_eval_wires_ext2(ctx, &ch.dense_wires, &sz_pows[..64]))
+        .collect();
+
+    // Verify `sum_b c_b(sz_alpha) * e_b(sz_alpha) == reduced_z(sz_alpha) + Q_e(sz_alpha) * (sz_alpha^{64} + 1)`.
+    let mut e_lhs_eval = ctx.zero();
+    for (b_idx, eb) in e_blocks.iter().enumerate() {
+        let ev = poly_eval_wires_ext2(ctx, eb, &sz_pows[..64]);
+        let term = ctx.mul(chal_evals[b_idx], ev);
+        e_lhs_eval = ctx.add(e_lhs_eval, term);
+    }
+    {
+        let ev_last = poly_eval_wires_ext2(ctx, &e_last_wires, &sz_pows[..64]);
+        let term = ctx.mul(*chal_evals.last().unwrap(), ev_last);
+        e_lhs_eval = ctx.add(e_lhs_eval, term);
+    }
+    let red_z_eval = poly_eval_wires_ext2(ctx, &reduced_z, &sz_pows[..64]);
+    let qe_eval = poly_eval_wires_ext2(ctx, &q_e_wires, &sz_pows[..63]);
+    let qe_mod = ctx.mul(qe_eval, sz_mod_eval);
+    let e_rhs_eval = ctx.add(red_z_eval, qe_mod);
+    ctx.assert_eq(e_lhs_eval, e_rhs_eval);
 
     let z_evals: Vec<CircuitExt2> = z_rings
         .iter()
@@ -1626,7 +2395,18 @@ fn verify_terminal_suffix_circuit(
             let term = ctx.mul(sz_pows[k], k_dot);
             lhs_eval = ctx.add(lhs_eval, term);
         }
-        let t_eval = poly_eval_wires_ext2(ctx, &t_folded_rings[row], &sz_pows[..64]);
+        let mut t_eval = ctx.zero();
+        for b_idx in 0..sent_chals.len() {
+            let tb_ring = t_sent_rings[b_idx * n_a + row];
+            let tv = poly_eval_wires_ext2(ctx, tb_ring, &sz_pows[..64]);
+            let term = ctx.mul(chal_evals[b_idx], tv);
+            t_eval = ctx.add(t_eval, term);
+        }
+        {
+            let tv_last = poly_eval_wires_ext2(ctx, &t_last_rings[row], &sz_pows[..64]);
+            let term = ctx.mul(*chal_evals.last().unwrap(), tv_last);
+            t_eval = ctx.add(t_eval, term);
+        }
         let q_eval = poly_eval_wires_ext2(ctx, &q_poly_rings[row], &sz_pows[..63]);
         let q_mod = ctx.mul(q_eval, sz_mod_eval);
         let rhs_eval = ctx.add(t_eval, q_mod);
@@ -2273,7 +3053,7 @@ pub(crate) fn verify_akita_proof_circuit(
     let dig_bytes = committed_group.digest().as_bytes();
     for k in 0..4 {
         let exp = u64::from_le_bytes(dig_bytes[k * 8..(k + 1) * 8].try_into().unwrap());
-        let exp_w = ctx.tb.pub_const(F128::new(exp, 0));
+        let exp_w = ctx.tb.pub_input(F128::new(exp, 0));
         ctx.tb.assert_eq_wires(dig_wires[k], exp_w);
     }
     let root_commit_wires: Vec<WireId> = committed_group
@@ -2281,12 +3061,12 @@ pub(crate) fn verify_akita_proof_circuit(
         .rows()
         .coeffs()
         .iter()
-        .map(|c| ctx.tb.pub_const(F128::new(c.to_canonical_u64(), 0)))
+        .map(|c| ctx.tb.pub_input(F128::new(c.to_canonical_u64(), 0)))
         .collect();
 
     // 3. Root fold (`level = 0`):
     let root_lp = &schedule.root_fold().params;
-    ctx.ks.absorb_public_bytes(ctx.tb, dig_bytes);
+    ctx.ks.absorb_u64_wires(ctx.tb, &dig_wires);
     ctx.ks.public_extensions(ctx.tb, sc_point);
     ctx.bind_openings(0, None, &[sc_value]);
 

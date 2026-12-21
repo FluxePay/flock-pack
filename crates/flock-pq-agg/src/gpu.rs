@@ -3,8 +3,8 @@
 //!
 //! Compiles a [`PreparedStageB`] union circuit into a `UnionGpuContext`, registers all
 //! `ProgramTape::Compact` boolean table `GateProgram`s for direct-to-`d_q` GPU witness
-//! packing (with automatic `HostWords` fallback for `TableKind::Blake3` and any
-//! `ProgramTape::Wide` table), executes the full 5-phase GPU proving pipeline
+//! packing (and native `Blake3Gpu` packing for `TableKind::Blake3`, failing hard if any live
+//! table is not GPU-packable), executes the full 5-phase GPU proving pipeline
 //! (`commit -> zerocheck -> lincheck -> wiring Product-GKR -> merged opening + affine Ligerito`),
 //! and deserializes the canonical bincode v1 `(R1csProofCircuitMerged, Commitment)` proof
 //! into a [`StageBProofBundle`] compatible with `verify_stage_b` / `verify_ligerito_union_circuit`.
@@ -22,27 +22,26 @@ use flock_core::{
     zerocheck::K_SKIP,
 };
 use flock_cuda_ffi::union_ffi::{
-    FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FLOCK_UNION_ABI_VERSION, FlockCellSlotDesc,
-    FlockCellSlotKind, FlockF128, FlockGpuPackMode, FlockGpuPackTableInput, FlockGrindingConfig,
-    FlockHashKind, FlockLiveInterval, FlockPackGate, FlockPackProgramDesc, FlockPaddingRun,
-    FlockPcsConfig, FlockPcsProfileKind, FlockQInput, FlockTableDesc, FlockUnionCtxConfig,
-    FlockWiringDesc, UnionGpuContext,
+    FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FLOCK_UNION_ABI_VERSION, FlockBlake3Input,
+    FlockCellSlotDesc, FlockCellSlotKind, FlockF128, FlockGpuPackMode, FlockGpuPackTableInput,
+    FlockGrindingConfig, FlockHashKind, FlockLiveInterval, FlockPackGate, FlockPackProgramDesc,
+    FlockPaddingRun, FlockPcsConfig, FlockPcsProfileKind, FlockQInput, FlockTableDesc,
+    FlockUnionCtxConfig, FlockWiringDesc, UnionGpuContext,
 };
 use flock_field::F128;
-use flock_prover::r1cs_hashes::blake3 as hash;
-use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
+use rayon::prelude::{
+    IndexedParallelIterator, IntoParallelRefIterator, ParallelExtend, ParallelIterator,
+    ParallelSliceMut,
+};
 
 use crate::{
-    backend::{
-        PreparedStageB, STAGE_B_DOMAIN, StageBProofBundle, pcs_params, program_for_kind,
-        stage_rows_for_kind,
-    },
+    backend::{PreparedStageB, STAGE_B_DOMAIN, StageBProofBundle, pcs_params, program_for_kind},
     circuit::{PqTables, PqTrace, TableKind},
     tables::{
-        CompactGate, Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSubTable,
-        Fp64PseudoMersenneMulTable, Fp64SlotDotTable, Fp64TailDotTable, GateProgram,
-        GolombStepTable, NO_REG_WIDE, ProgramTape, TernaryFsDeriveTable, Word64CheckTable,
-        fill_zab_dense_from_program, stage_const_one,
+        CompactGate, Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSub2Table, Fp64ModAddSubTable,
+        Fp64Mul2Table, Fp64PseudoMersenneMulTable, Fp64SlotDotTable, Fp64TailDotTable,
+        GateProgram, GolombStepTable, NO_REG_WIDE, ProgramTape, TernaryFsDeriveTable,
+        Word64CheckTable,
     },
 };
 
@@ -110,7 +109,30 @@ pub(crate) fn build_union_gpu_context(
     union: &UnionInstance<'_>,
     params: &PcsParams,
 ) -> Result<UnionGpuContext, String> {
-    let nu = prepared.registry.nu();
+    build_union_gpu_context_parts(
+        tables,
+        &prepared.order,
+        &prepared.registry,
+        &prepared.circuit,
+        &prepared.counts,
+        prepared.trace.public_values.len(),
+        union,
+        params,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_union_gpu_context_parts(
+    tables: &PqTables,
+    order: &[TableKind; crate::circuit::NUM_TABLE_KINDS],
+    registry: &flock_core::schedule::Registry,
+    circuit: &flock_core::circuit::Circuit,
+    counts: &[usize],
+    num_public_vals: usize,
+    union: &UnionInstance<'_>,
+    params: &PcsParams,
+) -> Result<UnionGpuContext, String> {
+    let nu = registry.nu();
     let m_total = union.m_total();
     let m_bool = union.m_bool();
     let nb = union.num_boolean();
@@ -118,21 +140,21 @@ pub(crate) fn build_union_gpu_context(
     if nb == 0 || union.has_element() {
         return Err("GPU union prover supports boolean-only union circuits".into());
     }
-    if nb != prepared.order.len() || nb != prepared.counts.len() {
+    if nb != order.len() || nb != counts.len() {
         return Err(format!(
             "boolean table count mismatch: nb={nb}, order={}, counts={}",
-            prepared.order.len(),
-            prepared.counts.len()
+            order.len(),
+            counts.len()
         ));
     }
-    if !prepared.circuit.check_instance(union) {
-        return Err("PreparedStageB circuit does not match UnionInstance".into());
+    if !circuit.check_instance(union) {
+        return Err("Stage-B circuit does not match UnionInstance".into());
     }
-    if prepared.trace.public_values.len() != prepared.circuit.num_public() {
+    if num_public_vals != circuit.num_public() {
         return Err(format!(
             "public value count {} != circuit.num_public() {}",
-            prepared.trace.public_values.len(),
-            prepared.circuit.num_public()
+            num_public_vals,
+            circuit.num_public()
         ));
     }
     if nu < 6 || m_bool < 13 || m_bool < nu + 7 || m_total < m_bool {
@@ -167,7 +189,7 @@ pub(crate) fn build_union_gpu_context(
     // Build all CSR buffers up front so backing Vecs cannot reallocate while raw pointers are held.
     let mut csr_storage: Vec<(Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>)> = Vec::with_capacity(nb);
     for t in 0..nb {
-        let ty = &prepared.registry.types()[t];
+        let ty = &registry.types()[t];
         let (a_row_ptr, a_col_idx) = csr_from_sparse(&ty.a_0);
         let (b_row_ptr, b_col_idx) = csr_from_sparse(&ty.b_0);
         csr_storage.push((a_row_ptr, a_col_idx, b_row_ptr, b_col_idx));
@@ -175,14 +197,14 @@ pub(crate) fn build_union_gpu_context(
 
     let mut table_descs = Vec::with_capacity(nb);
     for (t, (a_rp, a_ci, b_rp, b_ci)) in csr_storage.iter().enumerate() {
-        let ty = &prepared.registry.types()[t];
-        let slot = &prepared.registry.slots()[t];
+        let ty = &registry.types()[t];
+        let slot = &registry.slots()[t];
         let dense_slot = &dense_slots[t];
         table_descs.push(FlockTableDesc {
             k_log: ty.k_log as u32,
             useful_bits: ty.useful_bits as u32,
             slot_offset_bits: slot.offset as u64,
-            n_t: prepared.counts[t] as u64,
+            n_t: counts[t] as u64,
             dense_word_start: dense_slot.dense_word_start as u64,
             used_cols: dense_slot.used_cols as u32,
             const_pin_col: ty.const_pin.map(|c| c as i32).unwrap_or(-1),
@@ -248,7 +270,7 @@ pub(crate) fn build_union_gpu_context(
         .collect();
 
     // Circuit wiring descriptor
-    let cells = prepared.circuit.cells();
+    let cells = circuit.cells();
     let mu = cells.mu();
     if mu > 31 {
         return Err(format!(
@@ -259,16 +281,14 @@ pub(crate) fn build_union_gpu_context(
     let num_cell_slots = 1usize << c_bits;
     let num_gate_slots = cells.num_gate_slots();
     let num_public_slots = cells.num_public_slots();
-    let num_public = prepared.circuit.num_public();
+    let num_public = circuit.num_public();
 
-    let gathered_slots: Vec<u32> = prepared
-        .circuit
+    let gathered_slots: Vec<u32> = circuit
         .gathered_slots()
         .into_iter()
         .map(|i| i as u32)
         .collect();
-    let public_col_slots: Vec<u32> = prepared
-        .circuit
+    let public_col_slots: Vec<u32> = circuit
         .public_columns()
         .map(|(i, _)| i as u32)
         .collect();
@@ -285,11 +305,11 @@ pub(crate) fn build_union_gpu_context(
     let mut cell_slots = Vec::with_capacity(num_cell_slots);
     let mut gkr_owner_slots = vec![0u32; num_cell_slots];
     for (iota, slot_kind) in cells.slots().iter().enumerate() {
-        let gkr_slot = prepared.circuit.gkr_slot(iota);
+        let gkr_slot = circuit.gkr_slot(iota);
         gkr_owner_slots[gkr_slot] = iota as u32;
         let desc = match *slot_kind {
             CellSlot::Gate { ty, word } => {
-                let live_count = prepared.counts[ty].min(1usize << nu) as u64;
+                let live_count = counts[ty].min(1usize << nu) as u64;
                 let dense_q_base = union.dense_col_base(ty, word.word_col).ok_or_else(|| {
                     format!(
                         "gate slot iota={iota} (ty={ty}, word_col={}) outside used_cols",
@@ -297,8 +317,8 @@ pub(crate) fn build_union_gpu_context(
                     )
                 })? as u64;
                 let padded_word_base = cells.gate_word_addr(iota, 0) as u64;
-                let reg_slot = prepared.registry.slots()[ty];
-                let reg_ty = &prepared.registry.types()[ty];
+                let reg_slot = registry.slots()[ty];
+                let reg_ty = &registry.types()[ty];
                 FlockCellSlotDesc {
                     kind: FlockCellSlotKind::Gate as u8,
                     pruned: u8::from(!is_gathered[iota] && !is_public_col[iota]),
@@ -352,8 +372,7 @@ pub(crate) fn build_union_gpu_context(
         cell_slots.push(desc);
     }
 
-    let gkr_live_counts: Vec<u64> = prepared
-        .circuit
+    let gkr_live_counts: Vec<u64> = circuit
         .live_mask()
         .counts
         .into_iter()
@@ -362,10 +381,10 @@ pub(crate) fn build_union_gpu_context(
 
     // Exclude opened public-column cells from wire classes (mirrors Circuit::with_public_columns_opened)
     // and omit singleton classes since GPU sigma starts as identity.
-    let mut copy_class_ptr = Vec::with_capacity(prepared.circuit.wires().len() + 1);
+    let mut copy_class_ptr = Vec::with_capacity(circuit.wires().len() + 1);
     let mut copy_class_cells = Vec::new();
     copy_class_ptr.push(0u32);
-    for class in prepared.circuit.wires() {
+    for class in circuit.wires() {
         let start = copy_class_cells.len();
         for &cell in class {
             let iota = cell >> nu;
@@ -522,8 +541,8 @@ pub(crate) fn build_union_gpu_context(
         dense_m: params.m as u32,
         dense_words: union.dense_words() as u64,
         committed_words: union.committed_words() as u64,
-        registry_digest: prepared.registry.digest(),
-        circuit_digest: prepared.circuit.digest(),
+        registry_digest: registry.digest(),
+        circuit_digest: circuit.digest(),
         domain: STAGE_B_DOMAIN.as_ptr(),
         domain_len: STAGE_B_DOMAIN.len() as u32,
         num_tables: table_descs.len() as u32,
@@ -545,11 +564,12 @@ pub(crate) fn build_union_gpu_context(
     // SAFETY: All host pointers in `ctx_cfg` remain alive for the entire `create` call.
     let mut ctx = unsafe { UnionGpuContext::create(&ctx_cfg) }.map_err(|e| e.to_string())?;
 
-    // Register one `FlockPackProgramDesc` per boolean table in `prepared.order` (= `dense_slots`
-    // order). `Blake3`, empty tables, and `ProgramTape::Wide` tables receive disabled descriptors
-    // (`gates_len = 0`, null pointers) and use `FlockGpuPackMode::Skip` / `HostWords` at prove time.
+    // Register one `FlockPackProgramDesc` per boolean table in `order` (= `dense_slots` order).
+    // `Blake3` uses `FlockGpuPackMode::Blake3Gpu`; empty tables use `Skip`; every other live
+    // table MUST be `ProgramTape::Compact` so all witness packing runs on GPU (no silent CPU
+    // `HostWords` fallback).
     let mut pack_descs = Vec::with_capacity(nb);
-    for (&kind, slot) in prepared.order.iter().zip(dense_slots.iter()) {
+    for (&kind, slot) in order.iter().zip(dense_slots.iter()) {
         if kind != TableKind::Blake3 && slot.n_t > 0 && slot.used_cols > 0 {
             let (prog, _, gates_len) = program_for_kind(tables, kind);
             if gates_len > 0 && prog.num_regs > 0 && prog.num_input_regs > 0 {
@@ -570,6 +590,13 @@ pub(crate) fn build_union_gpu_context(
                     continue;
                 }
             }
+            return Err(format!(
+                "Stage-B GPU context: live table {} (n_t={}, used_cols={}, num_regs={}) is not ProgramTape::Compact; silent CPU HostWords fallback is disabled",
+                kind.name(),
+                slot.n_t,
+                slot.used_cols,
+                prog.num_regs
+            ));
         }
         pack_descs.push(FlockPackProgramDesc {
             dense_word_start: slot.dense_word_start as u64,
@@ -745,7 +772,7 @@ fn stage_gpu_input_bits(
                                 stage_u128_bits(
                                     prog,
                                     w_idx * 128,
-                                    109,
+                                    Fp64SlotDotTable::CRT_TOTAL_BITS,
                                     pre.wgt_crt[r / 2][k][r % 2],
                                     row_bits,
                                 );
@@ -753,7 +780,7 @@ fn stage_gpu_input_bits(
                             stage_u128_bits(
                                 prog,
                                 (Fp64SlotDotTable::WGT_MOD29_START + k) * 128,
-                                116,
+                                Fp64SlotDotTable::CRT_POW2_PACK_BITS,
                                 pre.wgt_mod29[k],
                                 row_bits,
                             );
@@ -770,7 +797,7 @@ fn stage_gpu_input_bits(
                             stage_u128_bits(
                                 prog,
                                 (Fp64SlotDotTable::BIAS_CRT_START + r) * 128,
-                                109,
+                                Fp64SlotDotTable::CRT_TOTAL_BITS,
                                 pre.bias_crt[r],
                                 row_bits,
                             );
@@ -778,7 +805,7 @@ fn stage_gpu_input_bits(
                         stage_u128_bits(
                             prog,
                             Fp64SlotDotTable::BIAS_MOD29_WORD * 128,
-                            116,
+                            Fp64SlotDotTable::CRT_POW2_PACK_BITS,
                             pre.bias_mod29,
                             row_bits,
                         );
@@ -896,6 +923,19 @@ fn stage_gpu_input_bits(
                             row_bits,
                         );
                     }
+                    TableKind::Fp64Mul2 => {
+                        let row = &trace.mul2_rows[global_row];
+                        let (q0, c0) = Fp64PseudoMersenneMulTable::advice(row.a0, row.b0);
+                        let (q1, c1) = Fp64PseudoMersenneMulTable::advice(row.a1, row.b1);
+                        stage_u64_bits(prog, 0, 64, row.a0, row_bits);
+                        stage_u64_bits(prog, 128, 64, row.b0, row_bits);
+                        stage_u64_bits(prog, 256, 64, row.a1, row_bits);
+                        stage_u64_bits(prog, 384, 64, row.b1, row_bits);
+                        stage_u64_bits(prog, 512, 64, c0, row_bits);
+                        stage_u64_bits(prog, 640, 64, c1, row_bits);
+                        stage_u64_bits(prog, Fp64Mul2Table::QUOTIENT0_BIT, 64, q0, row_bits);
+                        stage_u64_bits(prog, Fp64Mul2Table::QUOTIENT1_BIT, 64, q1, row_bits);
+                    }
                     TableKind::Fp64ModAddSub => {
                         let row = &trace.add_sub_rows[global_row];
                         let (q, c) = Fp64ModAddSubTable::advice(row.a, row.b, row.is_sub);
@@ -904,6 +944,21 @@ fn stage_gpu_input_bits(
                         stage_u64_bits(prog, 256, 1, u64::from(row.is_sub), row_bits);
                         stage_u64_bits(prog, 384, 64, c, row_bits);
                         stage_u64_bits(prog, Fp64ModAddSubTable::QUOTIENT_BIT, 1, q, row_bits);
+                    }
+                    TableKind::Fp64ModAddSub2 => {
+                        let row = &trace.add_sub2_rows[global_row];
+                        let (q0, c0) = Fp64ModAddSubTable::advice(row.a0, row.b0, row.is_sub0);
+                        let (q1, c1) = Fp64ModAddSubTable::advice(row.a1, row.b1, row.is_sub1);
+                        let flags = u64::from(row.is_sub0) | (u64::from(row.is_sub1) << 1);
+                        stage_u64_bits(prog, 0, 64, row.a0, row_bits);
+                        stage_u64_bits(prog, 128, 64, row.b0, row_bits);
+                        stage_u64_bits(prog, 256, 64, row.a1, row_bits);
+                        stage_u64_bits(prog, 384, 64, row.b1, row_bits);
+                        stage_u64_bits(prog, 512, 2, flags, row_bits);
+                        stage_u64_bits(prog, 640, 64, c0, row_bits);
+                        stage_u64_bits(prog, 768, 64, c1, row_bits);
+                        stage_u64_bits(prog, Fp64ModAddSub2Table::QUOTIENT0_BIT, 1, q0, row_bits);
+                        stage_u64_bits(prog, Fp64ModAddSub2Table::QUOTIENT1_BIT, 1, q1, row_bits);
                     }
                     TableKind::KeccakF1600 => {
                         let row = &trace.keccak_rows[global_row];
@@ -955,6 +1010,17 @@ fn stage_gpu_input_bits(
                             row.is_active,
                             row.acc_l2_in,
                         );
+                        let bit_pos_out = (st_out & 63) as u8;
+                        let q_acc_out = ((st_out >> 6) & 0xff) as u8;
+                        let is_cont_out = ((st_out >> 15) & 1) != 0;
+                        let word_adv = ((st_out >> 17) & 1) != 0;
+                        let (next_st_in, chain_flags) = GolombStepTable::pack_chain_out(
+                            bit_pos_out,
+                            q_acc_out,
+                            row.is_active,
+                            word_adv,
+                            is_cont_out,
+                        );
                         stage_u64_bits(prog, 0, 64, row.w0, row_bits);
                         stage_u64_bits(prog, 64, 64, row.w1, row_bits);
                         stage_u64_bits(prog, 128, 64, st_in, row_bits);
@@ -962,214 +1028,350 @@ fn stage_gpu_input_bits(
                         stage_u64_bits(prog, 256, 64, z_fp64, row_bits);
                         stage_u64_bits(prog, 320, 64, acc_l2_out, row_bits);
                         stage_u64_bits(prog, 384, 64, st_out, row_bits);
+                        stage_u64_bits(prog, 512, 64, next_st_in, row_bits);
+                        stage_u64_bits(prog, 576, 64, chain_flags, row_bits);
+                    }
+                    TableKind::Select256 => {
+                        let row = &trace.select256_rows[global_row];
+                        let o0 = if row.cond { row.a0 } else { row.b0 };
+                        let o1 = if row.cond { row.a1 } else { row.b1 };
+                        stage_u64_bits(prog, 0, 1, u64::from(row.cond), row_bits);
+                        stage_u64_bits(prog, 128, 64, row.a0.lo, row_bits);
+                        stage_u64_bits(prog, 192, 64, row.a0.hi, row_bits);
+                        stage_u64_bits(prog, 256, 64, row.a1.lo, row_bits);
+                        stage_u64_bits(prog, 320, 64, row.a1.hi, row_bits);
+                        stage_u64_bits(prog, 384, 64, row.b0.lo, row_bits);
+                        stage_u64_bits(prog, 448, 64, row.b0.hi, row_bits);
+                        stage_u64_bits(prog, 512, 64, row.b1.lo, row_bits);
+                        stage_u64_bits(prog, 576, 64, row.b1.hi, row_bits);
+                        stage_u64_bits(prog, 640, 64, o0.lo, row_bits);
+                        stage_u64_bits(prog, 704, 64, o0.hi, row_bits);
+                        stage_u64_bits(prog, 768, 64, o1.lo, row_bits);
+                        stage_u64_bits(prog, 832, 64, o1.hi, row_bits);
+                    }
+                    TableKind::SparseToDense64 => {
+                        let row = &trace.sparse_to_dense64_rows[global_row];
+                        let dense = crate::tables::SparseToDense64Table::advice(
+                            row.pos_u64,
+                            row.signs,
+                            row.active_mask,
+                            row.pm2_mask,
+                            row.block_idx,
+                        );
+                        for chunk in 0..8usize {
+                            let base = (chunk / 2) * 128 + (chunk % 2) * 64;
+                            stage_u64_bits(prog, base, 48, row.pos_u64[chunk], row_bits);
+                        }
+                        stage_u64_bits(prog, 4 * 128, 48, row.signs, row_bits);
+                        stage_u64_bits(prog, 4 * 128 + 64, 48, row.active_mask, row_bits);
+                        stage_u64_bits(prog, 5 * 128, 48, row.pm2_mask, row_bits);
+                        stage_u64_bits(prog, 5 * 128 + 64, 2, u64::from(row.block_idx), row_bits);
+                        for j in 0..64usize {
+                            let base =
+                                (crate::tables::SparseToDense64Table::OUT_WORD_START + j) * 128;
+                            stage_u64_bits(prog, base, 64, dense[j], row_bits);
+                        }
                     }
                     TableKind::Blake3 => {
-                        unreachable!("Blake3 uses FlockGpuPackMode::HostWords")
+                        unreachable!("Blake3 uses FlockGpuPackMode::Blake3Gpu")
                     }
                 }
             }
         });
 }
 
-/// Prove a [`PreparedStageB`] union circuit on the Blackwell (`sm_120`) GPU.
-///
-/// The returned [`StageBProofBundle`] carries the canonical deserialized
-/// `(R1csProofCircuitMerged, Commitment)` accepted by `verify_stage_b` and `verify_cpu`.
-/// (`bundle.claims` is left empty because the GPU FFI returns serialized proof + commitment
-/// bytes; `verify_stage_b` / `verify_cpu` computes the authoritative `UnionClassClaims`.)
+/// Reusable Stage-B GPU proving session holding a compiled `UnionGpuContext` and pre-allocated
+/// host staging buffers so repeated per-batch proves incur zero `ctx_create` and zero host
+/// buffer reallocations.
+pub struct StageBGpuSession {
+    ctx: UnionGpuContext,
+    order: [TableKind; crate::circuit::NUM_TABLE_KINDS],
+    counts: Vec<usize>,
+    dense_words: usize,
+    dense_slots: Vec<flock_core::union::DenseSlot>,
+    geometry: crate::circuit::GeometryReport,
+    ctx_create_ns: u128,
+    gpu_input_bufs: Vec<Vec<u32>>,
+    b3_input_bufs: Vec<Vec<FlockBlake3Input>>,
+    host_z_bufs: Vec<Vec<F128>>,
+    host_a_bufs: Vec<Vec<F128>>,
+    host_b_bufs: Vec<Vec<F128>>,
+}
+
+impl StageBGpuSession {
+    /// One-time setup from a batch-invariant [`StageBCompiledShape`]: upload circuit wiring,
+    /// CSR tables, and compact GPU `GateProgram`s to VRAM once per `(N, schedule)`.
+    pub fn from_shape(
+        tables: &PqTables,
+        shape: &crate::backend::StageBCompiledShape,
+    ) -> Result<Self, String> {
+        let union = UnionInstance::new(&shape.registry, shape.counts.clone());
+        let params = pcs_params(&union);
+        let ctx_t0 = Instant::now();
+        let ctx = build_union_gpu_context_parts(
+            tables,
+            &shape.order,
+            &shape.registry,
+            &shape.circuit,
+            &shape.counts,
+            shape.public_template.len(),
+            &union,
+            &params,
+        )?;
+        let ctx_create_ns = ctx_t0.elapsed().as_nanos();
+        let dense_words = union.dense_words();
+        let dense_slots = union.boolean_dense_slots();
+        let nb = shape.order.len();
+        Ok(Self {
+            ctx,
+            order: shape.order,
+            counts: shape.counts.clone(),
+            dense_words,
+            dense_slots,
+            geometry: shape.geometry.clone(),
+            ctx_create_ns,
+            gpu_input_bufs: vec![Vec::new(); nb],
+            b3_input_bufs: vec![Vec::new(); nb],
+            host_z_bufs: vec![Vec::new(); nb],
+            host_a_bufs: vec![Vec::new(); nb],
+            host_b_bufs: vec![Vec::new(); nb],
+        })
+    }
+
+    /// One-time setup: upload circuit wiring, CSR tables, and compact GPU `GateProgram`s to VRAM.
+    pub fn new(tables: &PqTables, prepared: &PreparedStageB) -> Result<Self, String> {
+        let union = UnionInstance::new(&prepared.registry, prepared.counts.clone());
+        let params = pcs_params(&union);
+        let ctx_t0 = Instant::now();
+        let ctx = build_union_gpu_context(tables, prepared, &union, &params)?;
+        let ctx_create_ns = ctx_t0.elapsed().as_nanos();
+        let dense_words = union.dense_words();
+        let dense_slots = union.boolean_dense_slots();
+        let nb = prepared.order.len();
+        Ok(Self {
+            ctx,
+            order: prepared.order,
+            counts: prepared.counts.clone(),
+            dense_words,
+            dense_slots,
+            geometry: prepared.geometry.clone(),
+            ctx_create_ns,
+            gpu_input_bufs: vec![Vec::new(); nb],
+            b3_input_bufs: vec![Vec::new(); nb],
+            host_z_bufs: vec![Vec::new(); nb],
+            host_a_bufs: vec![Vec::new(); nb],
+            host_b_bufs: vec![Vec::new(); nb],
+        })
+    }
+
+    pub fn ctx_create_ns(&self) -> u128 {
+        self.ctx_create_ns
+    }
+
+    /// Per-batch GPU prove against this pre-created session using witness rows + public values
+    /// from `trace` (no circuit recompilation, no `ctx_create`).
+    pub fn prove_trace(
+        &mut self,
+        tables: &PqTables,
+        trace: &PqTrace,
+    ) -> Result<(StageBProofBundle, StageBGpuTiming), String> {
+        let raw_counts = trace.raw_counts();
+        for (t_idx, &kind) in self.order.iter().enumerate() {
+            if raw_counts[kind as usize] != self.counts[t_idx] {
+                return Err(format!(
+                    "StageBGpuSession row count mismatch for {}: expected {}, got {}",
+                    kind.name(),
+                    self.counts[t_idx],
+                    raw_counts[kind as usize]
+                ));
+            }
+        }
+        let public = &trace.public_values;
+        let public_ffi: Vec<FlockF128> = public
+            .iter()
+            .map(|v| FlockF128 { lo: v.lo, hi: v.hi })
+            .collect();
+
+        let (out, pack_ns, prove_ns) = if self.dense_words == 0 {
+            let prove_t0 = Instant::now();
+            let dummy = FlockF128::default();
+            let q_in = FlockQInput {
+                q_host: &dummy as *const _,
+                q_len: 0,
+                q_chunk_cb: None,
+                q_cb_user_data: core::ptr::null_mut(),
+            };
+            // SAFETY: `q_in` and `public_ffi` remain valid for the duration of `prove`.
+            let out = unsafe { self.ctx.prove(&q_in, &public_ffi) }.map_err(|e| e.to_string())?;
+            let prove_ns = prove_t0.elapsed().as_nanos();
+            (out, 0u128, prove_ns)
+        } else {
+            let pack_t0 = Instant::now();
+            let nb = self.order.len();
+            let mut modes: Vec<FlockGpuPackMode> = vec![FlockGpuPackMode::Skip; nb];
+
+            for (t_idx, (&kind, slot)) in self.order.iter().zip(self.dense_slots.iter()).enumerate()
+            {
+                let n_t = self.counts[t_idx];
+                let word_len = slot.used_cols * n_t;
+                if word_len == 0 {
+                    modes[t_idx] = FlockGpuPackMode::Skip;
+                    continue;
+                }
+
+                if kind == TableKind::Blake3 {
+                    let b3_buf = &mut self.b3_input_bufs[t_idx];
+                    b3_buf.clear();
+                    b3_buf.reserve(n_t);
+                    b3_buf.par_extend(trace.blake3_rows.par_iter().map(|r| FlockBlake3Input {
+                        cv: r.cv,
+                        m: r.m,
+                        counter: r.counter,
+                        block_len: r.block_len,
+                        flags: r.flags,
+                    }));
+                    modes[t_idx] = FlockGpuPackMode::Blake3Gpu;
+                    continue;
+                }
+
+                let (prog, one_gate, gates_len) = program_for_kind(tables, kind);
+                let can_gpu = matches!(prog.tape, ProgramTape::Compact { .. })
+                    && gates_len > 0
+                    && prog.num_regs > 0
+                    && prog.num_input_regs > 0;
+
+                if can_gpu {
+                    let input_u32s = prog.num_input_regs.div_ceil(32);
+                    let total_u32s = n_t * input_u32s;
+                    let buf = &mut self.gpu_input_bufs[t_idx];
+                    buf.resize(total_u32s, 0);
+                    stage_gpu_input_bits(trace, kind, prog, one_gate, n_t, buf);
+                    modes[t_idx] = FlockGpuPackMode::Gpu;
+                } else {
+                    return Err(format!(
+                        "StageBGpuSession::prove_trace: table {} (n_t={n_t}, num_regs={}) is not GPU-packable; silent CPU HostWords fallback is disabled",
+                        kind.name(),
+                        prog.num_regs
+                    ));
+                }
+            }
+
+            let mut table_inputs = Vec::with_capacity(nb);
+            for (t_idx, slot) in self.dense_slots.iter().enumerate() {
+                match modes[t_idx] {
+                    FlockGpuPackMode::Skip => {
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::Skip as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: 0,
+                            data: core::ptr::null(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                    }
+                    FlockGpuPackMode::Gpu => {
+                        let buf = &self.gpu_input_bufs[t_idx];
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::Gpu as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: buf.len() as u64,
+                            data: buf.as_ptr().cast(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                    }
+                    FlockGpuPackMode::Blake3Gpu => {
+                        let b3_buf = &self.b3_input_bufs[t_idx];
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::Blake3Gpu as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: b3_buf.len() as u64,
+                            data: b3_buf.as_ptr().cast(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                    }
+                    FlockGpuPackMode::HostWords => {
+                        let z = &self.host_z_bufs[t_idx];
+                        let a = &self.host_a_bufs[t_idx];
+                        let b = &self.host_b_bufs[t_idx];
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::HostWords as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: z.len() as u64,
+                            data: z.as_ptr().cast(),
+                            a_data: a.as_ptr().cast(),
+                            b_data: b.as_ptr().cast(),
+                        });
+                    }
+                }
+            }
+            let pack_ns = pack_t0.elapsed().as_nanos();
+
+            let prove_t0 = Instant::now();
+            // SAFETY: All backing buffers (`gpu_input_bufs`, `b3_input_bufs`, `host_{z,a,b}_bufs`,
+            // `public_ffi`) remain alive and immutable for the entire duration of `prove_gpu_pack`.
+            let out = unsafe {
+                self.ctx
+                    .prove_gpu_pack(&table_inputs, self.dense_words as u64, &public_ffi)
+            }
+            .map_err(|e| e.to_string())?;
+            let prove_ns = prove_t0.elapsed().as_nanos();
+            (out, pack_ns, prove_ns)
+        };
+
+        let timing = StageBGpuTiming {
+            ctx_create_ns: 0,
+            pack_ns,
+            prove_ns,
+            commit_ns: out.commit_ns(),
+            zerocheck_ns: out.zerocheck_ns(),
+            lincheck_ns: out.lincheck_ns(),
+            wiring_ns: out.wiring_ns(),
+            merged_open_ns: out.merged_open_ns(),
+            gpu_total_ns: out.total_ns(),
+            peak_vram_bytes: out.peak_vram_bytes(),
+        };
+
+        let bytes = out.as_bytes();
+        let options = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_little_endian()
+            .with_limit(bytes.len() as u64)
+            .reject_trailing_bytes();
+        let (proof, commitment): (R1csProofCircuitMerged, Commitment) = options
+            .deserialize(bytes)
+            .map_err(|e| format!("GPU union prover emitted non-canonical proof encoding: {e}"))?;
+        drop(out);
+
+        let bundle = StageBProofBundle {
+            proof,
+            commitment,
+            claims: UnionClassClaims {
+                boolean: None,
+                element: None,
+            },
+            public_values: public.clone(),
+            geometry: self.geometry.clone(),
+        };
+
+        Ok((bundle, timing))
+    }
+}
+
+/// Prove a [`PreparedStageB`] union circuit on the GPU (one-shot convenience wrapper around
+/// [`StageBGpuSession`]).
 pub fn prove_gpu(
     tables: &PqTables,
     prepared: &PreparedStageB,
 ) -> Result<(StageBProofBundle, StageBGpuTiming), String> {
-    let union = UnionInstance::new(&prepared.registry, prepared.counts.clone());
-    let params = pcs_params(&union);
-
-    let ctx_t0 = Instant::now();
-    let mut ctx = build_union_gpu_context(tables, prepared, &union, &params)?;
-    let ctx_create_ns = ctx_t0.elapsed().as_nanos();
-
-    let dense_words = union.dense_words();
-    let public = &prepared.trace.public_values;
-    let public_ffi: Vec<FlockF128> = public
-        .iter()
-        .map(|v| FlockF128 { lo: v.lo, hi: v.hi })
-        .collect();
-
-    let (out, pack_ns, prove_ns) = if dense_words == 0 {
-        let prove_t0 = Instant::now();
-        let dummy = FlockF128::default();
-        let q_in = FlockQInput {
-            q_host: &dummy as *const _,
-            q_len: 0,
-            q_chunk_cb: None,
-            q_cb_user_data: core::ptr::null_mut(),
-        };
-        // SAFETY: `q_in` and `public_ffi` remain valid for the duration of `prove`.
-        let out = unsafe { ctx.prove(&q_in, &public_ffi) }.map_err(|e| e.to_string())?;
-        let prove_ns = prove_t0.elapsed().as_nanos();
-        (out, 0u128, prove_ns)
-    } else {
-        let pack_t0 = Instant::now();
-        let dense_slots = union.boolean_dense_slots();
-        let nb = prepared.order.len();
-
-        // Pre-size per-table host staging buffers so outer Vecs never reallocate.
-        let mut gpu_input_bufs: Vec<Vec<u32>> = vec![Vec::new(); nb];
-        let mut host_z_bufs: Vec<Vec<F128>> = vec![Vec::new(); nb];
-        let mut host_a_bufs: Vec<Vec<F128>> = vec![Vec::new(); nb];
-        let mut host_b_bufs: Vec<Vec<F128>> = vec![Vec::new(); nb];
-        let mut modes: Vec<FlockGpuPackMode> = vec![FlockGpuPackMode::Skip; nb];
-
-        for (t_idx, (&kind, slot)) in prepared.order.iter().zip(dense_slots.iter()).enumerate() {
-            let n_t = prepared.counts[t_idx];
-            let word_len = slot.used_cols * n_t;
-            if word_len == 0 {
-                modes[t_idx] = FlockGpuPackMode::Skip;
-                continue;
-            }
-
-            if kind == TableKind::Blake3 {
-                let z = &mut host_z_bufs[t_idx];
-                let a = &mut host_a_bufs[t_idx];
-                let b = &mut host_b_bufs[t_idx];
-                z.resize(word_len, F128::ZERO);
-                a.resize(word_len, F128::ZERO);
-                b.resize(word_len, F128::ZERO);
-                hash::generate_zab_dense_into_indexed(n_t, z, a, b, |idx| {
-                    let r = &prepared.trace.blake3_rows[idx];
-                    (r.cv, r.m, r.counter, r.block_len, r.flags)
-                });
-                modes[t_idx] = FlockGpuPackMode::HostWords;
-                continue;
-            }
-
-            let (prog, one_gate, gates_len) = program_for_kind(tables, kind);
-            let can_gpu = matches!(prog.tape, ProgramTape::Compact { .. })
-                && gates_len > 0
-                && prog.num_regs > 0
-                && prog.num_input_regs > 0;
-
-            if can_gpu {
-                let input_u32s = prog.num_input_regs.div_ceil(32);
-                let total_u32s = n_t * input_u32s;
-                let buf = &mut gpu_input_bufs[t_idx];
-                buf.resize(total_u32s, 0);
-                stage_gpu_input_bits(&prepared.trace, kind, prog, one_gate, n_t, buf);
-                modes[t_idx] = FlockGpuPackMode::Gpu;
-            } else {
-                // Clean `HostWords` fallback for `ProgramTape::Wide` tables (column-major dense
-                // layout `col * n_t + row`, length `used_cols * n_t`).
-                let z = &mut host_z_bufs[t_idx];
-                let a = &mut host_a_bufs[t_idx];
-                let b = &mut host_b_bufs[t_idx];
-                z.resize(word_len, F128::ZERO);
-                a.resize(word_len, F128::ZERO);
-                b.resize(word_len, F128::ZERO);
-                fill_zab_dense_from_program(
-                    prog,
-                    gates_len,
-                    slot.used_cols,
-                    n_t,
-                    z,
-                    a,
-                    b,
-                    |start_row, live, regs| {
-                        stage_const_one(prog, one_gate, live, regs);
-                        stage_rows_for_kind(tables, &prepared.trace, kind, start_row, live, regs);
-                    },
-                );
-                modes[t_idx] = FlockGpuPackMode::HostWords;
-            }
-        }
-
-        // Assemble FFI table input descriptors after all backing buffers are finalized.
-        let mut table_inputs = Vec::with_capacity(nb);
-        for (t_idx, slot) in dense_slots.iter().enumerate() {
-            match modes[t_idx] {
-                FlockGpuPackMode::Skip => {
-                    table_inputs.push(FlockGpuPackTableInput {
-                        mode: FlockGpuPackMode::Skip as u32,
-                        _pad0: 0,
-                        dense_word_start: slot.dense_word_start as u64,
-                        len: 0,
-                        data: core::ptr::null(),
-                        a_data: core::ptr::null(),
-                        b_data: core::ptr::null(),
-                    });
-                }
-                FlockGpuPackMode::Gpu => {
-                    let buf = &gpu_input_bufs[t_idx];
-                    table_inputs.push(FlockGpuPackTableInput {
-                        mode: FlockGpuPackMode::Gpu as u32,
-                        _pad0: 0,
-                        dense_word_start: slot.dense_word_start as u64,
-                        len: buf.len() as u64,
-                        data: buf.as_ptr().cast(),
-                        a_data: core::ptr::null(),
-                        b_data: core::ptr::null(),
-                    });
-                }
-                FlockGpuPackMode::HostWords => {
-                    let z = &host_z_bufs[t_idx];
-                    let a = &host_a_bufs[t_idx];
-                    let b = &host_b_bufs[t_idx];
-                    table_inputs.push(FlockGpuPackTableInput {
-                        mode: FlockGpuPackMode::HostWords as u32,
-                        _pad0: 0,
-                        dense_word_start: slot.dense_word_start as u64,
-                        len: z.len() as u64,
-                        data: z.as_ptr().cast(),
-                        a_data: a.as_ptr().cast(),
-                        b_data: b.as_ptr().cast(),
-                    });
-                }
-            }
-        }
-        let pack_ns = pack_t0.elapsed().as_nanos();
-
-        let prove_t0 = Instant::now();
-        // SAFETY: All backing buffers (`gpu_input_bufs`, `host_{z,a,b}_bufs`, `public_ffi`)
-        // remain alive and immutable for the entire duration of `prove_gpu_pack`.
-        let out = unsafe { ctx.prove_gpu_pack(&table_inputs, dense_words as u64, &public_ffi) }
-            .map_err(|e| e.to_string())?;
-        let prove_ns = prove_t0.elapsed().as_nanos();
-        (out, pack_ns, prove_ns)
-    };
-
-    let timing = StageBGpuTiming {
-        ctx_create_ns,
-        pack_ns,
-        prove_ns,
-        commit_ns: out.commit_ns(),
-        zerocheck_ns: out.zerocheck_ns(),
-        lincheck_ns: out.lincheck_ns(),
-        wiring_ns: out.wiring_ns(),
-        merged_open_ns: out.merged_open_ns(),
-        gpu_total_ns: out.total_ns(),
-        peak_vram_bytes: out.peak_vram_bytes(),
-    };
-
-    let bytes = out.as_bytes();
-    let options = bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_little_endian()
-        .with_limit(bytes.len() as u64)
-        .reject_trailing_bytes();
-    let (proof, commitment): (R1csProofCircuitMerged, Commitment) = options
-        .deserialize(bytes)
-        .map_err(|e| format!("GPU union prover emitted non-canonical proof encoding: {e}"))?;
-    drop(out);
-
-    let bundle = StageBProofBundle {
-        proof,
-        commitment,
-        claims: UnionClassClaims {
-            boolean: None,
-            element: None,
-        },
-        public_values: public.clone(),
-        geometry: prepared.geometry.clone(),
-    };
-
+    let mut session = StageBGpuSession::new(tables, prepared)?;
+    let ctx_create_ns = session.ctx_create_ns();
+    let (bundle, mut timing) = session.prove_trace(tables, &prepared.trace)?;
+    timing.ctx_create_ns = ctx_create_ns;
     Ok((bundle, timing))
 }

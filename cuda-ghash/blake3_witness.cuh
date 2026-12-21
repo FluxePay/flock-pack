@@ -66,6 +66,8 @@ typedef unsigned long long b3u64;
 #define B3_GS_BASE 1408
 #define B3_Z_CONST_POS 11706            // = G_BASE[N_G]
 #define B3_USEFUL_BITS 11707
+#define B3_USEFUL_F128 ((B3_USEFUL_BITS + 127) / 128)  // 92 dense F128 cols per row
+#define B3_F128_PER_BLOCK (B3_K / 128)                 // 128 max F128 cols per row
 
 // within-G bit offsets (relative to the G base)
 #define B3_OFF_MAJ1 0
@@ -292,6 +294,272 @@ B3_DEV b3u64 b3_transpose8(b3u64 x) {
     return x;
 }
 
+// ---- direct-to-dense column-major Option-F streaming builder ---------------
+// Generates Option-F BLAKE3 `(z, a, b)` words directly into column-major dense
+// `F128` buffers `dst[col * n_t + row]` (`col = 0..used_cols`, `used_cols = 92`
+// for `11,707` useful bits, zeroing padding bits `11,707..11,775` in col 91),
+// matching `blake3.rs::generate_zab_dense_into_indexed` bit-for-bit.
+//
+// Because Option-F G-blocks occupy strictly monotonic bit positions `[1408, 11706)`
+// starting at exact F128 col 11, streaming each G's `(maj1, rip1, c1, maj2, rip2, c2)`
+// groups through a 1-F128 register accumulator requires ZERO shared/local memory,
+// runs all 7 rounds in scalar registers (0 local spills), and writes 100% coalesced
+// 16-byte `F128` stores across every warp of 32 consecutive rows.
+//
+// Host-compilable (`B3_DEV`) so host C++ tests can verify bit-for-bit equality
+// against the Rust oracle without a GPU.
+template <typename WordT, bool WRITE_AB>
+struct B3DensePacker {
+    WordT* __restrict__ q_slot;
+    WordT* __restrict__ a_slot;
+    WordT* __restrict__ b_slot;
+    b3u64 stride;
+    b3u64 row;
+    b3u64 z_lo, z_hi;
+    b3u64 a_lo, a_hi;
+    b3u64 b_lo, b_hi;
+    uint32_t col;
+    uint32_t bit_pos; // 0..127
+
+    B3_DEV void init(WordT* q, WordT* a, WordT* b, b3u64 n_t, b3u64 r, uint32_t start_col) {
+        q_slot = q;
+        a_slot = a;
+        b_slot = b;
+        stride = n_t;
+        row = r;
+        z_lo = 0ull; z_hi = 0ull;
+        a_lo = 0ull; a_hi = 0ull;
+        b_lo = 0ull; b_hi = 0ull;
+        col = start_col;
+        bit_pos = 0u;
+    }
+
+    B3_DEV void store_word(uint32_t c, b3u64 zlo, b3u64 zhi,
+                           b3u64 alo, b3u64 ahi, b3u64 blo, b3u64 bhi) const {
+        const b3u64 idx = (b3u64)c * stride + row;
+        WordT wz;
+        wz.lo = zlo;
+        wz.hi = zhi;
+        q_slot[idx] = wz;
+        if constexpr (WRITE_AB) {
+            WordT wa;
+            wa.lo = alo;
+            wa.hi = ahi;
+            WordT wb;
+            wb.lo = blo;
+            wb.hi = bhi;
+            a_slot[idx] = wa;
+            b_slot[idx] = wb;
+        }
+    }
+
+    // Store a 128-bit aligned linear ("= word") I/O column: z = a = (lo, hi), b = ~0.
+    B3_DEV void store_lin_col(uint32_t c, b3u64 lo, b3u64 hi) const {
+        store_word(c, lo, hi, lo, hi, ~0ull, ~0ull);
+    }
+
+    // Push `nbits` (1 <= nbits <= 32) low bits of (vz, va, vb) into the column stream.
+    // Precondition: bits >= nbits of vz, va, vb are zero.
+    B3_DEV void push(uint32_t vz, uint32_t va, uint32_t vb, uint32_t nbits) {
+        if (bit_pos < 64u) {
+            z_lo |= (b3u64)vz << bit_pos;
+            if constexpr (WRITE_AB) {
+                a_lo |= (b3u64)va << bit_pos;
+                b_lo |= (b3u64)vb << bit_pos;
+            }
+            if (bit_pos + nbits > 64u) {
+                const uint32_t rsh = 64u - bit_pos;
+                z_hi |= (b3u64)vz >> rsh;
+                if constexpr (WRITE_AB) {
+                    a_hi |= (b3u64)va >> rsh;
+                    b_hi |= (b3u64)vb >> rsh;
+                }
+            }
+            bit_pos += nbits;
+        } else {
+            const uint32_t s = bit_pos - 64u;
+            z_hi |= (b3u64)vz << s;
+            if constexpr (WRITE_AB) {
+                a_hi |= (b3u64)va << s;
+                b_hi |= (b3u64)vb << s;
+            }
+            bit_pos += nbits;
+            if (bit_pos >= 128u) {
+                store_word(col, z_lo, z_hi, a_lo, a_hi, b_lo, b_hi);
+                col += 1u;
+                bit_pos -= 128u;
+                if (bit_pos > 0u) {
+                    const uint32_t rsh = nbits - bit_pos;
+                    z_lo = (b3u64)vz >> rsh;
+                    if constexpr (WRITE_AB) {
+                        a_lo = (b3u64)va >> rsh;
+                        b_lo = (b3u64)vb >> rsh;
+                    }
+                } else {
+                    z_lo = 0ull;
+                    if constexpr (WRITE_AB) {
+                        a_lo = 0ull;
+                        b_lo = 0ull;
+                    }
+                }
+                z_hi = 0ull;
+                if constexpr (WRITE_AB) {
+                    a_hi = 0ull;
+                    b_hi = 0ull;
+                }
+            }
+        }
+    }
+
+    B3_DEV void flush_final() {
+        if (bit_pos > 0u) {
+            store_word(col, z_lo, z_hi, a_lo, a_hi, b_lo, b_hi);
+            col += 1u;
+            bit_pos = 0u;
+            z_lo = 0ull; z_hi = 0ull;
+            if constexpr (WRITE_AB) {
+                a_lo = 0ull; a_hi = 0ull;
+                b_lo = 0ull; b_hi = 0ull;
+            }
+        }
+    }
+};
+
+template <typename WordT, bool WRITE_AB>
+B3_DEV void b3_g_dense_step(B3DensePacker<WordT, WRITE_AB>& pk,
+                            int g,
+                            uint32_t& a_val, uint32_t& b_val,
+                            uint32_t& c_val, uint32_t& d_val,
+                            uint32_t mx, uint32_t my, uint32_t iv_g) {
+    uint32_t maj[3], rip[3];
+    uint32_t L, R, C;
+
+    uint32_t a_1 = b3_fused_add3(a_val, b_val, mx, maj, rip);
+    pk.push(maj[2], maj[0], maj[1], B3_CARRY_BITS);
+    pk.push(rip[2], rip[0], rip[1], B3_RIPPLE_BITS);
+    uint32_t d_1 = b3_rotr(d_val ^ a_1, 16);
+
+    uint32_t c_1;
+    if (g < 4) {
+        c_1 = b3_add_carry(iv_g, d_1, &L, &R, &C);
+        int n = b3_g_c1_rows(g), t = B3_CARRY_BITS - n;
+        uint32_t mask = (1u << n) - 1u;
+        pk.push((C >> t) & mask, (L >> t) & mask, (R >> t) & mask, (uint32_t)n);
+    } else {
+        c_1 = b3_add_carry(c_val, d_1, &L, &R, &C);
+        pk.push(C, L, R, B3_CARRY_BITS);
+    }
+    uint32_t b_1 = b3_rotr(b_val ^ c_1, 12);
+
+    uint32_t a_2 = b3_fused_add3(a_1, b_1, my, maj, rip);
+    uint32_t d_2 = b3_rotr(d_1 ^ a_2, 8);
+    uint32_t c_2 = b3_add_carry(c_1, d_2, &L, &R, &C);
+    pk.push(maj[2], maj[0], maj[1], B3_CARRY_BITS);
+    pk.push(rip[2], rip[0], rip[1], B3_RIPPLE_BITS);
+    pk.push(C, L, R, B3_CARRY_BITS);
+    uint32_t b_new = b3_rotr(b_1 ^ c_2, 7);
+
+    a_val = a_2;
+    b_val = b_new;
+    c_val = c_2;
+    d_val = d_2;
+}
+
+template <typename WordT, bool WRITE_AB>
+B3_DEV void b3_pack_row_dense(const uint32_t* __restrict__ cv_in,
+                              const uint32_t* __restrict__ m_in,
+                              b3u64 counter,
+                              uint32_t block_len,
+                              uint32_t flags,
+                              WordT* __restrict__ q_slot,
+                              WordT* __restrict__ a_slot,
+                              WordT* __restrict__ b_slot,
+                              b3u64 n_t,
+                              b3u64 row,
+                              uint32_t used_cols) {
+    uint32_t s0 = cv_in[0], s1 = cv_in[1], s2 = cv_in[2], s3 = cv_in[3];
+    uint32_t s4 = cv_in[4], s5 = cv_in[5], s6 = cv_in[6], s7 = cv_in[7];
+    uint32_t s8  = 0x6a09e667u, s9  = 0xbb67ae85u;
+    uint32_t s10 = 0x3c6ef372u, s11 = 0xa54ff53au;
+    uint32_t s12 = (uint32_t)counter;
+    uint32_t s13 = (uint32_t)(counter >> 32);
+    uint32_t s14 = block_len;
+    uint32_t s15 = flags;
+
+    uint32_t m0  = m_in[0],  m1  = m_in[1],  m2  = m_in[2],  m3  = m_in[3];
+    uint32_t m4  = m_in[4],  m5  = m_in[5],  m6  = m_in[6],  m7  = m_in[7];
+    uint32_t m8  = m_in[8],  m9  = m_in[9],  m10 = m_in[10], m11 = m_in[11];
+    uint32_t m12 = m_in[12], m13 = m_in[13], m14 = m_in[14], m15 = m_in[15];
+
+    B3DensePacker<WordT, WRITE_AB> pk;
+    pk.init(q_slot, a_slot, b_slot, n_t, row, B3_GS_BASE / 128u); // col 11
+
+    // Aligned I/O input words:
+    //   cols 0..1: cv[0..8]
+    //   cols 4..7: m[0..16]
+    //   col  8:    counter_lo | counter_hi | block_len | flags
+    pk.store_lin_col(0u, (b3u64)s0  | ((b3u64)s1  << 32), (b3u64)s2  | ((b3u64)s3  << 32));
+    pk.store_lin_col(1u, (b3u64)s4  | ((b3u64)s5  << 32), (b3u64)s6  | ((b3u64)s7  << 32));
+    pk.store_lin_col(4u, (b3u64)m0  | ((b3u64)m1  << 32), (b3u64)m2  | ((b3u64)m3  << 32));
+    pk.store_lin_col(5u, (b3u64)m4  | ((b3u64)m5  << 32), (b3u64)m6  | ((b3u64)m7  << 32));
+    pk.store_lin_col(6u, (b3u64)m8  | ((b3u64)m9  << 32), (b3u64)m10 | ((b3u64)m11 << 32));
+    pk.store_lin_col(7u, (b3u64)m12 | ((b3u64)m13 << 32), (b3u64)m14 | ((b3u64)m15 << 32));
+    pk.store_lin_col(8u, counter, (b3u64)block_len | ((b3u64)flags << 32));
+
+    // 7 rounds stream bits [1408, 11706) across cols 11..91 (ends at col 91, bit 58).
+#ifdef __CUDACC__
+#pragma unroll 1
+#endif
+    for (int r = 0; r < B3_N_ROUNDS; ++r) {
+        const int g0 = r * B3_N_G_PER_ROUND;
+        // 4 column G's
+        b3_g_dense_step(pk, g0 + 0, s0, s4, s8,  s12, m0,  m1,  0x6a09e667u);
+        b3_g_dense_step(pk, g0 + 1, s1, s5, s9,  s13, m2,  m3,  0xbb67ae85u);
+        b3_g_dense_step(pk, g0 + 2, s2, s6, s10, s14, m4,  m5,  0x3c6ef372u);
+        b3_g_dense_step(pk, g0 + 3, s3, s7, s11, s15, m6,  m7,  0xa54ff53au);
+        // 4 diagonal G's
+        b3_g_dense_step(pk, g0 + 4, s0, s5, s10, s15, m8,  m9,  0u);
+        b3_g_dense_step(pk, g0 + 5, s1, s6, s11, s12, m10, m11, 0u);
+        b3_g_dense_step(pk, g0 + 6, s2, s7, s8,  s13, m12, m13, 0u);
+        b3_g_dense_step(pk, g0 + 7, s3, s4, s9,  s14, m14, m15, 0u);
+
+        if (r < B3_N_ROUNDS - 1) {
+            // In-register BLAKE3 message schedule permutation:
+            // MSG_PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+            uint32_t t0  = m2,  t1  = m6,  t2  = m3,  t3  = m10;
+            uint32_t t4  = m7,  t5  = m0,  t6  = m4,  t7  = m13;
+            uint32_t t8  = m1,  t9  = m11, t10 = m12, t11 = m5;
+            uint32_t t12 = m9,  t13 = m14, t14 = m15, t15 = m8;
+            m0 = t0;   m1 = t1;   m2 = t2;   m3 = t3;
+            m4 = t4;   m5 = t5;   m6 = t6;   m7 = t7;
+            m8 = t8;   m9 = t9;   m10 = t10; m11 = t11;
+            m12 = t12; m13 = t13; m14 = t14; m15 = t15;
+        }
+    }
+
+    // Constant pin at bit 11,706 (bit 58 of col 91): 1 in all three slices.
+    // Padding bits 11,707..11,775 in col 91 are automatically 0.
+    pk.push(1u, 1u, 1u, 1u);
+    pk.flush_final(); // writes col 91, advances pk.col to 92
+
+    for (uint32_t c = pk.col; c < used_cols; ++c) {
+        pk.store_word(c, 0ull, 0ull, 0ull, 0ull, 0ull, 0ull);
+    }
+
+    // Aligned I/O output words:
+    //   cols 2..3:  out_lo[w] = state[w] ^ state[w + 8]
+    //   cols 9..10: out_hi[w] = state[w + 8] ^ cv[w]
+    uint32_t lo0 = s0 ^ s8,  lo1 = s1 ^ s9,  lo2 = s2 ^ s10, lo3 = s3 ^ s11;
+    uint32_t lo4 = s4 ^ s12, lo5 = s5 ^ s13, lo6 = s6 ^ s14, lo7 = s7 ^ s15;
+    pk.store_lin_col(2u, (b3u64)lo0 | ((b3u64)lo1 << 32), (b3u64)lo2 | ((b3u64)lo3 << 32));
+    pk.store_lin_col(3u, (b3u64)lo4 | ((b3u64)lo5 << 32), (b3u64)lo6 | ((b3u64)lo7 << 32));
+
+    uint32_t hi0 = s8  ^ cv_in[0], hi1 = s9  ^ cv_in[1], hi2 = s10 ^ cv_in[2], hi3 = s11 ^ cv_in[3];
+    uint32_t hi4 = s12 ^ cv_in[4], hi5 = s13 ^ cv_in[5], hi6 = s14 ^ cv_in[6], hi7 = s15 ^ cv_in[7];
+    pk.store_lin_col(9u,  (b3u64)hi0 | ((b3u64)hi1 << 32), (b3u64)hi2 | ((b3u64)hi3 << 32));
+    pk.store_lin_col(10u, (b3u64)hi4 | ((b3u64)hi5 << 32), (b3u64)hi6 | ((b3u64)hi7 << 32));
+}
+
 #ifdef __CUDACC__
 
 // ---- lane-parallel trace builder -------------------------------------------
@@ -473,6 +741,61 @@ inline void launch_blake3_lincheck_transpose(const b3u64* z, long long n_total,
     long long blocks = (total + 255) / 256;
     if (max_blocks > 0 && blocks > max_blocks) blocks = max_blocks;   // thin co-run grid
     blake3_lincheck_transpose<<<(unsigned)blocks, 256, 0, stream>>>(z, n_total, z_lincheck);
+}
+
+// ---- direct-to-dense column-major GPU pack kernel (Win S4) -----------------
+// One thread per BLAKE3 compression row; warps of 32 consecutive rows issue
+// 100% coalesced 16-byte stores into `d_q_slot[col * n_t + row]` (and
+// `d_a_slot`, `d_b_slot` when `WRITE_AB == true`).
+template <typename InputT, typename WordT, bool WRITE_AB>
+__global__ void __launch_bounds__(128, 4) blake3_gpu_pack_dense_kernel(
+    const InputT* __restrict__ d_inputs,
+    b3u64 n_t,
+    uint32_t used_cols,
+    WordT* __restrict__ d_q_slot,
+    WordT* __restrict__ d_a_slot,
+    WordT* __restrict__ d_b_slot)
+{
+    const b3u64 stride = (b3u64)gridDim.x * (b3u64)blockDim.x;
+    for (b3u64 row = (b3u64)blockIdx.x * (b3u64)blockDim.x + (b3u64)threadIdx.x;
+         row < n_t;
+         row += stride) {
+        const InputT* inp = d_inputs + row;
+        b3_pack_row_dense<WordT, WRITE_AB>(
+            inp->cv, inp->m, (b3u64)inp->counter, inp->block_len, inp->flags,
+            d_q_slot, d_a_slot, d_b_slot, n_t, row, used_cols);
+    }
+}
+
+template <typename InputT, typename WordT>
+inline cudaError_t launch_blake3_gpu_pack_dense(
+    const InputT* d_inputs,
+    uint64_t n_t,
+    uint32_t used_cols,
+    WordT* d_q_slot,
+    WordT* d_a_slot,
+    WordT* d_b_slot,
+    cudaStream_t stream = 0)
+{
+    static_assert(sizeof(InputT) == 112, "BLAKE3 input struct must be 112 bytes");
+    static_assert(sizeof(WordT) == 16, "Dense witness word must be 16 bytes (F128)");
+    if (n_t == 0ull || used_cols == 0u) return cudaSuccess;
+    if (used_cols < B3_USEFUL_F128 || used_cols > B3_F128_PER_BLOCK) {
+        return cudaErrorInvalidValue;
+    }
+    if (!d_inputs || !d_q_slot) return cudaErrorInvalidValue;
+    const bool write_ab = (d_a_slot != nullptr && d_b_slot != nullptr);
+    constexpr uint32_t TPB = 128u;
+    const uint64_t raw_blocks = (n_t + TPB - 1ull) / TPB;
+    const unsigned grid = (unsigned)(raw_blocks > 65535ull ? 65535ull : raw_blocks);
+    if (write_ab) {
+        blake3_gpu_pack_dense_kernel<InputT, WordT, true><<<grid, TPB, 0, stream>>>(
+            d_inputs, (b3u64)n_t, used_cols, d_q_slot, d_a_slot, d_b_slot);
+    } else {
+        blake3_gpu_pack_dense_kernel<InputT, WordT, false><<<grid, TPB, 0, stream>>>(
+            d_inputs, (b3u64)n_t, used_cols, d_q_slot, nullptr, nullptr);
+    }
+    return cudaGetLastError();
 }
 
 #endif  // __CUDACC__

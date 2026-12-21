@@ -1949,6 +1949,208 @@ impl Default for Fp64ModAddSubTable {
     }
 }
 
+/// 2-lane packed `Fp64ModAddSub`: runs two independent `(a, b, is_sub) -> c` lanes mod
+/// $p = 2^{64} - 59$ in one row (`7` IO words: `a0, b0, a1, b1, flags, c0, c1`), halving
+/// row counts so `N = 65,536` stays strictly below `2^20` (`nu = 20`).
+pub struct Fp64ModAddSub2Table {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl Fp64ModAddSub2Table {
+    pub const QUOTIENT0_BIT: usize = 7 * 128; // 896
+    pub const QUOTIENT1_BIT: usize = 7 * 128 + 1; // 897
+    pub const INITIAL_BITS: usize = 7 * 128 + 2; // 898
+
+    pub fn io_schema() -> Vec<IoWord> {
+        vec![
+            IoWord::input(0),  // a0
+            IoWord::input(1),  // b0
+            IoWord::input(2),  // a1
+            IoWord::input(3),  // b1
+            IoWord::input(4),  // flags: bit 0 = is_sub0, bit 1 = is_sub1
+            IoWord::output(5), // c0
+            IoWord::output(6), // c1
+        ]
+    }
+
+    fn emit_lane(
+        b: &mut BooleanBuilder,
+        a: &[Expr],
+        bb: &[Expr],
+        is_sub: &Expr,
+        c: &[Expr],
+        q: &Expr,
+    ) {
+        b.canonical_fp64(a);
+        b.canonical_fp64(bb);
+        b.canonical_fp64(c);
+        let one = b.one();
+        let q_59 = b.xor(q, is_sub);
+        let q_64 = b.xor(&q_59, &one);
+        let mut cols = vec![Vec::new(); 67];
+        for i in 0..64 {
+            cols[i].push(a[i].clone());
+            let b_eff = b.xor(&bb[i], is_sub);
+            if !b_eff.is_empty() {
+                cols[i].push(b_eff);
+            }
+            cols[i].push(b.xor(&c[i], &one));
+        }
+        cols[0].push(one.clone());
+        cols[0].push(is_sub.clone());
+        for shift in [0usize, 1, 3, 4, 5] {
+            cols[shift].push(q_59.clone());
+        }
+        cols[64].push(q_64);
+        b.csa_reduce_columns(&mut cols);
+        let l0: Vec<Expr> = cols.iter().map(|v| v.first().cloned().unwrap_or_default()).collect();
+        let l1: Vec<Expr> = cols.iter().map(|v| v.get(1).cloned().unwrap_or_default()).collect();
+        let sum = b.add_with_carry(&l0, &l1);
+        b.zero(sum[67].clone());
+        for i in 0..67 {
+            if i == 65 {
+                let d = b.xor(&sum[i], &one);
+                b.zero(d);
+            } else if matches!(i, 0 | 1 | 3 | 4 | 5) {
+                let d = b.xor(&sum[i], is_sub);
+                b.zero(d);
+            } else {
+                b.zero(sum[i].clone());
+            }
+        }
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        for w in [0usize, 1, 2, 3, 5, 6] {
+            for bit in 64..128 {
+                b.gates[w * 128 + bit] = Gate::Linear(vec![]);
+            }
+        }
+        for bit in 2..128 {
+            b.gates[4 * 128 + bit] = Gate::Linear(vec![]);
+        }
+        let a0: Vec<Expr> = (0..64).map(|bit| vec![bit]).collect();
+        let b0: Vec<Expr> = (0..64).map(|bit| vec![128 + bit]).collect();
+        let a1: Vec<Expr> = (0..64).map(|bit| vec![2 * 128 + bit]).collect();
+        let b1: Vec<Expr> = (0..64).map(|bit| vec![3 * 128 + bit]).collect();
+        let is_sub0 = vec![4 * 128];
+        let is_sub1 = vec![4 * 128 + 1];
+        let c0: Vec<Expr> = (0..64).map(|bit| vec![5 * 128 + bit]).collect();
+        let c1: Vec<Expr> = (0..64).map(|bit| vec![6 * 128 + bit]).collect();
+        let q0 = vec![Self::QUOTIENT0_BIT];
+        let q1 = vec![Self::QUOTIENT1_BIT];
+
+        Self::emit_lane(&mut b, &a0, &b0, &is_sub0, &c0, &q0);
+        Self::emit_lane(&mut b, &a1, &b1, &is_sub1, &c1, &q1);
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+}
+
+impl Default for Fp64ModAddSub2Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 2-lane packed `Fp64PseudoMersenneMul`: runs two independent `a * b mod (2^64 - 59)` lanes in
+/// one row (`6` IO words: `a0, b0, a1, b1, c0, c1`), halving row counts so `N = 65,536` stays
+/// strictly below `2^20` (`nu = 20`).
+pub struct Fp64Mul2Table {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl Fp64Mul2Table {
+    pub const QUOTIENT0_BIT: usize = 6 * 128; // 768
+    pub const QUOTIENT1_BIT: usize = 6 * 128 + 64; // 832
+    pub const INITIAL_BITS: usize = 6 * 128 + 128; // 896
+
+    pub fn io_schema() -> Vec<IoWord> {
+        vec![
+            IoWord::input(0),  // a0
+            IoWord::input(1),  // b0
+            IoWord::input(2),  // a1
+            IoWord::input(3),  // b1
+            IoWord::output(4), // c0
+            IoWord::output(5), // c1
+        ]
+    }
+
+    fn emit_lane(b: &mut BooleanBuilder, a: &[Expr], bb: &[Expr], c: &[Expr], q: &[Expr]) {
+        b.canonical_fp64(a);
+        b.canonical_fp64(bb);
+        b.canonical_fp64(c);
+        b.canonical_fp64(q);
+        let mut cols = b.mul_karatsuba_cols(a, bb);
+        cols.resize(129, Vec::new());
+        for shift in [0usize, 1, 3, 4, 5] {
+            for (k, qk) in q.iter().enumerate() {
+                cols[k + shift].push(qk.clone());
+            }
+        }
+        b.csa_reduce_columns(&mut cols);
+        let s0: Vec<Expr> = cols[..128]
+            .iter()
+            .map(|col| col.first().cloned().unwrap_or_default())
+            .collect();
+        let s1: Vec<Expr> = cols[..128]
+            .iter()
+            .map(|col| col.get(1).cloned().unwrap_or_default())
+            .collect();
+        let sum = b.add_with_carry(&s0, &s1);
+        b.zero(sum[128].clone());
+        for term in &cols[128] {
+            b.zero(term.clone());
+        }
+        for i in 0..64 {
+            let dc = b.xor(&sum[i], &c[i]);
+            b.zero(dc);
+            let dq = b.xor(&sum[64 + i], &q[i]);
+            b.zero(dq);
+        }
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        for w in 0..6usize {
+            for bit in 64..128 {
+                b.gates[w * 128 + bit] = Gate::Linear(vec![]);
+            }
+        }
+        let a0: Vec<Expr> = (0..64).map(|bit| vec![bit]).collect();
+        let b0: Vec<Expr> = (0..64).map(|bit| vec![128 + bit]).collect();
+        let a1: Vec<Expr> = (0..64).map(|bit| vec![2 * 128 + bit]).collect();
+        let b1: Vec<Expr> = (0..64).map(|bit| vec![3 * 128 + bit]).collect();
+        let c0: Vec<Expr> = (0..64).map(|bit| vec![4 * 128 + bit]).collect();
+        let c1: Vec<Expr> = (0..64).map(|bit| vec![5 * 128 + bit]).collect();
+        let q0: Vec<Expr> = (0..64).map(|bit| vec![Self::QUOTIENT0_BIT + bit]).collect();
+        let q1: Vec<Expr> = (0..64).map(|bit| vec![Self::QUOTIENT1_BIT + bit]).collect();
+        Self::emit_lane(&mut b, &a0, &b0, &c0, &q0);
+        Self::emit_lane(&mut b, &a1, &b1, &c1, &q1);
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+}
+
+impl Default for Fp64Mul2Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Fp64SlotDotTable (Winograd + CRT batched 62-bit inner product)
 // ---------------------------------------------------------------------------
@@ -1971,20 +2173,26 @@ pub struct Fp64SlotDotTable {
 impl Fp64SlotDotTable {
     pub const M_WORDS: usize = 30;
     pub const PACKED_W_WORDS: usize = 15; // 30 / 2
-    pub const WGT_CRT_START: usize = 15; // 4 * 30 = 120 F128 words (109-bit CRT residues)
-    pub const WGT_MOD29_START: usize = 135; // 30 F128 words (4 x 29-bit packed)
+    pub const WGT_CRT_START: usize = 15; // 4 * 30 = 120 F128 words (127-bit CRT residues)
+    pub const WGT_MOD29_START: usize = 135; // 30 F128 words (4 x 19-bit packed)
     pub const ACC_IN_START: usize = 165; // 2 F128 words
     pub const BIAS_CRT_START: usize = 167; // 4 F128 words
-    pub const BIAS_MOD29_WORD: usize = 171; // 1 F128 word (4 x 29-bit packed)
+    pub const BIAS_MOD29_WORD: usize = 171; // 1 F128 word (4 x 19-bit packed)
     pub const ACC_OUT_START: usize = 172; // 2 F128 words
     pub const TOTAL_IO_WORDS: usize = 174;
     pub const Q_BITS_PER_COORD: usize = 70;
     pub const QUOTIENT_BIT: usize = Self::TOTAL_IO_WORDS * 128; // 22272
     pub const INITIAL_BITS: usize = Self::QUOTIENT_BIT + 4 * Self::Q_BITS_PER_COORD; // 22552
 
-    pub const CRT_POW2_BITS: usize = 29;
-    pub const CRT_MERSENNE_D: [usize; 7] = [3, 5, 7, 11, 13, 17, 19];
-    pub const CRT_FERMAT_D: [usize; 4] = [2, 4, 8, 16];
+    /// Optimal CRT moduli with `lcm > 2^{134.27}` (`> 2^70 * p`) and `CRT_TOTAL_BITS = 127 <= 128`:
+    /// - Pow2: `2^19` (`4 * 19 = 76` bits packed per `F128` word)
+    /// - Mersenne `2^d - 1`: `[5, 7, 9, 11, 13, 17]` (`62` bits)
+    /// - Fermat `2^df + 1`: `[5, 6, 7, 8, 9, 11, 12]` (`65` bits)
+    pub const CRT_POW2_BITS: usize = 19;
+    pub const CRT_POW2_PACK_BITS: usize = 4 * Self::CRT_POW2_BITS; // 76
+    pub const CRT_MERSENNE_D: [usize; 6] = [5, 7, 9, 11, 13, 17];
+    pub const CRT_FERMAT_D: [usize; 7] = [5, 6, 7, 8, 9, 11, 12];
+    pub const CRT_TOTAL_BITS: usize = 127;
 
     pub fn io_schema() -> Vec<IoWord> {
         let mut out = Vec::with_capacity(Self::TOTAL_IO_WORDS);
@@ -1998,12 +2206,24 @@ impl Fp64SlotDotTable {
     }
 
     pub fn crt_modulus() -> BigUint {
+        fn big_gcd(mut a: BigUint, mut b: BigUint) -> BigUint {
+            while b != BigUint::from(0u32) {
+                let r = &a % &b;
+                a = b;
+                b = r;
+            }
+            a
+        }
+        fn big_lcm(a: BigUint, b: BigUint) -> BigUint {
+            let g = big_gcd(a.clone(), b.clone());
+            (a / g) * b
+        }
         let mut m = BigUint::from(1u32) << Self::CRT_POW2_BITS;
         for d in Self::CRT_MERSENNE_D {
-            m *= (BigUint::from(1u32) << d) - 1u32;
+            m = big_lcm(m, (BigUint::from(1u32) << d) - 1u32);
         }
         for d in Self::CRT_FERMAT_D {
-            m *= (BigUint::from(1u32) << d) + 1u32;
+            m = big_lcm(m, (BigUint::from(1u32) << d) + 1u32);
         }
         m
     }
@@ -2180,42 +2400,98 @@ impl Fp64SlotDotTable {
         (aa, bb)
     }
 
-    fn mul_fermat(b: &mut BooleanBuilder, x: &[Expr], y: &[Expr], d: usize) -> Vec<Expr> {
-        let mut all_bits = vec![Vec::new(); 2 * d + 1];
-        for i in 0..=d {
-            for j in 0..=d {
-                let p = b.and(&x[i], &y[j]);
-                if !p.is_empty() {
-                    all_bits[i + j].push(p);
+    /// Adds two canonical Fermat residues `x, y in [0, 2^d]` (`d+1` bits each) and folds the
+    /// single overflow case `x = y = 2^d` (`sum = 2^{d+1} == 2^d - 1 mod (2^d + 1)`) using pure
+    /// XORs (0 extra AND gates!), returning a `d+1`-bit vector `<= 2^{d+1} - 1`.
+    fn add_mod_fermat_fold(b: &mut BooleanBuilder, x: &[Expr], y: &[Expr], d: usize) -> Vec<Expr> {
+        let s = b.add_with_carry(x, y); // d + 2 bits; s[d+1] == 1 iff x == y == 2^d (so s[0..=d] == 0)
+        let ov = &s[d + 1];
+        let mut out = Vec::with_capacity(d + 1);
+        for i in 0..d {
+            out.push(b.xor(&s[i], ov));
+        }
+        out.push(s[d].clone());
+        out
+    }
+
+    /// Negacyclic CSA2 multiplication mod `(2^d + 1)` with ZERO ripple adder and ZERO
+    /// `fold_mod_fermat`: returns `(aa, bb, fixed)` of length `d` each such that
+    /// `sum(aa) + sum(bb) + fixed == x * y (mod 2^d + 1)`.
+    fn mul_fermat_csa2(
+        b: &mut BooleanBuilder,
+        x: &[Expr],
+        y: &[Expr],
+        d: usize,
+    ) -> (Vec<Expr>, Vec<Expr>, u64) {
+        let m_val = (1u64 << d) + 1;
+        let one = b.one();
+        let mut cols = vec![Vec::new(); d];
+        let mut fixed = 0u64;
+        for (i, xi) in x.iter().enumerate() {
+            for (j, yj) in y.iter().enumerate() {
+                let p = b.and(xi, yj);
+                if p.is_empty() {
+                    continue;
+                }
+                let idx = i + j;
+                let blk = idx / d;
+                let pos = idx % d;
+                if blk & 1 == 0 {
+                    cols[pos].push(p);
+                } else {
+                    cols[pos].push(b.xor(&p, &one));
+                    fixed = (fixed + m_val - ((1u64 << pos) % m_val)) % m_val;
                 }
             }
         }
-        b.csa_reduce_columns(&mut all_bits);
-        let aa: Vec<Expr> = all_bits.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
-        let bb: Vec<Expr> = all_bits.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
-        let s = b.add_trunc(&aa, &bb);
-        Self::fold_mod_fermat(b, &s, d)
+        loop {
+            let mut changed = false;
+            for i in 0..d {
+                while cols[i].len() > 2 {
+                    let u = cols[i].pop().unwrap();
+                    let v = cols[i].pop().unwrap();
+                    let w = cols[i].pop().unwrap();
+                    let uv = b.xor(&u, &v);
+                    cols[i].push(b.xor(&uv, &w));
+                    let carry = b.majority(&u, &v, &w);
+                    if i + 1 < d {
+                        cols[i + 1].push(carry);
+                    } else {
+                        // 2^d * carry == -carry = (1 - carry) - 1 mod (2^d + 1)
+                        cols[0].push(b.xor(&carry, &one));
+                        fixed = (fixed + m_val - 1) % m_val;
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let aa: Vec<Expr> = cols.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
+        let bb: Vec<Expr> = cols.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
+        (aa, bb, fixed)
     }
 
     pub fn builder() -> BooleanBuilder {
         let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
-        // Unused bits on WGT_CRT (109..128) and WGT_MOD29 (116..128)
+        // Unused bits on WGT_CRT (CRT_TOTAL_BITS..128) and WGT_MOD29 (CRT_POW2_PACK_BITS..128)
         for w in 0..(4 * Self::M_WORDS) {
-            for bit in 109..128 {
+            for bit in Self::CRT_TOTAL_BITS..128 {
                 b.gates[(Self::WGT_CRT_START + w) * 128 + bit] = Gate::Linear(vec![]);
             }
         }
         for w in 0..Self::M_WORDS {
-            for bit in 116..128 {
+            for bit in Self::CRT_POW2_PACK_BITS..128 {
                 b.gates[(Self::WGT_MOD29_START + w) * 128 + bit] = Gate::Linear(vec![]);
             }
         }
         for r in 0..4 {
-            for bit in 109..128 {
+            for bit in Self::CRT_TOTAL_BITS..128 {
                 b.gates[(Self::BIAS_CRT_START + r) * 128 + bit] = Gate::Linear(vec![]);
             }
         }
-        for bit in 116..128 {
+        for bit in Self::CRT_POW2_PACK_BITS..128 {
             b.gates[Self::BIAS_MOD29_WORD * 128 + bit] = Gate::Linear(vec![]);
         }
 
@@ -2515,12 +2791,15 @@ impl Fp64SlotDotTable {
             for m in 0..15 {
                 let k0 = 2 * m;
                 let k1 = 2 * m + 1;
-                let w_prod = Self::mul_fermat(&mut b, &wf[k0], &wf[k1], df);
+                let (wp0, wp1, wp_fix) = Self::mul_fermat_csa2(&mut b, &wf[k0], &wf[k1], df);
+                let neg_wp_fix = (m_val - (wp_fix % m_val)) % m_val;
                 for r in 0..4 {
-                    let s0 = b.add_with_carry(&wf[k0], &wgt_f[r][k1]);
-                    let s1 = b.add_with_carry(&wf[k1], &wgt_f[r][k0]);
+                    let s0 = Self::add_mod_fermat_fold(&mut b, &wf[k0], &wgt_f[r][k1], df);
+                    let s1 = Self::add_mod_fermat_fold(&mut b, &wf[k1], &wgt_f[r][k0], df);
                     push_mul_fermat(&mut b, &mut cols[r], &mut fixed[r], &s0, &s1);
-                    push_neg_f(&mut b, &mut cols[r], &mut fixed[r], &w_prod);
+                    push_neg_f(&mut b, &mut cols[r], &mut fixed[r], &wp0);
+                    push_neg_f(&mut b, &mut cols[r], &mut fixed[r], &wp1);
+                    fixed[r] = (fixed[r] + neg_wp_fix) % m_val;
                 }
             }
             for r in 0..4 {
@@ -2593,11 +2872,12 @@ impl Fp64SlotDotTable {
 
     #[inline(always)]
     pub fn pack_4x29(v: [u64; 4]) -> u128 {
-        let m = (1u128 << 29) - 1;
+        let d = Self::CRT_POW2_BITS;
+        let m = (1u128 << d) - 1;
         ((v[0] as u128) & m)
-            | (((v[1] as u128) & m) << 29)
-            | (((v[2] as u128) & m) << 58)
-            | (((v[3] as u128) & m) << 87)
+            | (((v[1] as u128) & m) << d)
+            | (((v[2] as u128) & m) << (2 * d))
+            | (((v[3] as u128) & m) << (3 * d))
     }
 
     pub fn advice(
@@ -2679,12 +2959,12 @@ impl Fp64SlotDotTable {
             for (r, &val) in coords.iter().enumerate() {
                 let crt = wcrt.eval_crt_109(val);
                 let w_idx = Self::WGT_CRT_START + r * Self::M_WORDS + k;
-                for bit in 0..109 {
+                for bit in 0..Self::CRT_TOTAL_BITS {
                     z[w_idx * 128 + bit] = (crt >> bit) & 1 != 0;
                 }
             }
             let p29 = Self::pack_4x29(coords);
-            for bit in 0..116 {
+            for bit in 0..Self::CRT_POW2_PACK_BITS {
                 z[(Self::WGT_MOD29_START + k) * 128 + bit] = (p29 >> bit) & 1 != 0;
             }
         }
@@ -2700,12 +2980,12 @@ impl Fp64SlotDotTable {
         }
         for r in 0..4 {
             let crt = wcrt.eval_crt_109(bias[r]);
-            for bit in 0..109 {
+            for bit in 0..Self::CRT_TOTAL_BITS {
                 z[(Self::BIAS_CRT_START + r) * 128 + bit] = (crt >> bit) & 1 != 0;
             }
         }
         let b29 = Self::pack_4x29(bias);
-        for bit in 0..116 {
+        for bit in 0..Self::CRT_POW2_PACK_BITS {
             z[Self::BIAS_MOD29_WORD * 128 + bit] = (b29 >> bit) & 1 != 0;
         }
         for r in 0..4 {
@@ -2748,14 +3028,14 @@ impl WeightCrtTable {
         }
         let x: Vec<Expr> = (0..64).map(|bit| vec![bit]).collect();
         b.canonical_fp64(&x);
-        let mut crt_bits = Vec::with_capacity(109);
+        let mut crt_bits = Vec::with_capacity(Fp64SlotDotTable::CRT_TOTAL_BITS);
         for d in Fp64SlotDotTable::CRT_MERSENNE_D {
             crt_bits.extend(Fp64SlotDotTable::fold_mod_mersenne(&mut b, &x, d));
         }
         for df in Fp64SlotDotTable::CRT_FERMAT_D {
             crt_bits.extend(Fp64SlotDotTable::fold_mod_fermat(&mut b, &x, df));
         }
-        assert_eq!(crt_bits.len(), 109);
+        assert_eq!(crt_bits.len(), Fp64SlotDotTable::CRT_TOTAL_BITS);
         while b.gates.len() % 128 != 0 {
             b.push(Gate::Linear(vec![]));
         }
@@ -2763,7 +3043,7 @@ impl WeightCrtTable {
         for expr in crt_bits {
             b.push(Gate::Linear(expr));
         }
-        for _ in 109..128 {
+        for _ in Fp64SlotDotTable::CRT_TOTAL_BITS..128 {
             b.push(Gate::Linear(vec![]));
         }
         (b, out_word)
@@ -2801,7 +3081,7 @@ impl WeightCrtTable {
             out |= u128::from(res) << bit_off;
             bit_off += (df + 1) as u32;
         }
-        debug_assert_eq!(bit_off, 109);
+        debug_assert_eq!(bit_off, Fp64SlotDotTable::CRT_TOTAL_BITS as u32);
         out
     }
 
@@ -2813,7 +3093,7 @@ impl WeightCrtTable {
         self.table.fill(&mut z);
         let base = self.out_word * 128;
         let mut out = 0u128;
-        for bit in 0..109 {
+        for bit in 0..Fp64SlotDotTable::CRT_TOTAL_BITS {
             if z[base + bit] {
                 out |= 1u128 << bit;
             }
@@ -2849,12 +3129,13 @@ impl Pack4x29Table {
 
     pub fn builder() -> BooleanBuilder {
         let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        let d = Fp64SlotDotTable::CRT_POW2_BITS;
         for r in 0..4 {
-            for bit in 0..29 {
-                b.gates[4 * 128 + r * 29 + bit] = Gate::Linear(vec![r * 128 + bit]);
+            for bit in 0..d {
+                b.gates[4 * 128 + r * d + bit] = Gate::Linear(vec![r * 128 + bit]);
             }
         }
-        for bit in 116..128 {
+        for bit in Fp64SlotDotTable::CRT_POW2_PACK_BITS..128 {
             b.gates[4 * 128 + bit] = Gate::Linear(vec![]);
         }
         b
@@ -4475,7 +4756,7 @@ pub struct GolombStepTable {
 
 impl GolombStepTable {
     pub const K_CONT: usize = 48;
-    pub const INITIAL_BITS: usize = 4 * 128;
+    pub const INITIAL_BITS: usize = 5 * 128;
 
     pub fn io_schema() -> Vec<IoWord> {
         vec![
@@ -4483,7 +4764,21 @@ impl GolombStepTable {
             IoWord::input(1),
             IoWord::output(2),
             IoWord::output(3),
+            IoWord::output(4),
         ]
+    }
+
+    #[inline(always)]
+    pub fn pack_chain_out(
+        bit_pos_out: u8,
+        q_acc_out: u8,
+        is_active: bool,
+        word_adv: bool,
+        is_cont_out: bool,
+    ) -> (u64, u64) {
+        let next_st_in = Self::pack_state_in(bit_pos_out, q_acc_out, is_active);
+        let flags = u64::from(word_adv) | (u64::from(is_cont_out) << 1);
+        (next_st_in, flags)
     }
 
     #[inline(always)]
@@ -4820,6 +5115,38 @@ impl GolombStepTable {
         for bit in 30..128 {
             b.gates[384 + bit] = Gate::Linear(vec![]);
         }
+
+        // 8. Word 4 outputs: lo = next_state_in (matches Word 1 lo format),
+        //    hi = word_adv | (is_cont_out << 1)
+        for i in 0..6 {
+            let w_out = vec![512 + i];
+            let chk = b.xor(&bit_pos_out[i], &w_out);
+            b.zero(chk);
+        }
+        for i in 0..8 {
+            let w_out = vec![512 + 6 + i];
+            let chk = b.xor(&q_acc_out[i], &w_out);
+            b.zero(chk);
+        }
+        {
+            let w14 = vec![512 + 14];
+            let c14 = b.xor(&is_active, &w14);
+            b.zero(c14);
+        }
+        for bit in 15..64 {
+            b.gates[512 + bit] = Gate::Linear(vec![]);
+        }
+        {
+            let wa = vec![512 + 64];
+            let ca = b.xor(&word_adv, &wa);
+            b.zero(ca);
+            let wc = vec![512 + 65];
+            let cc = b.xor(&is_cont_out, &wc);
+            b.zero(cc);
+        }
+        for bit in 66..128 {
+            b.gates[512 + bit] = Gate::Linear(vec![]);
+        }
         b
     }
 
@@ -4841,6 +5168,12 @@ impl GolombStepTable {
         let st_in = Self::pack_state_in(bit_pos, q_acc, is_active);
         let (z_fp64, acc_l2_out, st_out) =
             Self::advice(w0, w1, bit_pos, q_acc, is_active, acc_l2_in);
+        let bit_pos_out = (st_out & 63) as u8;
+        let q_acc_out = ((st_out >> 6) & 0xff) as u8;
+        let is_cont_out = ((st_out >> 15) & 1) != 0;
+        let word_adv = ((st_out >> 17) & 1) != 0;
+        let (next_st_in, chain_flags) =
+            Self::pack_chain_out(bit_pos_out, q_acc_out, is_active, word_adv, is_cont_out);
         let mut z = vec![false; self.table.r1cs.k()];
         for b in 0..64 {
             z[b] = (w0 >> b) & 1 != 0;
@@ -4850,6 +5183,8 @@ impl GolombStepTable {
             z[256 + b] = (z_fp64 >> b) & 1 != 0;
             z[320 + b] = (acc_l2_out >> b) & 1 != 0;
             z[384 + b] = (st_out >> b) & 1 != 0;
+            z[512 + b] = (next_st_in >> b) & 1 != 0;
+            z[576 + b] = (chain_flags >> b) & 1 != 0;
         }
         self.table.fill(&mut z);
         z
@@ -4857,6 +5192,369 @@ impl GolombStepTable {
 }
 
 impl Default for GolombStepTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// 11. Select256Table: full 256-bit (2x F128) conditional mux (cond ? a : b)
+//     Works on arbitrary 128-bit values (raw BLAKE3 CVs, u64 pairs, etc.).
+// ============================================================================
+
+pub struct Select256Table {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl Select256Table {
+    pub const INITIAL_BITS: usize = 7 * 128;
+
+    pub fn io_schema() -> Vec<IoWord> {
+        vec![
+            IoWord::input(0),  // cond (bit 0 in {0, 1}; bits 1..128 constrained to 0)
+            IoWord::input(1),  // a0
+            IoWord::input(2),  // a1
+            IoWord::input(3),  // b0
+            IoWord::input(4),  // b1
+            IoWord::output(5), // out0 = cond ? a0 : b0
+            IoWord::output(6), // out1 = cond ? a1 : b1
+        ]
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        let cond = vec![0usize];
+        for bit in 1..128 {
+            b.gates[bit] = Gate::Linear(vec![]);
+        }
+        for word in 0..2usize {
+            let a_base = (1 + word) * 128;
+            let b_base = (3 + word) * 128;
+            let o_base = (5 + word) * 128;
+            for bit in 0..128 {
+                let av = vec![a_base + bit];
+                let bv = vec![b_base + bit];
+                let diff = b.xor(&av, &bv);
+                let sel = b.and(&cond, &diff);
+                let out_expr = b.xor(&bv, &sel);
+                let ow = vec![o_base + bit];
+                let chk = b.xor(&out_expr, &ow);
+                b.zero(chk);
+            }
+        }
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+
+    pub fn witness(&self, cond: bool, a0: u128, a1: u128, b0: u128, b1: u128) -> Vec<bool> {
+        let out0 = if cond { a0 } else { b0 };
+        let out1 = if cond { a1 } else { b1 };
+        let mut z = vec![false; self.table.r1cs.k()];
+        z[0] = cond;
+        for bit in 0..128 {
+            z[128 + bit] = (a0 >> bit) & 1 != 0;
+            z[256 + bit] = (a1 >> bit) & 1 != 0;
+            z[384 + bit] = (b0 >> bit) & 1 != 0;
+            z[512 + bit] = (b1 >> bit) & 1 != 0;
+            z[640 + bit] = (out0 >> bit) & 1 != 0;
+            z[768 + bit] = (out1 >> bit) & 1 != 0;
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for Select256Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// 12. SparseToDense64Table: maps up to 48 sparse (pos in 0..256, sign, pm2)
+//     entries into 64 canonical Fp64 dense coefficients for one 64-coord block.
+// ============================================================================
+
+pub struct SparseToDense64Table {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl SparseToDense64Table {
+    pub const MAX_W: usize = 48;
+    pub const NUM_IN_WORDS: usize = 6;
+    pub const OUT_WORD_START: usize = 6;
+    pub const NUM_IO_WORDS: usize = 6 + 64;
+    pub const INITIAL_BITS: usize = Self::NUM_IO_WORDS * 128;
+
+    pub fn io_schema() -> Vec<IoWord> {
+        let mut v = Vec::with_capacity(Self::NUM_IO_WORDS);
+        for i in 0..Self::NUM_IN_WORDS {
+            v.push(IoWord::input(i));
+        }
+        for i in 0..64 {
+            v.push(IoWord::output(Self::OUT_WORD_START + i));
+        }
+        v
+    }
+
+    /// Pack 48 byte positions (each < 256) into 8 `u64`s (6 bytes = 48 bits per `u64`).
+    pub fn pack_positions(positions: &[u8]) -> [u64; 8] {
+        let mut out = [0u64; 8];
+        for (t, &p) in positions.iter().take(Self::MAX_W).enumerate() {
+            out[t / 6] |= u64::from(p) << (8 * (t % 6));
+        }
+        out
+    }
+
+    pub fn advice(
+        pos_u64: [u64; 8],
+        signs: u64,
+        active_mask: u64,
+        pm2_mask: u64,
+        block_idx: u8,
+    ) -> [u64; 64] {
+        let mut hit_pm1 = [false; 64];
+        let mut hit_pm2 = [false; 64];
+        let mut hit_neg = [false; 64];
+        for t in 0..Self::MAX_W {
+            if ((active_mask >> t) & 1) == 0 {
+                continue;
+            }
+            let pos = ((pos_u64[t / 6] >> (8 * (t % 6))) & 0xff) as usize;
+            if (pos >> 6) != (block_idx as usize) {
+                continue;
+            }
+            let j = pos & 63;
+            let is_pm2 = ((pm2_mask >> t) & 1) != 0;
+            let is_neg = ((signs >> t) & 1) != 0;
+            if is_pm2 {
+                hit_pm2[j] ^= true;
+            } else {
+                hit_pm1[j] ^= true;
+            }
+            if is_neg {
+                hit_neg[j] ^= true;
+            }
+        }
+        let mut out = [0u64; 64];
+        for j in 0..64 {
+            out[j] = match (hit_pm1[j], hit_pm2[j], hit_neg[j]) {
+                (false, false, false) => 0,
+                (true, false, false) => 1,
+                (false, true, false) => 2,
+                (true, false, true) => FP64_MODULUS - 1,
+                (false, true, true) => FP64_MODULUS - 2,
+                _ => {
+                    // Boolean formula evaluation for general (pm1, pm2, neg):
+                    let pm1_neg = hit_pm1[j] && hit_neg[j];
+                    let pm2_neg = hit_pm2[j] && hit_neg[j];
+                    let pm1_pos = hit_pm1[j] ^ pm1_neg;
+                    let b0 = pm1_pos ^ pm2_neg;
+                    let b1 = hit_pm2[j];
+                    let b2 = pm1_neg;
+                    let mut v = if hit_neg[j] { !0x3Fu64 } else { 0u64 };
+                    if b0 { v |= 1; }
+                    if b1 { v |= 2; }
+                    if b2 { v |= 4; }
+                    v
+                }
+            };
+        }
+        out
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        let one = b.one();
+
+        // Unused top 16 bits in each 64-bit half of Words 0..3
+        for w in 0..4usize {
+            for half in 0..2usize {
+                let base = w * 128 + half * 64;
+                for bit in 48..64 {
+                    b.gates[base + bit] = Gate::Linear(vec![]);
+                }
+            }
+        }
+        // Word 4: lo = signs (48b), hi = active_mask (48b)
+        for bit in 48..64 {
+            b.gates[4 * 128 + bit] = Gate::Linear(vec![]);
+            b.gates[4 * 128 + 64 + bit] = Gate::Linear(vec![]);
+        }
+        // Word 5: lo = pm2_mask (48b), hi = block_idx (2b)
+        for bit in 48..64 {
+            b.gates[5 * 128 + bit] = Gate::Linear(vec![]);
+        }
+        for bit in 2..64 {
+            b.gates[5 * 128 + 64 + bit] = Gate::Linear(vec![]);
+        }
+        let blk0 = vec![5 * 128 + 64];
+        let blk1 = vec![5 * 128 + 65];
+
+        let mut acc_pm1: Vec<Vec<Expr>> = vec![Vec::new(); 64];
+        let mut acc_pm2: Vec<Vec<Expr>> = vec![Vec::new(); 64];
+        let mut acc_neg: Vec<Vec<Expr>> = vec![Vec::new(); 64];
+
+        for t in 0..Self::MAX_W {
+            let chunk = t / 6;
+            let sub = t % 6;
+            let p_base = (chunk / 2) * 128 + (chunk % 2) * 64 + sub * 8;
+            let p: [Expr; 8] = std::array::from_fn(|bit| vec![p_base + bit]);
+            let sign_t = vec![4 * 128 + t];
+            let act_t = vec![4 * 128 + 64 + t];
+            let pm2_t = vec![5 * 128 + t];
+
+            // in_block_t = act_t & (p[6] == blk0) & (p[7] == blk1)
+            let d6 = b.xor(&p[6], &blk0);
+            let eq6 = b.xor(&d6, &one);
+            let d7 = b.xor(&p[7], &blk1);
+            let eq7 = b.xor(&d7, &one);
+            let eq67 = b.and(&eq6, &eq7);
+            let in_blk = b.and(&act_t, &eq67);
+
+            // Decode p[0..3] -> lo_oh[0..8]
+            let np0 = b.xor(&p[0], &one);
+            let np1 = b.xor(&p[1], &one);
+            let np2 = b.xor(&p[2], &one);
+            let lo00 = b.and(&np0, &np1);
+            let lo10 = b.and(&p[0], &np1);
+            let lo01 = b.and(&np0, &p[1]);
+            let lo11 = b.and(&p[0], &p[1]);
+            let lo_oh = [
+                b.and(&lo00, &np2),
+                b.and(&lo10, &np2),
+                b.and(&lo01, &np2),
+                b.and(&lo11, &np2),
+                b.and(&lo00, &p[2]),
+                b.and(&lo10, &p[2]),
+                b.and(&lo01, &p[2]),
+                b.and(&lo11, &p[2]),
+            ];
+
+            // Decode p[3..6] gated by in_blk -> hi_oh[0..8]
+            let np3 = b.xor(&p[3], &one);
+            let np4 = b.xor(&p[4], &one);
+            let np5 = b.xor(&p[5], &one);
+            let hi00 = b.and(&np3, &np4);
+            let hi10 = b.and(&p[3], &np4);
+            let hi01 = b.and(&np3, &p[4]);
+            let hi11 = b.and(&p[3], &p[4]);
+            let hi_g0 = b.and(&in_blk, &np5);
+            let hi_g1 = b.and(&in_blk, &p[5]);
+            let hi_oh = [
+                b.and(&hi00, &hi_g0),
+                b.and(&hi10, &hi_g0),
+                b.and(&hi01, &hi_g0),
+                b.and(&hi11, &hi_g0),
+                b.and(&hi00, &hi_g1),
+                b.and(&hi10, &hi_g1),
+                b.and(&hi01, &hi_g1),
+                b.and(&hi11, &hi_g1),
+            ];
+
+            for hi in 0..8usize {
+                for lo in 0..8usize {
+                    let j = hi * 8 + lo;
+                    let oh = b.and(&hi_oh[hi], &lo_oh[lo]);
+                    let m2 = b.and(&oh, &pm2_t);
+                    let m1 = b.xor(&oh, &m2);
+                    let ng = b.and(&oh, &sign_t);
+                    acc_pm1[j].push(m1);
+                    acc_pm2[j].push(m2);
+                    acc_neg[j].push(ng);
+                }
+            }
+        }
+
+        let xor_reduce = |b: &mut BooleanBuilder, list: Vec<Expr>| -> Expr {
+            let mut acc = vec![];
+            for e in list {
+                acc = b.xor(&acc, &e);
+            }
+            b.materialize(vec![acc], 16).pop().unwrap()
+        };
+
+        for j in 0..64usize {
+            let pm1 = xor_reduce(&mut b, std::mem::take(&mut acc_pm1[j]));
+            let pm2 = xor_reduce(&mut b, std::mem::take(&mut acc_pm2[j]));
+            let neg = xor_reduce(&mut b, std::mem::take(&mut acc_neg[j]));
+            let pm1_neg = b.and(&pm1, &neg);
+            let pm2_neg = b.and(&pm2, &neg);
+            let pm1_pos = b.xor(&pm1, &pm1_neg);
+            let bit0 = b.xor(&pm1_pos, &pm2_neg);
+            let bit1 = pm2;
+            let bit2 = pm1_neg;
+
+            let out_base = (Self::OUT_WORD_START + j) * 128;
+            let c0 = b.xor(&bit0, &vec![out_base]);
+            b.zero(c0);
+            let c1 = b.xor(&bit1, &vec![out_base + 1]);
+            b.zero(c1);
+            let c2 = b.xor(&bit2, &vec![out_base + 2]);
+            b.zero(c2);
+            for bit in 3..6 {
+                b.gates[out_base + bit] = Gate::Linear(vec![]);
+            }
+            for bit in 6..64 {
+                let c = b.xor(&neg, &vec![out_base + bit]);
+                b.zero(c);
+            }
+            for bit in 64..128 {
+                b.gates[out_base + bit] = Gate::Linear(vec![]);
+            }
+        }
+
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+
+    pub fn witness(
+        &self,
+        pos_u64: [u64; 8],
+        signs: u64,
+        active_mask: u64,
+        pm2_mask: u64,
+        block_idx: u8,
+    ) -> Vec<bool> {
+        let dense = Self::advice(pos_u64, signs, active_mask, pm2_mask, block_idx);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for chunk in 0..8usize {
+            let base = (chunk / 2) * 128 + (chunk % 2) * 64;
+            for bit in 0..48 {
+                z[base + bit] = (pos_u64[chunk] >> bit) & 1 != 0;
+            }
+        }
+        for bit in 0..48 {
+            z[4 * 128 + bit] = (signs >> bit) & 1 != 0;
+            z[4 * 128 + 64 + bit] = (active_mask >> bit) & 1 != 0;
+            z[5 * 128 + bit] = (pm2_mask >> bit) & 1 != 0;
+        }
+        z[5 * 128 + 64] = (block_idx & 1) != 0;
+        z[5 * 128 + 65] = ((block_idx >> 1) & 1) != 0;
+        for j in 0..64 {
+            let base = (Self::OUT_WORD_START + j) * 128;
+            for bit in 0..64 {
+                z[base + bit] = (dense[j] >> bit) & 1 != 0;
+            }
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for SparseToDense64Table {
     fn default() -> Self {
         Self::new()
     }
@@ -4900,5 +5598,49 @@ mod tests {
             let exact = t.eval_crt_109_table_ref(x);
             assert_eq!(fast, exact, "mismatch for x={x}");
         }
+    }
+
+    #[test]
+    fn test_select256_and_sparse_to_dense64_tables() {
+        let sel = Select256Table::new();
+        for cond in [false, true] {
+            let w = sel.witness(
+                cond,
+                0xdead_beef_cafe_babe_0123_4567_89ab_cdefu128,
+                0xffff_ffff_ffff_ffff_0000_0000_0000_0001u128,
+                0x1111_2222_3333_4444_5555_6666_7777_8888u128,
+                0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000u128,
+            );
+            assert!(sel.table.satisfies(&w), "Select256 failed cond={cond}");
+        }
+        let s2d = SparseToDense64Table::new();
+        let positions: Vec<u8> = vec![0, 5, 63, 64, 127, 130, 255, 7, 12, 65, 200];
+        let pos_u64 = SparseToDense64Table::pack_positions(&positions);
+        let active_mask = (1u64 << positions.len()) - 1;
+        let pm2_mask = ((1u64 << positions.len()) - 1) ^ ((1u64 << 7) - 1);
+        let signs = 0b101_0101_0101u64;
+        for blk in 0..4u8 {
+            let w = s2d.witness(pos_u64, signs, active_mask, pm2_mask, blk);
+            assert!(s2d.table.satisfies(&w), "SparseToDense64 failed blk={blk}");
+            let out = SparseToDense64Table::advice(pos_u64, signs, active_mask, pm2_mask, blk);
+            for (t, &p) in positions.iter().enumerate() {
+                if p >> 6 == blk {
+                    let is_pm2 = ((pm2_mask >> t) & 1) != 0;
+                    let is_neg = ((signs >> t) & 1) != 0;
+                    let exp = match (is_pm2, is_neg) {
+                        (false, false) => 1,
+                        (true, false) => 2,
+                        (false, true) => FP64_MODULUS - 1,
+                        (true, true) => FP64_MODULUS - 2,
+                    };
+                    assert_eq!(out[(p & 63) as usize], exp);
+                }
+            }
+        }
+        eprintln!(
+            "Select256 gates={} | SparseToDense64 gates={}",
+            sel.table.gates.len(),
+            s2d.table.gates.len()
+        );
     }
 }
