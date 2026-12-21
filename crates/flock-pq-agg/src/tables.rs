@@ -1402,15 +1402,17 @@ pub fn fill_zab_dense_from_program(
         first += task_live;
     }
 
-    let part_cols = |buf: &mut [F128]| -> Vec<Vec<&mut [F128]>> {
-        let mut cols: Vec<&mut [F128]> = buf.chunks_exact_mut(n_t).collect();
-        let mut parts: Vec<Vec<&mut [F128]>> = (0..ranges.len())
+    fn part_cols<'a>(
+        buf: &'a mut [F128],
+        ranges: &[(usize, usize, usize)],
+        real_used_words: usize,
+    ) -> Vec<Vec<&'a mut [F128]>> {
+        let mut parts: Vec<Vec<&'a mut [F128]>> = (0..ranges.len())
             .map(|_| Vec::with_capacity(real_used_words))
             .collect();
-        for col in cols.iter_mut() {
-            let mut rest = &mut **col;
+        for mut rest in buf.chunks_exact_mut(ranges.last().map_or(0, |r| r.2)) {
             let mut cursor = 0usize;
-            for (part, &(r_first, _, r_end)) in parts.iter_mut().zip(&ranges) {
+            for (part, &(r_first, _, r_end)) in parts.iter_mut().zip(ranges) {
                 let (_, tail) = rest.split_at_mut(r_first - cursor);
                 let (slice, tail) = tail.split_at_mut(r_end - r_first);
                 part.push(slice);
@@ -1419,11 +1421,11 @@ pub fn fill_zab_dense_from_program(
             }
         }
         parts
-    };
+    }
 
-    let z_parts = part_cols(q_slot);
-    let a_parts = part_cols(a_slot);
-    let b_parts = part_cols(b_slot);
+    let z_parts = part_cols(q_slot, &ranges, real_used_words);
+    let a_parts = part_cols(a_slot, &ranges, real_used_words);
+    let b_parts = part_cols(b_slot, &ranges, real_used_words);
 
     z_parts
         .into_par_iter()
