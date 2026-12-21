@@ -74,6 +74,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "akita-cuda-backend"
+version = "0.1.0"
+dependencies = [
+ "akita-algebra",
+ "akita-challenges",
+ "akita-config",
+ "akita-cpu-backend",
+ "akita-error",
+ "akita-params",
+ "akita-pcs",
+ "akita-prover",
+ "akita-serialization",
+ "akita-setup",
+ "akita-sumcheck",
+ "akita-transcript",
+ "akita-types",
+ "akita-verifier",
+ "blake3",
+ "cc",
+ "fluxe-batch-statement",
+ "jolt-field",
+ "jolt-poly",
+ "libc",
+ "pq-ring",
+ "pq-wire",
+ "rayon",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "akita-error"
 version = "0.1.0"
 dependencies = [
@@ -1008,6 +1039,7 @@ dependencies = [
  "akita-algebra",
  "akita-config",
  "akita-cpu-backend",
+ "akita-cuda-backend",
  "akita-error",
  "akita-params",
  "akita-pcs",

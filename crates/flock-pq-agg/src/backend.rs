@@ -219,7 +219,7 @@ fn stage_bits_u128(
     }
 }
 
-fn program_for_kind(tables: &PqTables, kind: TableKind) -> (&GateProgram, usize, usize) {
+pub(crate) fn program_for_kind(tables: &PqTables, kind: TableKind) -> (&GateProgram, usize, usize) {
     match kind {
         TableKind::TernaryFsDerive => (
             &tables.ternary.program,
@@ -300,7 +300,7 @@ fn program_for_kind(tables: &PqTables, kind: TableKind) -> (&GateProgram, usize,
     }
 }
 
-fn stage_rows_for_kind(
+pub(crate) fn stage_rows_for_kind(
     tables: &PqTables,
     trace: &PqTrace,
     kind: TableKind,

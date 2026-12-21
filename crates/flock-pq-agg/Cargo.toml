@@ -8,6 +8,7 @@ description = "Stage-B typed boolean tables, akita-verifier circuit, and W_w cou
 [features]
 default = []
 gpu = ["flock-cuda-ffi/gpu"]
+cuda-e2e = ["gpu", "fluxe-stage-a-prover/cuda"]
 
 [dependencies]
 flock-core = { path = "../flock-core" }
