@@ -102,13 +102,16 @@ fn test_stage_b_real_stage_a_prove_and_verify_cpu_n64() {
     }
 
     // Verifier-side rebuild must reproduce exactly the prover's circuit shape & public values.
-    let vprep = rebuild_verifier_circuit(&tables, &st).unwrap();
-    assert_eq!(vprep.counts, prepared.counts, "verifier rebuild: table counts differ");
-    assert_eq!(vprep.trace.public_values, prepared.trace.public_values, "public values differ");
-    assert_eq!(vprep.trace.fixed_public, prepared.trace.fixed_public, "fixed publics differ");
-    assert_eq!(vprep.circuit.wires(), prepared.circuit.wires(), "copy-constraint wiring differs");
+    {
+        let vprep = rebuild_verifier_circuit(&tables, &st).unwrap();
+        assert_eq!(vprep.counts, prepared.counts, "verifier rebuild: table counts differ");
+        assert_eq!(vprep.trace.public_values, prepared.trace.public_values, "public values differ");
+        assert_eq!(vprep.trace.fixed_public, prepared.trace.fixed_public, "fixed publics differ");
+        assert_eq!(vprep.circuit.wires(), prepared.circuit.wires(), "copy-constraint wiring differs");
+    }
 
     let (bundle, timing) = prove_cpu(&tables, &prepared);
+    drop(prepared);
     let (_, vt) = verify_stage_b(&tables, &st, &bundle).expect("honest Stage-B proof must verify");
     println!(
         "[N={n}] prove={:.1}ms (pack {:.1}ms) verify: rebuild={:.1}ms flock={:.1}ms",
@@ -132,8 +135,10 @@ fn test_cross_system_coupling_fault_injection() {
     let st2 = statement(&prover, &matrices, &b2);
 
     // 1. Honest B1 proof verifies.
-    let prep_b1 = PreparedStageB::compile(&tables, build_stage_b_trace(&b1.slots, &st1, BuildMode::Honest));
-    let (bundle_b1, _) = prove_cpu(&tables, &prep_b1);
+    let (bundle_b1, _) = {
+        let prep_b1 = PreparedStageB::compile(&tables, build_stage_b_trace(&b1.slots, &st1, BuildMode::Honest));
+        prove_cpu(&tables, &prep_b1)
+    };
     verify_stage_b(&tables, &st1, &bundle_b1).expect("honest B1 must verify");
 
     // 2. Valid Stage-A proof of B1 + valid BLAKE3 transcripts (slots) of B2: a cheating prover
@@ -144,8 +149,10 @@ fn test_cross_system_coupling_fault_injection() {
         "[mixed] violations={} first={:?}",
         trace_mixed.violations, trace_mixed.first_violation
     );
-    let prep_mixed = PreparedStageB::compile(&tables, trace_mixed);
-    let (bundle_mixed, _) = prove_cpu(&tables, &prep_mixed);
+    let (bundle_mixed, _) = {
+        let prep_mixed = PreparedStageB::compile(&tables, trace_mixed);
+        prove_cpu(&tables, &prep_mixed)
+    };
     let r = verify_stage_b(&tables, &st1, &bundle_mixed);
     assert!(r.is_err(), "B1 Stage-A + B2 slots passed Stage-B verification!");
     println!("[mixed] rejected: {:?}", r.err().unwrap());
@@ -197,8 +204,10 @@ fn test_wbind_attack_modified_pub_rejected() {
     // (a) keep the honest public D: the WBIND chain over W' != D.
     let tr_a = build_stage_b_trace(&forged, &st1, BuildMode::Lenient);
     assert!(tr_a.violations > 0);
-    let prep_a = PreparedStageB::compile(&tables, tr_a);
-    let (bundle_a, _) = prove_cpu(&tables, &prep_a);
+    let (bundle_a, _) = {
+        let prep_a = PreparedStageB::compile(&tables, tr_a);
+        prove_cpu(&tables, &prep_a)
+    };
     assert!(verify_stage_b(&tables, &st1, &bundle_a).is_err(), "W' with honest D accepted");
 
     // (b) claim D' = D(W'): the verifier rebuilds with D' (session/ζ re-derived in-circuit);

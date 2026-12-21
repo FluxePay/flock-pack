@@ -562,6 +562,7 @@ pub(crate) struct TraceBuilder<'a> {
     /// Number of value-level constraint violations recorded in non-`Honest` modes.
     pub(crate) violations: usize,
     pub(crate) first_violation: Option<String>,
+    profile_last: [usize; NUM_TABLE_KINDS],
     pub(crate) wires: Vec<WireEntry>,
     uf_parent: Vec<u32>,
     const_cache: HashMap<F128, WireId>,
@@ -600,6 +601,7 @@ impl<'a> TraceBuilder<'a> {
             mode,
             violations: 0,
             first_violation: None,
+            profile_last: [0; NUM_TABLE_KINDS],
             wires: Vec::new(),
             uf_parent: Vec::new(),
             const_cache: HashMap::new(),
@@ -1073,6 +1075,59 @@ impl<'a> TraceBuilder<'a> {
         (z_w, acc_l2_out_w, st_out_w)
     }
 
+    /// Current row counts per `TableKind` (index = `TableKind as usize`).
+    pub(crate) fn row_counts(&self) -> [usize; NUM_TABLE_KINDS] {
+        [
+            self.blake3_rows.len(),
+            self.ternary_rows.len(),
+            self.slot_pack_rows.len(),
+            self.slot_dot_rows.len(),
+            self.tail_dot_rows.len(),
+            self.ext2_fold_rows.len(),
+            self.weight_crt_rows.len(),
+            self.pack_4x29_rows.len(),
+            self.mul_rows.len(),
+            self.add_sub_rows.len(),
+            self.keccak_rows.len(),
+            self.xor_rows.len(),
+            self.pair_pack_rows.len(),
+            self.word_check_rows.len(),
+            self.golomb_step_rows.len(),
+            self.ext2_mul_rows.len(),
+        ]
+    }
+
+    /// Size profiler (enabled with `PQ_PROFILE=1`): prints dense words added since the last call.
+    pub(crate) fn profile(&mut self, label: &str) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("PQ_PROFILE").is_some()) {
+            return;
+        }
+        static BITS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+        let bits = BITS.get_or_init(|| {
+            PqTables::new()
+                .raw_table_types()
+                .iter()
+                .map(|t| t.useful_bits.div_ceil(128))
+                .collect()
+        });
+        let now = self.row_counts();
+        let mut total = 0usize;
+        let mut parts = Vec::new();
+        for k in TableKind::ALL {
+            let d = now[k as usize] - self.profile_last[k as usize];
+            if d > 0 {
+                let w = d * bits[k as usize];
+                total += w;
+                parts.push((w, format!("{}:{}r/{:.1}Mw", k.name(), d, w as f64 / 1e6)));
+            }
+        }
+        parts.sort_by(|a, b| b.0.cmp(&a.0));
+        let s: Vec<String> = parts.into_iter().map(|p| p.1).collect();
+        eprintln!("[PQ_PROFILE] {label:<40} +{:.2}M words  {}", total as f64 / 1e6, s.join(" "));
+        self.profile_last = now;
+    }
+
     pub(crate) fn finish(mut self, num_slots: usize, mut extra_slot_dot_chunks: Vec<SlotDotChunkPrecomp>) -> PqTrace {
         let mut all_chunks = std::mem::take(&mut self.slot_dot_chunks);
         all_chunks.append(&mut extra_slot_dot_chunks);
@@ -1420,6 +1475,8 @@ pub fn build_stage_b_trace_with_wcrt(
             bias_mod29,
         }
     });
+    debug_assert!(tb.slot_dot_chunks.is_empty());
+    tb.slot_dot_chunks.extend_from_slice(&chunk_precomp);
 
     let tail_w1_nat: [[u64; 2]; 5] = std::array::from_fn(|t| {
         native_eq1[Fp64TailDotTable::TAIL_INDICES[t]].as_pair()
@@ -1436,6 +1493,7 @@ pub fn build_stage_b_trace_with_wcrt(
         tb.emit_pair_pack(eq_word_2[k][0], eq_word_2[k][1])
     });
 
+    tb.profile("stage-B setup (eq words, weights, tag)");
     let mut slot_evals_1: Vec<WireId> = Vec::with_capacity(n);
     let mut slot_evals_2: Vec<WireId> = Vec::with_capacity(n);
     let mut header_wires: Vec<WireId> = Vec::with_capacity(n);
@@ -1657,6 +1715,7 @@ pub fn build_stage_b_trace_with_wcrt(
         slot_evals_2.push(eval2);
     }
 
+    tb.profile("slots: FS+ternary+pack+WBIND+slotdot+tail");
     // WBIND chain: header blocks (8 header words per block), then assert chain == public D.
     for hdrs in header_wires.chunks(8) {
         let m: [WireId; 4] = std::array::from_fn(|t| tb.emit_pair_pack(hdrs[2 * t], hdrs[2 * t + 1]));
@@ -1689,6 +1748,7 @@ pub fn build_stage_b_trace_with_wcrt(
     tb.assert_eq_public(cur1[0], y1_packed);
     tb.assert_eq_public(cur2[0], y2_packed);
 
+    tb.profile("WBIND headers + slot tree + link asserts");
     // Full in-circuit Stage-A verifier (batch sumchecks + LINK + Akita PCS).
     let proof = st.stage_a_proof;
     let out = verify_stage_a_sumchecks_circuit(
@@ -1703,6 +1763,7 @@ pub fn build_stage_b_trace_with_wcrt(
         y2_pub,
         &seed_wires,
     );
+    tb.profile("Stage-A batch sumchecks SC1..SC5 + LINK");
     let cursor = ks.proof_cursor;
     tb.soft_assert(cursor == proof.sumcheck_proof_bytes, || {
         format!("Stage-A sumcheck transcript length {cursor} != {}", proof.sumcheck_proof_bytes)
@@ -1733,6 +1794,7 @@ pub fn build_stage_b_trace_with_wcrt(
         )
     });
 
+    tb.profile("akita tail");
     let _ = (CHALLENGE_HAMMING_WEIGHT, SLOT_K_ACTIVE);
-    tb.finish(n, chunk_precomp.to_vec())
+    tb.finish(n, Vec::new())
 }

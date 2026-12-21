@@ -147,7 +147,7 @@ fn test_fp64_pseudo_mersenne_mul_soundness_and_stats() {
         |start_row, live, regs: &mut [Plane]| {
             let one_reg = tbl.program.input_regs[tbl.table.one] as usize;
             regs[one_reg] = Plane([u64::MAX; 4]);
-            let word_gates = [0usize, 64, 128, Fp64PseudoMersenneMulTable::QUOTIENT_BIT];
+            let word_gates = [0usize, 128, 256, Fp64PseudoMersenneMulTable::QUOTIENT_BIT];
             for r_off in 0..live {
                 let lane = r_off / 64;
                 let bp = r_off % 64;

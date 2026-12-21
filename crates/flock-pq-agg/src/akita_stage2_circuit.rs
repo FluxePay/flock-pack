@@ -501,7 +501,7 @@ pub(crate) fn eval_circuit_tensor_families_mode(
         let exp_nat = eval_boolean_pair_tensor_families::<FluxeExtField, false, false>(&l_nat, &r_nat, &f_nat).unwrap();
         let got_nat = to_fe(ctx.tb, total);
         if got_nat != exp_nat {
-            panic!("eval_circuit_tensor_families_mode mismatch! got={got_nat:?} exp={exp_nat:?} families={}", families.len());
+            ctx.tb.record_violation(format!("eval_circuit_tensor_families_mode mismatch! got={got_nat:?} exp={exp_nat:?} families={}", families.len()));
         }
     }
     total
@@ -1067,7 +1067,7 @@ pub(crate) fn eval_affine_digit_intervals_circuit(
         .unwrap();
         let got = to_fe(ctx.tb, out);
         if got != exp {
-            panic!("eval_affine_digit_intervals_circuit mismatch! got={got:?} exp={exp:?}");
+            ctx.tb.record_violation(format!("eval_affine_digit_intervals_circuit mismatch! got={got:?} exp={exp:?}"));
         }
     }
     out
@@ -1140,11 +1140,11 @@ pub(crate) fn verify_stage1_circuit(
             expected_output = ctx.add(expected_output, term);
         }
         if output_claim.val(ctx.tb) != expected_output.val(ctx.tb) {
-            panic!(
+            ctx.tb.record_violation(format!(
                 "[Stage1 L={level} stage={stage} b={b_radix} arities={arities:?} col_bits={col_bits} low={digit_range_low_vars}] product mismatch: out={:?} exp={:?}",
                 output_claim.val(ctx.tb),
                 expected_output.val(ctx.tb),
-            );
+            ));
         }
         ctx.assert_eq(output_claim, expected_output);
 
@@ -1251,11 +1251,11 @@ pub(crate) fn verify_stage1_circuit(
             let norm_part = ctx.mul(norm_merge, val_sq);
             let expected_out = ctx.add(range_part, norm_part);
             if out_claim.val(ctx.tb) != expected_out.val(ctx.tb) {
-                panic!(
+                ctx.tb.record_violation(format!(
                     "[Stage1 L={level} L2 b={b_radix} arities={arities:?}] L2 mismatch: out={:?} exp={:?}",
                     out_claim.val(ctx.tb),
                     expected_out.val(ctx.tb),
-                );
+                ));
             }
             ctx.assert_eq(out_claim, expected_out);
 
@@ -2679,7 +2679,7 @@ fn evaluate_direct_scan_lifted_circuit(
         for b in 0..required {
             let got = to_fe(ctx.tb, ring_weights[b]);
             if got != rw_nat[b] {
-                panic!("ring_weights mismatch at b={b}/{required}: got={got:?} nat={:?}", rw_nat[b]);
+                ctx.tb.record_violation(format!("ring_weights mismatch at b={b}/{required}: got={got:?} nat={:?}", rw_nat[b]));
             }
         }
         eprintln!("[debug] ring_weights[0..{required}] MATCHED rw_nat 100%!");
@@ -2713,7 +2713,7 @@ fn evaluate_direct_scan_lifted_circuit(
         }
         let got_dot0 = to_fe(ctx.tb, dots[0].0);
         if got_dot0 != exp_dot0 {
-            panic!("dot_many_x_shared_weights MISMATCH on col 0! got={got_dot0:?} exp={exp_dot0:?}");
+            ctx.tb.record_violation(format!("dot_many_x_shared_weights MISMATCH on col 0! got={got_dot0:?} exp={exp_dot0:?}"));
         }
         eprintln!("[debug] dot_many col 0 MATCHED naive dot 100%!");
     }

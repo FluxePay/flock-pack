@@ -1191,6 +1191,7 @@ fn verify_terminal_suffix_circuit(
 
     let mut t_term = std::time::Instant::now();
     eprintln!("[terminal L={level}] enter wires={}", ctx.tb.wires.len());
+    ctx.tb.profile("akita terminal: enter");
     let opening_batch = OpeningClaimsLayout::new(opening_point.len(), 1).unwrap();
     let eor = verify_eor_circuit(ctx, level, &[opening_point], &[opening_eval], &opening_batch);
     let eor_final_claim = eor.final_claims[0];
@@ -1240,6 +1241,7 @@ fn verify_terminal_suffix_circuit(
     assert_eq!(z_vals.len(), group.z_coords);
 
     eprintln!("[terminal] pre_golomb ms={} wires={}", t_term.elapsed().as_millis(), ctx.tb.wires.len());
+    ctx.tb.profile("akita terminal: pre_golomb");
     t_term = std::time::Instant::now();
     let rice_k = group.z_rice_low_bits;
     assert_eq!(rice_k, 8);
@@ -1260,7 +1262,16 @@ fn verify_terminal_suffix_circuit(
     let zero_w = ctx.tb.pub_const(F128::ZERO);
     let p_m1_w = ctx.tb.pub_const(F128::new(FP64_MODULUS - 1, 0));
     let mut bit_cursor = 0usize;
-    let mut state_in_w = zero_w;
+    // Golomb step schedule (bit positions / unary-run lengths) is STRUCTURAL: it is fixed by the
+    // public statement's terminal payload. Each `GolombStep` row gets its input state as a public
+    // constant and its output state is asserted equal to the expected constant, which pins every
+    // step's (bit_pos_out, q_acc_out, is_cont, emit_z, word_adv, step_bits) to that schedule. The
+    // window bits themselves are witness wires (absorbed into the transcript) and the table
+    // enforces that they decode consistently with the pinned schedule.
+    let zp_native: Vec<u64> = padded_z_bytes
+        .chunks_exact(8)
+        .map(|ch| u64::from_le_bytes(ch.try_into().unwrap()))
+        .collect();
     let mut acc_l2_in: u64 = 0;
     let mut acc_l2_w = zero_w;
     let mut z_fp64_wires = Vec::with_capacity(group.z_coords);
@@ -1276,6 +1287,10 @@ fn verify_terminal_suffix_circuit(
         while q >= crate::tables::GolombStepTable::K_CONT {
             let word_idx = bit_cursor / 64;
             let bit_pos = (bit_cursor % 64) as u8;
+            let state_in_w = ctx.tb.pub_const(F128::new(
+                crate::tables::GolombStepTable::pack_state_in(bit_pos, q_acc, true),
+                0,
+            ));
             let (_, next_l2_w, next_st_w) = ctx.tb.emit_golomb_step(
                 zp_u64_words[word_idx],
                 zp_u64_words[word_idx + 1],
@@ -1286,7 +1301,16 @@ fn verify_terminal_suffix_circuit(
                 state_in_w,
                 acc_l2_w,
             );
-            state_in_w = next_st_w;
+            let (_, _, exp_st) = crate::tables::GolombStepTable::advice(
+                zp_native[word_idx],
+                zp_native[word_idx + 1],
+                bit_pos,
+                q_acc,
+                true,
+                acc_l2_in,
+            );
+            let exp_st_w = ctx.tb.pub_const(F128::new(exp_st, 0));
+            ctx.tb.assert_eq_wires(next_st_w, exp_st_w);
             acc_l2_w = next_l2_w;
             bit_cursor += crate::tables::GolombStepTable::K_CONT;
             q -= crate::tables::GolombStepTable::K_CONT;
@@ -1294,6 +1318,10 @@ fn verify_terminal_suffix_circuit(
         }
         let word_idx = bit_cursor / 64;
         let bit_pos = (bit_cursor % 64) as u8;
+        let state_in_w = ctx.tb.pub_const(F128::new(
+            crate::tables::GolombStepTable::pack_state_in(bit_pos, q_acc, true),
+            0,
+        ));
         let (zw, next_l2_w, next_st_w) = ctx.tb.emit_golomb_step(
             zp_u64_words[word_idx],
             zp_u64_words[word_idx + 1],
@@ -1304,6 +1332,16 @@ fn verify_terminal_suffix_circuit(
             state_in_w,
             acc_l2_w,
         );
+        let (_, _, exp_st) = crate::tables::GolombStepTable::advice(
+            zp_native[word_idx],
+            zp_native[word_idx + 1],
+            bit_pos,
+            q_acc,
+            true,
+            acc_l2_in,
+        );
+        let exp_st_w = ctx.tb.pub_const(F128::new(exp_st, 0));
+        ctx.tb.assert_eq_wires(next_st_w, exp_st_w);
         let expected_fp64 = if z_i16 >= 0 {
             z_i16 as u64
         } else {
@@ -1311,7 +1349,6 @@ fn verify_terminal_suffix_circuit(
         };
         debug_assert_eq!(ctx.tb.wires[zw.0 as usize].val.lo, expected_fp64, "golomb z[{zi}]");
         acc_l2_in += u64::from(abs_v) * u64::from(abs_v);
-        state_in_w = next_st_w;
         acc_l2_w = next_l2_w;
         z_fp64_wires.push(zw);
         bit_cursor += q + 9;
@@ -1324,6 +1361,7 @@ fn verify_terminal_suffix_circuit(
     }
 
     eprintln!("[terminal] golomb ms={} wires={}", t_term.elapsed().as_millis(), ctx.tb.wires.len());
+    ctx.tb.profile("akita terminal: golomb");
     t_term = std::time::Instant::now();
     // 6. Consistency fold on e_sent + c_last * e_last == reduced(z)
     let (last_chal, sent_chals) = challenges.split_last().unwrap();
@@ -1444,6 +1482,7 @@ fn verify_terminal_suffix_circuit(
     let mut q_poly_rings = Vec::with_capacity(n_a);
 
     eprintln!("[terminal] e_last+setup_a ms={} wires={}", t_term.elapsed().as_millis(), ctx.tb.wires.len());
+    ctx.tb.profile("akita terminal: e_last+setup_a");
     t_term = std::time::Instant::now();
     // Native poly multiply helper mod p without reduction mod (X^64+1) to produce exact witness Q_row(X)
     let mut z_native_polys = vec![[0u64; 64]; n_a_cols];
@@ -1579,6 +1618,7 @@ fn verify_terminal_suffix_circuit(
     }
 
     eprintln!("[terminal] A*z ms={} wires={}", t_term.elapsed().as_millis(), ctx.tb.wires.len());
+    ctx.tb.profile("akita terminal: A*z");
     // 8. `verify_terminal_trace`:
     // `packed_inner` from `protocol_point[..5]` (`trace_inner_point_len = 5` for D=64, DEGREE=2),
     // embedded into `2 * 16` subfield slots `[low_0..15, high_0..15]`:
@@ -1598,10 +1638,12 @@ fn verify_terminal_suffix_circuit(
     let scaled_opening = ctx.mul(eor_final_factor, claim_opening);
     ctx.assert_eq(scaled_opening, eor_final_claim);
     eprintln!("[terminal] trace+assert ms={} wires={}", t_term.elapsed().as_millis(), ctx.tb.wires.len());
+    ctx.tb.profile("akita terminal: trace+assert");
 
     // 9. Exact EOF check on transcript!
     ctx.ks.check_eof(ctx.proof);
     eprintln!("[terminal] eof done wires={}", ctx.tb.wires.len());
+    ctx.tb.profile("akita terminal: eof");
 }
 
 // ---------------------------------------------------------------------------
@@ -1639,6 +1681,7 @@ fn verify_fold_level_circuit(
     reduction_final: Option<(Vec<CircuitExt2>, Vec<CircuitExt2>)>,
 ) -> SuffixCircuitState {
     let t_fold = std::time::Instant::now();
+    ctx.tb.profile(&format!("akita fold L{level} start (prev)"));
     let w0 = ctx.tb.wires.len();
     // `finalize_claims`: draw `row_coefficients` (`EvaluationBatch`) and `trace_claim_coefficients` (`TraceBatch`):
     let num_claims = opening_batch.num_total_polynomials();
@@ -1769,6 +1812,7 @@ fn verify_fold_level_circuit(
         phys_plan.as_ref(),
     );
 
+    ctx.tb.profile(&format!("akita fold L{level} stage1"));
     let w_s1 = ctx.tb.wires.len();
     let t_s2 = std::time::Instant::now();
     let trace_claim = if matches!(group_openings[0], OpeningMethodCircuit::Packing { .. }) {
@@ -1833,6 +1877,7 @@ fn verify_fold_level_circuit(
     });
 
     // 8. Validate Stage 2 Output Claim:
+    ctx.tb.profile(&format!("akita fold L{level} pre-rel"));
     let w_rel_0 = ctx.tb.wires.len();
     let t_rel = std::time::Instant::now();
     let rel_weight = evaluate_relation_matrix_circuit(
@@ -1849,6 +1894,7 @@ fn verify_fold_level_circuit(
         &group_openings,
         stage3.as_ref().map(|s| s.claim),
     );
+    ctx.tb.profile(&format!("akita fold L{level} relation"));
     let w_rel_1 = ctx.tb.wires.len();
     let dt_rel = t_rel.elapsed().as_millis();
     let t_open = std::time::Instant::now();
@@ -1885,6 +1931,7 @@ fn verify_fold_level_circuit(
         let tw_w = ctx.mul(w_eval, tw);
         (ctx.zero(), tw_w)
     };
+    ctx.tb.profile(&format!("akita fold L{level} opening"));
     let w_open_1 = ctx.tb.wires.len();
     let dt_open = t_open.elapsed().as_millis();
     let t_comp = std::time::Instant::now();
@@ -1906,6 +1953,7 @@ fn verify_fold_level_circuit(
     } else {
         ctx.zero()
     };
+    ctx.tb.profile(&format!("akita fold L{level} comp"));
     let w_comp_1 = ctx.tb.wires.len();
     let dt_comp = t_comp.elapsed().as_millis();
     let phys_l2_oracle = if s1.physical_l2_families.is_empty() {
@@ -1919,6 +1967,7 @@ fn verify_fold_level_circuit(
         );
         ctx.mul(w_eval, fw)
     };
+    ctx.tb.profile(&format!("akita fold L{level} l2"));
     let w_l2_1 = ctx.tb.wires.len();
     eprintln!(
         "[fold L={level} w_len={w_len} ng={}] tot_ms={} pre_w={} rel=({dt_rel}ms,+{}w) open=({dt_open}ms,+{}w) comp=({dt_comp}ms,+{}w) l2=+{}w",
@@ -2098,7 +2147,7 @@ fn verify_fold_level_circuit(
             let virt_nat = to_fe(ctx.tb, s1.batching_coeff) * eq_s1_nat * w_nat * (w_nat + one_nat);
             comp_nat_str = format!("bin_w={bin_w:?} nat_scan={nat_scan:?} virt_nat={virt_nat:?}{comp_nat_dbg}");
         }
-        panic!(
+        ctx.tb.record_violation(format!(
             "[L={level} s2 mismatch] s2_out={:?} exp={:?}\n  s2_in={:?} rel_claim={:?} range_img={:?} trace_claim={:?} l2_claim={:?}\n  w_eval={:?} virtual={:?} rel_w={:?} pack_w={:?} comp={:?} ({comp_nat_str}) trace_o={:?} l2_o={:?}",
             s2_output.val(ctx.tb),
             expected_s2.val(ctx.tb),
@@ -2114,7 +2163,7 @@ fn verify_fold_level_circuit(
             comp_oracle.val(ctx.tb),
             trace_oracle.val(ctx.tb),
             phys_l2_oracle.val(ctx.tb),
-        );
+        ));
     }
     ctx.assert_eq(s2_output, expected_s2);
 
