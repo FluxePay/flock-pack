@@ -122,6 +122,8 @@ pub(crate) struct AkitaCtx<'a, 'b> {
     pub(crate) proof: &'a [u8],
     pub(crate) gcursor: GrindingCursor<'a>,
     pub(crate) setup: &'a mut CachedSetupPages,
+    pub(crate) alpha_chal_cache:
+        std::collections::HashMap<(u32, u32, u32, usize), Vec<CircuitExt2>>,
 }
 
 impl<'a, 'b> AkitaCtx<'a, 'b> {
@@ -527,6 +529,9 @@ pub(crate) fn eq_pair_interval_sum(
 pub(crate) struct CircuitSparseChallenge {
     pub(crate) native: SparseChallenge,
     pub(crate) dense_wires: Vec<WireId>,
+    /// Packed ternary selector blocks (`d / 64` blocks × 4 `F128` words), output directly
+    /// by `SparseToDense64Table` for 20x cheaper evaluation via `FastBoolTernary64Table`.
+    pub(crate) sel_blocks: Vec<[WireId; 4]>,
 }
 
 fn binomial_u128(n: usize, k: usize) -> u128 {
@@ -555,18 +560,31 @@ fn mod_inv_u64(a: u64) -> u64 {
     acc
 }
 
-/// Computes `C(pos_w, k) mod p = (1/k!) * prod_{m=0..k-1} (pos_w - m)` in-circuit.
+/// Computes `C(pos_w, k) mod p` in-circuit in `O(1)` (`2` muls + `2` `FactLookup256` rows for `k >= 3`),
+/// assuming `k - 1 <= pos_w < 256` (guaranteed by strictly increasing `pos_0 < pos_1 < ... < d <= 256`,
+/// and enforced by `FactLookup256` constraining its input `< 256`).
 fn binomial_poly_circuit(tb: &mut TraceBuilder<'_>, pos_w: WireId, k: usize) -> WireId {
-    let mut prod = tb.pub_const(F128::ONE);
-    let mut fact = 1u64;
-    for m in 0..k {
-        let mw = tb.pub_const(F128::new(m as u64, 0));
-        let diff = tb.emit_add_sub(pos_w, mw, true);
-        prod = tb.emit_mul(prod, diff);
-        fact = fp64_mul(fact, (m + 1) as u64);
+    if k == 0 {
+        return tb.pub_const(F128::ONE);
     }
-    let inv_f = tb.pub_const(F128::new(mod_inv_u64(fact), 0));
-    tb.emit_mul(prod, inv_f)
+    if k == 1 {
+        return pos_w;
+    }
+    if k == 2 {
+        let one_w = tb.pub_const(F128::ONE);
+        let diff = tb.emit_add_sub(pos_w, one_w, true);
+        let prod = tb.emit_mul(pos_w, diff);
+        let inv2_w = tb.pub_const(F128::new(mod_inv_u64(2), 0));
+        return tb.emit_mul(prod, inv2_w);
+    }
+    let km1_w = tb.pub_const(F128::new((k - 1) as u64, 0));
+    let shifted = tb.emit_add_sub(pos_w, km1_w, true);
+    let (fact_p, _) = tb.emit_fact_lookup256(pos_w);
+    let (_, inv_fact_pmk) = tb.emit_fact_lookup256(shifted);
+    let prod = tb.emit_mul(fact_p, inv_fact_pmk);
+    let (fact_k, _) = crate::tables::FactLookup256Table::eval(k as u8);
+    let inv_k_w = tb.pub_const(F128::new(mod_inv_u64(fact_k), 0));
+    tb.emit_mul(prod, inv_k_w)
 }
 
 /// Extracts exact bit slices `(signs_w, rank_lo_w, rank_hi_w)` of candidate `cand_idx`
@@ -772,7 +790,7 @@ fn decode_candidate_to_dense(
     r_hi_w: WireId,
     positions: &[u32],
     gate_w_opt: Option<WireId>,
-) -> Vec<WireId> {
+) -> (Vec<WireId>, Vec<[WireId; 4]>) {
     let weight = a + b;
     assert_eq!(positions.len(), weight);
     assert!(weight <= crate::tables::SparseToDense64Table::MAX_W);
@@ -780,7 +798,6 @@ fn decode_candidate_to_dense(
 
     let zero_w = tb.pub_const(F128::ZERO);
     let one_w = tb.pub_const(F128::ONE);
-    let two_w = tb.pub_const(F128::new(2, 0));
     let pow32_w = tb.pub_const(F128::new(1u64 << 32, 0));
     let pow64_mod_w = tb.pub_const(F128::new(59, 0)); // 2^64 == 59 mod (2^64 - 59)
     let d_m1_w = tb.pub_const(F128::new((d - 1) as u64, 0));
@@ -830,13 +847,13 @@ fn decode_candidate_to_dense(
                 let lt_bit = u64::from((positions[r] as usize) < p);
                 let lt_w = tb.new_wire(F128::new(lt_bit, 0));
                 let (one_m_lt, raw_diff) = tb.emit_add_sub_pair(one_w, lt_w, true, pw, pos_wires[r], true);
-                let (chk_b, two_lt) = tb.emit_mul_pair(lt_w, one_m_lt, two_w, lt_w);
-                tb.assert_eq_wires(chk_b, zero_w);
+                let (two_lt, lt_sum_next) = tb.emit_add_sub_pair(lt_w, lt_w, false, lt_sum, lt_w, false);
                 let sgn = tb.emit_add_sub(two_lt, one_w, true);
-                let signed_diff = tb.emit_mul(sgn, raw_diff);
+                let (chk_b, signed_diff) = tb.emit_mul_pair(lt_w, one_m_lt, sgn, raw_diff);
+                tb.assert_eq_wires(chk_b, zero_w);
                 let diff_m1 = tb.emit_add_sub(signed_diff, one_w, true);
                 tb.emit_word_check(diff_m1, d_m1_w, 4);
-                lt_sum = tb.emit_add_sub(lt_sum, lt_w, false);
+                lt_sum = lt_sum_next;
             }
             tb.assert_eq_wires(lt_sum, sk_w);
 
@@ -862,17 +879,20 @@ fn decode_candidate_to_dense(
         tb.assert_eq_wires(rank_comb, rank_fp64);
     }
 
-    // 4. Pack `pos_wires[0..weight]` into 8 x 48-bit chunks (`4` `F128` words) and map to
-    //    `d` dense canonical `Fp64` wires via `SparseToDense64Table`!
+    // 4. Pack `pos_wires[0..weight]` into 8 x 48-bit chunks (`4` `F128` words) via shift-free
+    //    `F128TowerMul(byte, X^{8*s}, acc)` and map to `d` dense canonical `Fp64` wires via `SparseToDense64Table`!
     let mut pos_u64_wires = [zero_w; 8];
     for c in 0..8usize {
         let mut acc = zero_w;
         for s in 0..6usize {
             let idx = c * 6 + s;
             if idx < weight {
-                let sh = tb.pub_const(F128::new(1u64 << (8 * s), 0));
-                let term = tb.emit_mul(pos_wires[idx], sh);
-                acc = tb.emit_add_sub(acc, term, false);
+                if s == 0 {
+                    acc = pos_wires[idx];
+                } else {
+                    let sh = tb.pub_const(F128::new(1u64 << (8 * s), 0));
+                    acc = tb.emit_f128_fma(pos_wires[idx], sh, acc);
+                }
             }
         }
         pos_u64_wires[c] = acc;
@@ -885,12 +905,14 @@ fn decode_candidate_to_dense(
     let signs_active_w = tb.emit_pair_pack(signs_w, active_mask_w);
 
     let mut dense = Vec::with_capacity(d);
+    let mut sel_blocks = Vec::with_capacity(d / 64);
     for blk in 0..(d / 64) {
         let pm2_blk_w = tb.pub_const(F128::new(pm2_mask, blk as u64));
-        let chunk = tb.emit_sparse_to_dense64(pos_words, signs_active_w, pm2_blk_w);
+        let (chunk, sel_blk) = tb.emit_sparse_to_dense64(pos_words, signs_active_w, pm2_blk_w);
         dense.extend_from_slice(&chunk);
+        sel_blocks.push(sel_blk);
     }
-    dense
+    (dense, sel_blocks)
 }
 
 /// 100% batch-invariant, exact 2-stage radix-4 + `s0`-symmetry fixed-point operator-norm check
@@ -1188,6 +1210,12 @@ fn decode_fold_challenges_circuit(
     let a = cfg.count_pm1;
     let b = cfg.count_pm2;
     let weight = a + b;
+    if std::env::var_os("PQ_PROFILE").is_some() {
+        eprintln!(
+            "[PQ_PROFILE] sample_sparse L{level} g{group}: total={total} d={d} a={a} b={b} rej={}",
+            family.rejection().is_some()
+        );
+    }
     let cbits = stream.candidate_bits();
     let rank_bits = cbits - weight;
     let pm1_space = binomial_u128(d, a);
@@ -1201,7 +1229,7 @@ fn decode_fold_challenges_circuit(
             let start = cand_idx * cbits;
             let (signs_w, r_lo0_w, r_lo1_w, r_hi_w) =
                 extract_candidate_bits_3limb(ctx.tb, &msg_words, &msg_vals, start, weight, rank_bits);
-            let dense_wires = decode_candidate_to_dense(
+            let (dense_wires, sel_blocks) = decode_candidate_to_dense(
                 ctx.tb,
                 d,
                 a,
@@ -1217,6 +1245,7 @@ fn decode_fold_challenges_circuit(
             out.push(CircuitSparseChallenge {
                 native: chal.clone(),
                 dense_wires,
+                sel_blocks,
             });
         }
         return out;
@@ -1434,7 +1463,7 @@ fn decode_fold_challenges_circuit(
         let active_w = ctx.tb.emit_mul(not_done_w, real_w);
         let act_bool = ctx.tb.wires[active_w.0 as usize].val.lo != 0;
         let use_pos: &[u32] = if act_bool { cand_pos } else { &dummy_pos };
-        let dense_u = decode_candidate_to_dense(
+        let (dense_u, _) = decode_candidate_to_dense(
             ctx.tb,
             d,
             a,
@@ -1501,7 +1530,7 @@ fn decode_fold_challenges_circuit(
         .into_iter()
         .zip(out_cands)
         .map(|(native, [signs_w, r_lo0_w, r_lo1_w, r_hi_w])| {
-            let dense_wires = decode_candidate_to_dense(
+            let (dense_wires, sel_blocks) = decode_candidate_to_dense(
                 ctx.tb,
                 d,
                 a,
@@ -1517,6 +1546,7 @@ fn decode_fold_challenges_circuit(
             CircuitSparseChallenge {
                 native,
                 dense_wires,
+                sel_blocks,
             }
         })
         .collect()
@@ -1813,19 +1843,26 @@ fn verify_terminal_suffix_circuit(
     //      `ctx.ks` (fixed 5 words; Akita has zero squeezes after TerminalZPayload).
     //    - Chain `group.z_coords` (`16,384`) `GolombStep` rows with witness state wires, hashing
     //      every word advance into `h_stream`, and assert `h_stream == h_tape` + exact bit length.
-    let z_len = u32::from_le_bytes(
+    let mut z_len = u32::from_le_bytes(
         ctx.proof[ctx.ks.proof_cursor..ctx.ks.proof_cursor + 4]
             .try_into()
             .unwrap(),
     ) as usize;
     ctx.ks.proof_cursor += 4;
-    assert!(
-        z_len <= group.z_payload_bytes,
-        "terminal z payload {z_len} exceeds max {}",
-        group.z_payload_bytes
-    );
-    let z_payload_bytes = ctx.proof[ctx.ks.proof_cursor..ctx.ks.proof_cursor + z_len].to_vec();
-    ctx.ks.proof_cursor += z_len;
+    let z_payload_bytes = if z_len == 0 && ctx.tb.mode == crate::circuit::BuildMode::VerifierShape {
+        // Canonical all-zero Golomb-Rice stream (`9` zero bits per zero coordinate) for catalog shape compilation.
+        z_len = (group.z_coords * (group.z_rice_low_bits as usize + 1)).div_ceil(8);
+        vec![0u8; z_len]
+    } else {
+        assert!(
+            z_len <= group.z_payload_bytes,
+            "terminal z payload {z_len} exceeds max {}",
+            group.z_payload_bytes
+        );
+        let bytes = ctx.proof[ctx.ks.proof_cursor..ctx.ks.proof_cursor + z_len].to_vec();
+        ctx.ks.proof_cursor += z_len;
+        bytes
+    };
 
     let z_vals = decode_terminal_z_golomb_payload(&z_payload_bytes, group)
         .expect("valid terminal z Golomb payload");
@@ -2074,7 +2111,7 @@ fn verify_terminal_suffix_circuit(
     t_term = std::time::Instant::now();
 
     // 6. Prepare RingMultiplier from `protocol_point[alpha_bits..]` and compute `reduced_z`
-    let (last_chal, sent_chals) = challenges.split_last().unwrap();
+    let (_last_chal, sent_chals) = challenges.split_last().unwrap();
     let e_blocks: Vec<&[WireId]> = e_sent_wires.chunks_exact(d_a).collect();
     assert_eq!(e_blocks.len(), sent_chals.len());
 
@@ -2324,11 +2361,13 @@ fn verify_terminal_suffix_circuit(
     let one_c = ctx.one();
     let sz_mod_eval = ctx.add(sz_pows[64], one_c); // `sz_alpha^{64} + 1`
 
-    // Evaluate all `challenges` at `sz_alpha` once (used by both `e` and `t` checks).
-    let chal_evals: Vec<CircuitExt2> = challenges
-        .iter()
-        .map(|ch| poly_eval_wires_ext2(ctx, &ch.dense_wires, &sz_pows[..64]))
-        .collect();
+    // Evaluate all `challenges` at `sz_alpha` once (used by both `e` and `t` checks) via FastBoolTernary64.
+    let chal_evals: Vec<CircuitExt2> =
+        crate::akita_stage2_circuit::eval_sparse_challenges_batch_circuit(
+            ctx,
+            &challenges,
+            &sz_pows[..64],
+        );
 
     // Verify `sum_b c_b(sz_alpha) * e_b(sz_alpha) == reduced_z(sz_alpha) + Q_e(sz_alpha) * (sz_alpha^{64} + 1)`.
     let mut e_lhs_eval = ctx.zero();
@@ -2436,8 +2475,10 @@ fn verify_terminal_suffix_circuit(
     eprintln!("[terminal] trace+assert ms={} wires={}", t_term.elapsed().as_millis(), ctx.tb.wires.len());
     ctx.tb.profile("akita terminal: trace+assert");
 
-    // 9. Exact EOF check on transcript!
-    ctx.ks.check_eof(ctx.proof);
+    // 9. Exact EOF check on transcript (skipped for dummy oversized transcripts in VerifierShape)!
+    if ctx.tb.mode != crate::circuit::BuildMode::VerifierShape {
+        ctx.ks.check_eof(ctx.proof);
+    }
     eprintln!("[terminal] eof done wires={}", ctx.tb.wires.len());
     ctx.tb.profile("akita terminal: eof");
 }
@@ -2974,10 +3015,7 @@ fn verify_fold_level_circuit(
     }
 }
 
-/// Top-level constrained verifier circuit for `StageAProof::pcs_proof_bytes` / `embedded_transcript`.
-///
-/// Consumes `ks` (positioned right after SC1..SC5 sumchecks at `proof_cursor == sumcheck_proof_bytes`)
-/// and replays `AkitaVerifier::batched_verify_embedded` through `check_eof`!
+/// Top-level constrained verifier circuit for single-group `StageAProof::pcs_proof_bytes`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_akita_proof_circuit(
     tb: &mut TraceBuilder<'_>,
@@ -2990,38 +3028,77 @@ pub(crate) fn verify_akita_proof_circuit(
     sc_point: &[CircuitExt2],
     sc_value: CircuitExt2,
 ) {
+    let groups = [(&pub_inputs.commitment_bytes[..], sc_point, sc_value)];
+    verify_akita_groups_proof_circuit(
+        tb,
+        ks,
+        wcrt,
+        setup_seed_wires,
+        setup,
+        &proof.selection_bytes,
+        &proof.embedded_transcript,
+        &groups,
+    );
+}
+
+/// Top-level constrained verifier circuit for 1-group or multi-group `(G, V)` `AkitaVerifier::batched_verify_embedded`
+/// (supports arbitrary `G`/`V` committed groups and B3 multi-slot setup prefix offload).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_akita_groups_proof_circuit(
+    tb: &mut TraceBuilder<'_>,
+    ks: &mut KeccakSpongeCircuit,
+    wcrt: &WeightCrtTable,
+    setup_seed_wires: &[WireId; 4],
+    setup: &akita_types::AkitaVerifierSetup<FluxeBaseField>,
+    selection_bytes: &[u8],
+    embedded_transcript: &[u8],
+    root_groups: &[(&[u8], &[CircuitExt2], CircuitExt2)],
+) {
+    assert!(!root_groups.is_empty(), "Akita verifier requires at least 1 root group");
     let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
         PINNED_SCHEDULE_ARTIFACT_BYTES,
         ChunkedWitnessCfg::default_non_chunked(),
     )
     .expect("pinned catalog");
-    let committed_group = CommittedGroup::<FluxeBaseField>::deserialize_with_mode(
-        &pub_inputs.commitment_bytes[..],
-        Compress::Yes,
-        Validate::Yes,
-        &(),
-    )
-    .expect("valid commitment bytes");
+    let committed_groups: Vec<CommittedGroup<FluxeBaseField>> = root_groups
+        .iter()
+        .map(|(bytes, _, _)| {
+            CommittedGroup::<FluxeBaseField>::deserialize_with_mode(
+                &bytes[..],
+                Compress::Yes,
+                Validate::Yes,
+                &(),
+            )
+            .expect("valid commitment bytes")
+        })
+        .collect();
     let selection = OpeningScheduleSelection::deserialize_with_mode(
-        &proof.selection_bytes[..],
+        selection_bytes,
         Compress::Yes,
         Validate::Yes,
         &(),
     )
     .expect("valid selection bytes");
 
-    let opening_batch = OpeningClaimsLayout::new(sc_point.len(), 1).unwrap();
-    let resolved = catalog.resolve_selection(selection).unwrap();
-    let schedule = resolved.schedule();
-    let (grinding_plan, descriptor_bytes) = transcript_instance_descriptor::<FluxeBaseField, FluxeFp64Config>(
-        setup.expanded().descriptor(),
-        &opening_batch,
-        selection,
-        schedule,
-        BasisMode::Lagrange,
-        None,
+    let opening_batch = OpeningClaimsLayout::from_groups(
+        root_groups
+            .iter()
+            .map(|(_, pt, _)| PolynomialGroupLayout::new(pt.len(), 1))
+            .collect(),
     )
     .unwrap();
+    let resolved = catalog.resolve_selection(selection).unwrap();
+    let schedule = resolved.schedule();
+    let (grinding_plan, descriptor_bytes) =
+        transcript_instance_descriptor::<FluxeBaseField, FluxeFp64Config>(
+            setup.expanded().descriptor(),
+            &opening_batch,
+            selection,
+            schedule,
+            BasisMode::Lagrange,
+            None,
+        )
+        .unwrap();
 
     let _ = setup_seed_wires;
     let setup_u64s: Vec<u64> = setup
@@ -3036,39 +3113,55 @@ pub(crate) fn verify_akita_proof_circuit(
         tb,
         ks,
         wcrt,
-        proof: &proof.embedded_transcript,
+        proof: embedded_transcript,
         gcursor: GrindingCursor::new(&grinding_plan),
         setup: &mut setup_pages,
+        alpha_chal_cache: std::collections::HashMap::new(),
     };
 
     // 1. Bind instance descriptor
     ctx.ks.bind_akita_instance(ctx.tb, &descriptor_bytes);
 
-    // 2. Verify root commitment digest in-circuit (`sha3_256` on canonical `CommittedGroup` bytes)!
-    let mut group_canonical_bytes = Vec::new();
-    committed_group
-        .serialize_with_mode(&mut group_canonical_bytes, Compress::No)
-        .unwrap();
-    let (dig_wires, _) = commitment_digest_circuit(ctx.tb, &group_canonical_bytes);
-    let dig_bytes = committed_group.digest().as_bytes();
-    for k in 0..4 {
-        let exp = u64::from_le_bytes(dig_bytes[k * 8..(k + 1) * 8].try_into().unwrap());
-        let exp_w = ctx.tb.pub_input(F128::new(exp, 0));
-        ctx.tb.assert_eq_wires(dig_wires[k], exp_w);
+    // 2. Verify each root commitment digest in-circuit (`sha3_256` on canonical `CommittedGroup` bytes)
+    //    and absorb commitment digests in group order (matching `akita-verifier/src/fold/root.rs`).
+    let mut all_dig_wires: Vec<[WireId; 4]> = Vec::with_capacity(committed_groups.len());
+    let mut all_commit_wires: Vec<Vec<WireId>> = Vec::with_capacity(committed_groups.len());
+    for committed_group in &committed_groups {
+        let mut group_canonical_bytes = Vec::new();
+        committed_group
+            .serialize_with_mode(&mut group_canonical_bytes, Compress::No)
+            .unwrap();
+        let (dig_wires, _) = commitment_digest_circuit(ctx.tb, &group_canonical_bytes);
+        let dig_bytes = committed_group.digest().as_bytes();
+        for k in 0..4 {
+            let exp = u64::from_le_bytes(dig_bytes[k * 8..(k + 1) * 8].try_into().unwrap());
+            let exp_w = ctx.tb.pub_input(F128::new(exp, 0));
+            ctx.tb.assert_eq_wires(dig_wires[k], exp_w);
+        }
+        let commit_wires: Vec<WireId> = committed_group
+            .commitment()
+            .rows()
+            .coeffs()
+            .iter()
+            .map(|c| ctx.tb.pub_input(F128::new(c.to_canonical_u64(), 0)))
+            .collect();
+        all_dig_wires.push(dig_wires);
+        all_commit_wires.push(commit_wires);
     }
-    let root_commit_wires: Vec<WireId> = committed_group
-        .commitment()
-        .rows()
-        .coeffs()
-        .iter()
-        .map(|c| ctx.tb.pub_input(F128::new(c.to_canonical_u64(), 0)))
-        .collect();
 
     // 3. Root fold (`level = 0`):
     let root_lp = &schedule.root_fold().params;
-    ctx.ks.absorb_u64_wires(ctx.tb, &dig_wires);
-    ctx.ks.public_extensions(ctx.tb, sc_point);
-    ctx.bind_openings(0, None, &[sc_value]);
+    for dig_wires in &all_dig_wires {
+        ctx.ks.absorb_u64_wires(ctx.tb, dig_wires);
+    }
+    let mut root_points: Vec<Vec<CircuitExt2>> = Vec::with_capacity(root_groups.len());
+    let mut root_openings: Vec<CircuitExt2> = Vec::with_capacity(root_groups.len());
+    for &(_, pt, val) in root_groups {
+        ctx.ks.public_extensions(ctx.tb, pt);
+        root_points.push(pt.to_vec());
+        root_openings.push(val);
+    }
+    ctx.bind_openings(0, None, &root_openings);
 
     let rel_geom0 = RelationWitnessGeometry::for_level(root_lp, &opening_batch, 2).unwrap();
     let op_geom0 = rel_geom0.rhs_layout().opening_payload_geometry().unwrap();
@@ -3076,10 +3169,15 @@ pub(crate) fn verify_akita_proof_circuit(
         .ks
         .receive_field_group(ctx.tb, ctx.proof, op_geom0.transmitted_coefficients());
 
-    // Prepare root `OpeningMethodCircuit::Packing`:
-    let g_open_0 = OpeningMethodCircuit::Packing {
-        opening_a_evals: Vec::new(),
-    };
+    let root_order = opening_batch.root_group_order().unwrap();
+    let ordered_root_commits: Vec<Vec<WireId>> =
+        root_order.iter().map(|&gi| all_commit_wires[gi].clone()).collect();
+    let g_opens_0 = vec![
+        OpeningMethodCircuit::Packing {
+            opening_a_evals: Vec::new(),
+        };
+        root_groups.len()
+    ];
 
     let mut state = verify_fold_level_circuit(
         &mut ctx,
@@ -3093,11 +3191,11 @@ pub(crate) fn verify_akita_proof_circuit(
         root_lp.output_witness_len::<FluxeBaseField>(&opening_batch, 2).unwrap(),
         schedule.recursive_folds.first(),
         &schedule.terminal,
-        vec![root_commit_wires],
+        ordered_root_commits,
         op_payload0,
-        vec![sc_point.to_vec()],
-        vec![g_open_0],
-        vec![sc_value],
+        root_points,
+        g_opens_0,
+        root_openings,
         None,
     );
 

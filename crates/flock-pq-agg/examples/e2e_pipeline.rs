@@ -26,19 +26,25 @@ mod client_cache;
 
 use client_cache::{default_cache_path, load_client_proofs_with_header};
 use flock_pq_agg::backend::{
-    StageBCompiledShape, prove_cpu_with_shape, verify_with_shape,
+    StageBCompiledShape, prove_cpu_with_shape, verify_with_shape, verify_with_shape_v2,
 };
 use flock_pq_agg::circuit::{
-    BuildMode, PqTables, StageBStatement, build_stage_b_trace, build_stage_b_witness_only,
+    BuildMode, PqTables, StageBStatement, StageBStatementV2, build_stage_b_trace,
+    build_stage_b_v2_witness_only, build_stage_b_witness_only,
     compute_batch_digest_from_client_slots, slot_from_w_words, stage_a_session,
 };
 use flock_pq_agg::coupling::SlotInput;
 use fluxe_batch_statement::config::DEFAULT_BZ_SQ;
+use fluxe_batch_statement::v2_layout::{V2PublicMatrices, batch_nv_gv};
+use fluxe_batch_statement::v2_statement::V2BatchWitness;
 use fluxe_batch_statement::witness::{BatchLayout, BatchPublicMatrices, BatchWitnessData};
+use fluxe_stage_a_prover::v2::StageAProverV2;
 use fluxe_stage_a_prover::{GOLDEN_DUMMY_NOOP_PROOF_BYTES, StageAProver};
 use pq_lnps_zk::ClientPublicParams;
+use pq_lnps_zk::v2::{ClientPublicParamsV2, prove_client_proof_v2};
+use pq_spend_circuit::SpendWitness;
 use pq_wire::{ClientPqProof, DUMMY_NOOP_PUB};
-use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+use rayon::prelude::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -58,12 +64,15 @@ fn main() {
     let mut n: usize = 65_536;
     let mut path: Option<PathBuf> = None;
     let mut use_gpu = false;
+    let mut use_v1 = false;
     let mut iters: usize = 2;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--path" => path = Some(PathBuf::from(it.next().expect("--path PATH"))),
             "--gpu" => use_gpu = true,
+            "--v1" => use_v1 = true,
+            "--v2" => use_v1 = false,
             "--iters" => iters = it.next().expect("--iters K").parse().expect("iters"),
             s if !s.starts_with("--") => n = s.parse().expect("N"),
             other => panic!("unknown argument {other}"),
@@ -73,7 +82,6 @@ fn main() {
     if use_gpu && !cfg!(feature = "cuda-e2e") {
         panic!("--gpu requires building with `--features cuda-e2e`");
     }
-    let path = path.unwrap_or_else(|| default_cache_path(n));
 
     // Ensure Rayon worker threads have >= 16 MiB stacks even when the binary is invoked directly
     // (without `cargo run` setting `RUST_MIN_STACK` from `.cargo/config.toml`).
@@ -81,14 +89,262 @@ fn main() {
         .stack_size(16 * 1024 * 1024)
         .build_global();
 
-    // Spawn on a 32 MiB stack thread so nv=30 (N=65,536) never risks stack overflow.
+    // Spawn on a 32 MiB stack thread so nv=33 (N=65,536) never risks stack overflow.
     std::thread::Builder::new()
         .name("e2e_pipeline".into())
         .stack_size(32 * 1024 * 1024)
-        .spawn(move || run_pipeline(n, path, use_gpu, iters))
+        .spawn(move || {
+            if use_v1 {
+                let path = path.unwrap_or_else(|| default_cache_path(n));
+                run_pipeline(n, path, use_gpu, iters);
+            } else {
+                run_pipeline_v2(n, use_gpu, iters);
+            }
+        })
         .expect("spawn e2e_pipeline thread")
         .join()
         .expect("e2e_pipeline panicked");
+}
+
+fn run_pipeline_v2(n: usize, use_gpu: bool, iters: usize) {
+    let (nv_g, nv_v) = batch_nv_gv(n).expect("supported Wave-2 batch size (64..=65536)");
+    println!(
+        "protocol=v2 mode={} N={n} nv_G={nv_g} nv_V={nv_v} threads={} iters={iters}",
+        if use_gpu { "GPU" } else { "CPU" },
+        rayon::current_num_threads(),
+    );
+
+    // =========================================================================
+    // 1. One-time setup (EXCLUDED from per-batch E2E)
+    // =========================================================================
+    let t_setup = Instant::now();
+    let pp = ClientPublicParamsV2::from_seed([0x42u8; 32]);
+    let matrices = V2PublicMatrices::from_client_pp(&pp);
+    let dummy_wit = SpendWitness::dummy_noop();
+    let dummy_proof =
+        prove_client_proof_v2(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &[0x66u8; 32])
+            .expect("prove real ClientPqProofV2 dummy_noop");
+    // Build N real ClientPqProofV2 slots (64 distinct RNG seeds tiled across N so admission
+    // runs real `verify_client_proof_v2_extract` on all N slots!).
+    let base_proofs: Vec<_> = (0..64usize)
+        .into_par_iter()
+        .map(|k| {
+            let mut rng_seed = [0x66u8; 32];
+            rng_seed[0] = k as u8;
+            rng_seed[1] = (k >> 8) as u8;
+            let pr = prove_client_proof_v2(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &rng_seed)
+                .expect("prove real ClientPqProofV2");
+            (DUMMY_NOOP_PUB, pr)
+        })
+        .collect();
+    let raw: Vec<_> = (0..n).map(|i| base_proofs[i % base_proofs.len()].clone()).collect();
+    let prover = StageAProverV2::from_pinned_catalog(nv_g)
+        .expect("StageAProverV2::from_pinned_catalog");
+    let tables = PqTables::new();
+    println!(
+        "[one-time setup v2] {n} real ClientPqProofV2 slots (64 distinct) + params + B3 catalog in {:.2}s",
+        t_setup.elapsed().as_secs_f64()
+    );
+
+    // =========================================================================
+    // 2. Pre-batch admission (timed separately, EXCLUDED from per-batch E2E)
+    // =========================================================================
+    let t_san = Instant::now();
+    let (sanitized, status) = prover
+        .unpack_and_sanitize_v2_proofs(&pp, &matrices, &raw, &dummy_proof)
+        .expect("unpack_and_sanitize_v2_proofs");
+    let t_sanitize = t_san.elapsed().as_secs_f64();
+    assert_eq!(status.replaced_count(), 0, "some real v2 client proofs were rejected");
+    drop(raw);
+    let pubs: Vec<_> = sanitized.iter().map(|s| s.pub_inputs).collect();
+    println!(
+        "[admission v2 (excl. E2E)] sanitize(verify {n} ClientPqProofV2)={t_sanitize:.3}s | RSS {} MiB",
+        vm_hwm_mib()
+    );
+
+    // =========================================================================
+    // 3. One-time backend contexts & batch-invariant Stage-B shape compilation
+    // =========================================================================
+    #[cfg(feature = "cuda-e2e")]
+    let gpu_stage_a_ctx = if use_gpu {
+        let t_ctx = Instant::now();
+        let cuda_ctx = prover
+            .create_cuda_context_v2(&[(nv_g, nv_v)])
+            .expect("Stage-A v2 create_cuda_context_v2 (zero silent fallback)");
+        println!(
+            "[one-time setup v2] Stage-A GPU ctx={:.3}s",
+            t_ctx.elapsed().as_secs_f64()
+        );
+        Some(cuda_ctx)
+    } else {
+        None
+    };
+
+    let shape = {
+        let t_sh = Instant::now();
+        let shape = StageBCompiledShape::compile_v2_from_catalog(
+            &tables,
+            &pp,
+            &matrices,
+            &prover.verifier_setup,
+            n,
+        );
+        let g = &shape.geometry;
+        println!(
+            "[one-time setup v2] Stage-B shape compiled in {:.3}s | dense_words={} ({:.2}M) dense_m={} committed_words={} copy_cells={} cap={} ops={}",
+            t_sh.elapsed().as_secs_f64(),
+            g.dense_words,
+            g.dense_words as f64 / 1e6,
+            g.dense_m,
+            g.committed_words,
+            g.copy_cells,
+            g.capacity,
+            g.operations
+        );
+        shape
+    };
+
+    #[cfg(feature = "gpu")]
+    let mut stage_b_gpu_session = if use_gpu {
+        let sess = flock_pq_agg::gpu::StageBGpuSession::from_shape(&tables, &shape)
+            .expect("StageBGpuSession::from_shape (zero silent fallback)");
+        println!(
+            "[one-time setup v2] Stage-B GPU ctx_create={:.3}s",
+            sess.ctx_create_ns() as f64 / 1e9
+        );
+        Some(sess)
+    } else {
+        None
+    };
+
+    // =========================================================================
+    // 4. Per-Batch E2E Benchmark Loop (strictly per-batch work only!)
+    // =========================================================================
+    for iter in 1..=iters {
+        let t_a = Instant::now();
+        let witness = V2BatchWitness::pack(&pp, sanitized.clone()).expect("V2BatchWitness::pack");
+        let digests = witness.digests();
+        let t_a_pack_d = t_a.elapsed().as_secs_f64();
+
+        let t_p = Instant::now();
+        let bundle_a = if use_gpu {
+            #[cfg(feature = "cuda-e2e")]
+            {
+                prover
+                    .prove_witness_v2_cuda(
+                        gpu_stage_a_ctx.as_ref().unwrap(),
+                        &pp,
+                        &matrices,
+                        &witness,
+                    )
+                    .expect("Stage-A v2 CUDA prove")
+            }
+            #[cfg(not(feature = "cuda-e2e"))]
+            {
+                unreachable!()
+            }
+        } else {
+            prover
+                .prove_witness_v2(&pp, &matrices, &witness)
+                .expect("Stage-A v2 CPU prove")
+        };
+        let t_a_prove = t_p.elapsed().as_secs_f64();
+        let t_stage_a = t_a.elapsed().as_secs_f64();
+        drop(witness);
+
+        // Native Stage-A v2 verify check (outside per-batch E2E timer)
+        prover
+            .local_verifier()
+            .unwrap()
+            .verify(
+                &pp,
+                &matrices,
+                &pubs,
+                &digests,
+                &bundle_a.public_inputs,
+                &bundle_a.proof,
+            )
+            .expect("native Stage-A v2 verifier must accept");
+
+        println!(
+            "[iter {iter} stage-A v2 {}] pack+D={t_a_pack_d:.3}s prove={t_a_prove:.3}s (commit={:.3}s stmt={:.3}s pcs={:.3}s) | Stage-A={t_stage_a:.3}s | proof={} B",
+            if use_gpu { "GPU" } else { "CPU" },
+            bundle_a.commit_seconds,
+            bundle_a.statement_seconds,
+            bundle_a.pcs_prove_seconds,
+            bundle_a.proof.total_proof_bytes(),
+        );
+
+        let st = StageBStatementV2 {
+            pp: &pp,
+            matrices: &matrices,
+            verifier_setup: &prover.verifier_setup,
+            stage_a_pub: &bundle_a.public_inputs,
+            stage_a_proof: &bundle_a.proof,
+            pubs: &pubs,
+            digests: &digests,
+        };
+        let t_b = Instant::now();
+        let trace = build_stage_b_v2_witness_only(&st, BuildMode::Honest);
+        assert_eq!(trace.violations, 0);
+        let t_trace_build = t_b.elapsed().as_secs_f64();
+
+        let (bundle_b, t_b_pack, t_b_prove, t_stage_b) = if use_gpu {
+            #[cfg(feature = "gpu")]
+            {
+                let sess = stage_b_gpu_session.as_mut().unwrap();
+                let (bundle_b, gt) = sess
+                    .prove_trace(&tables, &trace)
+                    .expect("Stage-B v2 GPU prove_trace");
+                let t_pack = gt.pack_ns as f64 / 1e9;
+                let t_prove = gt.prove_ns as f64 / 1e9;
+                let t_total = t_b.elapsed().as_secs_f64();
+                println!(
+                    "[iter {iter} stage-B v2 GPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s (commit={:.3}s zc={:.3}s lc={:.3}s wir={:.3}s open={:.3}s gpu_tot={:.3}s) | Stage-B={t_total:.3}s | peak VRAM {:.1} MiB",
+                    gt.commit_ns as f64 / 1e9,
+                    gt.zerocheck_ns as f64 / 1e9,
+                    gt.lincheck_ns as f64 / 1e9,
+                    gt.wiring_ns as f64 / 1e9,
+                    gt.merged_open_ns as f64 / 1e9,
+                    gt.gpu_total_ns as f64 / 1e9,
+                    gt.peak_vram_bytes as f64 / (1024.0 * 1024.0),
+                );
+                (bundle_b, t_pack, t_prove, t_total)
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                unreachable!()
+            }
+        } else {
+            let (bundle_b, timing) = prove_cpu_with_shape(&tables, &shape, &trace);
+            let t_pack = timing.pack_ns as f64 / 1e9;
+            let t_prove = timing.prove_ns as f64 / 1e9;
+            let t_total = t_b.elapsed().as_secs_f64();
+            println!(
+                "[iter {iter} stage-B v2 CPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s | Stage-B={t_total:.3}s"
+            );
+            (bundle_b, t_pack, t_prove, t_total)
+        };
+        drop(trace);
+        let stage_b_proof_bytes =
+            bincode::serialized_size(&(&bundle_b.proof, &bundle_b.commitment)).unwrap_or(0);
+
+        // ---- Outer verify (separate: precompiled shape, 0.000s rebuild, D_pub + VPublicBinding + flock_verify) ----
+        let t_v = Instant::now();
+        let (_, v_ns) =
+            verify_with_shape_v2(&tables, &shape, &st, &bundle_b).expect("outer flock-pack v2 verify");
+        let t_verify_total = t_v.elapsed().as_secs_f64();
+        let t_verify_flock = v_ns as f64 / 1e9;
+
+        let t_e2e = t_stage_a + t_stage_b;
+        println!(
+            "[iter {iter} per-batch E2E v2 {} N={n}] Stage-A={t_stage_a:.3}s (pack+D={t_a_pack_d:.3}s + prove={t_a_prove:.3}s) + Stage-B={t_stage_b:.3}s (trace_build={t_trace_build:.3}s + pack={t_b_pack:.3}s + prove={t_b_prove:.3}s) => TOTAL={t_e2e:.3}s ({:.0} tx/s) | verify={t_verify_total:.3}s (flock={t_verify_flock:.3}s) | proof={} B | RSS {} MiB",
+            if use_gpu { "GPU" } else { "CPU" },
+            n as f64 / t_e2e,
+            stage_b_proof_bytes,
+            vm_hwm_mib()
+        );
+    }
 }
 
 fn run_pipeline(n: usize, path: PathBuf, use_gpu: bool, iters: usize) {

@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher",
+ "cpubits",
+ "cpufeatures 0.3.2",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -670,6 +681,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
+name = "cipher"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
+dependencies = [
+ "block-buffer 0.12.3",
+ "crypto-common 0.2.2",
+ "inout",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -689,6 +711,12 @@ name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -753,6 +781,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctr"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "derivative"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -783,6 +820,27 @@ dependencies = [
  "block-buffer 0.12.3",
  "const-oid",
  "crypto-common 0.2.2",
+]
+
+[[package]]
+name = "dovetail-bit-test"
+version = "1.0.0"
+dependencies = [
+ "aes",
+ "blake3",
+ "ctr",
+ "jolt-field",
+ "rayon",
+ "serde",
+ "shake",
+]
+
+[[package]]
+name = "dovetail-keccak-gkr"
+version = "1.0.0"
+dependencies = [
+ "rayon",
+ "tracing",
 ]
 
 [[package]]
@@ -954,6 +1012,8 @@ dependencies = [
  "akita-verifier",
  "bincode",
  "blake3",
+ "dovetail-bit-test",
+ "dovetail-keccak-gkr",
  "flock-core",
  "flock-cuda-ffi",
  "flock-field",
@@ -967,6 +1027,7 @@ dependencies = [
  "keccak 0.1.6",
  "mimalloc",
  "num-bigint",
+ "pq-fold",
  "pq-lnps-zk",
  "pq-ring",
  "pq-spend-circuit",
@@ -1010,22 +1071,29 @@ name = "fluxe-batch-statement"
 version = "0.1.0"
 dependencies = [
  "akita-algebra",
+ "akita-challenges",
  "akita-config",
  "akita-cpu-backend",
  "akita-error",
  "akita-params",
+ "akita-pcs",
+ "akita-prover",
  "akita-schedules",
  "akita-serialization",
  "akita-sumcheck",
  "akita-transcript",
  "akita-types",
+ "akita-verifier",
  "blake3",
+ "dovetail-bit-test",
+ "dovetail-keccak-gkr",
  "jolt-field",
  "jolt-poly",
  "jolt-transcript",
  "pq-fold",
  "pq-lnps-zk",
  "pq-ring",
+ "pq-spend-circuit",
  "pq-wire",
  "rayon",
  "serde",
@@ -1052,6 +1120,7 @@ dependencies = [
  "akita-types",
  "akita-verifier",
  "blake3",
+ "dovetail-keccak-gkr",
  "fluxe-batch-statement",
  "jolt-field",
  "jolt-poly",
@@ -1147,6 +1216,15 @@ checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
 ]
 
 [[package]]

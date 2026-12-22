@@ -6,8 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::tables::{
-    FP64_MODULUS, fp64_add, fp64_canonical, fp64_ext2_add, fp64_ext2_mul, fp64_ext2_sub,
-    fp64_from_u64,
+    FP64_MODULUS, fp64_canonical, fp64_ext2_add, fp64_ext2_mul, fp64_ext2_sub, fp64_from_u64,
 };
 
 pub const PROTOCOL_VERSION: u8 = 1;

@@ -1051,7 +1051,7 @@ fn stage_gpu_input_bits(
                     }
                     TableKind::SparseToDense64 => {
                         let row = &trace.sparse_to_dense64_rows[global_row];
-                        let dense = crate::tables::SparseToDense64Table::advice(
+                        let (dense, sel) = crate::tables::SparseToDense64Table::advice_with_sel(
                             row.pos_u64,
                             row.signs,
                             row.active_mask,
@@ -1071,6 +1071,93 @@ fn stage_gpu_input_bits(
                                 (crate::tables::SparseToDense64Table::OUT_WORD_START + j) * 128;
                             stage_u64_bits(prog, base, 64, dense[j], row_bits);
                         }
+                        for w in 0..4usize {
+                            let base =
+                                (crate::tables::SparseToDense64Table::SEL_WORD_START + w) * 128;
+                            stage_u64_bits(prog, base, 64, sel[w].lo, row_bits);
+                            stage_u64_bits(prog, base + 64, 64, sel[w].hi, row_bits);
+                        }
+                    }
+                    TableKind::F128TowerMul => {
+                        let row = &trace.f128_tower_mul_rows[global_row];
+                        stage_u64_bits(prog, 0, 64, row.a.lo, row_bits);
+                        stage_u64_bits(prog, 64, 64, row.a.hi, row_bits);
+                        stage_u64_bits(prog, 128, 64, row.b.lo, row_bits);
+                        stage_u64_bits(prog, 192, 64, row.b.hi, row_bits);
+                        stage_u64_bits(prog, 256, 64, row.c.lo, row_bits);
+                        stage_u64_bits(prog, 320, 64, row.c.hi, row_bits);
+                    }
+                    TableKind::F128LiftEval => {
+                        use crate::tables::F128LiftEvalTable;
+                        let row = &trace.f128_lift_eval_rows[global_row];
+                        let xi_pows = &trace.f128_lift_eval_precomps[row.precomp as usize].xi_pows;
+                        let (q, out) = F128LiftEvalTable::advice(row.e, xi_pows);
+                        stage_u64_bits(prog, 0, 64, row.e.lo, row_bits);
+                        stage_u64_bits(prog, 64, 64, row.e.hi, row_bits);
+                        for idx in 0..128 {
+                            let base = (F128LiftEvalTable::XI_POW_START + idx) * 128;
+                            stage_u64_bits(prog, base, 64, xi_pows[idx][0], row_bits);
+                            stage_u64_bits(prog, base + 64, 64, xi_pows[idx][1], row_bits);
+                        }
+                        let out_base = F128LiftEvalTable::OUT_WORD * 128;
+                        stage_u64_bits(prog, out_base, 64, out[0], row_bits);
+                        stage_u64_bits(prog, out_base + 64, 64, out[1], row_bits);
+                        for coord in 0..2 {
+                            let q_base = F128LiftEvalTable::QUOTIENT_BIT
+                                + coord * F128LiftEvalTable::Q_BITS_PER_COORD;
+                            stage_u64_bits(
+                                prog,
+                                q_base,
+                                F128LiftEvalTable::Q_BITS_PER_COORD,
+                                u64::from(q[coord]),
+                                row_bits,
+                            );
+                        }
+                    }
+                    TableKind::LiftCoeffCheck32 => {
+                        use crate::tables::LiftCoeffCheck32Table;
+                        let row = &trace.lift_coeff_check32_rows[global_row];
+                        for j in 0..LiftCoeffCheck32Table::NUM_COEFFS {
+                            stage_u64_bits(prog, j * 128, 64, row.coeffs[j], row_bits);
+                        }
+                    }
+                    TableKind::FastBoolTernary64 => {
+                        use crate::tables::FastBoolTernary64Table;
+                        let row = &trace.fast_bool_ternary64_rows[global_row];
+                        let weights = &trace.fast_bool_ternary64_weights[row.weights_idx as usize];
+                        let (q_u, acc_out) =
+                            FastBoolTernary64Table::advice(&row.sel, weights, &row.acc_in);
+                        for i in 0..4 {
+                            let base = (FastBoolTernary64Table::SEL_START + i) * 128;
+                            stage_u64_bits(prog, base, 64, row.sel[i].lo, row_bits);
+                            stage_u64_bits(prog, base + 64, 64, row.sel[i].hi, row_bits);
+                        }
+                        for j in 0..64 {
+                            let base = (FastBoolTernary64Table::WEIGHTS_START + j / 2) * 128
+                                + (j % 2) * 64;
+                            stage_u64_bits(prog, base, 64, weights[j], row_bits);
+                        }
+                        for c in 0..4 {
+                            let in_base = (FastBoolTernary64Table::ACC_IN_START + c / 2) * 128
+                                + (c % 2) * 64;
+                            let out_base = (FastBoolTernary64Table::ACC_OUT_START + c / 2) * 128
+                                + (c % 2) * 64;
+                            let q_base = FastBoolTernary64Table::QUOTIENT_BIT
+                                + c * FastBoolTernary64Table::Q_BITS_PER_CHAN;
+                            stage_u64_bits(prog, in_base, 64, row.acc_in[c], row_bits);
+                            stage_u64_bits(prog, out_base, 64, acc_out[c], row_bits);
+                            stage_u64_bits(
+                                prog,
+                                q_base,
+                                FastBoolTernary64Table::Q_BITS_PER_CHAN,
+                                u64::from(q_u[c]),
+                                row_bits,
+                            );
+                        }
+                    }
+                    TableKind::FactLookup256 => {
+                        let x = trace.fact_lookup256_rows[global_row];
+                        stage_u64_bits(prog, 0, 8, u64::from(x), row_bits);
                     }
                     TableKind::Blake3 => {
                         unreachable!("Blake3 uses FlockGpuPackMode::Blake3Gpu")
@@ -1357,6 +1444,7 @@ impl StageBGpuSession {
             },
             public_values: public.clone(),
             geometry: self.geometry.clone(),
+            v2_pub_bindings: trace.v2_pub_bindings.clone(),
         };
 
         Ok((bundle, timing))

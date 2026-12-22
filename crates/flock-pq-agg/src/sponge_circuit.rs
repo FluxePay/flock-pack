@@ -927,6 +927,89 @@ impl KeccakSpongeCircuit {
         s
     }
 
+    /// Batch-invariant Wave-2 session initializer matching `PROTOCOL_CONTRACT_V2.md` §5.1:
+    /// `session_v2 = b"FLUXE-PQ-STAGEA-V2" (18 B) || N (8 B LE) || D_pub (32 B)` (`58 B`).
+    /// Binds `d_pub` (`[F128; 2]` public input wires) directly into the sponge without
+    /// batch-specific `pub_const`s, handling the exact 2-byte shift (`66 = 64 + 2`).
+    pub(crate) fn new_standalone_verifier_with_v2_session(
+        tb: &mut TraceBuilder<'_>,
+        n: usize,
+        d_pub: [WireId; 2],
+    ) -> Self {
+        const DOMAIN_STAGEA_V2: &[u8; 18] = b"FLUXE-PQ-STAGEA-V2";
+        let zero_w = tb.pub_const(F128::ZERO);
+        let mut s = Self {
+            pairs: [zero_w; 13],
+            lanes: [KeccakLaneSlot::Wire(zero_w); 25],
+            pair_dirty: [false; 13],
+            absorb_pos: 0,
+            squeeze_pos: Self::RATE_BYTES,
+            proof_cursor: 0,
+        };
+        let session_id =
+            spongefish::derive_session_id::<jolt_transcript::Shake128>(&STANDALONE_SESSION_TAG);
+        let n_bytes = (n as u64).to_le_bytes();
+        let session_len = DOMAIN_STAGEA_V2.len() + 8 + 32; // 58 bytes
+
+        // Bytes 0..64 (8 u64 words): session_id (32) || session_len (8) || dom (18) || n[0..6] (6)
+        let mut prefix64 = [0u8; 64];
+        prefix64[0..32].copy_from_slice(session_id.as_bytes());
+        prefix64[32..40].copy_from_slice(&(session_len as u64).to_le_bytes());
+        prefix64[40..58].copy_from_slice(DOMAIN_STAGEA_V2);
+        prefix64[58..64].copy_from_slice(&n_bytes[0..6]);
+        s.absorb_public_bytes(tb, &prefix64);
+
+        // Bytes 64..104 (5 u64 words): n[6..8] (2) || d[0..32] (32) || 0u8 * 6 (6)
+        // Split each 64-bit limb of d_pub into `(lo48, hi16)` with `d_k == lo48_k ^ (hi16_k << 48)`.
+        // Both `hi16 * 2^48 <= (2^16 - 1) * 2^48 < p` and `lo48 * 2^16 <= (2^48 - 1) * 2^16 < p`
+        // NEVER wrap mod `p`, so XOR on disjoint bit ranges is exact for ALL `u64` values!
+        let (d0, d1) = unpack_pair64(tb, d_pub[0]);
+        let (d2, d3) = unpack_pair64(tb, d_pub[1]);
+        let d_limbs = [d0, d1, d2, d3];
+        let mask_hi16 = tb.pub_const(F128::new(!0xFFFFu64, 0));
+        let mask_lo48 = tb.pub_const(F128::new(!((1u64 << 48) - 1), 0));
+        let pow48 = tb.pub_const(F128::new(1u64 << 48, 0));
+        let pow16 = tb.pub_const(F128::new(1u64 << 16, 0));
+
+        let mut lo48s = [zero_w; 4];
+        let mut hi16s = [zero_w; 4];
+        for (i, &dw) in d_limbs.iter().enumerate() {
+            let dv = tb.wires[dw.0 as usize].val.lo;
+            let lo48_v = dv & ((1u64 << 48) - 1);
+            let hi16_v = dv >> 48;
+            let lo48_w = tb.new_wire(F128::new(lo48_v, 0));
+            let hi16_w = tb.new_wire(F128::new(hi16_v, 0));
+            tb.emit_word_check(lo48_w, mask_lo48, 1);
+            tb.emit_word_check(hi16_w, mask_hi16, 1);
+            let hi_shifted = tb.emit_mul(hi16_w, pow48);
+            let recon = tb.emit_xor(lo48_w, hi_shifted);
+            tb.assert_eq_wires(recon, dw);
+            lo48s[i] = lo48_w;
+            hi16s[i] = hi16_w;
+        }
+        let n67 = u64::from(u16::from_le_bytes([n_bytes[6], n_bytes[7]]));
+        let n67_w = tb.pub_const(F128::new(n67, 0));
+        let w8 = {
+            let sh = tb.emit_mul(lo48s[0], pow16);
+            tb.emit_xor(n67_w, sh)
+        };
+        let w9 = {
+            let sh = tb.emit_mul(lo48s[1], pow16);
+            tb.emit_xor(hi16s[0], sh)
+        };
+        let w10 = {
+            let sh = tb.emit_mul(lo48s[2], pow16);
+            tb.emit_xor(hi16s[1], sh)
+        };
+        let w11 = {
+            let sh = tb.emit_mul(lo48s[3], pow16);
+            tb.emit_xor(hi16s[2], sh)
+        };
+        let w12 = hi16s[3];
+        s.absorb_u64_wires(tb, &[w8, w9, w10, w11, w12]);
+        s
+    }
+
     /// Initializes the standalone Akita/Stage-A verifier channel matching
     /// `akita_transcript::new_verifier_channel(session, proof)`.
     pub(crate) fn new_standalone_verifier(tb: &mut TraceBuilder<'_>, session: &[u8]) -> Self {
@@ -1019,6 +1102,20 @@ impl KeccakSpongeCircuit {
         }
         let chunks: Vec<(WireId, usize)> = words.iter().map(|&w| (w, 8)).collect();
         self.absorb_wire_chunks(tb, &chunks);
+    }
+
+    /// Absorbs one `F128` wire as 16 little-endian bytes (`[lo, hi]` two `u64` words),
+    /// matching `AkitaGf128Challenger::observe(x)` (`channel.public(&x.to_le_bytes())`).
+    pub(crate) fn absorb_f128_wire(&mut self, tb: &mut TraceBuilder<'_>, w: WireId) {
+        let (lo, hi) = unpack_pair64(tb, w);
+        self.absorb_u64_wires(tb, &[lo, hi]);
+    }
+
+    /// Squeezes 16 uniform challenge bytes packed into a single `F128` wire,
+    /// matching `AkitaGf128Challenger::sample()` (`channel.challenge_message(16, ...)`).
+    pub(crate) fn squeeze_f128_wire(&mut self, tb: &mut TraceBuilder<'_>) -> WireId {
+        let words = self.squeeze_u64_wires(tb, 2);
+        tb.emit_pair_pack(words[0], words[1])
     }
 
     pub(crate) fn absorb_padded_u64_wires(
@@ -1359,6 +1456,17 @@ pub(crate) fn sha3_256_words_circuit(
     total_bytes: usize,
 ) -> [WireId; 4] {
     keccak_xof_core(tb, words, total_bytes, 0x06, 4)[..4]
+        .try_into()
+        .unwrap()
+}
+
+/// In-circuit `SHAKE256` 32-byte digest (`domain_sep = 0x1F`, 4 `u64` LE words).
+pub(crate) fn shake256_256_words_circuit(
+    tb: &mut TraceBuilder<'_>,
+    words: &[WireId],
+    total_bytes: usize,
+) -> [WireId; 4] {
+    keccak_xof_core(tb, words, total_bytes, 0x1F, 4)[..4]
         .try_into()
         .unwrap()
 }

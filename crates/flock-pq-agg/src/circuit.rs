@@ -17,22 +17,26 @@ use crate::coupling::{
     CHALLENGE_HAMMING_WEIGHT, DOMAIN_CHAL, Fp64Ext2, SLOT_K_ACTIVE, SlotInput, compute_fs_hash,
     fs_preimage,
 };
-use crate::akita_verifier_circuit::verify_akita_proof_circuit;
+use crate::akita_verifier_circuit::{verify_akita_groups_proof_circuit, verify_akita_proof_circuit};
 use crate::sponge_circuit::{CircuitExt2, KeccakSpongeCircuit, pq_to_ext2};
+use crate::stage_a_v2_verifier::verify_stage_a_v2_statement_circuit;
 use crate::stage_a_verifier::verify_stage_a_sumchecks_circuit;
 use akita_types::AkitaVerifierSetup;
 use fluxe_batch_statement::config::FluxeBaseField;
+use fluxe_batch_statement::v2_layout::{PROTOCOL_VERSION_V2, V2PublicMatrices};
 use fluxe_batch_statement::witness::BatchPublicMatrices;
+use fluxe_stage_a_prover::v2::{StageAProofV2, StageAPublicInputsV2};
 use fluxe_stage_a_prover::{StageAProof, StageAPublicInputs};
 use crate::tables::{
+    F128LiftEvalTable, F128TowerMulTable, FactLookup256Table, FastBoolTernary64Table,
     Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSub2Table, Fp64ModAddSubTable, Fp64Mul2Table,
     Fp64PseudoMersenneMulTable, Fp64SlotDotTable, Fp64TailDotTable, GolombStepTable,
-    KeccakF1600Table, Pack4x29Table, PairPack64Table, Select256Table, SlotPack62Table,
-    SparseToDense64Table, TernaryFsDeriveTable, WeightCrtTable, Word64CheckTable, Word64XorTable,
-    fp64_add, fp64_mul, fp64_sub, keccak_f1600_native,
+    KeccakF1600Table, LiftCoeffCheck32Table, Pack4x29Table, PairPack64Table, Select256Table,
+    SlotPack62Table, SparseToDense64Table, TernaryFsDeriveTable, WeightCrtTable,
+    Word64CheckTable, Word64XorTable, fp64_add, fp64_mul, fp64_sub, keccak_f1600_native,
 };
 
-pub const NUM_TABLE_KINDS: usize = 20;
+pub const NUM_TABLE_KINDS: usize = 25;
 
 #[repr(usize)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -57,6 +61,11 @@ pub enum TableKind {
     Fp64Mul2 = 17,
     Select256 = 18,
     SparseToDense64 = 19,
+    F128TowerMul = 20,
+    F128LiftEval = 21,
+    LiftCoeffCheck32 = 22,
+    FastBoolTernary64 = 23,
+    FactLookup256 = 24,
 }
 
 impl TableKind {
@@ -81,6 +90,11 @@ impl TableKind {
         Self::Fp64Mul2,
         Self::Select256,
         Self::SparseToDense64,
+        Self::F128TowerMul,
+        Self::F128LiftEval,
+        Self::LiftCoeffCheck32,
+        Self::FastBoolTernary64,
+        Self::FactLookup256,
     ];
 
     pub fn name(self) -> &'static str {
@@ -105,6 +119,11 @@ impl TableKind {
             Self::Fp64Mul2 => "Fp64Mul2",
             Self::Select256 => "Select256",
             Self::SparseToDense64 => "SparseToDense64",
+            Self::F128TowerMul => "F128TowerMul",
+            Self::F128LiftEval => "F128LiftEval",
+            Self::LiftCoeffCheck32 => "LiftCoeffCheck32",
+            Self::FastBoolTernary64 => "FastBoolTernary64",
+            Self::FactLookup256 => "FactLookup256",
         }
     }
 }
@@ -131,6 +150,11 @@ pub struct PqTables {
     pub golomb_step: GolombStepTable,
     pub select256: Select256Table,
     pub sparse_to_dense64: SparseToDense64Table,
+    pub f128_tower_mul: F128TowerMulTable,
+    pub f128_lift_eval: F128LiftEvalTable,
+    pub lift_coeff_check32: LiftCoeffCheck32Table,
+    pub fast_bool_ternary64: FastBoolTernary64Table,
+    pub fact_lookup256: FactLookup256Table,
 }
 
 impl PqTables {
@@ -156,6 +180,11 @@ impl PqTables {
             golomb_step: GolombStepTable::new(),
             select256: Select256Table::new(),
             sparse_to_dense64: SparseToDense64Table::new(),
+            f128_tower_mul: F128TowerMulTable::new(),
+            f128_lift_eval: F128LiftEvalTable::new(),
+            lift_coeff_check32: LiftCoeffCheck32Table::new(),
+            fast_bool_ternary64: FastBoolTernary64Table::new(),
+            fact_lookup256: FactLookup256Table::new(),
         }
     }
 
@@ -222,6 +251,21 @@ impl PqTables {
             self.sparse_to_dense64
                 .table
                 .to_table_type(SparseToDense64Table::io_schema()),
+            self.f128_tower_mul
+                .table
+                .to_table_type(self.f128_tower_mul.io_schema()),
+            self.f128_lift_eval
+                .table
+                .to_table_type(F128LiftEvalTable::io_schema()),
+            self.lift_coeff_check32
+                .table
+                .to_table_type(LiftCoeffCheck32Table::io_schema()),
+            self.fast_bool_ternary64
+                .table
+                .to_table_type(FastBoolTernary64Table::io_schema()),
+            self.fact_lookup256
+                .table
+                .to_table_type(self.fact_lookup256.io_schema()),
         ]
     }
 
@@ -417,6 +461,36 @@ pub struct SparseToDense64RowData {
     pub block_idx: u8,
 }
 
+#[derive(Clone, Debug)]
+pub struct F128TowerMulRowData {
+    pub a: F128,
+    pub b: F128,
+    pub c: F128,
+}
+
+#[derive(Clone, Debug)]
+pub struct F128LiftEvalPrecomp {
+    pub xi_pows: [[u64; 2]; 128],
+}
+
+#[derive(Clone, Debug)]
+pub struct F128LiftEvalRowData {
+    pub e: F128,
+    pub precomp: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiftCoeffCheck32RowData {
+    pub coeffs: [u64; LiftCoeffCheck32Table::NUM_COEFFS],
+}
+
+#[derive(Clone, Debug)]
+pub struct FastBoolTernary64RowData {
+    pub sel: [F128; 4],
+    pub weights_idx: u32,
+    pub acc_in: [u64; 4],
+}
+
 /// Complete Stage-B witness trace + structural wiring ready to compile into `Circuit` / `UnionInstance`.
 pub struct PqTrace {
     pub num_slots: usize,
@@ -441,6 +515,13 @@ pub struct PqTrace {
     pub golomb_step_rows: Vec<GolombStepRowData>,
     pub select256_rows: Vec<Select256RowData>,
     pub sparse_to_dense64_rows: Vec<SparseToDense64RowData>,
+    pub f128_tower_mul_rows: Vec<F128TowerMulRowData>,
+    pub f128_lift_eval_rows: Vec<F128LiftEvalRowData>,
+    pub f128_lift_eval_precomps: Vec<F128LiftEvalPrecomp>,
+    pub lift_coeff_check32_rows: Vec<LiftCoeffCheck32RowData>,
+    pub fast_bool_ternary64_rows: Vec<FastBoolTernary64RowData>,
+    pub fast_bool_ternary64_weights: Vec<[u64; 64]>,
+    pub fact_lookup256_rows: Vec<u8>,
     pub fixed_public: Vec<Option<F128>>,
     pub public_values: Vec<F128>,
     pub wire_classes: Vec<Vec<CellRef>>,
@@ -449,6 +530,9 @@ pub struct PqTrace {
     /// Value-level violations recorded while building (always 0 for `BuildMode::Honest`).
     pub violations: usize,
     pub first_violation: Option<String>,
+    /// Native Stage-B v2 P0-1 public bindings (`FoldSponge` `PubWord` waves + `SpendCcs` `fee`),
+    /// populated by `build_stage_b_v2_*` and verified natively against `pubs` in `< 2 ms`.
+    pub v2_pub_bindings: Option<crate::stage_a_v2_verifier::StageBPublicBindingsV2>,
 }
 
 impl PqTrace {
@@ -474,6 +558,11 @@ impl PqTrace {
             self.mul2_rows.len(),
             self.select256_rows.len(),
             self.sparse_to_dense64_rows.len(),
+            self.f128_tower_mul_rows.len(),
+            self.f128_lift_eval_rows.len(),
+            self.lift_coeff_check32_rows.len(),
+            self.fast_bool_ternary64_rows.len(),
+            self.fact_lookup256_rows.len(),
         ]
     }
 
@@ -666,6 +755,13 @@ pub(crate) struct TraceBuilder<'a> {
     pub(crate) golomb_step_rows: Vec<GolombStepRowData>,
     pub(crate) select256_rows: Vec<Select256RowData>,
     pub(crate) sparse_to_dense64_rows: Vec<SparseToDense64RowData>,
+    pub(crate) f128_tower_mul_rows: Vec<F128TowerMulRowData>,
+    pub(crate) f128_lift_eval_rows: Vec<F128LiftEvalRowData>,
+    pub(crate) f128_lift_eval_precomps: Vec<F128LiftEvalPrecomp>,
+    pub(crate) lift_coeff_check32_rows: Vec<LiftCoeffCheck32RowData>,
+    pub(crate) fast_bool_ternary64_rows: Vec<FastBoolTernary64RowData>,
+    pub(crate) fast_bool_ternary64_weights: Vec<[u64; 64]>,
+    pub(crate) fact_lookup256_rows: Vec<u8>,
     pub(crate) ext2_mul_rows: Vec<Ext2MulRowData>,
     pub(crate) terminal_equations: usize,
 }
@@ -719,6 +815,13 @@ impl<'a> TraceBuilder<'a> {
             golomb_step_rows: Vec::new(),
             select256_rows: Vec::new(),
             sparse_to_dense64_rows: Vec::new(),
+            f128_tower_mul_rows: Vec::new(),
+            f128_lift_eval_rows: Vec::new(),
+            f128_lift_eval_precomps: Vec::new(),
+            lift_coeff_check32_rows: Vec::new(),
+            fast_bool_ternary64_rows: Vec::new(),
+            fast_bool_ternary64_weights: Vec::new(),
+            fact_lookup256_rows: Vec::new(),
             terminal_equations: 0,
         }
     }
@@ -1386,7 +1489,7 @@ impl<'a> TraceBuilder<'a> {
         pos_words: [WireId; 4],
         signs_active_w: WireId,
         pm2_blk_w: WireId,
-    ) -> [WireId; 64] {
+    ) -> ([WireId; 64], [WireId; 4]) {
         let mut pos_u64 = [0u64; 8];
         for i in 0..4 {
             let v = self.wires[pos_words[i].0 as usize].val;
@@ -1399,7 +1502,8 @@ impl<'a> TraceBuilder<'a> {
         let active_mask = sa.hi;
         let pm2_mask = pb.lo;
         let block_idx = (pb.hi & 3) as u8;
-        let dense = SparseToDense64Table::advice(pos_u64, signs, active_mask, pm2_mask, block_idx);
+        let (dense, sel) =
+            SparseToDense64Table::advice_with_sel(pos_u64, signs, active_mask, pm2_mask, block_idx);
 
         let row = self.sparse_to_dense64_rows.len();
         self.sparse_to_dense64_rows.push(SparseToDense64RowData {
@@ -1414,7 +1518,7 @@ impl<'a> TraceBuilder<'a> {
         }
         self.bind_gate(signs_active_w, TableKind::SparseToDense64, row, 4);
         self.bind_gate(pm2_blk_w, TableKind::SparseToDense64, row, 5);
-        std::array::from_fn(|j| {
+        let dense_w = std::array::from_fn(|j| {
             let w = self.new_wire(F128::new(dense[j], 0));
             self.bind_gate(
                 w,
@@ -1423,7 +1527,217 @@ impl<'a> TraceBuilder<'a> {
                 SparseToDense64Table::OUT_WORD_START + j,
             );
             w
-        })
+        });
+        let sel_w = std::array::from_fn(|k| {
+            let w = self.new_wire(sel[k]);
+            self.bind_gate(
+                w,
+                TableKind::SparseToDense64,
+                row,
+                SparseToDense64Table::SEL_WORD_START + k,
+            );
+            w
+        });
+        (dense_w, sel_w)
+    }
+
+    #[inline]
+    pub(crate) fn const_f128(&self, w: WireId) -> Option<F128> {
+        let idx = w.0 as usize;
+        if self.is_shared_const[idx] {
+            Some(self.wires[idx].val)
+        } else {
+            None
+        }
+    }
+
+    /// General GF(2^128) addition (`a + b = a ^ b`) with constant folding.
+    pub(crate) fn emit_f128_add(&mut self, a: WireId, b: WireId) -> WireId {
+        match (self.const_f128(a), self.const_f128(b)) {
+            (Some(av), Some(bv)) => return self.pub_const(av + bv),
+            (Some(av), _) if av.is_zero() => return b,
+            (_, Some(bv)) if bv.is_zero() => return a,
+            _ => {}
+        }
+        self.emit_xor(a, b)
+    }
+
+    /// General GF(2^128) FMA `out = a * b + c` via `F128TowerMulTable` (with constant folding).
+    pub(crate) fn emit_f128_fma(&mut self, a: WireId, b: WireId, c: WireId) -> WireId {
+        match (self.const_f128(a), self.const_f128(b), self.const_f128(c)) {
+            (Some(av), Some(bv), Some(cv)) => return self.pub_const(av * bv + cv),
+            (Some(av), _, _) if av.is_zero() => return c,
+            (_, Some(bv), _) if bv.is_zero() => return c,
+            (Some(av), _, _) if av == F128::ONE => return self.emit_f128_add(b, c),
+            (_, Some(bv), _) if bv == F128::ONE => return self.emit_f128_add(a, c),
+            _ => {}
+        }
+        let av = self.wires[a.0 as usize].val;
+        let bv = self.wires[b.0 as usize].val;
+        let cv = self.wires[c.0 as usize].val;
+        let out_v = F128TowerMulTable::eval_native(av, bv, cv);
+        let row = self.f128_tower_mul_rows.len();
+        self.f128_tower_mul_rows
+            .push(F128TowerMulRowData { a: av, b: bv, c: cv });
+        let out = self.new_wire(out_v);
+        self.bind_gate(a, TableKind::F128TowerMul, row, 0);
+        self.bind_gate(b, TableKind::F128TowerMul, row, 1);
+        self.bind_gate(c, TableKind::F128TowerMul, row, 2);
+        self.bind_gate(out, TableKind::F128TowerMul, row, 3);
+        out
+    }
+
+    /// General GF(2^128) multiplication `out = a * b` via `F128TowerMulTable`.
+    pub(crate) fn emit_f128_mul(&mut self, a: WireId, b: WireId) -> WireId {
+        let zero = self.pub_const(F128::ZERO);
+        self.emit_f128_fma(a, b, zero)
+    }
+
+    /// Register a shared `xi_pows[0..128]` precomp table for `F128LiftEval`.
+    pub(crate) fn register_f128_lift_precomp(&mut self, xi_pow_wires: &[WireId; 128]) -> u32 {
+        let mut xi_pows = [[0u64; 2]; 128];
+        for b in 0..128 {
+            let v = self.wires[xi_pow_wires[b].0 as usize].val;
+            xi_pows[b] = [v.lo, v.hi];
+        }
+        let idx = self.f128_lift_eval_precomps.len() as u32;
+        self.f128_lift_eval_precomps
+            .push(F128LiftEvalPrecomp { xi_pows });
+        idx
+    }
+
+    /// Packed-wire Dovetail lift: `out = sum_{b=0}^{127} bit_b(e) * xi_pow_wires[b] (mod p)` in F_{p^2}.
+    pub(crate) fn emit_f128_lift_eval(
+        &mut self,
+        e: WireId,
+        xi_pow_wires: &[WireId; 128],
+        precomp_idx: u32,
+    ) -> WireId {
+        let ev = self.wires[e.0 as usize].val;
+        let xi_pows = &self.f128_lift_eval_precomps[precomp_idx as usize].xi_pows;
+        let (_, out_pair) = F128LiftEvalTable::advice(ev, xi_pows);
+        let row = self.f128_lift_eval_rows.len();
+        self.f128_lift_eval_rows.push(F128LiftEvalRowData {
+            e: ev,
+            precomp: precomp_idx,
+        });
+        self.bind_gate(e, TableKind::F128LiftEval, row, 0);
+        for b in 0..128 {
+            self.bind_gate(
+                xi_pow_wires[b],
+                TableKind::F128LiftEval,
+                row,
+                F128LiftEvalTable::XI_POW_START + b,
+            );
+        }
+        let out = self.new_wire(F128::new(out_pair[0], out_pair[1]));
+        self.bind_gate(out, TableKind::F128LiftEval, row, F128LiftEvalTable::OUT_WORD);
+        out
+    }
+
+    /// Enforces canonical `c_j < p` on 32 lift coefficient wires and packs their 32 LSB parity bits.
+    pub(crate) fn emit_lift_coeff_check32(
+        &mut self,
+        coeff_wires: &[WireId; LiftCoeffCheck32Table::NUM_COEFFS],
+    ) -> WireId {
+        let mut coeffs = [0u64; LiftCoeffCheck32Table::NUM_COEFFS];
+        for j in 0..LiftCoeffCheck32Table::NUM_COEFFS {
+            let v = self.wires[coeff_wires[j].0 as usize].val;
+            if v.hi != 0 || v.lo >= crate::tables::FP64_MODULUS {
+                self.record_violation(format!(
+                    "lift coeff {j} non-canonical: lo={} hi={}",
+                    v.lo, v.hi
+                ));
+            }
+            coeffs[j] = v.lo;
+        }
+        let lsb32 = LiftCoeffCheck32Table::pack_lsbs(&coeffs);
+        let row = self.lift_coeff_check32_rows.len();
+        self.lift_coeff_check32_rows
+            .push(LiftCoeffCheck32RowData { coeffs });
+        for (j, &cw) in coeff_wires.iter().enumerate() {
+            self.bind_gate(cw, TableKind::LiftCoeffCheck32, row, j);
+        }
+        let out = self.new_wire(lsb32);
+        self.bind_gate(
+            out,
+            TableKind::LiftCoeffCheck32,
+            row,
+            LiftCoeffCheck32Table::OUT_WORD,
+        );
+        out
+    }
+
+    /// Registers a shared 64-weight vector (packed as 32 `F128(w[2k], w[2k+1])` wires) for `FastBoolTernary64`.
+    pub(crate) fn register_fast_bool_ternary64_weights(
+        &mut self,
+        w_pair_wires: &[WireId; 32],
+    ) -> u32 {
+        let mut weights = [0u64; 64];
+        for k in 0..32 {
+            let v = self.wires[w_pair_wires[k].0 as usize].val;
+            weights[2 * k] = v.lo;
+            weights[2 * k + 1] = v.hi;
+        }
+        let idx = self.fast_bool_ternary64_weights.len() as u32;
+        self.fast_bool_ternary64_weights.push(weights);
+        idx
+    }
+
+    /// Emits one `FastBoolTernary64` row updating 4 packed `Fp64` channel accumulators (`[F128; 2]`)
+    /// from 4 `F128` BLAKE3 selector words (`64` bytes) and 32 packed `F128` weight pairs (`64` `u64`s).
+    pub(crate) fn emit_fast_bool_ternary64(
+        &mut self,
+        sel_wires: &[WireId; 4],
+        w_pair_wires: &[WireId; 32],
+        weights_idx: u32,
+        acc_in_wires: &[WireId; 2],
+    ) -> [WireId; 2] {
+        let sel: [F128; 4] = std::array::from_fn(|i| self.wires[sel_wires[i].0 as usize].val);
+        let a0 = self.wires[acc_in_wires[0].0 as usize].val;
+        let a1 = self.wires[acc_in_wires[1].0 as usize].val;
+        let acc_in = [a0.lo, a0.hi, a1.lo, a1.hi];
+        let weights = &self.fast_bool_ternary64_weights[weights_idx as usize];
+        let (_, acc_out) = FastBoolTernary64Table::advice(&sel, weights, &acc_in);
+
+        let row = self.fast_bool_ternary64_rows.len();
+        self.fast_bool_ternary64_rows.push(FastBoolTernary64RowData {
+            sel,
+            weights_idx,
+            acc_in,
+        });
+        for i in 0..4 {
+            self.bind_gate(sel_wires[i], TableKind::FastBoolTernary64, row, FastBoolTernary64Table::SEL_START + i);
+        }
+        for k in 0..32 {
+            self.bind_gate(w_pair_wires[k], TableKind::FastBoolTernary64, row, FastBoolTernary64Table::WEIGHTS_START + k);
+        }
+        self.bind_gate(acc_in_wires[0], TableKind::FastBoolTernary64, row, FastBoolTernary64Table::ACC_IN_START);
+        self.bind_gate(acc_in_wires[1], TableKind::FastBoolTernary64, row, FastBoolTernary64Table::ACC_IN_START + 1);
+        let o0 = self.new_wire(F128::new(acc_out[0], acc_out[1]));
+        let o1 = self.new_wire(F128::new(acc_out[2], acc_out[3]));
+        self.bind_gate(o0, TableKind::FastBoolTernary64, row, FastBoolTernary64Table::ACC_OUT_START);
+        self.bind_gate(o1, TableKind::FastBoolTernary64, row, FastBoolTernary64Table::ACC_OUT_START + 1);
+        [o0, o1]
+    }
+
+    /// Emits one `FactLookup256` row returning `(x! mod p, if x==0 {0} else {((x-1)!)^{-1} mod p})`
+    /// and constraining `x < 256` (bits 8..128 == 0).
+    pub(crate) fn emit_fact_lookup256(&mut self, x_wire: WireId) -> (WireId, WireId) {
+        let xv = self.wires[x_wire.0 as usize].val;
+        self.soft_assert(xv.hi == 0 && xv.lo < 256, || {
+            format!("FactLookup256 input out of range [0, 256): {xv:?}")
+        });
+        let x_u8 = (xv.lo & 0xFF) as u8;
+        let (f_val, inv_val) = FactLookup256Table::eval(x_u8);
+        let row = self.fact_lookup256_rows.len();
+        self.fact_lookup256_rows.push(x_u8);
+        self.bind_gate(x_wire, TableKind::FactLookup256, row, 0);
+        let f_w = self.new_wire(F128::new(f_val, 0));
+        let inv_w = self.new_wire(F128::new(inv_val, 0));
+        self.bind_gate(f_w, TableKind::FactLookup256, row, 1);
+        self.bind_gate(inv_w, TableKind::FactLookup256, row, 2);
+        (f_w, inv_w)
     }
 
     /// Current row counts per `TableKind` (index = `TableKind as usize`).
@@ -1449,6 +1763,11 @@ impl<'a> TraceBuilder<'a> {
             self.mul2_rows.len(),
             self.select256_rows.len(),
             self.sparse_to_dense64_rows.len(),
+            self.f128_tower_mul_rows.len(),
+            self.f128_lift_eval_rows.len(),
+            self.lift_coeff_check32_rows.len(),
+            self.fast_bool_ternary64_rows.len(),
+            self.fact_lookup256_rows.len(),
         ]
     }
 
@@ -1524,6 +1843,13 @@ impl<'a> TraceBuilder<'a> {
             golomb_step_rows: self.golomb_step_rows,
             select256_rows: self.select256_rows,
             sparse_to_dense64_rows: self.sparse_to_dense64_rows,
+            f128_tower_mul_rows: self.f128_tower_mul_rows,
+            f128_lift_eval_rows: self.f128_lift_eval_rows,
+            f128_lift_eval_precomps: self.f128_lift_eval_precomps,
+            lift_coeff_check32_rows: self.lift_coeff_check32_rows,
+            fast_bool_ternary64_rows: self.fast_bool_ternary64_rows,
+            fast_bool_ternary64_weights: self.fast_bool_ternary64_weights,
+            fact_lookup256_rows: self.fact_lookup256_rows,
             fixed_public: self.fixed_public,
             public_values: self.public_values,
             wire_classes,
@@ -1531,6 +1857,7 @@ impl<'a> TraceBuilder<'a> {
             terminal_equations: self.terminal_equations,
             violations: self.violations,
             first_violation: self.first_violation,
+            v2_pub_bindings: None,
         }
     }
 }
@@ -2415,4 +2742,293 @@ fn build_stage_b_trace_inner(
     tb.profile("akita tail");
     let _ = (CHALLENGE_HAMMING_WEIGHT, SLOT_K_ACTIVE);
     tb.finish(n, Vec::new())
+}
+
+// ============================================================================
+// Wave-2 Generalized Stage-B Pipeline (`A1 + A2 + A3 + A4` + 2-Group `(G, V)` Akita PCS)
+// ============================================================================
+
+/// Wave-2 Stage-B statement (`PROTOCOL_CONTRACT_V2.md`).
+///
+/// Removes the v1 65,536-row per-client FS/Ternary/SlotPack/SlotDot/TailDot/Ext2Fold loop
+/// completely from Stage B: all per-client Fiat-Shamir hashing, `Poseidon2-GKR`, `FoldProof` v2,
+/// Pretzel `UseHint` / `L2` / `Fold255` / parity, `A_ring` `h_U`, `FastBool` (`Sampler::Blake3`),
+/// and 2-group `(G, V)` Akita PCS openings are verified directly inside `flock-pack`!
+pub struct StageBStatementV2<'a> {
+    /// Wave-2 client public params (`circuit`, `fold`, `seed_32b`).
+    pub pp: &'a pq_lnps_zk::v2::ClientPublicParamsV2,
+    /// Wave-2 public matrices (`A_1`, `A_0`, `delta`, `A_ring`, `matrix_seed`).
+    pub matrices: &'a V2PublicMatrices,
+    /// Pinned B3 3-slot Akita verifier setup (`fluxe_fp64_n65536.aks`).
+    pub verifier_setup: &'a AkitaVerifierSetup<FluxeBaseField>,
+    /// Stage-A v2 public inputs (`n_slots`, `nv_g`, `nv_v`, `matrix_seed`, `d_pub`, `commit_{g,v}`, `public_check`, `digests_check`).
+    pub stage_a_pub: &'a StageAPublicInputsV2,
+    /// Stage-A v2 proof (`gkr_messages`, `binary_batch_rounds`, `v_h`, `selection_bytes`, `embedded_transcript`).
+    pub stage_a_proof: &'a StageAProofV2,
+    /// Batch public inputs `pub_0..pub_{N-1}` (verified natively by the outer Stage-B verifier via
+    /// `D_pub` + `VPublicBinding` + `StageBPublicBindingsV2` + `digests_check` at 0 extra dense words).
+    pub pubs: &'a [pq_wire::PublicInputs],
+    /// Batch public Ajtai digests `digests_0..digests_{N-1}` verified natively via
+    /// `digests_check.verify_native(pubs, digests)` (#47).
+    pub digests: &'a [pq_spend_circuit::SpendPublicDigests],
+}
+
+/// Builds a full Wave-2 Stage-B trace (including copy-constraint wiring) for one-time
+/// batch-invariant [`crate::backend::StageBCompiledShape`] compilation.
+pub fn build_stage_b_v2_trace(st: &StageBStatementV2<'_>, mode: BuildMode) -> PqTrace {
+    let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
+    build_stage_b_v2_trace_inner(wcrt, st, mode, true)
+}
+
+/// Fast per-batch witness-only Wave-2 Stage-B trace builder (skips union-find wiring construction,
+/// producing bit-identical table rows and `public_values` to [`build_stage_b_v2_trace`]).
+pub fn build_stage_b_v2_witness_only(st: &StageBStatementV2<'_>, mode: BuildMode) -> PqTrace {
+    let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
+    build_stage_b_v2_trace_inner(wcrt, st, mode, false)
+}
+
+/// Verifier-side Wave-2 Stage-B circuit + public-value rebuild from the public statement.
+pub fn build_stage_b_v2_verifier_trace(st: &StageBStatementV2<'_>) -> PqTrace {
+    build_stage_b_v2_trace(st, BuildMode::VerifierShape)
+}
+
+/// Builds the exact batch-invariant Wave-2 Stage-B circuit shape trace directly from the pinned
+/// B3 catalog row `(nv_G, nv_V)` + `verifier_setup` + `matrices` without needing a live Stage-A
+/// proof (takes `< 3s` and `< 3 GiB` RAM even at `N = 65,536`!).
+pub fn build_stage_b_v2_shape_trace(
+    pp: &pq_lnps_zk::v2::ClientPublicParamsV2,
+    matrices: &V2PublicMatrices,
+    verifier_setup: &AkitaVerifierSetup<FluxeBaseField>,
+    n_slots: usize,
+) -> PqTrace {
+    use akita_config::TrustedScheduleCatalog;
+    use akita_params::{
+        ChunkedWitnessCfg, OpeningScheduleSelection, schedule_row_digest,
+    };
+    use akita_serialization::{AkitaSerialize, Compress};
+    use akita_types::{Commitment, CommittedGroup, RingVec};
+    use dovetail_keccak_gkr::F as Gf128;
+    use dovetail_keccak_gkr::chain::{ChainParams, ChainShape};
+    use fluxe_batch_statement::config::{
+        FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
+    };
+    use fluxe_batch_statement::v2_layout::batch_nv_gv;
+    use fluxe_batch_statement::v2_statement::{
+        StageAV2DigestsCheck, StageAV2PublicCheck, StageAV2StatementProof,
+    };
+    use jolt_field::Zero;
+
+    let (nv_g, nv_v) = batch_nv_gv(n_slots).expect("supported Wave-2 batch size");
+    let log_n = n_slots.ilog2() as usize;
+
+    let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+        PINNED_SCHEDULE_ARTIFACT_BYTES,
+        ChunkedWitnessCfg::default_non_chunked(),
+    )
+    .expect("pinned B3 schedule catalog");
+    let row = catalog
+        .catalog()
+        .rows()
+        .find(|r| {
+            r.profiles().precommitteds.len() == 1
+                && r.profiles().precommitteds[0].group.num_vars() == nv_g
+                && r.profiles().final_group.group.num_vars() == nv_v
+        })
+        .unwrap_or_else(|| {
+            panic!("catalog missing Wave-2 2-group (nv_G={nv_g}, nv_V={nv_v}) schedule row")
+        });
+
+    let g_prof = row.profiles().precommitteds[0];
+    let v_prof = row.profiles().final_group;
+    let make_zero_commit = |prof: akita_params::GroupCommitPhaseParams| -> Vec<u8> {
+        let n_coeffs = prof
+            .outer_compression_plan()
+            .expect("outer_compression_plan")
+            .terminal_coefficients();
+        let cg = CommittedGroup::new(
+            prof,
+            Commitment::new(RingVec::from_coeffs(vec![FluxeBaseField::zero(); n_coeffs])),
+        )
+        .expect("zero CommittedGroup");
+        let mut out = Vec::new();
+        cg.serialize_with_mode(&mut out, Compress::Yes)
+            .expect("serialize CommittedGroup");
+        out
+    };
+    let commit_g_bytes = make_zero_commit(g_prof);
+    let commit_v_bytes = make_zero_commit(v_prof);
+
+    let selection = OpeningScheduleSelection {
+        row_digest: schedule_row_digest(row.profiles(), row.schedule())
+            .expect("schedule_row_digest"),
+    };
+    let mut selection_bytes = Vec::new();
+    selection
+        .serialize_with_mode(&mut selection_bytes, Compress::Yes)
+        .expect("serialize OpeningScheduleSelection");
+
+    let gkr_shape = ChainShape::with_params(log_n, ChainParams::FLUXE_V2).expect("ChainShape");
+    let statement_proof = StageAV2StatementProof {
+        gkr_messages: vec![Gf128::ZERO; gkr_shape.proof_len()],
+        binary_batch_rounds: vec![[Gf128::ZERO; 2]; 14 + log_n],
+        v_h: Gf128::ZERO,
+    };
+    let stage_a_pub = StageAPublicInputsV2 {
+        protocol_version: PROTOCOL_VERSION_V2,
+        n_slots,
+        nv_g,
+        nv_v,
+        matrix_seed: matrices.matrix_seed,
+        d_pub: [0u8; 32],
+        commit_g_bytes,
+        commit_v_bytes,
+        public_check: StageAV2PublicCheck {
+            r_bot: vec![Gf128::ZERO; log_n],
+            w_bot_pub: vec![Gf128::ZERO; 15 * 64],
+            v_pub_bot: Gf128::ZERO,
+            r_b1: vec![Gf128::ZERO; log_n],
+            w_b1_pub: vec![Gf128::ZERO; 6 * 64],
+            v_pub_b1: Gf128::ZERO,
+        },
+        digests_check: StageAV2DigestsCheck {
+            r_dig_slot: vec![FluxeExtField::zero(); log_n],
+            r_dig_idx: vec![FluxeExtField::zero(); 7],
+            v_dig_claim: FluxeExtField::zero(),
+        },
+    };
+    let stage_a_proof = StageAProofV2 {
+        selection_bytes,
+        statement_proof,
+        embedded_transcript: vec![0u8; 8 * 1024 * 1024],
+        statement_proof_bytes: 0,
+        pcs_proof_bytes: 0,
+    };
+    let pubs = vec![pq_wire::DUMMY_NOOP_PUB; n_slots];
+    let st = StageBStatementV2 {
+        pp,
+        matrices,
+        verifier_setup,
+        stage_a_pub: &stage_a_pub,
+        stage_a_proof: &stage_a_proof,
+        pubs: &pubs,
+        digests: &[],
+    };
+    build_stage_b_v2_trace(&st, BuildMode::VerifierShape)
+}
+
+fn build_stage_b_v2_trace_inner(
+    wcrt: &WeightCrtTable,
+    st: &StageBStatementV2<'_>,
+    mode: BuildMode,
+    record_wiring: bool,
+) -> PqTrace {
+    let pa = st.stage_a_pub;
+    assert_eq!(
+        pa.protocol_version, PROTOCOL_VERSION_V2,
+        "StageBStatementV2 requires protocol_version == 2"
+    );
+    let n = pa.n_slots;
+    assert_eq!(st.pubs.len(), n, "StageBStatementV2 pubs.len() != n_slots");
+
+    let mut tb = if record_wiring {
+        TraceBuilder::new_with_mode(wcrt, mode)
+    } else {
+        TraceBuilder::new_witness_only(wcrt, mode)
+    };
+
+    // 1. Dynamic batch-invariant public inputs (exact order matched by `extract_public_values_v2`):
+    //    (a) `d_pub` (2 F128s)
+    let d_pub_w = [
+        tb.pub_input(F128::new(
+            u64::from_le_bytes(pa.d_pub[0..8].try_into().unwrap()),
+            u64::from_le_bytes(pa.d_pub[8..16].try_into().unwrap()),
+        )),
+        tb.pub_input(F128::new(
+            u64::from_le_bytes(pa.d_pub[16..24].try_into().unwrap()),
+            u64::from_le_bytes(pa.d_pub[24..32].try_into().unwrap()),
+        )),
+    ];
+    //    (b) `matrix_seed` (4 u64s)
+    let seed_wires: [WireId; 4] = std::array::from_fn(|i| {
+        tb.pub_input(F128::new(
+            u64::from_le_bytes(st.matrices.matrix_seed[i * 8..(i + 1) * 8].try_into().unwrap()),
+            0,
+        ))
+    });
+    //    (c) `commit_g_bytes` & `commit_v_bytes` (packed u64 words)
+    let pack_pub_words = |tb: &mut TraceBuilder<'_>, raw: &[u8]| -> Vec<WireId> {
+        raw.chunks(8)
+            .map(|c| {
+                let mut b = [0u8; 8];
+                b[..c.len()].copy_from_slice(c);
+                tb.pub_input(F128::new(u64::from_le_bytes(b), 0))
+            })
+            .collect()
+    };
+    let commit_g_words = pack_pub_words(&mut tb, &pa.commit_g_bytes);
+    let commit_v_words = pack_pub_words(&mut tb, &pa.commit_v_bytes);
+
+    // 2. Complete Stage-A v2 Statement Verifier (`A1 + A2 + A3 + A4` + `SC_V`):
+    let mut ks = KeccakSpongeCircuit::new_standalone_verifier_with_v2_session(&mut tb, n, d_pub_w);
+    let proof = st.stage_a_proof;
+    let out = verify_stage_a_v2_statement_circuit(
+        &mut tb,
+        wcrt,
+        &mut ks,
+        st.pp,
+        st.matrices,
+        n,
+        d_pub_w,
+        &seed_wires,
+        &commit_g_words,
+        pa.commit_g_bytes.len(),
+        &commit_v_words,
+        pa.commit_v_bytes.len(),
+        &proof.embedded_transcript,
+        &proof.statement_proof,
+        st.pubs,
+    );
+    tb.profile("Stage-A v2 statement (Keccak-GKR + Lift + 8-wave P2 + CCS + FoldAlg + SC_A1..PAR + FastBool + SC_V)");
+    let cursor = ks.proof_cursor;
+    tb.soft_assert(cursor == proof.statement_proof_bytes, || {
+        format!(
+            "Stage-A v2 statement transcript length {cursor} != {}",
+            proof.statement_proof_bytes
+        )
+    });
+
+    // 3. Joint 2-Group `(G, V)` Akita PCS Verifier (B3 3-slot setup offload):
+    let setup_seed_bytes = st.verifier_setup.expanded().descriptor().setup_seed.seed;
+    let setup_seed_wires: [WireId; 4] = std::array::from_fn(|i| {
+        tb.pub_const(F128::new(
+            u64::from_le_bytes(setup_seed_bytes[i * 8..(i + 1) * 8].try_into().unwrap()),
+            0,
+        ))
+    });
+    let root_groups = [
+        (&pa.commit_g_bytes[..], out.g_point_lsb.as_slice(), out.g_negated_eval),
+        (&pa.commit_v_bytes[..], out.v_point_lsb.as_slice(), out.v_eval),
+    ];
+    verify_akita_groups_proof_circuit(
+        &mut tb,
+        &mut ks,
+        wcrt,
+        &setup_seed_wires,
+        st.verifier_setup,
+        &proof.selection_bytes,
+        &proof.embedded_transcript,
+        &root_groups,
+    );
+    let cursor = ks.proof_cursor;
+    tb.soft_assert(cursor == proof.embedded_transcript.len(), || {
+        format!(
+            "Stage-A v2 transcript has {} trailing unread bytes",
+            proof.embedded_transcript.len().saturating_sub(cursor)
+        )
+    });
+
+    tb.profile("Stage-A v2 2-group (G, V) Akita PCS tail");
+    let mut trace = tb.finish(n, Vec::new());
+    trace.v2_pub_bindings = Some(out.p0_pub_bindings);
+    trace
 }

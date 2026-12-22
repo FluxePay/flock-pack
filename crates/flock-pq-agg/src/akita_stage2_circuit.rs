@@ -209,6 +209,124 @@ pub(crate) fn eval_sparse_challenge_circuit(
     acc
 }
 
+/// Evaluates a batch of `CircuitSparseChallenge`s against a shared `functional: &[CircuitExt2]`
+/// using `FastBoolTernary64Table` (packing 2 challenges per row via `F128TowerMul(sel_B, X^4, sel_A)`).
+/// ~20x fewer dense words than `eval_sparse_challenge_circuit` (`368` vs `7,616` words per 64-coeff block).
+pub(crate) fn eval_sparse_challenges_batch_circuit(
+    ctx: &mut AkitaCtx<'_, '_>,
+    chals: &[CircuitSparseChallenge],
+    functional: &[CircuitExt2],
+) -> Vec<CircuitExt2> {
+    if chals.is_empty() {
+        return Vec::new();
+    }
+    let d = functional.len();
+    if d == 0 {
+        return vec![ctx.zero(); chals.len()];
+    }
+    if d % 64 != 0 || chals.iter().any(|c| c.sel_blocks.len() != d / 64) {
+        return chals
+            .iter()
+            .map(|c| eval_sparse_challenge_circuit(ctx, c, functional))
+            .collect();
+    }
+
+    let n_blocks = d / 64;
+    let zero_w = ctx.tb.pub_const(F128::ZERO);
+    let zero_acc = [zero_w; 2];
+    let shift4_w = ctx.tb.pub_const(F128::new(16, 0)); // X^4 in GF(2^128) (zero reduction since upper nibbles are 0)
+    let func_packed: Vec<(([WireId; 32], u32), ([WireId; 32], u32))> = (0..n_blocks)
+        .map(|blk| {
+            crate::fast_bool_circuit::pack_64_ext2_weights(
+                ctx.tb,
+                &functional[blk * 64..(blk + 1) * 64],
+            )
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(chals.len());
+    for pair in chals.chunks(2) {
+        let ch_a = &pair[0];
+        let ch_b_opt = pair.get(1);
+        let mut acc_c0 = zero_acc;
+        let mut acc_c1 = zero_acc;
+        for blk in 0..n_blocks {
+            let sel: [WireId; 4] = if let Some(ch_b) = ch_b_opt {
+                std::array::from_fn(|w| {
+                    ctx.tb
+                        .emit_f128_fma(ch_b.sel_blocks[blk][w], shift4_w, ch_a.sel_blocks[blk][w])
+                })
+            } else {
+                ch_a.sel_blocks[blk]
+            };
+            let ((ref w0, idx0), (ref w1, idx1)) = func_packed[blk];
+            acc_c0 = ctx.tb.emit_fast_bool_ternary64(&sel, w0, idx0, &acc_c0);
+            acc_c1 = ctx.tb.emit_fast_bool_ternary64(&sel, w1, idx1, &acc_c1);
+        }
+        let chans = crate::fast_bool_circuit::unpack_4_channel_ext2s(ctx.tb, acc_c0, acc_c1);
+        let two_a1 = ctx.add(chans[1], chans[1]);
+        out.push(ctx.add(chans[0], two_a1));
+        if ch_b_opt.is_some() {
+            let two_b1 = ctx.add(chans[3], chans[3]);
+            out.push(ctx.add(chans[2], two_b1));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        use crate::tables::{fp64_add, fp64_mul};
+        for (idx, (ch, &got)) in chals.iter().zip(&out).enumerate() {
+            let mut exp0 = 0u64;
+            let mut exp1 = 0u64;
+            for (&cw, &fv) in ch.dense_wires.iter().zip(functional.iter()) {
+                let c_val = ctx.tb.wires[cw.0 as usize].val.lo;
+                let f_val = fv.val(ctx.tb);
+                exp0 = fp64_add(exp0, fp64_mul(c_val, f_val.c0));
+                exp1 = fp64_add(exp1, fp64_mul(c_val, f_val.c1));
+            }
+            let got_v = got.val(ctx.tb);
+            debug_assert_eq!(
+                (got_v.c0, got_v.c1),
+                (exp0, exp1),
+                "eval_sparse_challenges_batch_circuit mismatch at idx={idx}"
+            );
+        }
+    }
+
+    out
+}
+
+/// Cached batch evaluation of `chals` against a power-sequence `functional = [1, step, step^2, ...]`.
+/// Reuses results across `L=0 relation` and `L=0 opening` when `(step, chals, len)` match.
+pub(crate) fn eval_sparse_challenges_at_alpha_circuit(
+    ctx: &mut AkitaCtx<'_, '_>,
+    chals: &[CircuitSparseChallenge],
+    functional: &[CircuitExt2],
+) -> Vec<CircuitExt2> {
+    if chals.is_empty() {
+        return Vec::new();
+    }
+    let step = if functional.len() >= 2 {
+        functional[1]
+    } else {
+        functional[0]
+    };
+    let key = (
+        step.c0.0,
+        step.c1.0,
+        chals[0].dense_wires[0].0,
+        functional.len(),
+    );
+    if let Some(cached) = ctx.alpha_chal_cache.get(&key) {
+        if cached.len() == chals.len() {
+            return cached.clone();
+        }
+    }
+    let evals = eval_sparse_challenges_batch_circuit(ctx, chals, functional);
+    ctx.alpha_chal_cache.insert(key, evals.clone());
+    evals
+}
+
 /// Evaluates `ResidueKernelPoint::field_kernel(alpha, weights)` in `O(d)` Ext2 ops.
 pub(crate) fn residue_field_kernel_circuit(
     ctx: &mut AkitaCtx<'_, '_>,
@@ -936,47 +1054,94 @@ pub(crate) fn eval_affine_digit_intervals_circuit(
     let low_len = low_weights.len().max(1);
     let digit_span = (digit_weights.len() - 1) * digit_stride;
 
-    let out = if low_weights.is_empty() && outer_stride.is_power_of_two() && outer_stride > digit_span {
-        let low_bits = outer_stride.trailing_zeros() as usize;
-        let low_mask = outer_stride - 1;
+    // Periodic-residue 2^b factoring for general (including non-power-of-two!) `outer_stride`:
+    // Write `outer_stride = s_odd * 2^g`, pick `2^b >= max(digit_span + 1, 2^g)`, `period = 2^(b - g)`.
+    // For `k = q * period + r`, `base_offset + k * outer_stride + d * digit_stride` has low `b` bits
+    // and carry `delta_c in {0, 1}` depending ONLY on `(r, d)`, completely independent of `q`!
+    let periodic_params = if low_weights.is_empty() && outer_stride > 0 {
+        let g = outer_stride.trailing_zeros() as usize;
+        let min_b = (digit_span + 1).next_power_of_two().trailing_zeros() as usize;
+        let b = min_b.max(g);
+        let period_bits = b - g;
+        let period = 1usize << period_bits;
+        let active_r = period.min(live_len);
+        let fast_cost =
+            (1usize << b) + base_offsets.len() * (active_r * digit_weights.len() + 2 * live_len);
+        let slow_cost = base_offsets.len() * live_len * digit_weights.len() * 3;
+        if b <= challenges.len() && b <= 14 && period <= 1024 && fast_cost < slow_cost {
+            Some((b, g, period, outer_stride >> g))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let out = if let Some((low_bits, _g, period, s_odd)) = periodic_params {
+        let low_mask = (1usize << low_bits) - 1;
         let (low_ch, high_ch) = challenges.split_at(low_bits);
         let low_eq = ctx.build_eq(low_ch);
         let high_lookup = CircuitEqLookup::new(ctx, high_ch);
         let mut high_cache: BTreeMap<usize, CircuitExt2> = BTreeMap::new();
         let mut out = ctx.zero();
+        let active_r = period.min(live_len);
         for (b_idx, &base_offset) in base_offsets.iter().enumerate() {
             let base_low = base_offset & low_mask;
             let base_high = base_offset >> low_bits;
-            let mut d0 = ctx.zero();
-            let mut d1 = ctx.zero();
-            for (d, &dw) in digit_weights.iter().enumerate() {
-                let shifted = base_low + d * digit_stride;
-                let carry = shifted / outer_stride;
-                let low_idx = shifted & low_mask;
-                let term = ctx.mul(dw, low_eq[low_idx]);
-                if carry == 0 {
-                    d0 = ctx.add(d0, term);
-                } else {
-                    debug_assert_eq!(carry, 1);
-                    d1 = ctx.add(d1, term);
+            for r in 0..active_r {
+                let s_r = base_low + r * outer_stride;
+                let c0 = s_r >> low_bits;
+                let lo_start = s_r & low_mask;
+                let mut d0 = ctx.zero();
+                let mut d1 = ctx.zero();
+                let mut has_d0 = false;
+                let mut has_d1 = false;
+                for (d, &dw) in digit_weights.iter().enumerate() {
+                    let shifted = lo_start + d * digit_stride;
+                    let delta_c = shifted >> low_bits;
+                    let low_idx = shifted & low_mask;
+                    let term = ctx.mul(dw, low_eq[low_idx]);
+                    if delta_c == 0 {
+                        d0 = if has_d0 { ctx.add(d0, term) } else { term };
+                        has_d0 = true;
+                    } else {
+                        debug_assert_eq!(delta_c, 1);
+                        d1 = if has_d1 { ctx.add(d1, term) } else { term };
+                        has_d1 = true;
+                    }
                 }
-            }
-            for (carry, mut de) in [(0usize, d0), (1usize, d1)] {
-                if let Some(&sc) = base_scales.get(b_idx) {
-                    de = ctx.mul(de, sc);
+                for (delta_c, has_d, mut de) in [(0usize, has_d0, d0), (1usize, has_d1, d1)] {
+                    if !has_d {
+                        continue;
+                    }
+                    if let Some(&sc) = base_scales.get(b_idx) {
+                        de = ctx.mul(de, sc);
+                    }
+                    let mut outer_eval = ctx.zero();
+                    let mut has_outer = false;
+                    let mut q = 0usize;
+                    let mut k = r;
+                    while k < live_len {
+                        let h_idx = base_high + c0 + delta_c + q * s_odd;
+                        let eq_h = *high_cache
+                            .entry(h_idx)
+                            .or_insert_with(|| high_lookup.eval(ctx, h_idx));
+                        let hw = high_weights[outer_start + k];
+                        let prod = ctx.mul(hw, eq_h);
+                        outer_eval = if has_outer {
+                            ctx.add(outer_eval, prod)
+                        } else {
+                            prod
+                        };
+                        has_outer = true;
+                        q += 1;
+                        k += period;
+                    }
+                    if has_outer {
+                        let term = ctx.mul(outer_eval, de);
+                        out = ctx.add(out, term);
+                    }
                 }
-                let mut outer_eval = ctx.zero();
-                for outer in outer_start..(outer_start + live_len) {
-                    let h_idx = base_high + carry + (outer - outer_start);
-                    let eq_h = *high_cache
-                        .entry(h_idx)
-                        .or_insert_with(|| high_lookup.eval(ctx, h_idx));
-                    let hw = high_weights[outer];
-                    let prod = ctx.mul(hw, eq_h);
-                    outer_eval = ctx.add(outer_eval, prod);
-                }
-                let term = ctx.mul(outer_eval, de);
-                out = ctx.add(out, term);
             }
         }
         out
@@ -990,15 +1155,14 @@ pub(crate) fn eval_affine_digit_intervals_circuit(
         vec![ctx.one()]
     };
     let high_eq_lu = CircuitEqLookup::new(ctx, split_high_ch);
-    let low_bits = low_len.trailing_zeros() as usize;
     let mut high_cache: BTreeMap<usize, CircuitExt2> = BTreeMap::new();
     let mut out = ctx.zero();
     for (b_idx, &base_offset) in base_offsets.iter().enumerate() {
         let scale = base_scales.get(b_idx).copied();
         let mut inner_acc = ctx.zero();
         for outer in outer_start..(outer_start + live_len) {
-            let high_idx = outer >> low_bits;
-            let low_idx = outer & (low_len - 1);
+            let high_idx = outer / low_len;
+            let low_idx = outer % low_len;
             let outer_w = if low_weights.is_empty() {
                 high_weights[high_idx]
             } else if high_weights.is_empty() {
@@ -1035,7 +1199,7 @@ pub(crate) fn eval_affine_digit_intervals_circuit(
     out
     };
     #[cfg(debug_assertions)]
-    {
+    if low_len.is_power_of_two() {
         use akita_algebra::offset_eq::eval_affine_digit_intervals;
         use fluxe_batch_statement::config::FluxeExtField;
         let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> FluxeExtField {
@@ -2406,10 +2570,8 @@ fn evaluate_lifted_structured_circuit(
             }
             OpeningMethod::EvaluationTrace => alpha_pows_a.clone(),
         };
-        let block_chals: Vec<CircuitExt2> = chals
-            .iter()
-            .map(|c| eval_sparse_challenge_circuit(ctx, c, &ambient_pows))
-            .collect();
+        let block_chals: Vec<CircuitExt2> =
+            eval_sparse_challenges_at_alpha_circuit(ctx, chals, &ambient_pows);
 
         let open_g_nat = gadget_row_scalars::<FluxeBaseField>(g.depth_open(), g.log_basis_open());
         let comm_g_nat = gadget_row_scalars::<FluxeBaseField>(g.depth_commit(), g.log_basis_outer());
@@ -2560,10 +2722,8 @@ fn evaluate_lifted_structured_closed_form_circuit(
             }
             OpeningMethod::EvaluationTrace => alpha_pows_a.clone(),
         };
-        let block_chals: Vec<CircuitExt2> = chals
-            .iter()
-            .map(|c| eval_sparse_challenge_circuit(ctx, c, &ambient_pows))
-            .collect();
+        let block_chals: Vec<CircuitExt2> =
+            eval_sparse_challenges_at_alpha_circuit(ctx, chals, &ambient_pows);
 
         let open_g: Vec<CircuitExt2> =
             gadget_row_scalars::<FluxeBaseField>(g.depth_open(), g.log_basis_open())
@@ -2634,36 +2794,34 @@ fn evaluate_lifted_structured_closed_form_circuit(
             v
         };
         let t_block_stride = t_low_combined.len() * commitment_digits.len();
-        let t_fused_digits: Option<Vec<CircuitExt2>> =
-            if has_b && t_block_stride.is_power_of_two() && t_block_stride <= 4096 {
-                let mut v = Vec::with_capacity(t_block_stride);
-                for &tl in &t_low_combined {
-                    for &cd in &commitment_digits {
-                        v.push(ctx.mul(tl, cd));
+        let t_fused_digits: Option<Vec<CircuitExt2>> = if has_b && t_block_stride <= 4096 {
+            let mut v = Vec::with_capacity(t_block_stride);
+            for &tl in &t_low_combined {
+                for &cd in &commitment_digits {
+                    v.push(ctx.mul(tl, cd));
+                }
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        let e_block_stride = opening_sub * opening_digits.len();
+        let e_fused_digits: Option<Vec<CircuitExt2>> = if uses_et && e_block_stride <= 4096 {
+            if opening_low.is_empty() {
+                Some(opening_digits.clone())
+            } else {
+                let mut v = Vec::with_capacity(e_block_stride);
+                for &ol in &opening_low {
+                    for &od in &opening_digits {
+                        v.push(ctx.mul(ol, od));
                     }
                 }
                 Some(v)
-            } else {
-                None
-            };
-
-        let e_block_stride = opening_sub * opening_digits.len();
-        let e_fused_digits: Option<Vec<CircuitExt2>> =
-            if uses_et && e_block_stride.is_power_of_two() && e_block_stride <= 4096 {
-                if opening_low.is_empty() {
-                    Some(opening_digits.clone())
-                } else {
-                    let mut v = Vec::with_capacity(e_block_stride);
-                    for &ol in &opening_low {
-                        for &od in &opening_digits {
-                            v.push(ctx.mul(ol, od));
-                        }
-                    }
-                    Some(v)
-                }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
 
         let active_units = g.active_units();
         let mut group_eval = ctx.zero();
@@ -2778,10 +2936,7 @@ fn evaluate_lifted_structured_closed_form_circuit(
             };
             let a_bases: Vec<usize> = g.a_tensors().iter().map(|t| t.right_offset).collect();
             let z_cols = g.num_positions_per_block() * g.depth_witness();
-            let z_part = if wit_g.len().is_power_of_two()
-                && (wit_g.len() * fold_digits.len()).is_power_of_two()
-                && wit_g.len() * fold_digits.len() <= 4096
-            {
+            let z_part = if wit_g.len() * fold_digits.len() <= 4096 {
                 let mut z_fused = Vec::with_capacity(wit_g.len() * fold_digits.len());
                 for &wg in &wit_g {
                     for &fd in &fold_digits {
@@ -3189,12 +3344,21 @@ fn evaluate_reduced_relation_and_scan_circuit(
             .collect();
         let consistency_w = eq_tau1[(g.consistency_weight().c0().to_canonical_u64() as usize) - 1];
 
+        let opening_mults_all: Vec<Vec<CircuitExt2>> = opening_funcs
+            .iter()
+            .map(|f| eval_sparse_challenges_batch_circuit(ctx, chals, f))
+            .collect();
+        let commit_mults_all: Vec<Vec<CircuitExt2>> = commit_funcs
+            .iter()
+            .map(|f| eval_sparse_challenges_batch_circuit(ctx, chals, f))
+            .collect();
+
         let mut et = ctx.zero();
-        for (bc, ch) in chals.iter().enumerate() {
+        for bc in 0..chals.len() {
             let ew_slice = &e_w[bc * e_stride..(bc + 1) * e_stride];
             let mut e_val = ctx.zero();
-            for (subcol, func) in opening_funcs.iter().enumerate() {
-                let mult = eval_sparse_challenge_circuit(ctx, ch, func);
+            for subcol in 0..opening_funcs.len() {
+                let mult = opening_mults_all[subcol][bc];
                 let dw = &ew_slice[subcol * g.depth_open()..(subcol + 1) * g.depth_open()];
                 let mut dot = ctx.zero();
                 for (&eq, &gd) in dw.iter().zip(&open_g) {
@@ -3204,15 +3368,12 @@ fn evaluate_reduced_relation_and_scan_circuit(
                 let term = ctx.mul(mult, dot);
                 e_val = ctx.add(e_val, term);
             }
-            let commit_mults: Vec<CircuitExt2> = commit_funcs
-                .iter()
-                .map(|f| eval_sparse_challenge_circuit(ctx, ch, f))
-                .collect();
             let tw_slice = &t_w[bc * t_stride..(bc + 1) * t_stride];
             let mut t_val = ctx.zero();
             for (row, &rw) in tw_slice.chunks_exact(t_row_stride).zip(&a_row_w) {
                 let mut row_eval = ctx.zero();
-                for (subcol, &mult) in commit_mults.iter().enumerate() {
+                for subcol in 0..commit_funcs.len() {
+                    let mult = commit_mults_all[subcol][bc];
                     let dw = &row[subcol * g.depth_commit()..(subcol + 1) * g.depth_commit()];
                     let mut dot = ctx.zero();
                     for (&eq, &gd) in dw.iter().zip(&comm_g) {
@@ -3504,10 +3665,8 @@ pub(crate) fn evaluate_coefficient_packing_weight_circuit(
         let scalar_claim_w = eq_tau1[row_families.len()];
         let _ = row_coefficients;
 
-        let ch_evals: Vec<CircuitExt2> = group_challenges[g_idx]
-            .iter()
-            .map(|c| eval_sparse_challenge_circuit(ctx, c, &alpha_pows_d_a))
-            .collect();
+        let ch_evals: Vec<CircuitExt2> =
+            eval_sparse_challenges_at_alpha_circuit(ctx, &group_challenges[g_idx], &alpha_pows_s);
         let claim_coeffs_g = &trace_claim_coefficients[claim_off..claim_off + num_claims];
         claim_off += num_claims;
 
@@ -3564,6 +3723,9 @@ pub(crate) fn evaluate_coefficient_packing_weight_circuit(
                     ch_weights.push(ch_evals[cl * num_live + gb]);
                 }
             }
+            // Batch all `(plane, plane_off)` sharing the same `c_cnt` into ONE `eval_affine_digit_intervals_circuit`
+            // call so `low_eq` and `high_cache` are built once across all planes!
+            let mut by_ccnt: BTreeMap<usize, (Vec<usize>, Vec<CircuitExt2>)> = BTreeMap::new();
             for (plane, &be) in plane_basis.iter().enumerate() {
                 let mut plane_off = 0usize;
                 while plane_off < s {
@@ -3600,22 +3762,28 @@ pub(crate) fn evaluate_coefficient_packing_weight_circuit(
                         let t2 = ctx.mul(t1, a_off);
                         ctx.mul(t2, coeff_eval)
                     };
-                    let av = eval_affine_digit_intervals_circuit(
-                        ctx,
-                        &point[cb..],
-                        &[phys_start / c_cnt],
-                        0,
-                        sem_count,
-                        sem_stride / c_cnt,
-                        d_d / c_cnt,
-                        &open_gadget,
-                        &ch_weights,
-                        &[],
-                        &[sc],
-                    );
-                    affine_val = ctx.add(affine_val, av);
+                    let entry = by_ccnt.entry(c_cnt).or_default();
+                    entry.0.push(phys_start / c_cnt);
+                    entry.1.push(sc);
                     plane_off += c_cnt;
                 }
+            }
+            for (c_cnt, (bases, scales)) in by_ccnt {
+                let cb = c_cnt.trailing_zeros() as usize;
+                let av = eval_affine_digit_intervals_circuit(
+                    ctx,
+                    &point[cb..],
+                    &bases,
+                    0,
+                    sem_count,
+                    sem_stride / c_cnt,
+                    d_d / c_cnt,
+                    &open_gadget,
+                    &ch_weights,
+                    &[],
+                    &scales,
+                );
+                affine_val = ctx.add(affine_val, av);
             }
 
             // Direct-opening families (same dyadic segments formula):

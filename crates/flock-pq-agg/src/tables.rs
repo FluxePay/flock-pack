@@ -5290,7 +5290,12 @@ impl SparseToDense64Table {
     pub const MAX_W: usize = 48;
     pub const NUM_IN_WORDS: usize = 6;
     pub const OUT_WORD_START: usize = 6;
-    pub const NUM_IO_WORDS: usize = 6 + 64;
+    /// 4 packed ternary selector words (`64` bytes, 1 byte per coeff `j in 0..64`):
+    /// bit 0 = `pm1_pos`, bit 1 = `pm1_neg`, bit 2 = `pm2_pos`, bit 3 = `pm2_neg`, bits 4..7 = `0`.
+    /// Directly compatible with `FastBoolTernary64Table` (channel 0 = `±1`, channel 1 = `±2`)
+    /// and 2-challenge packing via `F128TowerMul(sel_B, X^4, sel_A)`.
+    pub const SEL_WORD_START: usize = 6 + 64;
+    pub const NUM_IO_WORDS: usize = 6 + 64 + 4;
     pub const INITIAL_BITS: usize = Self::NUM_IO_WORDS * 128;
 
     pub fn io_schema() -> Vec<IoWord> {
@@ -5300,6 +5305,9 @@ impl SparseToDense64Table {
         }
         for i in 0..64 {
             v.push(IoWord::output(Self::OUT_WORD_START + i));
+        }
+        for i in 0..4 {
+            v.push(IoWord::output(Self::SEL_WORD_START + i));
         }
         v
     }
@@ -5320,6 +5328,16 @@ impl SparseToDense64Table {
         pm2_mask: u64,
         block_idx: u8,
     ) -> [u64; 64] {
+        Self::advice_with_sel(pos_u64, signs, active_mask, pm2_mask, block_idx).0
+    }
+
+    pub fn advice_with_sel(
+        pos_u64: [u64; 8],
+        signs: u64,
+        active_mask: u64,
+        pm2_mask: u64,
+        block_idx: u8,
+    ) -> ([u64; 64], [F128; 4]) {
         let mut hit_pm1 = [false; 64];
         let mut hit_pm2 = [false; 64];
         let mut hit_neg = [false; 64];
@@ -5344,7 +5362,17 @@ impl SparseToDense64Table {
             }
         }
         let mut out = [0u64; 64];
+        let mut sel_u128 = [0u128; 4];
         for j in 0..64 {
+            let pm1_neg = hit_pm1[j] && hit_neg[j];
+            let pm2_neg = hit_pm2[j] && hit_neg[j];
+            let pm1_pos = hit_pm1[j] ^ pm1_neg;
+            let pm2_pos = hit_pm2[j] ^ pm2_neg;
+            let nib = (pm1_pos as u128)
+                | ((pm1_neg as u128) << 1)
+                | ((pm2_pos as u128) << 2)
+                | ((pm2_neg as u128) << 3);
+            sel_u128[j / 16] |= nib << (8 * (j % 16));
             out[j] = match (hit_pm1[j], hit_pm2[j], hit_neg[j]) {
                 (false, false, false) => 0,
                 (true, false, false) => 1,
@@ -5353,9 +5381,6 @@ impl SparseToDense64Table {
                 (false, true, true) => FP64_MODULUS - 2,
                 _ => {
                     // Boolean formula evaluation for general (pm1, pm2, neg):
-                    let pm1_neg = hit_pm1[j] && hit_neg[j];
-                    let pm2_neg = hit_pm2[j] && hit_neg[j];
-                    let pm1_pos = hit_pm1[j] ^ pm1_neg;
                     let b0 = pm1_pos ^ pm2_neg;
                     let b1 = hit_pm2[j];
                     let b2 = pm1_neg;
@@ -5367,7 +5392,8 @@ impl SparseToDense64Table {
                 }
             };
         }
-        out
+        let sel = std::array::from_fn(|w| F128::new(sel_u128[w] as u64, (sel_u128[w] >> 64) as u64));
+        (out, sel)
     }
 
     pub fn builder() -> BooleanBuilder {
@@ -5488,16 +5514,17 @@ impl SparseToDense64Table {
             let pm1_neg = b.and(&pm1, &neg);
             let pm2_neg = b.and(&pm2, &neg);
             let pm1_pos = b.xor(&pm1, &pm1_neg);
+            let pm2_pos = b.xor(&pm2, &pm2_neg);
             let bit0 = b.xor(&pm1_pos, &pm2_neg);
             let bit1 = pm2;
-            let bit2 = pm1_neg;
+            let bit2 = &pm1_neg;
 
             let out_base = (Self::OUT_WORD_START + j) * 128;
             let c0 = b.xor(&bit0, &vec![out_base]);
             b.zero(c0);
             let c1 = b.xor(&bit1, &vec![out_base + 1]);
             b.zero(c1);
-            let c2 = b.xor(&bit2, &vec![out_base + 2]);
+            let c2 = b.xor(bit2, &vec![out_base + 2]);
             b.zero(c2);
             for bit in 3..6 {
                 b.gates[out_base + bit] = Gate::Linear(vec![]);
@@ -5508,6 +5535,20 @@ impl SparseToDense64Table {
             }
             for bit in 64..128 {
                 b.gates[out_base + bit] = Gate::Linear(vec![]);
+            }
+
+            // Packed ternary selector byte `j` (`[pm1_pos, pm1_neg, pm2_pos, pm2_neg, 0, 0, 0, 0]`)
+            let sel_base = (Self::SEL_WORD_START + j / 16) * 128 + (j % 16) * 8;
+            let s0 = b.xor(&pm1_pos, &vec![sel_base]);
+            b.zero(s0);
+            let s1 = b.xor(&pm1_neg, &vec![sel_base + 1]);
+            b.zero(s1);
+            let s2 = b.xor(&pm2_pos, &vec![sel_base + 2]);
+            b.zero(s2);
+            let s3 = b.xor(&pm2_neg, &vec![sel_base + 3]);
+            b.zero(s3);
+            for bit in 4..8 {
+                b.gates[sel_base + bit] = Gate::Linear(vec![]);
             }
         }
 
@@ -5528,7 +5569,7 @@ impl SparseToDense64Table {
         pm2_mask: u64,
         block_idx: u8,
     ) -> Vec<bool> {
-        let dense = Self::advice(pos_u64, signs, active_mask, pm2_mask, block_idx);
+        let (dense, sel) = Self::advice_with_sel(pos_u64, signs, active_mask, pm2_mask, block_idx);
         let mut z = vec![false; self.table.r1cs.k()];
         for chunk in 0..8usize {
             let base = (chunk / 2) * 128 + (chunk % 2) * 64;
@@ -5549,6 +5590,13 @@ impl SparseToDense64Table {
                 z[base + bit] = (dense[j] >> bit) & 1 != 0;
             }
         }
+        for w in 0..4 {
+            let base = (Self::SEL_WORD_START + w) * 128;
+            for bit in 0..64 {
+                z[base + bit] = (sel[w].lo >> bit) & 1 != 0;
+                z[base + 64 + bit] = (sel[w].hi >> bit) & 1 != 0;
+            }
+        }
         self.table.fill(&mut z);
         z
     }
@@ -5560,9 +5608,1081 @@ impl Default for SparseToDense64Table {
     }
 }
 
+// ============================================================================
+// 13. F128TowerMulTable: General GF(2^128) FMA `out = a * b + c`
+//     Field: GF(2^128) = F_2[x] / (x^128 + x^7 + x^2 + x + 1) (matching both
+//     `flock_field::F128` and `dovetail-keccak-gkr::F`; lo = x^0..63, hi = x^64..127).
+//     Uses 7-level recursive Karatsuba over F_2[x] (3^7 = 2,187 AND gates) +
+//     linear reduction mod (x^128 + x^7 + x^2 + x + 1).
+//     Reusable for Keccak-GKR, 3-chunk lift parity folding, and future Ligerito IVC.
+// ============================================================================
+
+pub struct F128TowerMulTable {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+    pub out_word: usize,
+}
+
+impl F128TowerMulTable {
+    pub const INITIAL_BITS: usize = 3 * 128;
+
+    pub fn io_schema(&self) -> Vec<IoWord> {
+        vec![
+            IoWord::input(0),            // a in GF(2^128)
+            IoWord::input(1),            // b in GF(2^128)
+            IoWord::input(2),            // c in GF(2^128) (0 for pure mul)
+            IoWord::output(self.out_word), // out = a * b + c in GF(2^128)
+        ]
+    }
+
+    #[inline(always)]
+    pub fn eval_native(a: F128, b: F128, c: F128) -> F128 {
+        a * b + c
+    }
+
+    fn xor_poly_into(b: &mut BooleanBuilder, dst: &mut [Expr], src: &[Expr], mat_thresh: usize) {
+        for (d, s) in dst.iter_mut().zip(src.iter()) {
+            if !s.is_empty() {
+                let mut v = b.xor(d, s);
+                if v.len() > mat_thresh {
+                    v = b.push(Gate::Linear(v));
+                }
+                *d = v;
+            }
+        }
+    }
+
+    /// Recursive Karatsuba carry-less polynomial product over F_2[x].
+    /// For `n = 128`, emits exactly `3^7 = 2,187` `Gate::Product` gates.
+    fn karatsuba_gf2(b: &mut BooleanBuilder, x: &[Expr], y: &[Expr]) -> Vec<Expr> {
+        let n = x.len();
+        debug_assert_eq!(n, y.len());
+        debug_assert!(n.is_power_of_two());
+        if n == 1 {
+            return vec![b.and(&x[0], &y[0])];
+        }
+        let h = n / 2;
+        let x_lo = &x[..h];
+        let x_hi = &x[h..];
+        let y_lo = &y[..h];
+        let y_hi = &y[h..];
+
+        // Keep input XOR sums bounded so max_expr_len stays well below u8::MAX (ProgramTape::Compact).
+        let x_sum: Vec<Expr> = (0..h)
+            .map(|i| {
+                let s = b.xor(&x_lo[i], &x_hi[i]);
+                if s.len() > 24 {
+                    b.push(Gate::Linear(s))
+                } else {
+                    s
+                }
+            })
+            .collect();
+        let y_sum: Vec<Expr> = (0..h)
+            .map(|i| {
+                let s = b.xor(&y_lo[i], &y_hi[i]);
+                if s.len() > 24 {
+                    b.push(Gate::Linear(s))
+                } else {
+                    s
+                }
+            })
+            .collect();
+
+        let p0 = Self::karatsuba_gf2(b, x_lo, y_lo);
+        let p2 = Self::karatsuba_gf2(b, x_hi, y_hi);
+        let pm = Self::karatsuba_gf2(b, &x_sum, &y_sum);
+
+        let mut out = vec![Vec::new(); 2 * n - 1];
+        for (i, e) in p0.iter().enumerate() {
+            out[i] = e.clone();
+        }
+        Self::xor_poly_into(b, &mut out[n..], &p2, 48);
+        // mid = pm ^ p0 ^ p2 placed at offset h
+        for i in 0..pm.len() {
+            let t0 = b.xor(&pm[i], &p0[i]);
+            let t1 = b.xor(&t0, &p2[i]);
+            let mut cur = b.xor(&out[h + i], &t1);
+            if cur.len() > 48 {
+                cur = b.push(Gate::Linear(cur));
+            }
+            out[h + i] = cur;
+        }
+        out
+    }
+
+    pub fn builder() -> (BooleanBuilder, usize) {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        let a: Vec<Expr> = (0..128).map(|bit| vec![bit]).collect();
+        let bb: Vec<Expr> = (0..128).map(|bit| vec![128 + bit]).collect();
+        let c: Vec<Expr> = (0..128).map(|bit| vec![256 + bit]).collect();
+
+        let mut prod = Self::karatsuba_gf2(&mut b, &a, &bb);
+        debug_assert_eq!(prod.len(), 255);
+
+        // Reduce degree 254..128 modulo x^128 + x^7 + x^2 + x + 1 in one descending pass.
+        for term in (128..255).rev() {
+            let hi = std::mem::take(&mut prod[term]);
+            if hi.is_empty() {
+                continue;
+            }
+            for tap in [0usize, 1, 2, 7] {
+                let target = term - 128 + tap;
+                let mut v = b.xor(&prod[target], &hi);
+                if v.len() > 64 {
+                    v = b.push(Gate::Linear(v));
+                }
+                prod[target] = v;
+            }
+        }
+
+        let mut out_exprs = Vec::with_capacity(128);
+        for bit in 0..128 {
+            let mut v = b.xor(&prod[bit], &c[bit]);
+            if v.len() > 120 {
+                v = b.push(Gate::Linear(v));
+            }
+            out_exprs.push(v);
+        }
+
+        while b.gates.len() % 128 != 0 {
+            b.push(Gate::Linear(vec![]));
+        }
+        let out_word = b.gates.len() / 128;
+        for expr in out_exprs {
+            b.push(Gate::Linear(expr));
+        }
+        (b, out_word)
+    }
+
+    pub fn new() -> Self {
+        let (builder, out_word) = Self::builder();
+        let table = builder.finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self {
+            table,
+            program,
+            out_word,
+        }
+    }
+
+    pub fn witness(&self, a: F128, b: F128, c: F128) -> Vec<bool> {
+        let mut z = vec![false; self.table.r1cs.k()];
+        for bit in 0..64 {
+            z[bit] = (a.lo >> bit) & 1 != 0;
+            z[64 + bit] = (a.hi >> bit) & 1 != 0;
+            z[128 + bit] = (b.lo >> bit) & 1 != 0;
+            z[192 + bit] = (b.hi >> bit) & 1 != 0;
+            z[256 + bit] = (c.lo >> bit) & 1 != 0;
+            z[320 + bit] = (c.hi >> bit) & 1 != 0;
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for F128TowerMulTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// 14. F128LiftEvalTable: Packed-wire Dovetail binary-to-prime polynomial lift
+//     Computes `out = sum_{b=0}^{127} bit_b(e) * xi^b (mod p)` in F_{p^2}
+//     directly on a single packed F128 wire `e` (canonical polynomial basis X^b)
+//     without ever unpacking bits into separate F128 wires.
+// ============================================================================
+
+pub struct F128LiftEvalTable {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl F128LiftEvalTable {
+    pub const XI_POW_START: usize = 1;
+    pub const OUT_WORD: usize = 129;
+    pub const NUM_IO_WORDS: usize = 130;
+    pub const Q_BITS_PER_COORD: usize = 7; // sum of 128 canonical Fp64s < 128*p => q in [0, 127]
+    pub const QUOTIENT_BIT: usize = Self::NUM_IO_WORDS * 128;
+    pub const INITIAL_BITS: usize = Self::QUOTIENT_BIT + 2 * Self::Q_BITS_PER_COORD;
+
+    pub fn io_schema() -> Vec<IoWord> {
+        let mut v = Vec::with_capacity(Self::NUM_IO_WORDS);
+        v.push(IoWord::input(0)); // packed F128 wire e = sum_{b=0..127} e_b X^b
+        for b in 0..128 {
+            v.push(IoWord::input(Self::XI_POW_START + b)); // xi^b in F_{p^2} packed as F128(c0, c1)
+        }
+        v.push(IoWord::output(Self::OUT_WORD)); // sum_{b=0..127} e_b * xi^b mod p as F128(c0, c1)
+        v
+    }
+
+    /// Computes exact `(q0, q1, out_c0, out_c1)` for `sum_{b=0}^{127} bit_b(e) * xi_pows[b]`.
+    pub fn advice(e: F128, xi_pows: &[[u64; 2]; 128]) -> ([u8; 2], [u64; 2]) {
+        let e_u128 = (e.lo as u128) | ((e.hi as u128) << 64);
+        let p = FP64_MODULUS as u128;
+        let mut s0 = 0u128;
+        let mut s1 = 0u128;
+        for b in 0..128 {
+            if (e_u128 >> b) & 1 != 0 {
+                debug_assert!(xi_pows[b][0] < FP64_MODULUS);
+                debug_assert!(xi_pows[b][1] < FP64_MODULUS);
+                s0 += xi_pows[b][0] as u128;
+                s1 += xi_pows[b][1] as u128;
+            }
+        }
+        let q0 = (s0 / p) as u8;
+        let r0 = (s0 % p) as u64;
+        let q1 = (s1 / p) as u8;
+        let r1 = (s1 % p) as u64;
+        debug_assert!(q0 < 128 && q1 < 128);
+        ([q0, q1], [r0, r1])
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        let e_bits: Vec<Expr> = (0..128).map(|bit| vec![bit]).collect();
+
+        for coord in 0..2usize {
+            let mut cols: Vec<Vec<Expr>> = vec![Vec::new(); 71];
+            let q_base = Self::QUOTIENT_BIT + coord * Self::Q_BITS_PER_COORD;
+            let q_bits: Vec<Expr> = (0..Self::Q_BITS_PER_COORD)
+                .map(|k| vec![q_base + k])
+                .collect();
+
+            // Add 59 * q into cols (59 = 2^0 + 2^1 + 2^3 + 2^4 + 2^5).
+            for shift in [0usize, 1, 3, 4, 5] {
+                for (k, qb) in q_bits.iter().enumerate() {
+                    cols[k + shift].push(qb.clone());
+                }
+            }
+
+            // Accumulate masked xi_pows[bit][coord] in chunks of 8 to keep peak live regs low.
+            for (idx, eb) in e_bits.iter().enumerate() {
+                let xi_base = (Self::XI_POW_START + idx) * 128 + coord * 64;
+                for bit in 0..64 {
+                    let xib = vec![xi_base + bit];
+                    let m = b.and(eb, &xib);
+                    cols[bit].push(m);
+                }
+                if (idx + 1) % 8 == 0 {
+                    b.csa_reduce_columns(&mut cols);
+                }
+            }
+            b.csa_reduce_columns(&mut cols);
+
+            let aa: Vec<Expr> = cols
+                .iter()
+                .map(|c| c.first().cloned().unwrap_or_default())
+                .collect();
+            let bb: Vec<Expr> = cols
+                .iter()
+                .map(|c| c.get(1).cloned().unwrap_or_default())
+                .collect();
+            let mut sum = b.add_with_carry(&aa, &bb);
+            let overflow = sum.pop().unwrap();
+            b.zero(overflow);
+
+            // Enforce sum[0..64] == out[coord][0..64] and sum[64..71] == q[0..7].
+            let out_base = Self::OUT_WORD * 128 + coord * 64;
+            let out_bits: Vec<Expr> = (0..64).map(|bit| vec![out_base + bit]).collect();
+            for bit in 0..64 {
+                let diff = b.xor(&sum[bit], &out_bits[bit]);
+                b.zero(diff);
+            }
+            for k in 0..Self::Q_BITS_PER_COORD {
+                let diff = b.xor(&sum[64 + k], &q_bits[k]);
+                b.zero(diff);
+            }
+            // Enforce canonical out[coord] < FP64_MODULUS.
+            b.canonical_fp64(&out_bits);
+        }
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+
+    pub fn witness(&self, e: F128, xi_pows: &[[u64; 2]; 128]) -> Vec<bool> {
+        let (q, out) = Self::advice(e, xi_pows);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for bit in 0..64 {
+            z[bit] = (e.lo >> bit) & 1 != 0;
+            z[64 + bit] = (e.hi >> bit) & 1 != 0;
+        }
+        for idx in 0..128 {
+            let base = (Self::XI_POW_START + idx) * 128;
+            for bit in 0..64 {
+                z[base + bit] = (xi_pows[idx][0] >> bit) & 1 != 0;
+                z[base + 64 + bit] = (xi_pows[idx][1] >> bit) & 1 != 0;
+            }
+        }
+        let out_base = Self::OUT_WORD * 128;
+        for bit in 0..64 {
+            z[out_base + bit] = (out[0] >> bit) & 1 != 0;
+            z[out_base + 64 + bit] = (out[1] >> bit) & 1 != 0;
+        }
+        for coord in 0..2 {
+            let q_base = Self::QUOTIENT_BIT + coord * Self::Q_BITS_PER_COORD;
+            for k in 0..Self::Q_BITS_PER_COORD {
+                z[q_base + k] = (q[coord] >> k) & 1 != 0;
+            }
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for F128LiftEvalTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// 15. LiftCoeffCheck32Table: Canonical `< p` range check on 32 integer lift
+//     coefficients `c'_j` + exact LSB parity bit packing into `lsb32` (F128).
+//     12 rows check all 382 lift coefficients; 11 `F128TowerMul` Horner steps
+//     in X^32 recover `(C' mod 2) mod (x^128 + x^7 + x^2 + x + 1) == v_h`.
+// ============================================================================
+
+pub struct LiftCoeffCheck32Table {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl LiftCoeffCheck32Table {
+    pub const NUM_COEFFS: usize = 32;
+    pub const OUT_WORD: usize = 32;
+    pub const INITIAL_BITS: usize = (Self::NUM_COEFFS + 1) * 128;
+
+    pub fn io_schema() -> Vec<IoWord> {
+        let mut v = Vec::with_capacity(Self::NUM_COEFFS + 1);
+        for j in 0..Self::NUM_COEFFS {
+            v.push(IoWord::input(j));
+        }
+        v.push(IoWord::output(Self::OUT_WORD));
+        v
+    }
+
+    #[inline(always)]
+    pub fn pack_lsbs(coeffs: &[u64; Self::NUM_COEFFS]) -> F128 {
+        let mut lo = 0u64;
+        for (j, &c) in coeffs.iter().enumerate() {
+            lo |= (c & 1) << j;
+        }
+        F128::new(lo, 0)
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        for j in 0..Self::NUM_COEFFS {
+            let base = j * 128;
+            // High 64 bits of each F128(c_j, 0) wire must be zero.
+            for bit in 64..128 {
+                b.gates[base + bit] = Gate::Linear(vec![]);
+            }
+            let c_bits: Vec<Expr> = (0..64).map(|bit| vec![base + bit]).collect();
+            // Enforce strict canonical range check c_j < FP64_MODULUS.
+            b.canonical_fp64(&c_bits);
+            // Output bit j = c_j & 1.
+            b.gates[Self::OUT_WORD * 128 + j] = Gate::Linear(vec![base]);
+        }
+        for bit in Self::NUM_COEFFS..128 {
+            b.gates[Self::OUT_WORD * 128 + bit] = Gate::Linear(vec![]);
+        }
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+
+    pub fn witness(&self, coeffs: &[u64; Self::NUM_COEFFS]) -> Vec<bool> {
+        let mut z = vec![false; self.table.r1cs.k()];
+        for (j, &c) in coeffs.iter().enumerate() {
+            let base = j * 128;
+            for bit in 0..64 {
+                z[base + bit] = (c >> bit) & 1 != 0;
+            }
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for LiftCoeffCheck32Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// 16. FastBoolTernary64Table: 64-address x 4-channel signed ternary dot product
+//     mod p = 2^64 - 59 directly on 4 F128 selector words (one 64-byte BLAKE3
+//     XOF output block of `dovetail-bit-test` `Sampler::Blake3`).
+//
+//     Byte j in 0..64 holds 4 two-bit pairs (p_c, n_c) for channel c in 0..4,
+//     encoding s_{c,j} = p_c - n_c in {-1, 0, +1}.
+//     Computes for each channel c in 0..4:
+//       acc_out[c] = (acc_in[c] + sum_{j=0}^{63} s_{c,j} * w[j]) mod p
+//     with strict canonical `< p` range checks on all 4 outputs.
+//     Compiles strictly to `ProgramTape::Compact` (CPU + Blackwell CUDA GPU).
+// ============================================================================
+
+pub struct FastBoolTernary64Table {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl FastBoolTernary64Table {
+    pub const SEL_START: usize = 0; // 4 F128 words (64 selector bytes)
+    pub const WEIGHTS_START: usize = 4; // 32 F128 words (64 u64 weights packed 2 per F128)
+    pub const ACC_IN_START: usize = 36; // 2 F128 words (4 u64 accumulators packed 2 per F128)
+    pub const ACC_OUT_START: usize = 38; // 2 F128 words (4 u64 canonical outputs packed 2 per F128)
+    pub const NUM_IO_WORDS: usize = 40;
+    pub const Q_BIAS: i128 = 65; // signed quotient q in [-65, +65] => q_u = q + 65 in [0, 130]
+    pub const Q_BITS_PER_CHAN: usize = 8;
+    pub const QUOTIENT_BIT: usize = Self::NUM_IO_WORDS * 128; // 5120
+    pub const INITIAL_BITS: usize = Self::QUOTIENT_BIT + 4 * Self::Q_BITS_PER_CHAN; // 5152
+
+    pub fn io_schema() -> Vec<IoWord> {
+        let mut v = Vec::with_capacity(Self::NUM_IO_WORDS);
+        for w in 0..Self::ACC_OUT_START {
+            v.push(IoWord::input(w));
+        }
+        v.push(IoWord::output(Self::ACC_OUT_START));
+        v.push(IoWord::output(Self::ACC_OUT_START + 1));
+        v
+    }
+
+    #[inline]
+    pub fn unpack_sel_bytes(sel: &[F128; 4]) -> [u8; 64] {
+        let mut bytes = [0u8; 64];
+        for (i, w) in sel.iter().enumerate() {
+            bytes[i * 16..i * 16 + 8].copy_from_slice(&w.lo.to_le_bytes());
+            bytes[i * 16 + 8..i * 16 + 16].copy_from_slice(&w.hi.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Computes exact `(q_u[0..4], acc_out[0..4])` for all 4 channels.
+    pub fn advice(sel: &[F128; 4], weights: &[u64; 64], acc_in: &[u64; 4]) -> ([u8; 4], [u64; 4]) {
+        let bytes = Self::unpack_sel_bytes(sel);
+        let p = FP64_MODULUS as i128;
+        let mut q_u = [0u8; 4];
+        let mut out = [0u64; 4];
+        for c in 0..4usize {
+            let mut sum = acc_in[c] as i128;
+            for j in 0..64usize {
+                let pair = (bytes[j] >> (2 * c)) & 3;
+                let coeff = (pair & 1) as i128 - ((pair >> 1) & 1) as i128;
+                sum += coeff * (weights[j] as i128);
+            }
+            let q = sum.div_euclid(p);
+            let r = sum.rem_euclid(p);
+            debug_assert!((-Self::Q_BIAS..=Self::Q_BIAS).contains(&q));
+            q_u[c] = (q + Self::Q_BIAS) as u8;
+            out[c] = r as u64;
+        }
+        (q_u, out)
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        let one = b.one();
+        // Exact unsigned RHS target = 255 * 2^64 + 65 * 59 = (0xFF << 64) | 3835
+        let rhs_lo: u64 = (Self::Q_BIAS as u64) * 59; // 3835
+        let rhs_hi: u64 = 255; // bits 64..72 all 1, bit 72 = 0
+
+        for c in 0..4usize {
+            let mut cols: Vec<Vec<Expr>> = vec![Vec::new(); 73];
+
+            let acc_in_base = (Self::ACC_IN_START + c / 2) * 128 + (c % 2) * 64;
+            let acc_out_base = (Self::ACC_OUT_START + c / 2) * 128 + (c % 2) * 64;
+            let q_base = Self::QUOTIENT_BIT + c * Self::Q_BITS_PER_CHAN;
+
+            let acc_out_bits: Vec<Expr> = (0..64).map(|bit| vec![acc_out_base + bit]).collect();
+            b.canonical_fp64(&acc_out_bits);
+
+            // acc_in + (~acc_out) + 1
+            for bit in 0..64 {
+                cols[bit].push(vec![acc_in_base + bit]);
+                cols[bit].push(b.xor(&acc_out_bits[bit], &one));
+            }
+            cols[0].push(one.clone());
+
+            // 59 * q_u + 2^64 * (~q_u)  (where ~q_u = 255 - q_u)
+            let q_bits: Vec<Expr> = (0..Self::Q_BITS_PER_CHAN)
+                .map(|k| vec![q_base + k])
+                .collect();
+            for shift in [0usize, 1, 3, 4, 5] {
+                for (k, qb) in q_bits.iter().enumerate() {
+                    cols[k + shift].push(qb.clone());
+                }
+            }
+            for (k, qb) in q_bits.iter().enumerate() {
+                cols[64 + k].push(b.xor(qb, &one));
+            }
+
+            // 64 signed ternary terms:
+            //   en_j = p_j ^ n_j;  neg_j = en_j & n_j
+            //   term_j[bit] = (w_j[bit] & en_j) ^ neg_j
+            //   cols[0] += neg_j;  cols[64] += !neg_j
+            for j in 0..64usize {
+                let byte_bit = (Self::SEL_START + j / 16) * 128 + (j % 16) * 8;
+                let p_bit = vec![byte_bit + 2 * c];
+                let n_bit = vec![byte_bit + 2 * c + 1];
+                let en = b.xor(&p_bit, &n_bit);
+                let neg = b.and(&en, &n_bit);
+                let not_neg = b.xor(&neg, &one);
+
+                cols[0].push(neg.clone());
+                cols[64].push(not_neg);
+
+                let w_base = (Self::WEIGHTS_START + j / 2) * 128 + (j % 2) * 64;
+                for bit in 0..64 {
+                    let wb = vec![w_base + bit];
+                    let masked = b.and(&wb, &en);
+                    let t = b.xor(&masked, &neg);
+                    cols[bit].push(t);
+                }
+                if (j + 1) % 8 == 0 {
+                    b.csa_reduce_columns(&mut cols);
+                }
+            }
+            b.csa_reduce_columns(&mut cols);
+
+            let aa: Vec<Expr> = cols
+                .iter()
+                .map(|col| col.first().cloned().unwrap_or_default())
+                .collect();
+            let bb: Vec<Expr> = cols
+                .iter()
+                .map(|col| col.get(1).cloned().unwrap_or_default())
+                .collect();
+            let sum = b.add_with_carry(&aa, &bb);
+            b.zero(sum[73].clone());
+            for bit in 0..73usize {
+                let target_bit = if bit < 64 {
+                    ((rhs_lo >> bit) & 1) != 0
+                } else {
+                    ((rhs_hi >> (bit - 64)) & 1) != 0
+                };
+                if target_bit {
+                    let diff = b.xor(&sum[bit], &one);
+                    b.zero(diff);
+                } else {
+                    b.zero(sum[bit].clone());
+                }
+            }
+        }
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+
+    pub fn witness(&self, sel: &[F128; 4], weights: &[u64; 64], acc_in: &[u64; 4]) -> Vec<bool> {
+        let (q_u, out) = Self::advice(sel, weights, acc_in);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for (i, w) in sel.iter().enumerate() {
+            let base = (Self::SEL_START + i) * 128;
+            for bit in 0..64 {
+                z[base + bit] = (w.lo >> bit) & 1 != 0;
+                z[base + 64 + bit] = (w.hi >> bit) & 1 != 0;
+            }
+        }
+        for j in 0..64usize {
+            let base = (Self::WEIGHTS_START + j / 2) * 128 + (j % 2) * 64;
+            for bit in 0..64 {
+                z[base + bit] = (weights[j] >> bit) & 1 != 0;
+            }
+        }
+        for c in 0..4usize {
+            let in_base = (Self::ACC_IN_START + c / 2) * 128 + (c % 2) * 64;
+            let out_base = (Self::ACC_OUT_START + c / 2) * 128 + (c % 2) * 64;
+            let q_base = Self::QUOTIENT_BIT + c * Self::Q_BITS_PER_CHAN;
+            for bit in 0..64 {
+                z[in_base + bit] = (acc_in[c] >> bit) & 1 != 0;
+                z[out_base + bit] = (out[c] >> bit) & 1 != 0;
+            }
+            for k in 0..Self::Q_BITS_PER_CHAN {
+                z[q_base + k] = (q_u[c] >> k) & 1 != 0;
+            }
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for FastBoolTernary64Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ============================================================================
+// 17. FactLookup256Table: 256-entry constant ROM `x -> (x! mod p, ((x-1)!)^{-1} mod p)`
+// ============================================================================
+//
+// Input:  IoWord::input(0) = x (canonical `< 256`; bits 8..128 constrained to 0).
+// Output: IoWord::output(out_word)     = x! mod (2^64 - 59)  (lo64, hi64 = 0)
+//         IoWord::output(out_word + 1) = if x == 0 { 0 } else { ((x-1)!)^{-1} mod (2^64 - 59) }
+//
+// Enables O(1) binomial evaluation `C(p, k) = fact(p) * inv_fact_shifted(p - (k-1)) * inv(k!)`
+// for any strictly increasing sequence `p_0 < p_1 < ...` (`p_i >= i`), cutting Akita Stage-1
+// colex decoding from O(a^2) to O(a) (~72M fewer dense words at N=65,536).
+pub struct FactLookup256Table {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+    pub out_word: usize,
+}
+
+impl FactLookup256Table {
+    pub const INITIAL_BITS: usize = 128;
+
+    pub fn fact_tables() -> ([u64; 256], [u64; 256]) {
+        let mut fact = [0u64; 256];
+        let mut inv_shifted = [0u64; 256];
+        fact[0] = 1;
+        for i in 1..256 {
+            fact[i] = fp64_mul(fact[i - 1], i as u64);
+        }
+        // Modular inverse via Fermat's little theorem: a^{p-2} mod p.
+        let fp64_inv = |mut base: u64| -> u64 {
+            let mut exp = FP64_MODULUS - 2;
+            let mut acc = 1u64;
+            while exp > 0 {
+                if exp & 1 == 1 {
+                    acc = fp64_mul(acc, base);
+                }
+                base = fp64_mul(base, base);
+                exp >>= 1;
+            }
+            acc
+        };
+        inv_shifted[0] = 0; // x == 0 => p_i == i => C(p_i, i+1) == 0
+        for x in 1..256 {
+            inv_shifted[x] = fp64_inv(fact[x - 1]);
+        }
+        (fact, inv_shifted)
+    }
+
+    pub fn eval(x: u8) -> (u64, u64) {
+        static TABLES: std::sync::OnceLock<([u64; 256], [u64; 256])> = std::sync::OnceLock::new();
+        let (f, inv) = TABLES.get_or_init(Self::fact_tables);
+        (f[x as usize], inv[x as usize])
+    }
+
+    pub fn io_schema(&self) -> Vec<IoWord> {
+        vec![
+            IoWord::input(0),
+            IoWord::output(self.out_word),
+            IoWord::output(self.out_word + 1),
+        ]
+    }
+
+    pub fn builder() -> (BooleanBuilder, usize) {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        // Constrain input x < 256 (bits 8..128 must be 0).
+        for bit in 8..128 {
+            b.gates[bit] = Gate::Linear(vec![]);
+        }
+        let one = b.one();
+
+        let decode2 = |b: &mut BooleanBuilder, a: usize, c: usize| -> [Expr; 4] {
+            let ea = vec![a];
+            let ec = vec![c];
+            let p11 = b.and(&ea, &ec);
+            let p01 = b.xor(&ea, &p11);
+            let p10 = b.xor(&ec, &p11);
+            let t0 = b.xor(&ea, &ec);
+            let t1 = b.xor(&t0, &p11);
+            let p00 = b.xor(&one, &t1);
+            [p00, p01, p10, p11]
+        };
+        let decode4 = |b: &mut BooleanBuilder, base: usize| -> [Expr; 16] {
+            let p = decode2(b, base, base + 1);
+            let q = decode2(b, base + 2, base + 3);
+            std::array::from_fn(|idx| b.and(&p[idx & 3], &q[idx >> 2]))
+        };
+
+        let lo16 = decode4(&mut b, 0);
+        let hi16 = decode4(&mut b, 4);
+        let mut oh_idx = [0usize; 256];
+        for h in 0..16 {
+            for l in 0..16 {
+                let g = b.and(&hi16[h], &lo16[l]);
+                debug_assert_eq!(g.len(), 1);
+                oh_idx[h * 16 + l] = g[0];
+            }
+        }
+
+        while b.gates.len() % 128 != 0 {
+            b.push(Gate::Linear(vec![]));
+        }
+        let out_word = b.gates.len() / 128;
+
+        let (fact_tbl, inv_tbl) = Self::fact_tables();
+        for tbl in [&fact_tbl, &inv_tbl] {
+            for bit in 0..64 {
+                let terms: Vec<usize> = (0..256)
+                    .filter(|&v| ((tbl[v] >> bit) & 1) != 0)
+                    .map(|v| oh_idx[v])
+                    .collect();
+                b.push(Gate::Linear(terms));
+            }
+            for _ in 64..128 {
+                b.push(Gate::Linear(vec![]));
+            }
+        }
+        (b, out_word)
+    }
+
+    pub fn new() -> Self {
+        let (builder, out_word) = Self::builder();
+        let table = builder.finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self {
+            table,
+            program,
+            out_word,
+        }
+    }
+
+    pub fn witness(&self, x: u8) -> Vec<bool> {
+        let mut z = vec![false; self.table.r1cs.k()];
+        for bit in 0..8 {
+            z[bit] = ((x >> bit) & 1) != 0;
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for FactLookup256Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_f128_tower_mul_algebra_and_compact_tape() {
+        let tbl = F128TowerMulTable::new();
+        assert!(
+            matches!(tbl.program.tape, ProgramTape::Compact { .. }),
+            "F128TowerMulTable MUST compile to ProgramTape::Compact (num_regs={})",
+            tbl.program.num_regs
+        );
+        eprintln!(
+            "F128TowerMulTable: gates={} k_log={} used_cols={} out_word={} num_regs={} input_regs={}",
+            tbl.table.gates.len(),
+            tbl.table.r1cs.k_log,
+            tbl.table.gates.len().div_ceil(128),
+            tbl.out_word,
+            tbl.program.num_regs,
+            tbl.program.num_input_regs,
+        );
+
+        let edge_cases = [
+            (F128::ZERO, F128::ZERO, F128::ZERO),
+            (F128::ONE, F128::ONE, F128::ZERO),
+            (F128::ONE, F128::generator(), F128::ONE),
+            (F128::new(0, 1u64 << 63), F128::generator(), F128::ZERO), // x^127 * x = x^7 + x^2 + x + 1
+            (F128::new(u64::MAX, u64::MAX), F128::new(u64::MAX, u64::MAX), F128::new(0x1234, 0x5678)),
+        ];
+        let mut rng = 0xfeed_beef_cafe_1234u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut cases: Vec<(F128, F128, F128)> = edge_cases.to_vec();
+        for _ in 0..64 {
+            let a = F128::new(next_u64(), next_u64());
+            let b = F128::new(next_u64(), next_u64());
+            let c = F128::new(next_u64(), next_u64());
+            cases.push((a, b, c));
+        }
+
+        // 1. Check BooleanTable witness & algebraic correctness + tampered output rejection.
+        for &(a, b, c) in &cases {
+            let mut w = tbl.witness(a, b, c);
+            assert!(tbl.table.satisfies(&w), "F128TowerMul failed for a={a:?} b={b:?} c={c:?}");
+            let base = tbl.out_word * 128;
+            let mut lo = 0u64;
+            let mut hi = 0u64;
+            for bit in 0..64 {
+                if w[base + bit] {
+                    lo |= 1u64 << bit;
+                }
+                if w[base + 64 + bit] {
+                    hi |= 1u64 << bit;
+                }
+            }
+            let got = F128::new(lo, hi);
+            let exp = a * b + c;
+            assert_eq!(got, exp, "algebraic mismatch");
+            // Flip an output bit and confirm R1CS rejects!
+            w[base] ^= true;
+            assert!(!tbl.table.satisfies(&w), "tampered F128TowerMul output accepted!");
+        }
+
+        // 2. Check GateProgram bit-sliced evaluation matches BooleanTable::witness bit-for-bit.
+        let n_t = cases.len();
+        let gates_len = tbl.table.gates.len();
+        let used_cols = gates_len.div_ceil(128);
+        let mut q = vec![F128::ZERO; used_cols * n_t];
+        fill_z_dense_from_program(
+            &tbl.program,
+            gates_len,
+            used_cols,
+            n_t,
+            &mut q,
+            |start, live, regs| {
+                stage_const_one(&tbl.program, tbl.table.one, live, regs);
+                for r in 0..live {
+                    let (a, b, c) = cases[start + r];
+                    let lane = r / 64;
+                    let bp = r % 64;
+                    for (word_idx, val) in [(0, a), (1, b), (2, c)] {
+                        for bit in 0..64 {
+                            if (val.lo >> bit) & 1 != 0 {
+                                let reg = tbl.program.input_regs[word_idx * 128 + bit];
+                                if reg != NO_REG_WIDE {
+                                    regs[reg as usize][lane] |= 1u64 << bp;
+                                }
+                            }
+                            if (val.hi >> bit) & 1 != 0 {
+                                let reg = tbl.program.input_regs[word_idx * 128 + 64 + bit];
+                                if reg != NO_REG_WIDE {
+                                    regs[reg as usize][lane] |= 1u64 << bp;
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        for (i, &(a, b, c)) in cases.iter().enumerate() {
+            assert_eq!(q[tbl.out_word * n_t + i], a * b + c, "GateProgram mismatch at row {i}");
+        }
+    }
+
+    #[test]
+    fn test_f128_lift_eval_and_coeff_check32_compact_tape() {
+        let lift = F128LiftEvalTable::new();
+        assert!(
+            matches!(lift.program.tape, ProgramTape::Compact { .. }),
+            "F128LiftEvalTable MUST compile to ProgramTape::Compact (num_regs={})",
+            lift.program.num_regs
+        );
+        eprintln!(
+            "F128LiftEvalTable: gates={} k_log={} used_cols={} num_regs={} input_regs={}",
+            lift.table.gates.len(),
+            lift.table.r1cs.k_log,
+            lift.table.gates.len().div_ceil(128),
+            lift.program.num_regs,
+            lift.program.num_input_regs,
+        );
+
+        let chk = LiftCoeffCheck32Table::new();
+        assert!(
+            matches!(chk.program.tape, ProgramTape::Compact { .. }),
+            "LiftCoeffCheck32Table MUST compile to ProgramTape::Compact (num_regs={})",
+            chk.program.num_regs
+        );
+        eprintln!(
+            "LiftCoeffCheck32Table: gates={} k_log={} used_cols={} num_regs={} input_regs={}",
+            chk.table.gates.len(),
+            chk.table.r1cs.k_log,
+            chk.table.gates.len().div_ceil(128),
+            chk.program.num_regs,
+            chk.program.num_input_regs,
+        );
+
+        // Build xi^0..xi^127 in F_{p^2}
+        let xi = [0x1234_5678_9abc_def0u64 % FP64_MODULUS, 0xfedc_ba98_7654_3210u64 % FP64_MODULUS];
+        let mut xi_pows = [[0u64; 2]; 128];
+        xi_pows[0] = [1, 0];
+        for k in 1..128 {
+            xi_pows[k] = fp64_ext2_mul(xi_pows[k - 1], xi);
+        }
+
+        // Test F128LiftEvalTable on 0, 1, all-ones (max quotient = 127!), and random F128s
+        for e in [
+            F128::ZERO,
+            F128::ONE,
+            F128::new(u64::MAX, u64::MAX),
+            F128::new(0xdead_beef_cafe_babe, 0x0123_4567_89ab_cdef),
+        ] {
+            let mut w = lift.witness(e, &xi_pows);
+            assert!(lift.table.satisfies(&w), "F128LiftEval failed for e={e:?}");
+            // Verify against independent native sum
+            let e_u128 = (e.lo as u128) | ((e.hi as u128) << 64);
+            let mut exp = [0u64; 2];
+            for b in 0..128 {
+                if (e_u128 >> b) & 1 != 0 {
+                    exp = fp64_ext2_add(exp, xi_pows[b]);
+                }
+            }
+            let out_base = F128LiftEvalTable::OUT_WORD * 128;
+            let mut got = [0u64; 2];
+            for bit in 0..64 {
+                if w[out_base + bit] { got[0] |= 1u64 << bit; }
+                if w[out_base + 64 + bit] { got[1] |= 1u64 << bit; }
+            }
+            assert_eq!(got, exp, "F128LiftEval value mismatch for e={e:?}");
+            // Tamper output -> must reject
+            w[out_base] ^= true;
+            assert!(!lift.table.satisfies(&w), "tampered F128LiftEval output accepted!");
+        }
+
+        // Test LiftCoeffCheck32Table canonical pass + non-canonical rejection
+        let mut coeffs = [0u64; 32];
+        for j in 0..32 {
+            coeffs[j] = if j == 0 {
+                FP64_MODULUS - 1
+            } else {
+                (j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) % FP64_MODULUS
+            };
+        }
+        let w = chk.witness(&coeffs);
+        assert!(chk.table.satisfies(&w), "canonical LiftCoeffCheck32 failed");
+        let mut got_lo = 0u64;
+        for j in 0..32 {
+            if w[LiftCoeffCheck32Table::OUT_WORD * 128 + j] {
+                got_lo |= 1u64 << j;
+            }
+        }
+        assert_eq!(F128::new(got_lo, 0), LiftCoeffCheck32Table::pack_lsbs(&coeffs));
+
+        // Non-canonical coeff == FP64_MODULUS MUST be rejected!
+        let mut bad = coeffs;
+        bad[17] = FP64_MODULUS;
+        let w_bad = chk.witness(&bad);
+        assert!(!chk.table.satisfies(&w_bad), "non-canonical c_j == p accepted!");
+
+        // End-to-end 382-coeff parity check using LiftCoeffCheck32 + F128TowerMul Horner in X^32!
+        let mut c382 = [0u64; 382];
+        let mut state = 0x1357_9bdf_2468_ace0u64;
+        for v in &mut c382 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = state % FP64_MODULUS;
+        }
+        let mut chunks = [F128::ZERO; 12];
+        for k in 0..12 {
+            let mut blk = [0u64; 32];
+            for r in 0..32 {
+                let idx = k * 32 + r;
+                if idx < 382 {
+                    blk[r] = c382[idx];
+                }
+            }
+            assert!(chk.table.satisfies(&chk.witness(&blk)));
+            chunks[k] = LiftCoeffCheck32Table::pack_lsbs(&blk);
+        }
+        let x32 = F128::new(1u64 << 32, 0);
+        let mut acc = chunks[11];
+        for k in (0..11).rev() {
+            acc = F128TowerMulTable::eval_native(acc, x32, chunks[k]);
+        }
+        // Independent Dovetail parity_image reference
+        let mut words = [0u64; 6];
+        for (term, &coeff) in c382.iter().enumerate() {
+            words[term / 64] |= (coeff & 1) << (term % 64);
+        }
+        for term in (128..382).rev() {
+            if (words[term / 64] >> (term % 64)) & 1 == 1 {
+                words[term / 64] ^= 1 << (term % 64);
+                for tap in [0, 1, 2, 7] {
+                    let target = term - 128 + tap;
+                    words[target / 64] ^= 1 << (target % 64);
+                }
+            }
+        }
+        assert_eq!(acc, F128::new(words[0], words[1]), "382-coeff parity Horner mismatch!");
+    }
+
+    #[test]
+    fn test_fast_bool_ternary64_algebra_and_compact_tape() {
+        let tbl = FastBoolTernary64Table::new();
+        assert!(
+            matches!(tbl.program.tape, ProgramTape::Compact { .. }),
+            "FastBoolTernary64Table MUST compile to ProgramTape::Compact (num_regs={})",
+            tbl.program.num_regs
+        );
+        eprintln!(
+            "FastBoolTernary64Table: gates={} k_log={} used_cols={} num_regs={} input_regs={}",
+            tbl.table.gates.len(),
+            tbl.table.r1cs.k_log,
+            tbl.table.gates.len().div_ceil(128),
+            tbl.program.num_regs,
+            tbl.program.num_input_regs,
+        );
+
+        let mut rng = 0xfeed_face_cafe_babeu64;
+        let mut next_u64 = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng
+        };
+
+        // Extremal cases: all +1 (max positive q=+65), all -1 (min negative q=-65), all 0, and random!
+        let max_w = [FP64_MODULUS - 1; 64];
+        let rand_w: [u64; 64] = std::array::from_fn(|_| next_u64() % FP64_MODULUS);
+        let cases: Vec<([F128; 4], [u64; 64], [u64; 4])> = vec![
+            // All +1 (0x55 = 0b01_01_01_01 per byte) with max weights and max acc_in
+            ([F128::new(0x5555_5555_5555_5555, 0x5555_5555_5555_5555); 4], max_w, [FP64_MODULUS - 1; 4]),
+            // All -1 (0xAA = 0b10_10_10_10 per byte) with max weights and 0 acc_in
+            ([F128::new(0xAAAA_AAAA_AAAA_AAAA, 0xAAAA_AAAA_AAAA_AAAA); 4], max_w, [0; 4]),
+            // All 11 pairs (0xFF -> coeff 1 - 1 = 0!)
+            ([F128::new(u64::MAX, u64::MAX); 4], max_w, [12345, 0, FP64_MODULUS - 1, 7]),
+            // Random
+            (
+                std::array::from_fn(|_| F128::new(next_u64(), next_u64())),
+                rand_w,
+                std::array::from_fn(|_| next_u64() % FP64_MODULUS),
+            ),
+        ];
+
+        for (idx, (sel, weights, acc_in)) in cases.iter().enumerate() {
+            let mut z = tbl.witness(sel, weights, acc_in);
+            assert!(tbl.table.satisfies(&z), "FastBoolTernary64 failed on case {idx}");
+            let (_, exp_out) = FastBoolTernary64Table::advice(sel, weights, acc_in);
+            // Independent mod-p verification
+            let bytes = FastBoolTernary64Table::unpack_sel_bytes(sel);
+            for c in 0..4 {
+                let mut acc = acc_in[c];
+                for j in 0..64 {
+                    let pair = (bytes[j] >> (2 * c)) & 3;
+                    match (pair & 1, (pair >> 1) & 1) {
+                        (1, 0) => acc = fp64_add(acc, weights[j]),
+                        (0, 1) => acc = fp64_sub(acc, weights[j]),
+                        _ => {}
+                    }
+                }
+                assert_eq!(exp_out[c], acc, "channel {c} case {idx} mismatch");
+            }
+            // Tamper output bit -> MUST fail!
+            let out_bit = FastBoolTernary64Table::ACC_OUT_START * 128;
+            z[out_bit] ^= true;
+            assert!(!tbl.table.satisfies(&z), "tampered FastBoolTernary64 accepted!");
+        }
+    }
 
     #[test]
     fn test_eval_crt_109_matches_table() {
@@ -5614,6 +6734,11 @@ mod tests {
             assert!(sel.table.satisfies(&w), "Select256 failed cond={cond}");
         }
         let s2d = SparseToDense64Table::new();
+        assert!(
+            matches!(s2d.program.tape, ProgramTape::Compact { .. }),
+            "SparseToDense64Table MUST stay ProgramTape::Compact (num_regs={})",
+            s2d.program.num_regs
+        );
         let positions: Vec<u8> = vec![0, 5, 63, 64, 127, 130, 255, 7, 12, 65, 200];
         let pos_u64 = SparseToDense64Table::pack_positions(&positions);
         let active_mask = (1u64 << positions.len()) - 1;
@@ -5622,7 +6747,24 @@ mod tests {
         for blk in 0..4u8 {
             let w = s2d.witness(pos_u64, signs, active_mask, pm2_mask, blk);
             assert!(s2d.table.satisfies(&w), "SparseToDense64 failed blk={blk}");
-            let out = SparseToDense64Table::advice(pos_u64, signs, active_mask, pm2_mask, blk);
+            let (out, sel) = SparseToDense64Table::advice_with_sel(pos_u64, signs, active_mask, pm2_mask, blk);
+            let sel_bytes = FastBoolTernary64Table::unpack_sel_bytes(&sel);
+            for j in 0..64 {
+                assert_eq!(sel_bytes[j] & 0xF0, 0, "upper nibble must be zero");
+                let c0 = match sel_bytes[j] & 3 {
+                    1 => 1i64,
+                    2 => -1i64,
+                    _ => 0i64,
+                };
+                let c1 = match (sel_bytes[j] >> 2) & 3 {
+                    1 => 2i64,
+                    2 => -2i64,
+                    _ => 0i64,
+                };
+                let val = c0 + c1;
+                let exp_fp = if val >= 0 { val as u64 } else { FP64_MODULUS - ((-val) as u64) };
+                assert_eq!(out[j], exp_fp, "sel mismatch at blk={blk} j={j}");
+            }
             for (t, &p) in positions.iter().enumerate() {
                 if p >> 6 == blk {
                     let is_pm2 = ((pm2_mask >> t) & 1) != 0;
@@ -5642,5 +6784,69 @@ mod tests {
             sel.table.gates.len(),
             s2d.table.gates.len()
         );
+    }
+
+    #[test]
+    fn test_fact_lookup256_all_values_and_compact_tape() {
+        let tbl = FactLookup256Table::new();
+        assert!(
+            matches!(tbl.program.tape, ProgramTape::Compact { .. }),
+            "FactLookup256Table MUST compile to ProgramTape::Compact (num_regs={})",
+            tbl.program.num_regs
+        );
+        let (fact, inv_sh) = FactLookup256Table::fact_tables();
+        for x in 0..=255u8 {
+            let mut z = tbl.witness(x);
+            assert!(tbl.table.satisfies(&z), "FactLookup256 failed x={x}");
+            let mut got_f = 0u64;
+            let mut got_i = 0u64;
+            for bit in 0..64 {
+                if z[tbl.out_word * 128 + bit] {
+                    got_f |= 1u64 << bit;
+                }
+                if z[(tbl.out_word + 1) * 128 + bit] {
+                    got_i |= 1u64 << bit;
+                }
+            }
+            assert_eq!(got_f, fact[x as usize]);
+            assert_eq!(got_i, inv_sh[x as usize]);
+            if x >= 1 {
+                assert_eq!(fp64_mul(fact[x as usize - 1], got_i), 1);
+            } else {
+                assert_eq!(got_i, 0);
+            }
+            // Tampering output must fail
+            z[tbl.out_word * 128] ^= true;
+            assert!(!tbl.table.satisfies(&z));
+        }
+        eprintln!(
+            "FactLookup256Table: gates={} used_words={} out_word={} num_regs={}",
+            tbl.table.gates.len(),
+            tbl.table.gates.len().div_ceil(128),
+            tbl.out_word,
+            tbl.program.num_regs,
+        );
+    }
+
+    #[test]
+    fn test_all_pq_tables_compile_to_compact_gpu_tape() {
+        let tables = crate::circuit::PqTables::new();
+        for kind in crate::circuit::TableKind::ALL {
+            if kind == crate::circuit::TableKind::Blake3 {
+                continue;
+            }
+            let (prog, _, gates_len) = crate::backend::program_for_kind(&tables, kind);
+            assert!(
+                matches!(prog.tape, ProgramTape::Compact { .. })
+                    && gates_len > 0
+                    && prog.num_regs > 0
+                    && prog.num_input_regs > 0,
+                "Table {:?} MUST compile to ProgramTape::Compact for zero-fallback GPU packing (num_regs={}, input_regs={}, gates={})",
+                kind,
+                prog.num_regs,
+                prog.num_input_regs,
+                gates_len,
+            );
+        }
     }
 }
