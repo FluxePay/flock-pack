@@ -1175,7 +1175,7 @@ pub struct StageBGpuSession {
     order: [TableKind; crate::circuit::NUM_TABLE_KINDS],
     counts: Vec<usize>,
     dense_words: usize,
-    dense_slots: Vec<flock_core::union::DenseSlot>,
+    dense_slots: Vec<flock_core::union::BooleanDenseSlot>,
     geometry: crate::circuit::GeometryReport,
     ctx_create_ns: u128,
     gpu_input_bufs: Vec<Vec<u32>>,
