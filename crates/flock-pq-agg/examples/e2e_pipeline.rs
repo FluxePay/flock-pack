@@ -220,9 +220,15 @@ fn run_pipeline_v2(n: usize, use_gpu: bool, iters: usize) {
     // =========================================================================
     // 4. Per-Batch E2E Benchmark Loop (strictly per-batch work only!)
     // =========================================================================
+    let mut sanitized = Some(sanitized);
     for iter in 1..=iters {
         let t_a = Instant::now();
-        let witness = V2BatchWitness::pack(&pp, sanitized.clone()).expect("V2BatchWitness::pack");
+        let batch_slots = if iter == iters {
+            sanitized.take().unwrap()
+        } else {
+            sanitized.as_ref().unwrap().clone()
+        };
+        let witness = V2BatchWitness::pack(&pp, batch_slots).expect("V2BatchWitness::pack");
         let digests = witness.digests();
         let t_a_pack_d = t_a.elapsed().as_secs_f64();
 
@@ -407,7 +413,7 @@ fn run_pipeline(n: usize, path: PathBuf, use_gpu: bool, iters: usize) {
         let mut pinned =
             CudaStageAContext::alloc_pinned_poly(layout.commit_poly_len).expect("alloc_pinned_poly");
         // Pre-fault pinned buffer pages once during setup.
-        pinned.as_mut_slice().fill(0);
+        (&mut *pinned).fill(0);
         let t_pin_s = t_pin.elapsed().as_secs_f64();
         println!(
             "[one-time setup] Stage-A GPU ctx={t_ctx_s:.3}s pinned_alloc_prefault({} MiB)={t_pin_s:.3}s",
@@ -442,7 +448,7 @@ fn run_pipeline(n: usize, path: PathBuf, use_gpu: bool, iters: usize) {
             #[cfg(feature = "cuda-e2e")]
             {
                 use fluxe_stage_a_prover::CudaStageAContext;
-                let (ref cuda_ctx, ref mut pinned) = gpu_stage_a_state.as_mut().unwrap();
+                let (cuda_ctx, pinned) = gpu_stage_a_state.as_mut().unwrap();
                 let w = CudaStageAContext::pack_into_pinned_poly(&sanitized, DEFAULT_BZ_SQ, pinned)
                     .expect("warmup pack_into_pinned_poly");
                 let slots: Vec<SlotInput> = w.w_words.par_iter().map(slot_from_w_words).collect();
@@ -516,7 +522,7 @@ fn run_pipeline(n: usize, path: PathBuf, use_gpu: bool, iters: usize) {
             #[cfg(feature = "cuda-e2e")]
             {
                 use fluxe_stage_a_prover::CudaStageAContext;
-                let (ref cuda_ctx, ref mut pinned) = gpu_stage_a_state.as_mut().unwrap();
+                let (cuda_ctx, pinned) = gpu_stage_a_state.as_mut().unwrap();
 
                 let t_a = Instant::now();
                 let witness =
