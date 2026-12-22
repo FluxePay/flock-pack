@@ -33,7 +33,7 @@
 #define B3_CONST_QUAL static const
 #else
 #define B3_DEV __device__ __forceinline__
-#define B3_CONST_QUAL __device__ __constant__
+#define B3_CONST_QUAL static __device__ __constant__
 #endif
 
 typedef unsigned long long b3u64;
@@ -584,7 +584,7 @@ __device__ __forceinline__ void b3_rec_flush_atomic(const b3u64 rec[3], b3u64* b
 }
 // `m` MUST point to shared (or otherwise cheaply dynamically-indexable) memory:
 // the message schedule indexes it with runtime values from B3_PERM_R.
-__device__ void b3_build_trace_par(b3u64* buf, uint32_t* st, int which, int gsub, bool work,
+static __device__ void b3_build_trace_par(b3u64* buf, uint32_t* st, int which, int gsub, bool work,
                                    const uint32_t cv[8], const uint32_t* __restrict__ m,
                                    uint32_t counter_lo, uint32_t counter_hi,
                                    uint32_t block_len, uint32_t flags) {
@@ -646,7 +646,7 @@ __device__ void b3_build_trace_par(b3u64* buf, uint32_t* st, int which, int gsub
 #ifndef B3_WIT_WARPS
 #define B3_WIT_WARPS 2
 #endif
-__global__ void blake3_witness_blocks(const uint32_t* __restrict__ cv_all,
+static __global__ void blake3_witness_blocks(const uint32_t* __restrict__ cv_all,
                                       const uint32_t* __restrict__ m_all,
                                       const b3u64* __restrict__ ctr_all,
                                       const uint32_t* __restrict__ blen_all,
@@ -697,7 +697,7 @@ __global__ void blake3_witness_blocks(const uint32_t* __restrict__ cv_all,
 // ---- lincheck stripe transpose (port of transpose_8_u64s_to_64_bytes ->
 // bit_transpose_64bytes). One thread per (group, word i): the 64-byte output
 // row is 8 independent 8x8 bit-transposes (one per byte-chunk). ----
-__global__ void blake3_lincheck_transpose(const b3u64* __restrict__ z, long long n_total,
+static __global__ void blake3_lincheck_transpose(const b3u64* __restrict__ z, long long n_total,
                                           uint8_t* __restrict__ z_lincheck) {
     long long total = (n_total / 8) * (long long)B3_U64_PER_BLOCK;
     long long stride = (long long)gridDim.x * blockDim.x;   // grid-stride: cappable grid
