@@ -918,7 +918,7 @@ impl StageBGpuSession {
             },
             public_values: public.clone(),
             geometry: self.geometry.clone(),
-            v2_pub_bindings: trace.v2_pub_bindings.clone(),
+            pub_bindings: trace.pub_bindings.clone(),
         };
 
         Ok((bundle, timing))

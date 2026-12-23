@@ -9,7 +9,7 @@ use crate::akita_verifier_circuit::{
 use crate::circuit::WireId;
 use crate::sponge_circuit::{
     CircuitExt2, dot_dual_with_slot_dot, dot_many_x_shared_weights_with_slot_dot,
-    dot_public_matrix_with_ext2_slot_dot,
+    dot_public_setup_view_with_ext2_slot_dot,
 };
 use akita_algebra::offset_eq::EqPairTensorWeights;
 use akita_params::{
@@ -1952,11 +1952,26 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                     v.clone()
                 } else {
                     let pows_rd = &alpha_pows[..rd];
-                    let v = if let Some(setup_nat) = ctx.setup.get_native_slice(0, iw * rd) {
-                        let cols: Vec<Vec<u64>> = (0..iw)
-                            .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
-                            .collect();
-                        dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, pows_rd, &cols)
+                    let v = if let Some(setup_arc) = ctx.setup.get_native_arc() {
+                        let setup_seed = ctx.setup.setup_seed();
+                        let setup_len = setup_arc.len();
+                        let setup_nat = &setup_arc[..iw * rd];
+                        dot_public_setup_view_with_ext2_slot_dot(
+                            ctx.tb,
+                            ctx.wcrt,
+                            pows_rd,
+                            setup_seed,
+                            setup_len,
+                            2,
+                            iw,
+                            rd,
+                            0,
+                            || {
+                                (0..iw)
+                                    .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
+                                    .collect()
+                            },
+                        )
                     } else {
                         let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
                         let mut v = Vec::with_capacity(iw);
@@ -2038,11 +2053,26 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                     let low_eq = ctx.build_eq(&point[..coeff_bits]);
                     if low_off == 0 {
                         let kernel = residue_field_kernel_circuit(ctx, alpha, &low_eq);
-                        let aligned = if let Some(setup_nat) = ctx.setup.get_native_slice(0, iw * rd) {
-                            let cols: Vec<Vec<u64>> = (0..iw)
-                                .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
-                                .collect();
-                            dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &kernel, &cols)
+                        let aligned = if let Some(setup_arc) = ctx.setup.get_native_arc() {
+                            let setup_seed = ctx.setup.setup_seed();
+                            let setup_len = setup_arc.len();
+                            let setup_nat = &setup_arc[..iw * rd];
+                            dot_public_setup_view_with_ext2_slot_dot(
+                                ctx.tb,
+                                ctx.wcrt,
+                                &kernel,
+                                setup_seed,
+                                setup_len,
+                                2,
+                                iw,
+                                rd,
+                                0,
+                                || {
+                                    (0..iw)
+                                        .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
+                                        .collect()
+                                },
+                            )
                         } else {
                             let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
                             let mut aligned = Vec::with_capacity(iw);
@@ -2062,12 +2092,42 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                         second_eq[first_len..].copy_from_slice(&low_eq[..low_off]);
                         let k1 = residue_field_kernel_circuit(ctx, alpha, &first_eq);
                         let k2 = residue_field_kernel_circuit(ctx, alpha, &second_eq);
-                        let split = if let Some(setup_nat) = ctx.setup.get_native_slice(0, iw * rd) {
-                            let cols: Vec<Vec<u64>> = (0..iw)
-                                .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
-                                .collect();
-                            let d1 = dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &k1, &cols);
-                            let d2 = dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &k2, &cols);
+                        let split = if let Some(setup_arc) = ctx.setup.get_native_arc() {
+                            let setup_seed = ctx.setup.setup_seed();
+                            let setup_len = setup_arc.len();
+                            let setup_nat = &setup_arc[..iw * rd];
+                            let d1 = dot_public_setup_view_with_ext2_slot_dot(
+                                ctx.tb,
+                                ctx.wcrt,
+                                &k1,
+                                setup_seed,
+                                setup_len,
+                                2,
+                                iw,
+                                rd,
+                                0,
+                                || {
+                                    (0..iw)
+                                        .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
+                                        .collect()
+                                },
+                            );
+                            let d2 = dot_public_setup_view_with_ext2_slot_dot(
+                                ctx.tb,
+                                ctx.wcrt,
+                                &k2,
+                                setup_seed,
+                                setup_len,
+                                2,
+                                iw,
+                                rd,
+                                0,
+                                || {
+                                    (0..iw)
+                                        .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
+                                        .collect()
+                                },
+                            );
                             d1.into_iter().zip(d2).map(|(a, b)| [a, b]).collect()
                         } else {
                             let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
@@ -3187,13 +3247,28 @@ fn evaluate_direct_scan_lifted_circuit(
         }
         eprintln!("[debug] ring_weights[0..{required}] MATCHED rw_nat 100%!");
     }
-    let dots = if let Some(setup_nat) = ctx.setup.get_native_slice(0, required * base_d) {
+    let dots = if let Some(setup_arc) = ctx.setup.get_native_arc() {
         use rayon::prelude::{IntoParallelIterator, ParallelIterator};
-        let cols: Vec<Vec<u64>> = (0..base_d)
-            .into_par_iter()
-            .map(|c| (0..required).map(|b| setup_nat[b * base_d + c]).collect())
-            .collect();
-        dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &ring_weights, &cols)
+        let setup_seed = ctx.setup.setup_seed();
+        let setup_len = setup_arc.len();
+        let setup_nat = &setup_arc[..required * base_d];
+        dot_public_setup_view_with_ext2_slot_dot(
+            ctx.tb,
+            ctx.wcrt,
+            &ring_weights,
+            setup_seed,
+            setup_len,
+            1,
+            required,
+            base_d,
+            0,
+            || {
+                (0..base_d)
+                    .into_par_iter()
+                    .map(|c| (0..required).map(|b| setup_nat[b * base_d + c]).collect())
+                    .collect()
+            },
+        )
     } else {
         let setup_wires = ctx.setup.get_slice(ctx.tb, 0, required * base_d);
         let zeros = vec![ctx.zero(); required];
@@ -3467,13 +3542,28 @@ fn evaluate_reduced_relation_and_scan_circuit(
 
     // Evaluate setup scan for each functional class using `dot_public_matrix_with_ext2_slot_dot`!
     let mut scan_total = ctx.zero();
-    if let Some(setup_nat) = ctx.setup.get_native_slice(0, required * base_d).map(|s| s.to_vec()) {
+    if let Some(setup_arc) = ctx.setup.get_native_arc().cloned() {
+        let setup_seed = ctx.setup.setup_seed();
+        let setup_len = setup_arc.len();
+        let setup_nat = &setup_arc[..required * base_d];
         for ((ratio, func), rw) in classes.iter().zip(&ring_weights_per_class) {
             if *ratio == 1 {
-                let cols: Vec<Vec<u64>> = (0..base_d)
-                    .map(|c| (0..required).map(|b| setup_nat[b * base_d + c]).collect())
-                    .collect();
-                let dots = dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, rw, &cols);
+                let dots = dot_public_setup_view_with_ext2_slot_dot(
+                    ctx.tb,
+                    ctx.wcrt,
+                    rw,
+                    setup_seed,
+                    setup_len,
+                    1,
+                    required,
+                    base_d,
+                    0,
+                    || {
+                        (0..base_d)
+                            .map(|c| (0..required).map(|b| setup_nat[b * base_d + c]).collect())
+                            .collect()
+                    },
+                );
                 for (c, dot_ext) in dots.into_iter().enumerate() {
                     let term = ctx.mul(func[c], dot_ext);
                     scan_total = ctx.add(scan_total, term);
@@ -3482,10 +3572,22 @@ fn evaluate_reduced_relation_and_scan_circuit(
                 for chunk in 0..*ratio {
                     let sub_rings: Vec<usize> = (chunk..required).step_by(*ratio).collect();
                     let sub_rw: Vec<CircuitExt2> = sub_rings.iter().map(|&b| rw[b]).collect();
-                    let cols: Vec<Vec<u64>> = (0..base_d)
-                        .map(|c| sub_rings.iter().map(|&b| setup_nat[b * base_d + c]).collect())
-                        .collect();
-                    let dots = dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &sub_rw, &cols);
+                    let dots = dot_public_setup_view_with_ext2_slot_dot(
+                        ctx.tb,
+                        ctx.wcrt,
+                        &sub_rw,
+                        setup_seed,
+                        setup_len,
+                        4,
+                        required,
+                        base_d,
+                        (*ratio << 16) | chunk,
+                        || {
+                            (0..base_d)
+                                .map(|c| sub_rings.iter().map(|&b| setup_nat[b * base_d + c]).collect())
+                                .collect()
+                        },
+                    );
                     for (c, dot_ext) in dots.into_iter().enumerate() {
                         let term = ctx.mul(func[chunk * base_d + c], dot_ext);
                         scan_total = ctx.add(scan_total, term);

@@ -3,9 +3,8 @@
 //! and batched `Fp64SlotDotTable` dot products.
 
 use crate::circuit::{SlotDotChunkPrecomp, SlotDotRowData, TableKind, TraceBuilder, WireId};
-use crate::coupling::Fp64Ext2;
 use crate::tables::{
-    FP64_MODULUS, Fp64SlotDotTable, WeightCrtTable, fp64_add, fp64_mul, fp64_sub,
+    FP64_MODULUS, Fp64Ext2, Fp64SlotDotTable, WeightCrtTable, fp64_add, fp64_mul, fp64_sub,
 };
 use akita_transcript::{COMMITMENT_DIGEST_TAG, PROTOCOL_TAG, STANDALONE_SESSION_TAG};
 use flock_field::F128;
@@ -131,6 +130,7 @@ impl CircuitExt2 {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn from_public(tb: &mut TraceBuilder<'_>, v: Fp64Ext2) -> Self {
         debug_assert!(v.c0 < FP64_MODULUS && v.c1 < FP64_MODULUS);
@@ -210,11 +210,6 @@ impl CircuitExt2 {
     }
 
     #[inline]
-    pub(crate) fn square(tb: &mut TraceBuilder<'_>, a: Self) -> Self {
-        Self::mul(tb, a, a)
-    }
-
-    #[inline]
     pub(crate) fn mul_scalar(tb: &mut TraceBuilder<'_>, a: Self, s: WireId) -> Self {
         let (c0, c1) = tb.emit_mul_pair(a.c0, s, a.c1, s);
         Self { c0, c1 }
@@ -228,19 +223,6 @@ impl CircuitExt2 {
         let one = Self::one(tb);
         Self::assert_eq(tb, prod, one);
         inv
-    }
-
-    /// Returns `if cond_bit == 1 { if_true } else { if_false }`, assuming `cond_bit \in {0, 1}`.
-    #[inline]
-    pub(crate) fn select(
-        tb: &mut TraceBuilder<'_>,
-        cond_bit: WireId,
-        if_true: Self,
-        if_false: Self,
-    ) -> Self {
-        let diff = Self::sub(tb, if_true, if_false);
-        let scaled = Self::mul_scalar(tb, diff, cond_bit);
-        Self::add(tb, if_false, scaled)
     }
 }
 
@@ -523,30 +505,167 @@ pub(crate) fn dot_many_x_shared_weights_with_slot_dot(
 /// - All `WeightCrt`, `Pack4x29`, and Winograd `bias` ports are bound directly to `pub_const` wires
 ///   (ZERO `WeightCrt` / `Pack4x29` / bias `Mul` / bias `AddSub` rows).
 /// - `PairPack64` packing of `weights` is shared across ALL columns.
-pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
+struct CachedPublicSlotDotMatrix {
+    num_cols: usize,
+    len: usize,
+    num_quads: usize,
+    num_chunks: usize,
+    tail_start: usize,
+    /// Flat row-major `[q * num_chunks + c]` precomputed chunk descriptors (`len == num_quads * num_chunks`).
+    chunks: Vec<SlotDotChunkPrecomp>,
+    /// Tail column entries (`tail_start..len`) per column when `tail_start < len`.
+    tail_cols: Vec<Vec<u64>>,
+    /// Pre-deduplicated, pre-bucketed constants in exact first-occurrence order when
+    /// `tail_start == len || tail_weights_non_const`.
+    unique_consts: Vec<F128>,
+    shard_buckets: Box<[Vec<(u32, F128)>; crate::circuit::CONST_CACHE_SHARDS]>,
+}
+
+impl CachedPublicSlotDotMatrix {
+    fn build(wcrt: &WeightCrtTable, pub_cols: &[Vec<u64>]) -> Self {
+        let num_cols = pub_cols.len();
+        let len = pub_cols.first().map_or(0, Vec::len);
+        for col in pub_cols {
+            assert_eq!(col.len(), len);
+        }
+        let m_words = Fp64SlotDotTable::M_WORDS;
+        let rem = len % m_words;
+        let pad_tail = rem >= 15;
+        let num_chunks = if pad_tail {
+            len / m_words + 1
+        } else {
+            len / m_words
+        };
+        let tail_start = if pad_tail { len } else { num_chunks * m_words };
+        let num_quads = num_cols.div_ceil(4);
+
+        let build_quad = |q: usize| -> Vec<SlotDotChunkPrecomp> {
+            let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
+            let mut res = Vec::with_capacity(num_chunks);
+            for c in 0..num_chunks {
+                let base = c * m_words;
+                let get_val = |slot: usize, m: usize| -> u64 {
+                    let ci = col_ids[slot];
+                    let idx = base + m;
+                    if ci < num_cols && idx < len {
+                        pub_cols[ci][idx]
+                    } else {
+                        0
+                    }
+                };
+                let w1_nat: [[u64; 2]; Fp64SlotDotTable::M_WORDS] =
+                    std::array::from_fn(|m| [get_val(0, m), get_val(1, m)]);
+                let w2_nat: [[u64; 2]; Fp64SlotDotTable::M_WORDS] =
+                    std::array::from_fn(|m| [get_val(2, m), get_val(3, m)]);
+
+                let mut wgt_crt_nat = [[[0u128; 2]; Fp64SlotDotTable::M_WORDS]; 2];
+                let mut wgt_mod29_nat = [0u128; Fp64SlotDotTable::M_WORDS];
+                for m in 0..m_words {
+                    let vals = [w1_nat[m][0], w1_nat[m][1], w2_nat[m][0], w2_nat[m][1]];
+                    wgt_crt_nat[0][m] = [wcrt.eval_crt_109(vals[0]), wcrt.eval_crt_109(vals[1])];
+                    wgt_crt_nat[1][m] = [wcrt.eval_crt_109(vals[2]), wcrt.eval_crt_109(vals[3])];
+                    wgt_mod29_nat[m] = Fp64SlotDotTable::pack_4x29(vals);
+                }
+                let bias_nat = Fp64SlotDotTable::compute_bias(&w1_nat, &w2_nat);
+                let bias_crt: [u128; 4] = std::array::from_fn(|r| wcrt.eval_crt_109(bias_nat[r]));
+                let bias_mod29 = Fp64SlotDotTable::pack_4x29(bias_nat);
+                res.push(SlotDotChunkPrecomp {
+                    w1: w1_nat,
+                    w2: w2_nat,
+                    bias: bias_nat,
+                    wgt_crt: wgt_crt_nat,
+                    bias_crt,
+                    wgt_mod29: wgt_mod29_nat,
+                    bias_mod29,
+                });
+            }
+            res
+        };
+
+        let quad_vecs: Vec<Vec<SlotDotChunkPrecomp>> = if num_quads >= 2 && num_chunks >= 2 {
+            (0..num_quads).into_par_iter().map(build_quad).collect()
+        } else {
+            (0..num_quads).map(build_quad).collect()
+        };
+        let mut chunks = Vec::with_capacity(num_quads * num_chunks);
+        for qv in quad_vecs {
+            chunks.extend(qv);
+        }
+
+        let tail_cols: Vec<Vec<u64>> = if tail_start < len {
+            pub_cols.iter().map(|col| col[tail_start..len].to_vec()).collect()
+        } else {
+            Vec::new()
+        };
+
+        let u128_to_f128 = |v: u128| F128::new(v as u64, (v >> 64) as u64);
+        let consts_per_chunk = m_words * 5 + 5;
+        let tail_len = len - tail_start;
+        let mut batch_consts =
+            Vec::with_capacity(num_quads * (num_chunks * consts_per_chunk + 4 * tail_len));
+        for q in 0..num_quads {
+            let q_base = q * num_chunks;
+            for c in 0..num_chunks {
+                let pre = &chunks[q_base + c];
+                for m in 0..m_words {
+                    batch_consts.push(u128_to_f128(pre.wgt_crt[0][m][0]));
+                    batch_consts.push(u128_to_f128(pre.wgt_crt[0][m][1]));
+                    batch_consts.push(u128_to_f128(pre.wgt_crt[1][m][0]));
+                    batch_consts.push(u128_to_f128(pre.wgt_crt[1][m][1]));
+                    batch_consts.push(u128_to_f128(pre.wgt_mod29[m]));
+                }
+                for r in 0..4 {
+                    batch_consts.push(u128_to_f128(pre.bias_crt[r]));
+                }
+                batch_consts.push(u128_to_f128(pre.bias_mod29));
+            }
+            if tail_start < len {
+                let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
+                for slot in 0..4 {
+                    let ci = col_ids[slot];
+                    if ci >= num_cols {
+                        continue;
+                    }
+                    for &cv in &tail_cols[ci] {
+                        if cv != 0 {
+                            batch_consts.push(F128::new(cv, 0));
+                        }
+                    }
+                }
+            }
+        }
+        let (unique_consts, shard_buckets) = crate::circuit::prebucket_unique_consts(&batch_consts);
+
+        Self {
+            num_cols,
+            len,
+            num_quads,
+            num_chunks,
+            tail_start,
+            chunks,
+            tail_cols,
+            unique_consts,
+            shard_buckets,
+        }
+    }
+}
+
+fn dot_public_matrix_with_ext2_slot_dot_cached(
     tb: &mut TraceBuilder<'_>,
-    wcrt: &WeightCrtTable,
     weights: &[CircuitExt2],
-    pub_cols: &[Vec<u64>],
+    cached: &CachedPublicSlotDotMatrix,
 ) -> Vec<CircuitExt2> {
-    let num_cols = pub_cols.len();
+    let num_cols = cached.num_cols;
     if num_cols == 0 {
         return Vec::new();
     }
-    let len = weights.len();
-    for col in pub_cols {
-        assert_eq!(col.len(), len);
-    }
+    let len = cached.len;
+    assert_eq!(weights.len(), len);
     let zero_w = tb.pub_const(F128::ZERO);
     let m_words = Fp64SlotDotTable::M_WORDS;
-    let rem = len % m_words;
-    let pad_tail = rem >= 15;
-    let num_chunks = if pad_tail {
-        len / m_words + 1
-    } else {
-        len / m_words
-    };
-    let tail_start = if pad_tail { len } else { num_chunks * m_words };
+    let num_chunks = cached.num_chunks;
+    let num_quads = cached.num_quads;
+    let tail_start = cached.tail_start;
 
     // Pre-pack `weights.c0` and `weights.c1` once per chunk across all column quads.
     let mut x_c0_packed = Vec::with_capacity(num_chunks);
@@ -579,73 +698,36 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
 
     let u128_to_f128 = |v: u128| F128::new(v as u64, (v >> 64) as u64);
     let mut out = vec![CircuitExt2::zero(tb); num_cols];
-    let num_quads = num_cols.div_ceil(4);
 
-    struct QuadChunkPre {
-        pre: SlotDotChunkPrecomp,
+    struct QuadChunkAcc {
         acc_c0_in: [[u64; 2]; 2],
         acc_c0_out: [[u64; 2]; 2],
         acc_c1_in: [[u64; 2]; 2],
         acc_c1_out: [[u64; 2]; 2],
     }
 
-    let compute_quad = |q: usize| -> Vec<QuadChunkPre> {
-        let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
+    let compute_quad_acc = |q: usize| -> Vec<QuadChunkAcc> {
+        let q_base = q * num_chunks;
         let mut acc_c0_nat = [[0u64; 2]; 2];
         let mut acc_c1_nat = [[0u64; 2]; 2];
         let mut res = Vec::with_capacity(num_chunks);
         for c in 0..num_chunks {
-            let base = c * m_words;
-            let get_val = |slot: usize, m: usize| -> u64 {
-                let ci = col_ids[slot];
-                let idx = base + m;
-                if ci < num_cols && idx < len {
-                    pub_cols[ci][idx]
-                } else {
-                    0
-                }
-            };
-            let w1_nat: [[u64; 2]; Fp64SlotDotTable::M_WORDS] =
-                std::array::from_fn(|m| [get_val(0, m), get_val(1, m)]);
-            let w2_nat: [[u64; 2]; Fp64SlotDotTable::M_WORDS] =
-                std::array::from_fn(|m| [get_val(2, m), get_val(3, m)]);
-
-            let mut wgt_crt_nat = [[[0u128; 2]; Fp64SlotDotTable::M_WORDS]; 2];
-            let mut wgt_mod29_nat = [0u128; Fp64SlotDotTable::M_WORDS];
-            for m in 0..m_words {
-                let vals = [w1_nat[m][0], w1_nat[m][1], w2_nat[m][0], w2_nat[m][1]];
-                wgt_crt_nat[0][m] = [wcrt.eval_crt_109(vals[0]), wcrt.eval_crt_109(vals[1])];
-                wgt_crt_nat[1][m] = [wcrt.eval_crt_109(vals[2]), wcrt.eval_crt_109(vals[3])];
-                wgt_mod29_nat[m] = Fp64SlotDotTable::pack_4x29(vals);
-            }
-            let bias_nat = Fp64SlotDotTable::compute_bias(&w1_nat, &w2_nat);
-            let bias_crt: [u128; 4] = std::array::from_fn(|r| wcrt.eval_crt_109(bias_nat[r]));
-            let bias_mod29 = Fp64SlotDotTable::pack_4x29(bias_nat);
-
+            let pre = &cached.chunks[q_base + c];
             let (_, _, next_c0) = Fp64SlotDotTable::advice_with_bias(
                 &x_c0_nat[c],
-                &w1_nat,
-                &w2_nat,
-                &bias_nat,
+                &pre.w1,
+                &pre.w2,
+                &pre.bias,
                 &acc_c0_nat,
             );
             let (_, _, next_c1) = Fp64SlotDotTable::advice_with_bias(
                 &x_c1_nat[c],
-                &w1_nat,
-                &w2_nat,
-                &bias_nat,
+                &pre.w1,
+                &pre.w2,
+                &pre.bias,
                 &acc_c1_nat,
             );
-            res.push(QuadChunkPre {
-                pre: SlotDotChunkPrecomp {
-                    w1: w1_nat,
-                    w2: w2_nat,
-                    bias: bias_nat,
-                    wgt_crt: wgt_crt_nat,
-                    bias_crt,
-                    wgt_mod29: wgt_mod29_nat,
-                    bias_mod29,
-                },
+            res.push(QuadChunkAcc {
                 acc_c0_in: acc_c0_nat,
                 acc_c0_out: next_c0,
                 acc_c1_in: acc_c1_nat,
@@ -657,10 +739,10 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
         res
     };
 
-    let all_quads: Vec<Vec<QuadChunkPre>> = if num_quads >= 2 && num_chunks >= 2 {
-        (0..num_quads).into_par_iter().map(compute_quad).collect()
+    let all_quads: Vec<Vec<QuadChunkAcc>> = if num_quads >= 2 && num_chunks >= 2 {
+        (0..num_quads).into_par_iter().map(compute_quad_acc).collect()
     } else {
-        (0..num_quads).map(compute_quad).collect()
+        (0..num_quads).map(compute_quad_acc).collect()
     };
 
     tb.slot_dot_chunks.reserve(num_quads * num_chunks);
@@ -670,50 +752,85 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
         let tail_weights_non_const = (tail_start..len).all(|idx| {
             tb.const_u64(weights[idx].c0).is_none() && tb.const_u64(weights[idx].c1).is_none()
         });
-        let consts_per_chunk = m_words * 5 + 5;
-        let tail_len = len - tail_start;
-        let mut batch_consts =
-            Vec::with_capacity(num_quads * (num_chunks * consts_per_chunk + 4 * tail_len));
-        for (q, quad_chunks) in all_quads.iter().enumerate() {
-            for qc in quad_chunks {
-                let pre = &qc.pre;
-                for m in 0..m_words {
-                    batch_consts.push(u128_to_f128(pre.wgt_crt[0][m][0]));
-                    batch_consts.push(u128_to_f128(pre.wgt_crt[0][m][1]));
-                    batch_consts.push(u128_to_f128(pre.wgt_crt[1][m][0]));
-                    batch_consts.push(u128_to_f128(pre.wgt_crt[1][m][1]));
-                    batch_consts.push(u128_to_f128(pre.wgt_mod29[m]));
-                }
-                for r in 0..4 {
-                    batch_consts.push(u128_to_f128(pre.bias_crt[r]));
-                }
-                batch_consts.push(u128_to_f128(pre.bias_mod29));
-            }
-            if tail_weights_non_const && tail_start < len {
-                let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
-                for slot in 0..4 {
-                    let ci = col_ids[slot];
-                    if ci >= num_cols {
-                        continue;
+        if tail_start == len || tail_weights_non_const {
+            tb.pub_const_batch_prebucketed(&cached.unique_consts, &cached.shard_buckets);
+            let chunk_base = tb.slot_dot_chunks.len() as u32;
+            if cached.chunks.len() >= 1024 {
+                use rayon::prelude::{IntoParallelRefIterator, ParallelExtend};
+                tb.slot_dot_chunks
+                    .par_extend(cached.chunks.par_iter().cloned());
+                let total_rows = num_quads * num_chunks * 2;
+                tb.slot_dot_rows.par_extend(
+                    (0..total_rows).into_par_iter().map(|idx| {
+                        let pair = idx >> 1;
+                        let q = pair / num_chunks;
+                        let c = pair - q * num_chunks;
+                        let chunk_idx = chunk_base + pair as u32;
+                        let qc = &all_quads[q][c];
+                        if (idx & 1) == 0 {
+                            SlotDotRowData {
+                                chunk: chunk_idx,
+                                w: x_c0_nat[c],
+                                acc_in: qc.acc_c0_in,
+                            }
+                        } else {
+                            SlotDotRowData {
+                                chunk: chunk_idx,
+                                w: x_c1_nat[c],
+                                acc_in: qc.acc_c1_in,
+                            }
+                        }
+                    }),
+                );
+                for (q, quad_chunks) in all_quads.iter().enumerate() {
+                    let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
+                    let last = &quad_chunks[num_chunks - 1];
+                    let acc_c0_wires = [
+                        tb.new_wire(F128::new(last.acc_c0_out[0][0], last.acc_c0_out[0][1])),
+                        tb.new_wire(F128::new(last.acc_c0_out[1][0], last.acc_c0_out[1][1])),
+                    ];
+                    let acc_c1_wires = [
+                        tb.new_wire(F128::new(last.acc_c1_out[0][0], last.acc_c1_out[0][1])),
+                        tb.new_wire(F128::new(last.acc_c1_out[1][0], last.acc_c1_out[1][1])),
+                    ];
+                    let (c0_0, c0_1) = unpack_pair64(tb, acc_c0_wires[0]);
+                    let (c0_2, c0_3) = unpack_pair64(tb, acc_c0_wires[1]);
+                    let (c1_0, c1_1) = unpack_pair64(tb, acc_c1_wires[0]);
+                    let (c1_2, c1_3) = unpack_pair64(tb, acc_c1_wires[1]);
+                    let c0s = [c0_0, c0_1, c0_2, c0_3];
+                    let c1s = [c1_0, c1_1, c1_2, c1_3];
+                    for slot in 0..4 {
+                        let ci = col_ids[slot];
+                        if ci < num_cols {
+                            out[ci] = CircuitExt2 { c0: c0s[slot], c1: c1s[slot] };
+                        }
                     }
-                    for idx in tail_start..len {
-                        let cv = pub_cols[ci][idx];
-                        if cv != 0 {
-                            batch_consts.push(F128::new(cv, 0));
+                    if tail_start < len {
+                        for slot in 0..4 {
+                            let ci = col_ids[slot];
+                            if ci >= num_cols {
+                                continue;
+                            }
+                            for (off, &cv) in cached.tail_cols[ci].iter().enumerate() {
+                                if cv != 0 {
+                                    let cw = tb.pub_const(F128::new(cv, 0));
+                                    let t = CircuitExt2::mul_scalar(tb, weights[tail_start + off], cw);
+                                    out[ci] = CircuitExt2::add(tb, out[ci], t);
+                                }
+                            }
                         }
                     }
                 }
+                return out;
             }
-        }
-        if tail_start == len || tail_weights_non_const {
-            tb.pub_const_batch_ignore_wires(&batch_consts);
+            tb.slot_dot_chunks.extend_from_slice(&cached.chunks);
             for (q, quad_chunks) in all_quads.into_iter().enumerate() {
                 let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
+                let q_chunk_base = chunk_base + (q * num_chunks) as u32;
                 let mut acc_c0_wires = [zero_w, zero_w];
                 let mut acc_c1_wires = [zero_w, zero_w];
                 for (c, qc) in quad_chunks.into_iter().enumerate() {
-                    let chunk_idx = tb.slot_dot_chunks.len() as u32;
-                    tb.slot_dot_chunks.push(qc.pre);
+                    let chunk_idx = q_chunk_base + c as u32;
                     tb.slot_dot_rows.push(SlotDotRowData {
                         chunk: chunk_idx,
                         w: x_c0_nat[c],
@@ -747,17 +864,18 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
                         out[ci] = CircuitExt2 { c0: c0s[slot], c1: c1s[slot] };
                     }
                 }
-                for slot in 0..4 {
-                    let ci = col_ids[slot];
-                    if ci >= num_cols {
-                        continue;
-                    }
-                    for idx in tail_start..len {
-                        let cv = pub_cols[ci][idx];
-                        if cv != 0 {
-                            let cw = tb.pub_const(F128::new(cv, 0));
-                            let t = CircuitExt2::mul_scalar(tb, weights[idx], cw);
-                            out[ci] = CircuitExt2::add(tb, out[ci], t);
+                if tail_start < len {
+                    for slot in 0..4 {
+                        let ci = col_ids[slot];
+                        if ci >= num_cols {
+                            continue;
+                        }
+                        for (off, &cv) in cached.tail_cols[ci].iter().enumerate() {
+                            if cv != 0 {
+                                let cw = tb.pub_const(F128::new(cv, 0));
+                                let t = CircuitExt2::mul_scalar(tb, weights[tail_start + off], cw);
+                                out[ci] = CircuitExt2::add(tb, out[ci], t);
+                            }
                         }
                     }
                 }
@@ -768,12 +886,13 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
 
     for (q, quad_chunks) in all_quads.into_iter().enumerate() {
         let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
+        let q_base = q * num_chunks;
         let mut acc_c0_wires = [zero_w, zero_w];
         let mut acc_c1_wires = [zero_w, zero_w];
 
         if !tb.record_wiring {
             for (c, qc) in quad_chunks.into_iter().enumerate() {
-                let pre = qc.pre;
+                let pre = cached.chunks[q_base + c].clone();
                 for m in 0..m_words {
                     let _ = tb.pub_const(u128_to_f128(pre.wgt_crt[0][m][0]));
                     let _ = tb.pub_const(u128_to_f128(pre.wgt_crt[0][m][1]));
@@ -811,7 +930,7 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
             }
         } else {
             for (c, qc) in quad_chunks.into_iter().enumerate() {
-                let pre = qc.pre;
+                let pre = cached.chunks[q_base + c].clone();
                 let mut wgt_crt_wires = [[zero_w; Fp64SlotDotTable::M_WORDS]; 4];
                 let mut wgt_mod29_wires = [zero_w; Fp64SlotDotTable::M_WORDS];
                 for m in 0..m_words {
@@ -934,17 +1053,18 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
             }
         }
 
-        for slot in 0..4 {
-            let ci = col_ids[slot];
-            if ci >= num_cols {
-                continue;
-            }
-            for idx in tail_start..len {
-                let cv = pub_cols[ci][idx];
-                if cv != 0 {
-                    let cw = tb.pub_const(F128::new(cv, 0));
-                    let t = CircuitExt2::mul_scalar(tb, weights[idx], cw);
-                    out[ci] = CircuitExt2::add(tb, out[ci], t);
+        if tail_start < len {
+            for slot in 0..4 {
+                let ci = col_ids[slot];
+                if ci >= num_cols {
+                    continue;
+                }
+                for (off, &cv) in cached.tail_cols[ci].iter().enumerate() {
+                    if cv != 0 {
+                        let cw = tb.pub_const(F128::new(cv, 0));
+                        let t = CircuitExt2::mul_scalar(tb, weights[tail_start + off], cw);
+                        out[ci] = CircuitExt2::add(tb, out[ci], t);
+                    }
                 }
             }
         }
@@ -952,27 +1072,92 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
     out
 }
 
-/// Evaluates a single inner product `sum_i x_i * w_i` using `dot_dual_with_slot_dot` when `len >= 30`,
-/// or direct `mul_scalar` when `len < 30`.
-pub(crate) fn dot_single_with_slot_dot(
+/// Evaluates `num_cols` public-setup-matrix views against `weights` using a value-keyed static
+/// cache (`(setup_seed, setup_len, view_kind, p0, p1, p2)`) so warm runs skip column transposition,
+/// CRT/Winograd bias precomputation, and intra-batch constant deduplication completely.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dot_public_setup_view_with_ext2_slot_dot(
     tb: &mut TraceBuilder<'_>,
     wcrt: &WeightCrtTable,
-    x_wires: &[WireId],
-    w: &[CircuitExt2],
-) -> CircuitExt2 {
-    assert_eq!(x_wires.len(), w.len());
-    if x_wires.len() < Fp64SlotDotTable::M_WORDS {
-        let mut acc = CircuitExt2::zero(tb);
-        for (&x, &wi) in x_wires.iter().zip(w.iter()) {
-            let prod = CircuitExt2::mul_scalar(tb, wi, x);
-            acc = CircuitExt2::add(tb, acc, prod);
+    weights: &[CircuitExt2],
+    setup_seed: [u8; 32],
+    setup_len: usize,
+    view_kind: u8,
+    p0: usize,
+    p1: usize,
+    p2: usize,
+    build_cols: impl FnOnce() -> Vec<Vec<u64>>,
+) -> Vec<CircuitExt2> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type ViewKey = ([u8; 32], usize, u8, usize, usize, usize);
+    static CACHE: OnceLock<Mutex<HashMap<ViewKey, Arc<CachedPublicSlotDotMatrix>>>> =
+        OnceLock::new();
+    let key: ViewKey = (setup_seed, setup_len, view_kind, p0, p1, p2);
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached = {
+        let guard = map.lock().unwrap();
+        guard.get(&key).cloned()
+    };
+    let cached = match cached {
+        Some(c) => c,
+        None => {
+            let cols = build_cols();
+            let built = Arc::new(CachedPublicSlotDotMatrix::build(wcrt, &cols));
+            let mut guard = map.lock().unwrap();
+            Arc::clone(guard.entry(key).or_insert(built))
         }
-        return acc;
+    };
+    dot_public_matrix_with_ext2_slot_dot_cached(tb, weights, &cached)
+}
+
+pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
+    tb: &mut TraceBuilder<'_>,
+    wcrt: &WeightCrtTable,
+    weights: &[CircuitExt2],
+    pub_cols: &[Vec<u64>],
+) -> Vec<CircuitExt2> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    let num_cols = pub_cols.len();
+    if num_cols == 0 {
+        return Vec::new();
     }
-    let zero = CircuitExt2::zero(tb);
-    let zeros = vec![zero; x_wires.len()];
-    let (y1, _) = dot_dual_with_slot_dot(tb, wcrt, x_wires, w, &zeros);
-    y1
+    let len = weights.len();
+    for col in pub_cols {
+        assert_eq!(col.len(), len);
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(num_cols as u64).to_le_bytes());
+    hasher.update(&(len as u64).to_le_bytes());
+    for col in pub_cols {
+        // SAFETY: `[u64]` is plain little-endian bytes on x86_64/aarch64 Linux.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(col.as_ptr() as *const u8, col.len() * std::mem::size_of::<u64>())
+        };
+        hasher.update(bytes);
+    }
+    let key: [u8; 32] = *hasher.finalize().as_bytes();
+
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Arc<CachedPublicSlotDotMatrix>>>> =
+        OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached = {
+        let guard = map.lock().unwrap();
+        guard.get(&key).cloned()
+    };
+    let cached = match cached {
+        Some(c) => c,
+        None => {
+            let built = Arc::new(CachedPublicSlotDotMatrix::build(wcrt, pub_cols));
+            let mut guard = map.lock().unwrap();
+            Arc::clone(guard.entry(key).or_insert(built))
+        }
+    };
+    dot_public_matrix_with_ext2_slot_dot_cached(tb, weights, &cached)
 }
 
 /// Unpacks a packed `PairPack64` wire `p = F128(lo, hi)` into `(lo_w, hi_w)` constrained via `PairPack64`.
@@ -1050,121 +1235,18 @@ pub(crate) struct KeccakSpongeCircuit {
 
 impl KeccakSpongeCircuit {
     pub const RATE_BYTES: usize = 136;
-    pub const RATE_WORDS: usize = 17;
 
-    /// Batch-invariant WBIND initializer matching `stage_a_session(n, batch_digest)`:
-    /// binds `d_pub` (`[F128; 2]` public inputs) directly into the sponge without `pub_const`s,
-    /// handling the exact 1-byte shift introduced by `DOMAIN_WBIND` (`17` bytes) + `n: u64` (`8` bytes).
-    pub(crate) fn new_standalone_verifier_with_wbind(
-        tb: &mut TraceBuilder<'_>,
-        n: usize,
-        d_pub: [WireId; 2],
-    ) -> Self {
-        let zero_w = tb.pub_const(F128::ZERO);
-        let mut s = Self {
-            pairs: [zero_w; 13],
-            lanes: [KeccakLaneSlot::Wire(zero_w); 25],
-            pair_dirty: [false; 13],
-            absorb_pos: 0,
-            squeeze_pos: Self::RATE_BYTES,
-            proof_cursor: 0,
-        };
-        let session_id =
-            spongefish::derive_session_id::<jolt_transcript::Shake128>(&STANDALONE_SESSION_TAG);
-        let dom = crate::circuit::DOMAIN_WBIND;
-        let n_bytes = (n as u64).to_le_bytes();
-        let session_len = dom.len() + 8 + 32; // 57 bytes
-        assert_eq!(dom.len(), 17, "DOMAIN_WBIND must be 17 bytes");
-
-        // Bytes 0..64 (8 u64 words): session_id (32) || session_len (8) || dom (17) || n[0..7] (7)
-        let mut prefix64 = [0u8; 64];
-        prefix64[0..32].copy_from_slice(session_id.as_bytes());
-        prefix64[32..40].copy_from_slice(&(session_len as u64).to_le_bytes());
-        prefix64[40..57].copy_from_slice(dom);
-        prefix64[57..64].copy_from_slice(&n_bytes[0..7]);
-        s.absorb_public_bytes(tb, &prefix64);
-
-        // Bytes 64..104 (5 u64 words): n[7] (1) || d[0..32] (32) || 0u8 * 7 (7)
-        // Split each 64-bit limb of d_pub into `(lo56, hi8)` with `d_k == lo56_k + 2^56 * hi8_k`.
-        let (d0, d1) = unpack_pair64(tb, d_pub[0]);
-        let (d2, d3) = unpack_pair64(tb, d_pub[1]);
-        let d_limbs = [d0, d1, d2, d3];
-        let mask_hi8 = tb.pub_const(F128::new(!0xFFu64, 0));
-        let mask_lo56 = tb.pub_const(F128::new(!((1u64 << 56) - 1), 0));
-        let pow56 = tb.pub_const(F128::new(1u64 << 56, 0));
-        let pow8 = tb.pub_const(F128::new(256, 0));
-
-        let mut lo56s = [zero_w; 4];
-        let mut hi8s = [zero_w; 4];
-        for (i, &dw) in d_limbs.iter().enumerate() {
-            let dv = tb.wires[dw.0 as usize].val.lo;
-            let lo56_v = dv & ((1u64 << 56) - 1);
-            let hi8_v = dv >> 56;
-            let lo56_w = tb.new_wire(F128::new(lo56_v, 0));
-            let hi8_w = tb.new_wire(F128::new(hi8_v, 0));
-            tb.emit_word_check(lo56_w, mask_lo56, 1);
-            tb.emit_word_check(hi8_w, mask_hi8, 1);
-            // Reconstruct `lo56 + 2^56 * hi8 == dw` in Fp64 (note `dw` can be in `[p, 2^64-1]`,
-            // so compare `(lo56 + 2^56 * hi8) == dw` via XOR on disjoint bit ranges:
-            // `lo56` has bits 56..64 = 0, `hi8 * 2^56` has bits 0..56 = 0!).
-            //Wait: `hi8 * 2^56 < p` ONLY when `hi8 < 255` (since `255 * 2^56 < p` IS true:
-            // `255 * 2^56 = 0xFF00_0000_0000_0000 < 0xFFFF_FFFF_FFFF_FFC5 = p`!!).
-            // So `hi8 * 2^56` NEVER overflows `p`! And XORing `lo56 ^ (hi8 << 56)` equals `dw`
-            // over ALL `u64` values `[0, 2^64 - 1]` with ZERO mod-p ambiguity!
-            let hi_shifted = tb.emit_mul(hi8_w, pow56);
-            let recon = tb.emit_xor(lo56_w, hi_shifted);
-            tb.assert_eq_wires(recon, dw);
-            lo56s[i] = lo56_w;
-            hi8s[i] = hi8_w;
-        }
-        // Build the 5 shifted u64 words using disjoint-bit XOR (exact for ALL 64-bit values!):
-        // `lo56 * 256` has bits 0..8 = 0 and `< 2^64 - 256 < p` (exact in Fp64!).
-        let n7_w = tb.pub_const(F128::new(u64::from(n_bytes[7]), 0));
-        let w8 = {
-            let s = tb.emit_mul(lo56s[0], pow8);
-            tb.emit_xor(n7_w, s)
-        };
-        let w9 = {
-            let s = tb.emit_mul(lo56s[1], pow8);
-            tb.emit_xor(hi8s[0], s)
-        };
-        let w10 = {
-            let s = tb.emit_mul(lo56s[2], pow8);
-            tb.emit_xor(hi8s[1], s)
-        };
-        let w11 = {
-            let s = tb.emit_mul(lo56s[3], pow8);
-            tb.emit_xor(hi8s[2], s)
-        };
-        let w12 = hi8s[3];
-        s.absorb_u64_wires(tb, &[w8, w9, w10, w11, w12]);
-        s
-    }
-
-    /// Batch-invariant Wave-2 V2 session initializer matching `PROTOCOL_CONTRACT_V2.md` §5.1:
-    /// `session_v2 = b"FLUXE-PQ-STAGEA-V2" (18 B) || N (8 B LE) || D_pub (32 B)` (`58 B`).
+    /// Batch-invariant canonical session initializer:
+    /// `session = b"FLUXE-PQ-STAGEA-V3" (18 B) || N (8 B LE) || D_pub (32 B)` (`58 B`).
     /// Binds `d_pub` (`[F128; 2]` public input wires) directly into the sponge without
     /// batch-specific `pub_const`s, handling the exact 2-byte shift (`66 = 64 + 2`).
-    pub(crate) fn new_standalone_verifier_with_v2_session(
+    pub(crate) fn new_standalone_verifier_with_session(
         tb: &mut TraceBuilder<'_>,
         n: usize,
         d_pub: [WireId; 2],
     ) -> Self {
-        const DOMAIN_STAGEA_V2: &[u8; 18] = b"FLUXE-PQ-STAGEA-V2";
-        Self::new_standalone_verifier_with_domain_session(tb, DOMAIN_STAGEA_V2, n, d_pub)
-    }
-
-    /// Batch-invariant Wave-2 V3 session initializer:
-    /// `session_v3 = b"FLUXE-PQ-STAGEA-V3" (18 B) || N (8 B LE) || D_pub (32 B)` (`58 B`).
-    /// Binds `d_pub` (`[F128; 2]` public input wires) directly into the sponge without
-    /// batch-specific `pub_const`s, handling the exact 2-byte shift (`66 = 64 + 2`).
-    pub(crate) fn new_standalone_verifier_with_v3_session(
-        tb: &mut TraceBuilder<'_>,
-        n: usize,
-        d_pub: [WireId; 2],
-    ) -> Self {
-        const DOMAIN_STAGEA_V3: &[u8; 18] = b"FLUXE-PQ-STAGEA-V3";
-        Self::new_standalone_verifier_with_domain_session(tb, DOMAIN_STAGEA_V3, n, d_pub)
+        const DOMAIN_STAGEA: &[u8; 18] = b"FLUXE-PQ-STAGEA-V3";
+        Self::new_standalone_verifier_with_domain_session(tb, DOMAIN_STAGEA, n, d_pub)
     }
 
     fn new_standalone_verifier_with_domain_session(
@@ -1515,27 +1597,6 @@ impl KeccakSpongeCircuit {
         (raw, words)
     }
 
-    pub(crate) fn receive_bounded_bytes_circuit(
-        &mut self,
-        tb: &mut TraceBuilder<'_>,
-        proof: &[u8],
-        max_len: usize,
-    ) -> (Vec<u8>, Vec<WireId>, WireId) {
-        let len = u32::from_le_bytes(
-            proof[self.proof_cursor..self.proof_cursor + 4]
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        self.proof_cursor += 4;
-        assert!(len <= max_len, "bounded byte payload exceeds max_len");
-        let len_w = tb.new_wire(F128::new(len as u64, 0));
-        let max_w = tb.pub_const(F128::new(max_len as u64, 0));
-        tb.emit_word_check(len_w, max_w, 4);
-        self.absorb_u64_wires(tb, &[len_w]);
-        let (raw, words) = self.receive_byte_group(tb, proof, len);
-        (raw, words, len_w)
-    }
-
     pub(crate) fn receive_u128_bounded_u64_circuit(
         &mut self,
         tb: &mut TraceBuilder<'_>,
@@ -1696,17 +1757,6 @@ pub(crate) fn sha3_256_words_circuit(
         .unwrap()
 }
 
-/// In-circuit `SHAKE256` 32-byte digest (`domain_sep = 0x1F`, 4 `u64` LE words).
-pub(crate) fn shake256_256_words_circuit(
-    tb: &mut TraceBuilder<'_>,
-    words: &[WireId],
-    total_bytes: usize,
-) -> [WireId; 4] {
-    keccak_xof_core(tb, words, total_bytes, 0x1F, 4)[..4]
-        .try_into()
-        .unwrap()
-}
-
 pub(crate) fn field_digest_circuit(tb: &mut TraceBuilder<'_>, values: &[WireId]) -> [WireId; 4] {
     let tag: [u8; 32] = jolt_transcript::protocol_tag(b"akita-pcs/field-digest/v8");
     let mut all = Vec::with_capacity(4 + values.len());
@@ -1715,18 +1765,6 @@ pub(crate) fn field_digest_circuit(tb: &mut TraceBuilder<'_>, values: &[WireId])
     }
     all.extend_from_slice(values);
     sha3_256_words_circuit(tb, &all, all.len() * 8)
-}
-
-pub(crate) fn commitment_digest_wires_circuit(
-    tb: &mut TraceBuilder<'_>,
-    coeff_wires: &[WireId],
-) -> [WireId; 4] {
-    let mut words = Vec::with_capacity(4 + coeff_wires.len());
-    for chunk in COMMITMENT_DIGEST_TAG.chunks_exact(8) {
-        words.push(tb.pub_const(F128::new(u64::from_le_bytes(chunk.try_into().unwrap()), 0)));
-    }
-    words.extend_from_slice(coeff_wires);
-    sha3_256_words_circuit(tb, &words, words.len() * 8)
 }
 
 pub(crate) fn commitment_digest_circuit(
@@ -1922,12 +1960,14 @@ pub(crate) fn derive_setup_page_circuit(
 /// derived in-circuit via SHAKE256.
 pub struct CachedSetupPages {
     public_vals: Option<std::sync::Arc<Vec<u64>>>,
+    setup_seed: [u8; 32],
     seed_lo32: [WireId; 4],
     seed_hi32: [WireId; 4],
     pages: BTreeMap<usize, Vec<WireId>>,
 }
 
 impl CachedSetupPages {
+    #[cfg(test)]
     pub(crate) fn new(tb: &mut TraceBuilder<'_>, seed_wires: &[WireId; 4]) -> Self {
         let mut seed_lo32 = [tb.pub_const(F128::ZERO); 4];
         let mut seed_hi32 = [tb.pub_const(F128::ZERO); 4];
@@ -1938,21 +1978,40 @@ impl CachedSetupPages {
         }
         Self {
             public_vals: None,
+            setup_seed: [0u8; 32],
             seed_lo32,
             seed_hi32,
             pages: BTreeMap::new(),
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_public_setup(vals: std::sync::Arc<Vec<u64>>) -> Self {
+        Self::from_public_setup_with_seed([0u8; 32], vals)
+    }
+
+    pub(crate) fn from_public_setup_with_seed(
+        setup_seed: [u8; 32],
+        vals: std::sync::Arc<Vec<u64>>,
+    ) -> Self {
         Self {
             public_vals: Some(vals),
+            setup_seed,
             seed_lo32: [WireId(0); 4],
             seed_hi32: [WireId(0); 4],
             pages: BTreeMap::new(),
         }
     }
 
+    pub(crate) fn setup_seed(&self) -> [u8; 32] {
+        self.setup_seed
+    }
+
+    pub(crate) fn get_native_arc(&self) -> Option<&std::sync::Arc<Vec<u64>>> {
+        self.public_vals.as_ref()
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn get_native_slice(&self, begin: usize, len: usize) -> Option<&[u64]> {
         self.public_vals.as_ref().map(|v| &v[begin..begin + len])
     }
@@ -1988,6 +2047,7 @@ impl CachedSetupPages {
 
 /// Evaluates a univariate polynomial given on grid `[0, 1, ..., d-1]` at `x` in `CircuitExt2`
 /// using the exact $O(d)$ barycentric formula from `fluxe_batch_statement::field::eval_univariate_on_grid`.
+#[cfg(test)]
 pub(crate) fn eval_univariate_on_grid_circuit(
     tb: &mut TraceBuilder<'_>,
     evals: &[CircuitExt2],
@@ -1995,25 +2055,41 @@ pub(crate) fn eval_univariate_on_grid_circuit(
 ) -> CircuitExt2 {
     let d = evals.len();
     assert!(d >= 2);
-    let mut fact = vec![1u64; d];
-    for i in 1..d {
-        fact[i] = fp64_mul(fact[i - 1], i as u64);
-    }
-    let mut inv_fact = vec![1u64; d];
-    inv_fact[d - 1] = fp64_pow_nat(fact[d - 1], FP64_MODULUS - 2);
-    for i in (0..d - 1).rev() {
-        inv_fact[i] = fp64_mul(inv_fact[i + 1], (i + 1) as u64);
-    }
-    let w_consts: Vec<CircuitExt2> = (0..d)
-        .map(|j| {
-            let mag = fp64_mul(inv_fact[j], inv_fact[d - 1 - j]);
-            let val = if (d - 1 - j) & 1 == 1 {
-                fp64_sub(0, mag)
-            } else {
-                mag
-            };
-            CircuitExt2::from_const(tb, Fp64Ext2::new(val, 0))
-        })
+    static BARY_WEIGHTS: std::sync::OnceLock<[Vec<u64>; 33]> = std::sync::OnceLock::new();
+    let compute_bary_u64s = |d: usize| -> Vec<u64> {
+        let mut fact = vec![1u64; d];
+        for i in 1..d {
+            fact[i] = fp64_mul(fact[i - 1], i as u64);
+        }
+        let mut inv_fact = vec![1u64; d];
+        inv_fact[d - 1] = fp64_pow_nat(fact[d - 1], FP64_MODULUS - 2);
+        for i in (0..d - 1).rev() {
+            inv_fact[i] = fp64_mul(inv_fact[i + 1], (i + 1) as u64);
+        }
+        (0..d)
+            .map(|j| {
+                let mag = fp64_mul(inv_fact[j], inv_fact[d - 1 - j]);
+                if (d - 1 - j) & 1 == 1 {
+                    fp64_sub(0, mag)
+                } else {
+                    mag
+                }
+            })
+            .collect()
+    };
+    let w_u64s_owned;
+    let w_u64s: &[u64] = if d <= 32 {
+        let tbl = BARY_WEIGHTS.get_or_init(|| {
+            std::array::from_fn(|k| if k >= 2 { compute_bary_u64s(k) } else { Vec::new() })
+        });
+        &tbl[d]
+    } else {
+        w_u64s_owned = compute_bary_u64s(d);
+        &w_u64s_owned
+    };
+    let w_consts: Vec<CircuitExt2> = w_u64s
+        .iter()
+        .map(|&val| CircuitExt2::from_const(tb, Fp64Ext2::new(val, 0)))
         .collect();
 
     // P(x) = sum_{j=0..d} evals[j] * w_j * prod_{k != j} (x - k)
@@ -2304,7 +2380,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v2_and_v3_session_initializers_match_standalone() {
+    fn test_session_initializer_matches_standalone() {
         use akita_transcript::{ext_challenge, new_prover_channel, ProtocolSiteId};
         use fluxe_batch_statement::config::FluxeExtField as JE;
 
@@ -2323,38 +2399,22 @@ mod tests {
             )),
         ];
 
-        for (dom, is_v3) in [(*b"FLUXE-PQ-STAGEA-V2", false), (*b"FLUXE-PQ-STAGEA-V3", true)] {
-            let mut session = Vec::with_capacity(58);
-            session.extend_from_slice(&dom);
-            session.extend_from_slice(&(n as u64).to_le_bytes());
-            session.extend_from_slice(&d_pub_bytes);
+        let session = fluxe_batch_statement::layout::build_session(n, &d_pub_bytes);
 
-            let mut pch = new_prover_channel(&session);
-            let exp_c: JE = ext_challenge(&mut pch, ProtocolSiteId::default()).unwrap();
+        let mut pch = new_prover_channel(&session);
+        let exp_c: JE = ext_challenge(&mut pch, ProtocolSiteId::default()).unwrap();
 
-            let mut ks_ref = KeccakSpongeCircuit::new_standalone_verifier(&mut tb, &session);
-            let c_ref = ks_ref.challenge_ext2(&mut tb, 1)[0];
-            let mut ks_dyn = if is_v3 {
-                KeccakSpongeCircuit::new_standalone_verifier_with_v3_session(
-                    &mut tb,
-                    n,
-                    d_pub_wires,
-                )
-            } else {
-                KeccakSpongeCircuit::new_standalone_verifier_with_v2_session(
-                    &mut tb,
-                    n,
-                    d_pub_wires,
-                )
-            };
-            let c_dyn = ks_dyn.challenge_ext2(&mut tb, 1)[0];
-            CircuitExt2::assert_eq(&mut tb, c_ref, c_dyn);
-            let exp_w = CircuitExt2::from_public(
-                &mut tb,
-                Fp64Ext2::new(exp_c.c0().to_canonical_u64(), exp_c.c1().to_canonical_u64()),
-            );
-            CircuitExt2::assert_eq(&mut tb, c_dyn, exp_w);
-        }
+        let mut ks_ref = KeccakSpongeCircuit::new_standalone_verifier(&mut tb, &session);
+        let c_ref = ks_ref.challenge_ext2(&mut tb, 1)[0];
+        let mut ks_dyn =
+            KeccakSpongeCircuit::new_standalone_verifier_with_session(&mut tb, n, d_pub_wires);
+        let c_dyn = ks_dyn.challenge_ext2(&mut tb, 1)[0];
+        CircuitExt2::assert_eq(&mut tb, c_ref, c_dyn);
+        let exp_w = CircuitExt2::from_public(
+            &mut tb,
+            Fp64Ext2::new(exp_c.c0().to_canonical_u64(), exp_c.c1().to_canonical_u64()),
+        );
+        CircuitExt2::assert_eq(&mut tb, c_dyn, exp_w);
 
         let trace = tb.finish(1, vec![]);
         let prepared = PreparedStageB::compile(&tables, trace);

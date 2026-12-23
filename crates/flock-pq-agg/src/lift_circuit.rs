@@ -212,8 +212,9 @@ mod tests {
     use super::*;
     use crate::backend::{PreparedStageB, debug_check_wiring_values, prove_cpu, verify_cpu};
     use crate::circuit::{BuildMode, PqTables};
-    use crate::coupling::Fp64Ext2;
-    use crate::tables::{FP64_MODULUS, WeightCrtTable, fp64_add, fp64_ext2_add, fp64_ext2_mul};
+    use crate::tables::{
+        FP64_MODULUS, Fp64Ext2, WeightCrtTable, fp64_add, fp64_ext2_add, fp64_ext2_mul,
+    };
 
     /// Native reference implementation of the 3-chunk lift for a small synthetic bit cube `U`.
     fn native_3chunk_lift(

@@ -29,10 +29,8 @@ use flock_prover::{
 use rayon::prelude::*;
 
 use crate::circuit::{
-    GeometryReport, NUM_TABLE_KINDS, PqTables, PqTrace, StageBStatement, StageBStatementV2,
-    StageBStatementV3, TableKind, build_stage_b_verifier_trace,
-    try_build_stage_b_v2_verifier_trace, try_build_stage_b_v3_verifier_trace,
-    validate_stage_b_v2_metadata, validate_stage_b_v3_metadata,
+    GeometryReport, NUM_TABLE_KINDS, PqTables, PqTrace, StageBStatement, TableKind,
+    try_build_stage_b_verifier_trace, validate_stage_b_metadata,
 };
 use crate::tables::{
     Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSub2Table, Fp64ModAddSubTable, Fp64Mul2Table,
@@ -67,9 +65,9 @@ pub struct StageBProofBundle {
     pub claims: UnionClassClaims,
     pub public_values: Vec<F128>,
     pub geometry: GeometryReport,
-    /// Wave-2 P0-1 native public bindings (`FoldSponge` `PubWord` waves + `SpendCcs` `fee`),
-    /// verified natively against `pubs` by `verify_with_shape_v2` / `verify_stage_b_v2`.
-    pub v2_pub_bindings: Option<crate::stage_a_v2_verifier::StageBPublicBindingsV2>,
+    /// Native Stage-B public bindings (`FoldSponge` `PubWord` waves + `SpendCcs` `fee`),
+    /// verified natively against `pubs` by `verify_with_shape` / `verify_stage_b`.
+    pub pub_bindings: Option<crate::stage_a_verifier::StageBPublicBindings>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,31 +118,17 @@ impl StageBCompiledShape {
         Self::from_prepared(PreparedStageB::compile(tables, trace))
     }
 
-    /// Compiles the batch-invariant Wave-2 Stage-B circuit shape directly from the pinned B3
+    /// Compiles the batch-invariant Stage-B circuit shape directly from the pinned B3
     /// catalog row `(nv_G, nv_V)` without needing a warmup Stage-A proof!
-    pub fn compile_v2_from_catalog(
+    pub fn compile_from_catalog(
         tables: &PqTables,
-        pp: &pq_lnps_zk::v2::ClientPublicParamsV2,
-        matrices: &fluxe_batch_statement::v2_layout::V2PublicMatrices,
+        pp: &pq_lnps_zk::ClientPublicParams,
+        matrices: &fluxe_batch_statement::layout::PublicMatrices,
         verifier_setup: &akita_types::AkitaVerifierSetup<fluxe_batch_statement::config::FluxeBaseField>,
         n_slots: usize,
     ) -> Self {
         let trace =
-            crate::circuit::build_stage_b_v2_shape_trace(pp, matrices, verifier_setup, n_slots);
-        Self::compile(tables, trace)
-    }
-
-    /// Compiles the batch-invariant Wave-3 (`V3`) Stage-B circuit shape directly from the pinned B3
-    /// catalog row `(nv_G, nv_V)` without needing a warmup Stage-A proof!
-    pub fn compile_v3_from_catalog(
-        tables: &PqTables,
-        pp: &pq_lnps_zk::v3::ClientPublicParamsV3,
-        matrices: &fluxe_batch_statement::v2_layout::V3PublicMatrices,
-        verifier_setup: &akita_types::AkitaVerifierSetup<fluxe_batch_statement::config::FluxeBaseField>,
-        n_slots: usize,
-    ) -> Self {
-        let trace =
-            crate::circuit::build_stage_b_v3_shape_trace(pp, matrices, verifier_setup, n_slots);
+            crate::circuit::build_stage_b_shape_trace(pp, matrices, verifier_setup, n_slots);
         Self::compile(tables, trace)
     }
 
@@ -320,112 +304,25 @@ impl StageBCompiledShape {
         })
     }
 
-    /// Reconstructs the exact Stage-B public-value vector for any batch statement `st` in `< 1 ms`
-    /// without rebuilding the circuit or reading `stage_a_proof`.
+    /// Reconstructs the exact Stage-B public-value vector for any batch statement `st`
+    /// without rebuilding the circuit or reading `stage_a_proof`, enforcing:
+    /// 1. `D_pub == compute_d_pub(pubs)`
+    /// 2. `VPublicBinding` (Keccak-GKR `v_public`)
+    /// 3. `StageBPublicBindings` (`FoldSponge` `PubWord` waves + `SpendCcs` `fee`)
+    /// 4. `BatchDigestsCheck::verify_native(pubs, digests)` (`digests <-> pubs` + MLE)
     pub fn extract_public_values(
         &self,
         st: &StageBStatement<'_>,
+        bindings: &crate::stage_a_verifier::StageBPublicBindings,
     ) -> Result<Vec<F128>, StageBVerifyError> {
         use akita_serialization::{AkitaDeserialize, Compress, Validate};
         use akita_types::CommittedGroup;
         use fluxe_batch_statement::config::FluxeBaseField;
-
-        if st.stage_a_pub.n_slots != self.num_slots {
-            return Err(StageBVerifyError::MalformedStatement(format!(
-                "statement n_slots {} != shape num_slots {}",
-                st.stage_a_pub.n_slots, self.num_slots
-            )));
-        }
-        let committed_group = CommittedGroup::<FluxeBaseField>::deserialize_with_mode(
-            &st.stage_a_pub.commitment_bytes[..],
-            Compress::Yes,
-            Validate::Yes,
-            &(),
-        )
-        .map_err(|e| StageBVerifyError::MalformedStatement(format!("invalid commitment: {e}")))?;
-
-        let mut dyn_vals = Vec::with_capacity(self.pub_input_indices.len());
-        // 1. matrices.matrix_seed (4 u64s)
-        for i in 0..4 {
-            dyn_vals.push(F128::new(
-                u64::from_le_bytes(st.matrices.matrix_seed[i * 8..(i + 1) * 8].try_into().unwrap()),
-                0,
-            ));
-        }
-        // 2. y1_pub, y2_pub (4 u64s)
-        let y1 = crate::sponge_circuit::pq_to_ext2(st.stage_a_pub.hat_w_1);
-        let y2 = crate::sponge_circuit::pq_to_ext2(st.stage_a_pub.hat_w_2);
-        dyn_vals.push(F128::new(y1.c0, 0));
-        dyn_vals.push(F128::new(y1.c1, 0));
-        dyn_vals.push(F128::new(y2.c0, 0));
-        dyn_vals.push(F128::new(y2.c1, 0));
-        // 3. batch_digest D (2 F128s)
-        let d = &st.batch_digest;
-        dyn_vals.push(F128::new(
-            u64::from_le_bytes(d[0..8].try_into().unwrap()),
-            u64::from_le_bytes(d[8..16].try_into().unwrap()),
-        ));
-        dyn_vals.push(F128::new(
-            u64::from_le_bytes(d[16..24].try_into().unwrap()),
-            u64::from_le_bytes(d[24..32].try_into().unwrap()),
-        ));
-        // 4. Stage-A verifier header: n_slots, nv, bz_sq, commitment_bytes chunks (stage_a_verifier.rs:215-240)
-        dyn_vals.push(F128::new(st.stage_a_pub.n_slots as u64, 0));
-        dyn_vals.push(F128::new(st.stage_a_pub.commit_num_vars as u64, 0));
-        dyn_vals.push(F128::new(st.stage_a_pub.bz_sq, 0));
-        for chunk in st.stage_a_pub.commitment_bytes.chunks(8) {
-            let mut buf = [0u8; 8];
-            buf[..chunk.len()].copy_from_slice(chunk);
-            dyn_vals.push(F128::new(u64::from_le_bytes(buf), 0));
-        }
-        // 5. committed_group.digest() (4 u64s)
-        let dig_bytes = committed_group.digest().as_bytes();
-        for k in 0..4 {
-            dyn_vals.push(F128::new(
-                u64::from_le_bytes(dig_bytes[k * 8..(k + 1) * 8].try_into().unwrap()),
-                0,
-            ));
-        }
-        // 6. committed_group.commitment().rows().coeffs()
-        for c in committed_group.commitment().rows().coeffs() {
-            dyn_vals.push(F128::new(c.to_canonical_u64(), 0));
-        }
-
-        if dyn_vals.len() != self.pub_input_indices.len() {
-            return Err(StageBVerifyError::MalformedStatement(format!(
-                "dynamic pub_input count {} != shape pub_input_indices {}",
-                dyn_vals.len(),
-                self.pub_input_indices.len()
-            )));
-        }
-
-        let mut pub_vals = self.public_template.clone();
-        for (&idx, val) in self.pub_input_indices.iter().zip(dyn_vals) {
-            pub_vals[idx] = val;
-        }
-        Ok(pub_vals)
-    }
-
-    /// Reconstructs the exact Wave-2 Stage-B public-value vector for any batch statement `st` in
-    /// `< 5 ms` (at `N = 65,536`) without rebuilding the circuit or reading `stage_a_proof`,
-    /// enforcing ALL FOUR native checks against `(st.pubs, st.digests)`:
-    /// 1. `D_pub == compute_d_pub(pubs)`
-    /// 2. `#28` `VPublicBinding` (Keccak-GKR `v_public`)
-    /// 3. `P0-1` `StageBPublicBindingsV2` (`FoldSponge` `PubWord` waves + `SpendCcs` `fee`)
-    /// 4. `#47` `StageAV2DigestsCheck::verify_native(pubs, digests)` (`digests <-> pubs` + MLE)
-    pub fn extract_public_values_v2(
-        &self,
-        st: &StageBStatementV2<'_>,
-        bindings: &crate::stage_a_v2_verifier::StageBPublicBindingsV2,
-    ) -> Result<Vec<F128>, StageBVerifyError> {
-        use akita_serialization::{AkitaDeserialize, Compress, Validate};
-        use akita_types::CommittedGroup;
-        use fluxe_batch_statement::config::FluxeBaseField;
-        use fluxe_batch_statement::v2_layout::compute_d_pub;
+        use fluxe_batch_statement::layout::compute_d_pub;
 
         let pa = st.stage_a_pub;
         let (expected_nv_g, expected_nv_v) =
-            validate_stage_b_v2_metadata(st).map_err(StageBVerifyError::MalformedStatement)?;
+            validate_stage_b_metadata(st).map_err(StageBVerifyError::MalformedStatement)?;
         if pa.n_slots != self.num_slots || st.pubs.len() != self.num_slots {
             return Err(StageBVerifyError::MalformedStatement(format!(
                 "statement n_slots {} / pubs.len() {} != shape num_slots {}",
@@ -436,32 +333,32 @@ impl StageBCompiledShape {
         }
         if pa.matrix_seed != st.matrices.matrix_seed || st.matrices.matrix_seed != st.pp.seed_32b {
             return Err(StageBVerifyError::MalformedStatement(
-                "Stage-A v2 matrix_seed mismatch".into(),
+                "Stage-A matrix_seed mismatch".into(),
             ));
         }
         let expected_d_pub = compute_d_pub(st.pubs);
         if expected_d_pub != pa.d_pub {
             return Err(StageBVerifyError::MalformedStatement(
-                "Stage-A v2 D_pub mismatch against batch public inputs".into(),
+                "Stage-A D_pub mismatch against batch public inputs".into(),
             ));
         }
 
-        // 1. Native Stage-B verifier `v_public` check (`#28`).
+        // 1. Native Stage-B verifier `v_public` check.
         let v_pub_binding =
-            crate::stage_a_v2_verifier::VPublicBinding::from_stage_a_public_check(&pa.public_check);
+            crate::stage_a_verifier::VPublicBinding::from_stage_a_public_check(&pa.public_check);
         if !v_pub_binding.verify_against_pubs(st.pubs) {
             return Err(StageBVerifyError::MalformedStatement(
                 "Stage-B native VPublicBinding check failed against batch public inputs".into(),
             ));
         }
-        // 2. Native Stage-B verifier P0-1 `FoldSponge` `PubWord` + `SpendCcs` `fee` checks.
+        // 2. Native Stage-B verifier `FoldSponge` `PubWord` + `SpendCcs` `fee` checks.
         if !bindings.verify_against_pubs(st.pubs) {
             return Err(StageBVerifyError::MalformedStatement(
-                "Stage-B native P0-1 sponge/fee public binding check failed against batch public inputs"
+                "Stage-B native sponge/fee public binding check failed against batch public inputs"
                     .into(),
             ));
         }
-        // 3. Native `#47` `digests` <-> `pubs` + MLE check.
+        // 3. Native `digests` <-> `pubs` + MLE check.
         pa.digests_check
             .verify_native(st.pubs, st.digests)
             .map_err(|e| {
@@ -488,13 +385,13 @@ impl StageBCompiledShape {
             || commit_v.profile().group.num_vars() != expected_nv_v
         {
             return Err(StageBVerifyError::MalformedStatement(format!(
-                "Stage-A v2 commitment num_vars ({}, {}) != expected ({expected_nv_g}, {expected_nv_v})",
+                "Stage-A commitment num_vars ({}, {}) != expected ({expected_nv_g}, {expected_nv_v})",
                 commit_g.profile().group.num_vars(),
                 commit_v.profile().group.num_vars()
             )));
         }
 
-        let push_ext2 = |dst: &mut Vec<F128>, e: crate::coupling::Fp64Ext2| {
+        let push_ext2 = |dst: &mut Vec<F128>, e: crate::tables::Fp64Ext2| {
             dst.push(F128::new(e.c0, 0));
             dst.push(F128::new(e.c1, 0));
         };
@@ -536,191 +433,7 @@ impl StageBCompiledShape {
         dyn_vals.extend_from_slice(&v_pub_binding.r_bot);
         dyn_vals.extend_from_slice(&v_pub_binding.w_bot_pub);
         dyn_vals.push(v_pub_binding.v_pub_bot);
-        // 5. P0-1 FoldSponge `PubWord` wave bindings
-        for sb in &bindings.sponge_pub_bindings {
-            for &x in &sb.r_slot {
-                push_ext2(&mut dyn_vals, x);
-            }
-            for &x in &sb.word_weights {
-                push_ext2(&mut dyn_vals, x);
-            }
-            push_ext2(&mut dyn_vals, sb.v_pub_eval);
-        }
-        // 6. P0-1 SpendCcs `fee` binding
-        for &x in &bindings.ccs_fee_binding.r_i_reg2 {
-            push_ext2(&mut dyn_vals, x);
-        }
-        for &x in &bindings.ccs_fee_binding.eq_fee_bits {
-            push_ext2(&mut dyn_vals, x);
-        }
-        push_ext2(&mut dyn_vals, bindings.ccs_fee_binding.pub_fee_val);
-        // 7. `#47` DigestsCheck wires (`r_dig_slot`, `r_dig_idx`, `v_dig_claim`)
-        for &x in &pa.digests_check.r_dig_slot {
-            push_jolt_ext2(&mut dyn_vals, x);
-        }
-        for &x in &pa.digests_check.r_dig_idx {
-            push_jolt_ext2(&mut dyn_vals, x);
-        }
-        push_jolt_ext2(&mut dyn_vals, pa.digests_check.v_dig_claim);
-        // 8. Root commitment digests + coefficients for `(G, V)` in group order
-        for cg in [&commit_g, &commit_v] {
-            let dig_bytes = cg.digest().as_bytes();
-            for k in 0..4 {
-                dyn_vals.push(F128::new(
-                    u64::from_le_bytes(dig_bytes[k * 8..(k + 1) * 8].try_into().unwrap()),
-                    0,
-                ));
-            }
-            for c in cg.commitment().rows().coeffs() {
-                dyn_vals.push(F128::new(c.to_canonical_u64(), 0));
-            }
-        }
-
-        if dyn_vals.len() != self.pub_input_indices.len() {
-            return Err(StageBVerifyError::MalformedStatement(format!(
-                "v2 dynamic pub_input count {} != shape pub_input_indices {}",
-                dyn_vals.len(),
-                self.pub_input_indices.len()
-            )));
-        }
-
-        let mut pub_vals = self.public_template.clone();
-        for (&idx, val) in self.pub_input_indices.iter().zip(dyn_vals) {
-            pub_vals[idx] = val;
-        }
-        Ok(pub_vals)
-    }
-
-    /// Reconstructs the exact Wave-3 (`V3`) Stage-B public-value vector for any batch statement `st`
-    /// without rebuilding the circuit or reading `stage_a_proof`, enforcing:
-    /// 1. `D_pub == compute_d_pub_v3(pubs)`
-    /// 2. `VPublicBinding` (Keccak-GKR `v_public`)
-    /// 3. `StageBPublicBindingsV2` (`FoldSponge-V3` `PubWord` waves + `SpendCcs` `fee`)
-    /// 4. `StageAV3DigestsCheck::verify_native(pubs, digests)` (`digests <-> pubs` + MLE)
-    pub fn extract_public_values_v3(
-        &self,
-        st: &StageBStatementV3<'_>,
-        bindings: &crate::stage_a_v2_verifier::StageBPublicBindingsV2,
-    ) -> Result<Vec<F128>, StageBVerifyError> {
-        use akita_serialization::{AkitaDeserialize, Compress, Validate};
-        use akita_types::CommittedGroup;
-        use fluxe_batch_statement::config::FluxeBaseField;
-        use fluxe_batch_statement::v2_layout::compute_d_pub_v3;
-
-        let pa = st.stage_a_pub;
-        let (expected_nv_g, expected_nv_v) =
-            validate_stage_b_v3_metadata(st).map_err(StageBVerifyError::MalformedStatement)?;
-        if pa.n_slots != self.num_slots || st.pubs.len() != self.num_slots {
-            return Err(StageBVerifyError::MalformedStatement(format!(
-                "statement n_slots {} / pubs.len() {} != shape num_slots {}",
-                pa.n_slots,
-                st.pubs.len(),
-                self.num_slots
-            )));
-        }
-        if pa.matrix_seed != st.matrices.matrix_seed || st.matrices.matrix_seed != st.pp.seed_32b {
-            return Err(StageBVerifyError::MalformedStatement(
-                "Stage-A V3 matrix_seed mismatch".into(),
-            ));
-        }
-        let expected_d_pub = compute_d_pub_v3(st.pubs);
-        if expected_d_pub != pa.d_pub {
-            return Err(StageBVerifyError::MalformedStatement(
-                "Stage-A V3 D_pub mismatch against batch public inputs".into(),
-            ));
-        }
-
-        // 1. Native Stage-B verifier `v_public` check.
-        let v_pub_binding =
-            crate::stage_a_v2_verifier::VPublicBinding::from_stage_a_public_check(&pa.public_check);
-        if !v_pub_binding.verify_against_pubs(st.pubs) {
-            return Err(StageBVerifyError::MalformedStatement(
-                "Stage-B V3 native VPublicBinding check failed against batch public inputs".into(),
-            ));
-        }
-        // 2. Native Stage-B verifier `FoldSponge-V3` `PubWord` + `SpendCcs` `fee` checks.
-        if !bindings.verify_against_pubs(st.pubs) {
-            return Err(StageBVerifyError::MalformedStatement(
-                "Stage-B V3 native sponge/fee public binding check failed against batch public inputs"
-                    .into(),
-            ));
-        }
-        // 3. Native `digests` <-> `pubs` + MLE check.
-        pa.digests_check
-            .verify_native(st.pubs, st.digests)
-            .map_err(|e| {
-                StageBVerifyError::MalformedStatement(format!(
-                    "Stage-B V3 native digests_check failed: {e}"
-                ))
-            })?;
-
-        let commit_g = CommittedGroup::<FluxeBaseField>::deserialize_with_mode(
-            &pa.commit_g_bytes[..],
-            Compress::Yes,
-            Validate::Yes,
-            &(),
-        )
-        .map_err(|e| StageBVerifyError::MalformedStatement(format!("invalid V3 commit_g: {e}")))?;
-        let commit_v = CommittedGroup::<FluxeBaseField>::deserialize_with_mode(
-            &pa.commit_v_bytes[..],
-            Compress::Yes,
-            Validate::Yes,
-            &(),
-        )
-        .map_err(|e| StageBVerifyError::MalformedStatement(format!("invalid V3 commit_v: {e}")))?;
-        if commit_g.profile().group.num_vars() != expected_nv_g
-            || commit_v.profile().group.num_vars() != expected_nv_v
-        {
-            return Err(StageBVerifyError::MalformedStatement(format!(
-                "Stage-A V3 commitment num_vars ({}, {}) != expected ({expected_nv_g}, {expected_nv_v})",
-                commit_g.profile().group.num_vars(),
-                commit_v.profile().group.num_vars()
-            )));
-        }
-
-        let push_ext2 = |dst: &mut Vec<F128>, e: crate::coupling::Fp64Ext2| {
-            dst.push(F128::new(e.c0, 0));
-            dst.push(F128::new(e.c1, 0));
-        };
-        let push_jolt_ext2 =
-            |dst: &mut Vec<F128>, e: fluxe_batch_statement::config::FluxeExtField| {
-                dst.push(F128::new(e.c0().to_canonical_u64(), 0));
-                dst.push(F128::new(e.c1().to_canonical_u64(), 0));
-            };
-
-        let mut dyn_vals = Vec::with_capacity(self.pub_input_indices.len());
-        // 1. d_pub (2 F128s)
-        dyn_vals.push(F128::new(
-            u64::from_le_bytes(pa.d_pub[0..8].try_into().unwrap()),
-            u64::from_le_bytes(pa.d_pub[8..16].try_into().unwrap()),
-        ));
-        dyn_vals.push(F128::new(
-            u64::from_le_bytes(pa.d_pub[16..24].try_into().unwrap()),
-            u64::from_le_bytes(pa.d_pub[24..32].try_into().unwrap()),
-        ));
-        // 2. matrix_seed (4 u64s)
-        for i in 0..4 {
-            dyn_vals.push(F128::new(
-                u64::from_le_bytes(st.matrices.matrix_seed[i * 8..(i + 1) * 8].try_into().unwrap()),
-                0,
-            ));
-        }
-        // 3. commit_g_bytes & commit_v_bytes chunks (u64s)
-        for raw in [&pa.commit_g_bytes[..], &pa.commit_v_bytes[..]] {
-            for chunk in raw.chunks(8) {
-                let mut buf = [0u8; 8];
-                buf[..chunk.len()].copy_from_slice(chunk);
-                dyn_vals.push(F128::new(u64::from_le_bytes(buf), 0));
-            }
-        }
-        // 4. Native VPublicBinding wires: Block(1) (`boundaries[0]`) first, then Block(0) (`bottoms`)
-        dyn_vals.extend_from_slice(&v_pub_binding.r_b1);
-        dyn_vals.extend_from_slice(&v_pub_binding.w_b1_pub);
-        dyn_vals.push(v_pub_binding.v_pub_b1);
-        dyn_vals.extend_from_slice(&v_pub_binding.r_bot);
-        dyn_vals.extend_from_slice(&v_pub_binding.w_bot_pub);
-        dyn_vals.push(v_pub_binding.v_pub_bot);
-        // 5. FoldSponge-V3 `PubWord` wave bindings
+        // 5. FoldSponge `PubWord` wave bindings
         for sb in &bindings.sponge_pub_bindings {
             for &x in &sb.r_slot {
                 push_ext2(&mut dyn_vals, x);
@@ -762,7 +475,7 @@ impl StageBCompiledShape {
 
         if dyn_vals.len() != self.pub_input_indices.len() {
             return Err(StageBVerifyError::MalformedStatement(format!(
-                "v3 dynamic pub_input count {} != shape pub_input_indices {}",
+                "dynamic pub_input count {} != shape pub_input_indices {}",
                 dyn_vals.len(),
                 self.pub_input_indices.len()
             )));
@@ -1777,12 +1490,16 @@ pub fn prove_cpu(
 }
 
 /// Per-batch CPU Stage-B prove reusing a precompiled [`StageBCompiledShape`] and a fast
-/// witness-only `PqTrace` (zero circuit recompilation).
+/// witness-only `PqTrace` built by [`crate::circuit::build_stage_b_witness_only`] (zero circuit recompilation).
 pub fn prove_cpu_with_shape(
     tables: &PqTables,
     shape: &StageBCompiledShape,
     trace: &PqTrace,
 ) -> (StageBProofBundle, StageBTiming) {
+    assert!(
+        trace.pub_bindings.is_some(),
+        "Stage-B PqTrace missing required public bindings"
+    );
     let raw_counts = trace.raw_counts();
     for (t_idx, &kind) in shape.order.iter().enumerate() {
         assert_eq!(
@@ -1801,20 +1518,6 @@ pub fn prove_cpu_with_shape(
         &shape.geometry,
         trace,
     )
-}
-
-/// Per-batch Wave-3 (`V3`) CPU Stage-B prove reusing a precompiled [`StageBCompiledShape`] and a
-/// witness-only `PqTrace` built by [`crate::circuit::build_stage_b_v3_witness_only`].
-pub fn prove_cpu_with_shape_v3(
-    tables: &PqTables,
-    shape: &StageBCompiledShape,
-    trace: &PqTrace,
-) -> (StageBProofBundle, StageBTiming) {
-    assert!(
-        trace.v2_pub_bindings.is_some(),
-        "Wave-3 Stage-B PqTrace missing required public bindings"
-    );
-    prove_cpu_with_shape(tables, shape, trace)
 }
 
 fn prove_cpu_parts(
@@ -1958,7 +1661,7 @@ fn prove_cpu_parts(
         claims,
         public_values: public.clone(),
         geometry: geometry.clone(),
-        v2_pub_bindings: trace.v2_pub_bindings.clone(),
+        pub_bindings: trace.pub_bindings.clone(),
     };
     let timing = StageBTiming {
         prepare_ns,
@@ -2015,13 +1718,14 @@ pub struct StageBVerifyTiming {
     pub flock_verify_ns: u128,
 }
 
-/// Verifier-side compiled circuit: rebuilt ONLY from the public statement (never from the prover).
+/// Verifier-side compiled Stage-B circuit rebuilt strictly from `st`.
 pub fn rebuild_verifier_circuit(
     tables: &PqTables,
     st: &StageBStatement<'_>,
 ) -> Result<PreparedStageB, StageBVerifyError> {
+    validate_stage_b_metadata(st).map_err(StageBVerifyError::MalformedStatement)?;
     let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        build_stage_b_verifier_trace(st)
+        try_build_stage_b_verifier_trace(st)
     }))
     .map_err(|e| {
         let msg = e
@@ -2030,12 +1734,47 @@ pub fn rebuild_verifier_circuit(
             .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
             .unwrap_or_else(|| "panic during circuit rebuild".into());
         StageBVerifyError::MalformedStatement(msg)
-    })?;
+    })?
+    .map_err(StageBVerifyError::MalformedStatement)?;
     Ok(PreparedStageB::compile(tables, trace))
 }
 
-/// Full Stage-B verifier: rebuilds circuit AND public values from `st` and verifies `bundle`
-/// against them. The bundle's own `public_values` / `geometry` are ignored (prover-supplied).
+/// Verifies a Stage-B proof against a precompiled batch-invariant [`StageBCompiledShape`],
+/// enforcing `D_pub`, `VPublicBinding`, sponge/fee bindings, and `digests_check` with zero
+/// circuit rebuild.
+pub fn verify_with_shape(
+    tables: &PqTables,
+    shape: &StageBCompiledShape,
+    st: &StageBStatement<'_>,
+    bundle: &StageBProofBundle,
+) -> Result<(UnionClassClaims, u128), StageBVerifyError> {
+    let bindings = bundle.pub_bindings.as_ref().ok_or_else(|| {
+        StageBVerifyError::MalformedStatement(
+            "StageBProofBundle missing required public bindings".into(),
+        )
+    })?;
+    let public_values = shape.extract_public_values(st, bindings)?;
+    let t0 = Instant::now();
+    let union = UnionInstance::new(&shape.registry, shape.counts.clone());
+    let params = pcs_params(&union);
+    let circuits = bool_lincheck_circuits(tables, &shape.order);
+    let claims = verify_ligerito_union_circuit(
+        &union,
+        &shape.circuit,
+        &public_values,
+        &circuits,
+        &bundle.commitment,
+        &bundle.proof,
+        &params,
+        &mut FsChallenger::new(STAGE_B_DOMAIN),
+    )
+    .map_err(StageBVerifyError::Flock)?;
+    Ok((claims, t0.elapsed().as_nanos()))
+}
+
+/// Full standalone Stage-B verifier: rebuilds circuit shape from `st`, verifies all native public
+/// bindings (`D_pub`, `VPublicBinding`, sponge/fee, `digests`), and verifies `bundle` against
+/// the rebuilt circuit.
 pub fn verify_stage_b(
     tables: &PqTables,
     st: &StageBStatement<'_>,
@@ -2043,111 +1782,9 @@ pub fn verify_stage_b(
 ) -> Result<(UnionClassClaims, StageBVerifyTiming), StageBVerifyError> {
     let t0 = Instant::now();
     let prepared = rebuild_verifier_circuit(tables, st)?;
-    let rebuild_ns = t0.elapsed().as_nanos();
-    let (claims, flock_verify_ns) = verify_with_rebuilt(tables, &prepared, bundle)?;
-    Ok((
-        claims,
-        StageBVerifyTiming {
-            rebuild_ns,
-            flock_verify_ns,
-        },
-    ))
-}
-
-/// Verifies `bundle` against a precompiled [`StageBCompiledShape`], extracting the batch's
-/// public values directly from `st` in `< 1 ms` (zero circuit rebuild).
-pub fn verify_with_shape(
-    tables: &PqTables,
-    shape: &StageBCompiledShape,
-    st: &StageBStatement<'_>,
-    bundle: &StageBProofBundle,
-) -> Result<(UnionClassClaims, u128), StageBVerifyError> {
-    let public_values = shape.extract_public_values(st)?;
-    let t0 = Instant::now();
-    let union = UnionInstance::new(&shape.registry, shape.counts.clone());
-    let params = pcs_params(&union);
-    let circuits = bool_lincheck_circuits(tables, &shape.order);
-    let claims = verify_ligerito_union_circuit(
-        &union,
-        &shape.circuit,
-        &public_values,
-        &circuits,
-        &bundle.commitment,
-        &bundle.proof,
-        &params,
-        &mut FsChallenger::new(STAGE_B_DOMAIN),
-    )
-    .map_err(StageBVerifyError::Flock)?;
-    Ok((claims, t0.elapsed().as_nanos()))
-}
-
-/// Verifier-side compiled Wave-2 Stage-B circuit rebuilt strictly from `st`.
-pub fn rebuild_verifier_circuit_v2(
-    tables: &PqTables,
-    st: &StageBStatementV2<'_>,
-) -> Result<PreparedStageB, StageBVerifyError> {
-    validate_stage_b_v2_metadata(st).map_err(StageBVerifyError::MalformedStatement)?;
-    let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        try_build_stage_b_v2_verifier_trace(st)
-    }))
-    .map_err(|e| {
-        let msg = e
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_else(|| "panic during v2 circuit rebuild".into());
-        StageBVerifyError::MalformedStatement(msg)
-    })?
-    .map_err(StageBVerifyError::MalformedStatement)?;
-    Ok(PreparedStageB::compile(tables, trace))
-}
-
-/// Verifies a Wave-2 Stage-B proof against a precompiled batch-invariant [`StageBCompiledShape`],
-/// enforcing `D_pub`, `#28` `VPublicBinding`, P0-1 sponge/fee bindings, and `#47` `digests_check`
-/// in `< 5 ms` (zero circuit rebuild).
-pub fn verify_with_shape_v2(
-    tables: &PqTables,
-    shape: &StageBCompiledShape,
-    st: &StageBStatementV2<'_>,
-    bundle: &StageBProofBundle,
-) -> Result<(UnionClassClaims, u128), StageBVerifyError> {
-    let bindings = bundle.v2_pub_bindings.as_ref().ok_or_else(|| {
-        StageBVerifyError::MalformedStatement(
-            "Wave-2 StageBProofBundle missing required v2_pub_bindings".into(),
-        )
-    })?;
-    let public_values = shape.extract_public_values_v2(st, bindings)?;
-    let t0 = Instant::now();
-    let union = UnionInstance::new(&shape.registry, shape.counts.clone());
-    let params = pcs_params(&union);
-    let circuits = bool_lincheck_circuits(tables, &shape.order);
-    let claims = verify_ligerito_union_circuit(
-        &union,
-        &shape.circuit,
-        &public_values,
-        &circuits,
-        &bundle.commitment,
-        &bundle.proof,
-        &params,
-        &mut FsChallenger::new(STAGE_B_DOMAIN),
-    )
-    .map_err(StageBVerifyError::Flock)?;
-    Ok((claims, t0.elapsed().as_nanos()))
-}
-
-/// Full standalone Wave-2 Stage-B verifier: rebuilds circuit shape from `st`, verifies all native
-/// public bindings (`D_pub`, `VPublicBinding`, P0-1 sponge/fee, `#47` `digests`), and verifies
-/// `bundle` against the rebuilt circuit.
-pub fn verify_stage_b_v2(
-    tables: &PqTables,
-    st: &StageBStatementV2<'_>,
-    bundle: &StageBProofBundle,
-) -> Result<(UnionClassClaims, StageBVerifyTiming), StageBVerifyError> {
-    let t0 = Instant::now();
-    let prepared = rebuild_verifier_circuit_v2(tables, st)?;
     let shape = StageBCompiledShape::from_prepared(prepared);
     let rebuild_ns = t0.elapsed().as_nanos();
-    let (claims, flock_verify_ns) = verify_with_shape_v2(tables, &shape, st, bundle)?;
+    let (claims, flock_verify_ns) = verify_with_shape(tables, &shape, st, bundle)?;
     Ok((
         claims,
         StageBVerifyTiming {
@@ -2155,107 +1792,6 @@ pub fn verify_stage_b_v2(
             flock_verify_ns,
         },
     ))
-}
-
-/// Verifier-side compiled Wave-3 (`V3`) Stage-B circuit rebuilt strictly from `st`.
-pub fn rebuild_verifier_circuit_v3(
-    tables: &PqTables,
-    st: &StageBStatementV3<'_>,
-) -> Result<PreparedStageB, StageBVerifyError> {
-    validate_stage_b_v3_metadata(st).map_err(StageBVerifyError::MalformedStatement)?;
-    let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        try_build_stage_b_v3_verifier_trace(st)
-    }))
-    .map_err(|e| {
-        let msg = e
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_else(|| "panic during v3 circuit rebuild".into());
-        StageBVerifyError::MalformedStatement(msg)
-    })?
-    .map_err(StageBVerifyError::MalformedStatement)?;
-    Ok(PreparedStageB::compile(tables, trace))
-}
-
-/// Verifies a Wave-3 (`V3`) Stage-B proof against a precompiled batch-invariant
-/// [`StageBCompiledShape`], enforcing `D_pub`, `VPublicBinding`, sponge/fee bindings, and
-/// `digests_check` with zero circuit rebuild.
-pub fn verify_with_shape_v3(
-    tables: &PqTables,
-    shape: &StageBCompiledShape,
-    st: &StageBStatementV3<'_>,
-    bundle: &StageBProofBundle,
-) -> Result<(UnionClassClaims, u128), StageBVerifyError> {
-    let bindings = bundle.v2_pub_bindings.as_ref().ok_or_else(|| {
-        StageBVerifyError::MalformedStatement(
-            "Wave-3 StageBProofBundle missing required public bindings".into(),
-        )
-    })?;
-    let public_values = shape.extract_public_values_v3(st, bindings)?;
-    let t0 = Instant::now();
-    let union = UnionInstance::new(&shape.registry, shape.counts.clone());
-    let params = pcs_params(&union);
-    let circuits = bool_lincheck_circuits(tables, &shape.order);
-    let claims = verify_ligerito_union_circuit(
-        &union,
-        &shape.circuit,
-        &public_values,
-        &circuits,
-        &bundle.commitment,
-        &bundle.proof,
-        &params,
-        &mut FsChallenger::new(STAGE_B_DOMAIN),
-    )
-    .map_err(StageBVerifyError::Flock)?;
-    Ok((claims, t0.elapsed().as_nanos()))
-}
-
-/// Full standalone Wave-3 (`V3`) Stage-B verifier: rebuilds circuit shape from `st`, verifies all
-/// native public bindings (`D_pub`, `VPublicBinding`, sponge/fee, `digests`), and verifies
-/// `bundle` against the rebuilt circuit.
-pub fn verify_stage_b_v3(
-    tables: &PqTables,
-    st: &StageBStatementV3<'_>,
-    bundle: &StageBProofBundle,
-) -> Result<(UnionClassClaims, StageBVerifyTiming), StageBVerifyError> {
-    let t0 = Instant::now();
-    let prepared = rebuild_verifier_circuit_v3(tables, st)?;
-    let shape = StageBCompiledShape::from_prepared(prepared);
-    let rebuild_ns = t0.elapsed().as_nanos();
-    let (claims, flock_verify_ns) = verify_with_shape_v3(tables, &shape, st, bundle)?;
-    Ok((
-        claims,
-        StageBVerifyTiming {
-            rebuild_ns,
-            flock_verify_ns,
-        },
-    ))
-}
-
-/// Verifies `bundle` against an already verifier-rebuilt circuit (`rebuild_verifier_circuit`),
-/// using the REBUILT public values.
-pub fn verify_with_rebuilt(
-    tables: &PqTables,
-    verifier_prepared: &PreparedStageB,
-    bundle: &StageBProofBundle,
-) -> Result<(UnionClassClaims, u128), StageBVerifyError> {
-    let t0 = Instant::now();
-    let union = UnionInstance::new(&verifier_prepared.registry, verifier_prepared.counts.clone());
-    let params = pcs_params(&union);
-    let circuits = bool_lincheck_circuits(tables, &verifier_prepared.order);
-    let claims = verify_ligerito_union_circuit(
-        &union,
-        &verifier_prepared.circuit,
-        &verifier_prepared.trace.public_values,
-        &circuits,
-        &bundle.commitment,
-        &bundle.proof,
-        &params,
-        &mut FsChallenger::new(STAGE_B_DOMAIN),
-    )
-    .map_err(StageBVerifyError::Flock)?;
-    Ok((claims, t0.elapsed().as_nanos()))
 }
 
 /// GPU-pack readiness descriptor builder for Blackwell `union_prove_ffi.cu`:

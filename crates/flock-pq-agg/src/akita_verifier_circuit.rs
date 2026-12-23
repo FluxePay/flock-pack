@@ -17,11 +17,10 @@ use crate::akita_stage2_circuit::{
 use crate::circuit::{TraceBuilder, WireId};
 use crate::sponge_circuit::{
     CachedSetupPages, CircuitExt2, KeccakSpongeCircuit, commitment_digest_circuit,
-    dot_dual_with_slot_dot, dot_public_matrix_with_ext2_slot_dot, field_digest_circuit,
+    dot_dual_with_slot_dot, dot_public_setup_view_with_ext2_slot_dot, field_digest_circuit,
     verify_akita_compressed_sumcheck_circuit, verify_akita_eq_factored_sumcheck_circuit,
 };
 use crate::tables::{FP64_MODULUS, WeightCrtTable, fp64_add, fp64_mul, fp64_sub};
-use akita_algebra::offset_eq::{EqPairTensorAxis, EqPairTensorFamily, EqPairTensorWeights};
 use akita_challenges::{
     FoldChallengeFamily, SparseChallenge, SparseChallengeStream,
 };
@@ -43,8 +42,7 @@ use flock_field::F128;
 use fluxe_batch_statement::config::{
     FluxeBaseField, FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
 };
-use fluxe_stage_a_prover::{StageAProof, StageAPublicInputs};
-use jolt_field::{Ring, Zero};
+use jolt_field::Ring;
 
 // ---------------------------------------------------------------------------
 // Grinding cursor mirroring `akita_types::GrindingPlanCursor`
@@ -139,14 +137,14 @@ impl<'a, 'b> AkitaCtx<'a, 'b> {
 
     #[inline]
     pub(crate) fn from_u64(&mut self, v: u64) -> CircuitExt2 {
-        CircuitExt2::from_const(self.tb, crate::coupling::Fp64Ext2::new(v % FP64_MODULUS, 0))
+        CircuitExt2::from_const(self.tb, crate::tables::Fp64Ext2::new(v % FP64_MODULUS, 0))
     }
 
     #[inline]
     pub(crate) fn from_ext(&mut self, v: FluxeExtField) -> CircuitExt2 {
         CircuitExt2::from_const(
             self.tb,
-            crate::coupling::Fp64Ext2::new(
+            crate::tables::Fp64Ext2::new(
                 v.c0().to_canonical_u64(),
                 v.c1().to_canonical_u64(),
             ),
@@ -171,18 +169,6 @@ impl<'a, 'b> AkitaCtx<'a, 'b> {
     #[inline]
     pub(crate) fn mul_scalar(&mut self, a: CircuitExt2, s: WireId) -> CircuitExt2 {
         CircuitExt2::mul_scalar(self.tb, a, s)
-    }
-
-    #[inline]
-    pub(crate) fn mul_base_const(&mut self, a: CircuitExt2, c: u64) -> CircuitExt2 {
-        if c == 0 {
-            return self.zero();
-        }
-        if c == 1 {
-            return a;
-        }
-        let cw = self.tb.pub_const(F128::new(c % FP64_MODULUS, 0));
-        CircuitExt2::mul_scalar(self.tb, a, cw)
     }
 
     #[inline]
@@ -433,80 +419,6 @@ impl<'a, 'b> AkitaCtx<'a, 'b> {
         let s1 = self.eq_pair_interval_sum(left, a, right, b, half);
         let s2 = self.eq_pair_interval_sum(left, a + half, right, b + half, len - half);
         self.add(s1, s2)
-    }
-
-    fn eval_boolean_pair_tensor_families(
-        &mut self,
-        left: &[CircuitExt2],
-        right: &[CircuitExt2],
-        families: &[EqPairTensorFamily<FluxeExtField>],
-    ) -> CircuitExt2 {
-        let mut total = self.zero();
-        for fam in families {
-            let fam_val = self.eval_tensor_axes_rec(left, fam.left_offset, right, fam.right_offset, &fam.axes);
-            let sc = self.from_ext(fam.scalar);
-            let term = self.mul(sc, fam_val);
-            total = self.add(total, term);
-        }
-        total
-    }
-
-    fn eval_tensor_axes_rec(
-        &mut self,
-        left: &[CircuitExt2],
-        l_start: usize,
-        right: &[CircuitExt2],
-        r_start: usize,
-        axes: &[EqPairTensorAxis<FluxeExtField>],
-    ) -> CircuitExt2 {
-        if axes.is_empty() {
-            let el = if left.is_empty() {
-                self.one()
-            } else {
-                self.eq_eval_at_index(left, l_start)
-            };
-            let er = if right.is_empty() {
-                self.one()
-            } else {
-                self.eq_eval_at_index(right, r_start)
-            };
-            return self.mul(el, er);
-        }
-        if axes.len() == 1
-            && axes[0].left_stride == 1
-            && axes[0].right_stride == 1
-            && matches!(axes[0].weights, EqPairTensorWeights::Unit)
-        {
-            return self.eq_pair_interval_sum(left, l_start, right, r_start, axes[0].len);
-        }
-        let (first, rest) = axes.split_first().unwrap();
-        let mut sum = self.zero();
-        for i in 0..first.len {
-            let sub = self.eval_tensor_axes_rec(
-                left,
-                l_start + i * first.left_stride,
-                right,
-                r_start + i * first.right_stride,
-                rest,
-            );
-            let w_sub = match &first.weights {
-                EqPairTensorWeights::Unit => sub,
-                EqPairTensorWeights::Dense(ws) => {
-                    let w = self.from_ext(ws[i]);
-                    self.mul(w, sub)
-                }
-                EqPairTensorWeights::BitProduct(pairs) => {
-                    let mut acc = FluxeExtField::new(FluxeBaseField::from_u64(1), FluxeBaseField::zero());
-                    for (b, pair) in pairs.iter().enumerate() {
-                        acc *= pair[(i >> b) & 1];
-                    }
-                    let w = self.from_ext(acc);
-                    self.mul(w, sub)
-                }
-            };
-            sum = self.add(sum, w_sub);
-        }
-        sum
     }
 }
 
@@ -1224,6 +1136,150 @@ fn decode_fold_challenges_circuit(
 
     // Fast path: unfiltered family (`family.rejection().is_none()`), already 100% batch-invariant.
     if family.rejection().is_none() {
+        if !ctx.tb.record_wiring && total >= 16 {
+            use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+            let mut out = Vec::with_capacity(total);
+            // Run candidate 0 on `ctx.tb` first so `sink_const(0)` and `sink_const(1)` are
+            // already populated in `ctx.tb.const_cache` & `ctx.tb.sink_const_cache`.
+            {
+                let chal = &decoded[0];
+                let (signs_w, r_lo0_w, r_lo1_w, r_hi_w) =
+                    extract_candidate_bits_3limb(ctx.tb, &msg_words, &msg_vals, 0, weight, rank_bits);
+                let (dense_wires, sel_blocks) = decode_candidate_to_dense(
+                    ctx.tb,
+                    d,
+                    a,
+                    b,
+                    pm1_space,
+                    signs_w,
+                    r_lo0_w,
+                    r_lo1_w,
+                    r_hi_w,
+                    &chal.positions,
+                    None,
+                );
+                out.push(CircuitSparseChallenge {
+                    native: chal.clone(),
+                    dense_wires,
+                    sel_blocks,
+                });
+            }
+            let rem = total - 1;
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_sz = (rem / (n_threads * 2)).clamp(8, 128);
+            let n_chunks = rem.div_ceil(chunk_sz);
+            let wcrt = ctx.wcrt;
+            let mode = ctx.tb.mode;
+            let msg_is_const: Vec<bool> = msg_words
+                .iter()
+                .map(|&w| ctx.tb.is_shared_const_wire(w))
+                .collect();
+
+            struct CandChunkOut<'a> {
+                tb: TraceBuilder<'a>,
+                /// Per candidate: `(dense_vals, sel_vals)` where `bool` marks `is_shared_const`.
+                cands: Vec<(Vec<(F128, bool)>, Vec<[(F128, bool); 4]>)>,
+            }
+
+            let chunks: Vec<CandChunkOut<'_>> = (0..n_chunks)
+                .into_par_iter()
+                .map(|ci| {
+                    let lo = 1 + ci * chunk_sz;
+                    let hi = (lo + chunk_sz).min(total);
+                    let mut wtb = TraceBuilder::new_witness_only(wcrt, mode);
+                    let local_msg_words: Vec<WireId> = msg_vals
+                        .iter()
+                        .zip(&msg_is_const)
+                        .map(|(&v, &is_c)| {
+                            if is_c {
+                                wtb.pub_const(F128::new(v, 0))
+                            } else {
+                                wtb.new_wire(F128::new(v, 0))
+                            }
+                        })
+                        .collect();
+                    let mut cands = Vec::with_capacity(hi - lo);
+                    for cand_idx in lo..hi {
+                        let chal = &decoded[cand_idx];
+                        let start = cand_idx * cbits;
+                        let (signs_w, r_lo0_w, r_lo1_w, r_hi_w) = extract_candidate_bits_3limb(
+                            &mut wtb,
+                            &local_msg_words,
+                            &msg_vals,
+                            start,
+                            weight,
+                            rank_bits,
+                        );
+                        let (dense_wires, sel_blocks) = decode_candidate_to_dense(
+                            &mut wtb,
+                            d,
+                            a,
+                            b,
+                            pm1_space,
+                            signs_w,
+                            r_lo0_w,
+                            r_lo1_w,
+                            r_hi_w,
+                            &chal.positions,
+                            None,
+                        );
+                        let dv: Vec<(F128, bool)> = dense_wires
+                            .iter()
+                            .map(|&w| (wtb.wires[w.0 as usize].val, wtb.is_shared_const_wire(w)))
+                            .collect();
+                        let sv: Vec<[(F128, bool); 4]> = sel_blocks
+                            .iter()
+                            .map(|blk| {
+                                std::array::from_fn(|j| {
+                                    let w = blk[j];
+                                    (wtb.wires[w.0 as usize].val, wtb.is_shared_const_wire(w))
+                                })
+                            })
+                            .collect();
+                        cands.push((dv, sv));
+                    }
+                    CandChunkOut { tb: wtb, cands }
+                })
+                .collect();
+
+            let mut cand_idx = 1usize;
+            for ch in chunks {
+                ctx.tb.merge_witness_chunk(ch.tb);
+                for (dv, sv) in ch.cands {
+                    let dense_wires: Vec<WireId> = dv
+                        .into_iter()
+                        .map(|(v, is_c)| {
+                            if is_c {
+                                ctx.tb.pub_const(v)
+                            } else {
+                                ctx.tb.new_wire(v)
+                            }
+                        })
+                        .collect();
+                    let sel_blocks: Vec<[WireId; 4]> = sv
+                        .into_iter()
+                        .map(|blk| {
+                            std::array::from_fn(|j| {
+                                let (v, is_c) = blk[j];
+                                if is_c {
+                                    ctx.tb.pub_const(v)
+                                } else {
+                                    ctx.tb.new_wire(v)
+                                }
+                            })
+                        })
+                        .collect();
+                    out.push(CircuitSparseChallenge {
+                        native: decoded[cand_idx].clone(),
+                        dense_wires,
+                        sel_blocks,
+                    });
+                    cand_idx += 1;
+                }
+            }
+            debug_assert_eq!(cand_idx, total);
+            return out;
+        }
         let mut out = Vec::with_capacity(total);
         for (cand_idx, chal) in decoded.iter().enumerate() {
             let start = cand_idx * cbits;
@@ -2392,17 +2448,32 @@ fn verify_terminal_suffix_circuit(
         .map(|zr| poly_eval_wires_ext2(ctx, zr, &sz_pows[..64]))
         .collect();
 
-    let dots = if let Some(setup_nat) = ctx.setup.get_native_slice(0, n_a * n_a_cols * d_a) {
-        let cols: Vec<Vec<u64>> = (0..n_a)
-            .flat_map(|row| {
-                (0..d_a).map(move |k| {
-                    (0..n_a_cols)
-                        .map(|col| setup_nat[(row * n_a_cols + col) * d_a + k])
-                        .collect()
-                })
-            })
-            .collect();
-        dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &z_evals, &cols)
+    let dots = if let Some(setup_arc) = ctx.setup.get_native_arc() {
+        let setup_seed = ctx.setup.setup_seed();
+        let setup_len = setup_arc.len();
+        let setup_nat = &setup_arc[..n_a * n_a_cols * d_a];
+        dot_public_setup_view_with_ext2_slot_dot(
+            ctx.tb,
+            ctx.wcrt,
+            &z_evals,
+            setup_seed,
+            setup_len,
+            3,
+            n_a,
+            n_a_cols,
+            d_a,
+            || {
+                (0..n_a)
+                    .flat_map(|row| {
+                        (0..d_a).map(move |k| {
+                            (0..n_a_cols)
+                                .map(|col| setup_nat[(row * n_a_cols + col) * d_a + k])
+                                .collect()
+                        })
+                    })
+                    .collect()
+            },
+        )
     } else {
         let zeros = vec![ctx.zero(); n_a_cols];
         let setup_a_slice = &setup_a_wires;
@@ -2493,7 +2564,6 @@ struct SuffixCircuitState {
     witness_wires: Vec<WireId>,
     t_last_digest: Option<[WireId; 4]>,
     basis: BasisMode,
-    witness_len: usize,
     setup_prefix_opening: Option<(Vec<CircuitExt2>, CircuitExt2)>,
 }
 
@@ -3010,35 +3080,8 @@ fn verify_fold_level_circuit(
         witness_wires: next_witness_wires,
         t_last_digest,
         basis: BasisMode::Lagrange,
-        witness_len: lp.output_witness_len::<FluxeBaseField>(opening_batch, 2).unwrap(),
         setup_prefix_opening: stage3.map(|s| (s.challenges, s.setup_prefix_eval)),
     }
-}
-
-/// Top-level constrained verifier circuit for single-group `StageAProof::pcs_proof_bytes`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_akita_proof_circuit(
-    tb: &mut TraceBuilder<'_>,
-    ks: &mut KeccakSpongeCircuit,
-    wcrt: &WeightCrtTable,
-    setup_seed_wires: &[WireId; 4],
-    setup: &akita_types::AkitaVerifierSetup<FluxeBaseField>,
-    pub_inputs: &StageAPublicInputs,
-    proof: &StageAProof,
-    sc_point: &[CircuitExt2],
-    sc_value: CircuitExt2,
-) {
-    let groups = [(&pub_inputs.commitment_bytes[..], sc_point, sc_value)];
-    verify_akita_groups_proof_circuit(
-        tb,
-        ks,
-        wcrt,
-        setup_seed_wires,
-        setup,
-        &proof.selection_bytes,
-        &proof.embedded_transcript,
-        &groups,
-    );
 }
 
 /// Top-level constrained verifier circuit for 1-group or multi-group `(G, V)` `AkitaVerifier::batched_verify_embedded`
@@ -3127,7 +3170,10 @@ pub(crate) fn verify_akita_groups_proof_circuit(
 
     let _ = setup_seed_wires;
     let setup_u64s = cached_setup_u64s(setup);
-    let mut setup_pages = CachedSetupPages::from_public_setup(setup_u64s);
+    let mut setup_pages = CachedSetupPages::from_public_setup_with_seed(
+        setup.expanded().descriptor().setup_seed.seed,
+        setup_u64s,
+    );
     let mut ctx = AkitaCtx {
         tb,
         ks,
@@ -3363,192 +3409,57 @@ pub(crate) fn verify_akita_groups_proof_circuit(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::backend::{PreparedStageB, prove_cpu, verify_cpu};
-    use crate::circuit::PqTables;
-    use crate::sponge_circuit::pq_to_ext2;
-    use crate::stage_a_verifier::verify_stage_a_sumchecks_circuit;
-    use fluxe_batch_statement::config::DEFAULT_BZ_SQ;
-    use fluxe_batch_statement::witness::BatchPublicMatrices;
-    use fluxe_stage_a_prover::{StageAProver, build_canonical_dummy_noop_proof};
-
-    #[test]
-    fn test_akita_verifier_wires_fast() {
-        let matrix_seed = [0x17u8; 32];
-        let prover = StageAProver::from_pinned_catalog(21).unwrap();
-        let matrices = BatchPublicMatrices::from_seed(matrix_seed);
-        let session = b"test-akita-verifier-n64";
-        let (noop_pub, noop_proof) = build_canonical_dummy_noop_proof(&matrices).unwrap();
-        let raw = vec![(noop_pub, noop_proof); 64];
-        let (bundle, _) = prover
-            .prove_and_verify_raw_batch(&matrices, &raw, DEFAULT_BZ_SQ, session)
-            .unwrap();
-
-        let tables = PqTables::new();
-        let mut tb = TraceBuilder::new(&tables.weight_crt);
-        let sz1: Vec<CircuitExt2> = bundle
-            .public_inputs
-            .zeta_1
-            .iter()
-            .map(|&z| CircuitExt2::from_public(&mut tb, pq_to_ext2(z)))
-            .collect();
-        let sz2: Vec<CircuitExt2> = bundle
-            .public_inputs
-            .zeta_2
-            .iter()
-            .map(|&z| CircuitExt2::from_public(&mut tb, pq_to_ext2(z)))
-            .collect();
-        let sy1 = CircuitExt2::from_public(&mut tb, pq_to_ext2(bundle.public_inputs.hat_w_1));
-        let sy2 = CircuitExt2::from_public(&mut tb, pq_to_ext2(bundle.public_inputs.hat_w_2));
-        let seed_wires: [WireId; 4] = std::array::from_fn(|i| {
-            tb.pub_input(F128::new(
-                u64::from_le_bytes(matrix_seed[i * 8..(i + 1) * 8].try_into().unwrap()),
-                0,
-            ))
-        });
-
-        let mut ks = KeccakSpongeCircuit::new_standalone_verifier(&mut tb, session);
-        let out = verify_stage_a_sumchecks_circuit(
-            &mut tb,
-            &mut ks,
-            &matrices,
-            &bundle.public_inputs,
-            &bundle.proof.embedded_transcript,
-            &sz1,
-            &sz2,
-            sy1,
-            sy2,
-            &seed_wires,
-        );
-        assert_eq!(ks.proof_cursor, bundle.proof.sumcheck_proof_bytes);
-
-        let setup_seed_bytes = prover.verifier_setup.expanded().descriptor().setup_seed.seed;
-        let setup_seed_wires: [WireId; 4] = std::array::from_fn(|i| {
-            tb.pub_const(F128::new(
-                u64::from_le_bytes(setup_seed_bytes[i * 8..(i + 1) * 8].try_into().unwrap()),
-                0,
-            ))
-        });
-
-        verify_akita_proof_circuit(
-            &mut tb,
-            &mut ks,
-            &tables.weight_crt,
-            &setup_seed_wires,
-            &prover.verifier_setup,
-            &bundle.public_inputs,
-            &bundle.proof,
-            &out.r_akita,
-            out.v_akita,
-        );
-
-    eprintln!(
-        "[pre_finish] wires={} term_eq={} ext2_mul={} mul={} add_sub={} slot_dot={} keccak={}",
-        tb.wires.len(),
-        tb.terminal_equations,
-        tb.ext2_mul_rows.len(),
-        tb.mul_rows.len(),
-        tb.add_sub_rows.len(),
-        tb.slot_dot_rows.len(),
-        tb.keccak_rows.len(),
-    );
-    let trace = tb.finish(64, vec![]);
-    eprintln!(
-        "[post_finish] wire_classes={} pub={} counts={:?}",
-        trace.wire_classes.len(),
-        trace.public_values.len(),
-        trace.raw_counts()
-    );
-    let prepared = PreparedStageB::compile(&tables, trace);
-    let geom = &prepared.geometry;
-    eprintln!(
-        "[AkitaVerifier N=64] dense_words={} dense_m={} copy_cells={} cap={} ops={} r_akita={}",
-        geom.dense_words,
-        geom.dense_m,
-        geom.copy_cells,
-        geom.capacity,
-        geom.operations,
-        out.r_akita.len()
-    );
-    for t in &geom.tables {
-        if t.rows > 0 {
-            eprintln!("  table {:22} rows={:8} ports={:3} useful={:5} words_per_row={:4}", t.kind, t.rows, t.ports, t.useful_bits, t.width / 128);
-        }
-    }
-    crate::backend::debug_check_wiring_values(&tables, &prepared);
-    }
+    use crate::circuit::{BuildMode, PqTables, StageBStatement, build_stage_b_trace};
+    use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
+    use fluxe_batch_statement::statement::ClientSlotWitness;
+    use fluxe_stage_a_prover::StageAProver;
+    use pq_lnps_zk::ClientPublicParams;
+    use pq_wire::DUMMY_NOOP_PUB;
 
     #[test]
     fn test_akita_verifier_circuit_real_n64() {
-        let matrix_seed = [0x17u8; 32];
-        let prover = StageAProver::from_pinned_catalog(21).unwrap();
-        let matrices = BatchPublicMatrices::from_seed(matrix_seed);
-        let session = b"test-akita-verifier-real-n64";
-        let (noop_pub, noop_proof) = build_canonical_dummy_noop_proof(&matrices).unwrap();
-        let raw = vec![(noop_pub, noop_proof); 64];
-        let (bundle, _) = prover
-            .prove_and_verify_raw_batch(&matrices, &raw, DEFAULT_BZ_SQ, session)
-            .unwrap();
+        let n = 64usize;
+        let (nv_g, _nv_v) = batch_nv_gv(n).unwrap();
+        let pp = ClientPublicParams::from_seed([0x17u8; 32]);
+        let matrices = PublicMatrices::from_client_pp(&pp);
+        let prover = StageAProver::from_pinned_catalog(nv_g).unwrap();
+        let dummy_wit = pq_spend_circuit::SpendWitness::dummy_noop();
+        let dummy_proof =
+            pq_lnps_zk::prove_client_proof(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &[0x66u8; 32])
+                .expect("prove real dummy ClientPqProof");
+        let dummy_ext =
+            pq_lnps_zk::verify_client_proof_extract(&pp, &DUMMY_NOOP_PUB, &dummy_proof)
+                .expect("verify real dummy ClientPqProof");
+        let base_slot = ClientSlotWitness::from_verified_extract(
+            &pp,
+            &matrices,
+            DUMMY_NOOP_PUB,
+            &dummy_ext,
+            true,
+        )
+        .expect("ClientSlotWitness");
+        let slots = vec![base_slot; n];
+        let pubs: Vec<_> = slots.iter().map(|s| s.pub_inputs).collect();
+        let witness =
+            fluxe_batch_statement::statement::PackedBatchWitness::pack(&pp, slots).unwrap();
+        let digests = witness.digests();
+        let bundle = prover.prove_witness(&pp, &matrices, &witness).unwrap();
 
         let tables = PqTables::new();
-        let mut tb = TraceBuilder::new(&tables.weight_crt);
-        let sz1: Vec<CircuitExt2> = bundle
-            .public_inputs
-            .zeta_1
-            .iter()
-            .map(|&z| CircuitExt2::from_public(&mut tb, pq_to_ext2(z)))
-            .collect();
-        let sz2: Vec<CircuitExt2> = bundle
-            .public_inputs
-            .zeta_2
-            .iter()
-            .map(|&z| CircuitExt2::from_public(&mut tb, pq_to_ext2(z)))
-            .collect();
-        let sy1 = CircuitExt2::from_public(&mut tb, pq_to_ext2(bundle.public_inputs.hat_w_1));
-        let sy2 = CircuitExt2::from_public(&mut tb, pq_to_ext2(bundle.public_inputs.hat_w_2));
-        let seed_wires: [WireId; 4] = std::array::from_fn(|i| {
-            tb.pub_input(F128::new(
-                u64::from_le_bytes(matrix_seed[i * 8..(i + 1) * 8].try_into().unwrap()),
-                0,
-            ))
-        });
-
-        let mut ks = KeccakSpongeCircuit::new_standalone_verifier(&mut tb, session);
-        let out = verify_stage_a_sumchecks_circuit(
-            &mut tb,
-            &mut ks,
-            &matrices,
-            &bundle.public_inputs,
-            &bundle.proof.embedded_transcript,
-            &sz1,
-            &sz2,
-            sy1,
-            sy2,
-            &seed_wires,
-        );
-
-        let setup_seed_bytes = prover.verifier_setup.expanded().descriptor().setup_seed.seed;
-        let setup_seed_wires: [WireId; 4] = std::array::from_fn(|i| {
-            tb.pub_const(F128::new(
-                u64::from_le_bytes(setup_seed_bytes[i * 8..(i + 1) * 8].try_into().unwrap()),
-                0,
-            ))
-        });
-
-        verify_akita_proof_circuit(
-            &mut tb,
-            &mut ks,
-            &tables.weight_crt,
-            &setup_seed_wires,
-            &prover.verifier_setup,
-            &bundle.public_inputs,
-            &bundle.proof,
-            &out.r_akita,
-            out.v_akita,
-        );
-
-        let trace = tb.finish(64, vec![]);
+        let st = StageBStatement {
+            pp: &pp,
+            matrices: &matrices,
+            verifier_setup: &prover.verifier_setup,
+            stage_a_pub: &bundle.public_inputs,
+            stage_a_proof: &bundle.proof,
+            pubs: &pubs,
+            digests: &digests,
+        };
+        let trace = build_stage_b_trace(&st, BuildMode::Honest);
+        assert_eq!(trace.violations, 0);
         let prepared = PreparedStageB::compile(&tables, trace);
+        crate::backend::debug_check_wiring_values(&tables, &prepared);
         let (b_proof, _) = prove_cpu(&tables, &prepared);
         verify_cpu(&tables, &prepared, &b_proof)
             .expect("Stage-A + AkitaVerifier circuit must verify on CPU!");

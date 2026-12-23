@@ -348,6 +348,14 @@ pub(crate) fn projection_weight_blake3_circuit(
                 tb.fast_bool_ternary64_rows.reserve(total_xof_blocks * 2);
                 let mut chain_iter = chain_results.into_iter();
                 let flags_hi = (rem_len as u64) | ((flags as u64) << 32);
+                let total_xof_ctrs = total_chains * chunks_per_lo;
+                if total_xof_ctrs > 0 {
+                    let ctr_consts: Vec<F128> = (0..total_xof_ctrs as u64)
+                        .map(|c| F128::new(xof_ctr + c, flags_hi))
+                        .collect();
+                    tb.pub_const_batch_ignore_wires(&ctr_consts);
+                    xof_ctr += total_xof_ctrs as u64;
+                }
 
                 for g in 0..params.config.groups {
                     for blk in 0..blocks {
@@ -356,10 +364,6 @@ pub(crate) fn projection_weight_blake3_circuit(
                         for i in 0..input {
                             let chan_tot: [CircuitExt2; 4] = if hi_bits == 0 {
                                 let (b3, fb, acc0, acc1) = chain_iter.next().unwrap();
-                                for _ in 0..chunks_per_lo {
-                                    let _ = tb.pub_const(F128::new(xof_ctr, flags_hi));
-                                    xof_ctr += 1;
-                                }
                                 tb.blake3_rows.extend(b3);
                                 tb.fast_bool_ternary64_rows.extend(fb);
                                 let acc_c0 = [
@@ -375,10 +379,6 @@ pub(crate) fn projection_weight_blake3_circuit(
                                 let mut tot = [zero_c; 4];
                                 for hi in 0..hi_len {
                                     let (b3, fb, acc0, acc1) = chain_iter.next().unwrap();
-                                    for _ in 0..chunks_per_lo {
-                                        let _ = tb.pub_const(F128::new(xof_ctr, flags_hi));
-                                        xof_ctr += 1;
-                                    }
                                     tb.blake3_rows.extend(b3);
                                     tb.fast_bool_ternary64_rows.extend(fb);
                                     let acc_c0 = [
@@ -782,7 +782,7 @@ mod tests {
     use super::*;
     use crate::backend::{PreparedStageB, debug_check_wiring_values, prove_cpu, verify_cpu};
     use crate::circuit::{BuildMode, PqTables};
-    use crate::coupling::Fp64Ext2;
+    use crate::tables::Fp64Ext2;
     use crate::sponge_circuit::eval_eq_circuit;
     use crate::tables::WeightCrtTable;
     use fluxe_batch_statement::config::{FluxeBaseField, FluxeExtField};
@@ -824,7 +824,7 @@ mod tests {
             }
         }
 
-        let session = b"FLUXE-FASTBOOL-CIRCUIT-TEST-V2";
+        let session = b"FLUXE-FASTBOOL-CIRCUIT-TEST";
         let mut p_chan = akita_transcript::new_prover_channel(session);
         let p_open = prove_fast_bool(
             &g,

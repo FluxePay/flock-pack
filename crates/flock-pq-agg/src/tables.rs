@@ -20,12 +20,73 @@ use flock_core::{
 use flock_field::F128;
 use num_bigint::BigUint;
 use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 /// Locked base prime $p = 2^{64} - 59$.
 pub const FP64_MODULUS: u64 = 0xFFFF_FFFF_FFFF_FFC5;
 /// $2^{64} - p = 59$.
 pub const FP64_OFFSET: u64 = 59;
+
+/// Canonical quadratic extension $\mathbb{F}_{p^2} = \mathbb{F}_p[V]/(V^2 - 2)$.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct Fp64Ext2 {
+    pub c0: u64,
+    pub c1: u64,
+}
+
+impl Fp64Ext2 {
+    pub const ZERO: Self = Self { c0: 0, c1: 0 };
+    pub const ONE: Self = Self { c0: 1, c1: 0 };
+
+    #[inline(always)]
+    pub const fn new(c0: u64, c1: u64) -> Self {
+        Self {
+            c0: fp64_canonical(c0),
+            c1: fp64_canonical(c1),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn from_base(c0: u64) -> Self {
+        Self {
+            c0: fp64_canonical(c0),
+            c1: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn as_pair(self) -> [u64; 2] {
+        [self.c0, self.c1]
+    }
+
+    #[inline(always)]
+    pub const fn add(self, rhs: Self) -> Self {
+        let [c0, c1] = fp64_ext2_add([self.c0, self.c1], [rhs.c0, rhs.c1]);
+        Self { c0, c1 }
+    }
+
+    #[inline(always)]
+    pub const fn sub(self, rhs: Self) -> Self {
+        let [c0, c1] = fp64_ext2_sub([self.c0, self.c1], [rhs.c0, rhs.c1]);
+        Self { c0, c1 }
+    }
+
+    #[inline(always)]
+    pub const fn mul(self, rhs: Self) -> Self {
+        let [c0, c1] = fp64_ext2_mul([self.c0, self.c1], [rhs.c0, rhs.c1]);
+        Self { c0, c1 }
+    }
+
+    #[inline(always)]
+    pub const fn mul_base(self, s: u64) -> Self {
+        let s = fp64_canonical(s);
+        Self {
+            c0: fp64_mul(self.c0, s),
+            c1: fp64_mul(self.c1, s),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Native Fp64 / Fp64Ext2 (V^2 - 2) / Keccak-f[1600] helpers
@@ -2183,7 +2244,7 @@ impl Default for Fp64Mul2Table {
 /// $M_{\text{crt}} = 2^{22} \cdot \prod_{d \in \{5,7,11,13,17,19,23\}} (2^d - 1) \cdot (2^{18} + 1) > 2^{134.9} \gg 2^{132.01}$.
 ///
 /// Per-slot Winograd offset $P_{w,b,c} = \sum_{m=0}^{31} w_{b,c,2m} w_{b,c,2m+1} \pmod p$
-/// is subtracted once after all 5 chunks in `coupling.rs`.
+/// is precomputed once per chunk via [`Fp64SlotDotTable::compute_bias`].
 pub struct Fp64SlotDotTable {
     pub table: BooleanTable,
     pub program: GateProgram,

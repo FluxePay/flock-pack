@@ -294,7 +294,49 @@ void run_gpu_pack_kernel_sim(
 
                                 auto eval_xor = [&](uint32_t off, uint32_t len) -> PlaneT {
                                     uint32_t acc = 0;
-                                    for (uint32_t k = 0; k < len; ++k) {
+                                    uint32_t k = 0;
+                                    // Mirror exact aligned paired-u32 8-way unrolled loader from gpu_pack.cuh.
+                                    if (len > 0u && ((off & 1u) != 0u)) {
+                                        acc ^= (uint32_t)load_reg(sources[off], lane);
+                                        k = 1u;
+                                    }
+                                    auto rd_u32 = [&](uint32_t idx) -> uint32_t {
+                                        assert((idx & 1u) == 0u);
+                                        uint32_t v = 0;
+                                        std::memcpy(&v, &sources[idx], sizeof(uint32_t));
+                                        return v;
+                                    };
+                                    for (; k + 8u <= len; k += 8u) {
+                                        uint32_t p01 = rd_u32(off + k);
+                                        uint32_t p23 = rd_u32(off + k + 2u);
+                                        uint32_t p45 = rd_u32(off + k + 4u);
+                                        uint32_t p67 = rd_u32(off + k + 6u);
+                                        uint32_t v0 = (uint32_t)load_reg(p01 & 0xFFFFu, lane);
+                                        uint32_t v1 = (uint32_t)load_reg(p01 >> 16, lane);
+                                        uint32_t v2 = (uint32_t)load_reg(p23 & 0xFFFFu, lane);
+                                        uint32_t v3 = (uint32_t)load_reg(p23 >> 16, lane);
+                                        uint32_t v4 = (uint32_t)load_reg(p45 & 0xFFFFu, lane);
+                                        uint32_t v5 = (uint32_t)load_reg(p45 >> 16, lane);
+                                        uint32_t v6 = (uint32_t)load_reg(p67 & 0xFFFFu, lane);
+                                        uint32_t v7 = (uint32_t)load_reg(p67 >> 16, lane);
+                                        acc ^= (v0 ^ v1) ^ (v2 ^ v3) ^ (v4 ^ v5) ^ (v6 ^ v7);
+                                    }
+                                    for (; k + 4u <= len; k += 4u) {
+                                        uint32_t p01 = rd_u32(off + k);
+                                        uint32_t p23 = rd_u32(off + k + 2u);
+                                        uint32_t v0 = (uint32_t)load_reg(p01 & 0xFFFFu, lane);
+                                        uint32_t v1 = (uint32_t)load_reg(p01 >> 16, lane);
+                                        uint32_t v2 = (uint32_t)load_reg(p23 & 0xFFFFu, lane);
+                                        uint32_t v3 = (uint32_t)load_reg(p23 >> 16, lane);
+                                        acc ^= (v0 ^ v1) ^ (v2 ^ v3);
+                                    }
+                                    for (; k + 2u <= len; k += 2u) {
+                                        uint32_t p01 = rd_u32(off + k);
+                                        uint32_t v0 = (uint32_t)load_reg(p01 & 0xFFFFu, lane);
+                                        uint32_t v1 = (uint32_t)load_reg(p01 >> 16, lane);
+                                        acc ^= v0 ^ v1;
+                                    }
+                                    if (k < len) {
                                         acc ^= (uint32_t)load_reg(sources[off + k], lane);
                                     }
                                     return (PlaneT)acc;
@@ -419,10 +461,10 @@ void test_program_all_modes(uint32_t num_inputs, uint32_t num_regs, uint32_t num
             return live_regs[v % live_regs.size()];
         };
 
-        g.len0 = (uint8_t)(1u + (splitmix64(seed) % 7u));
+        g.len0 = (uint8_t)(1u + (splitmix64(seed) % 19u));
         for (uint32_t k = 0; k < g.len0; ++k) sources.push_back(pick_src());
         if (tag == GPACK_TAG_PRODUCT) {
-            g.len1 = (uint8_t)(1u + (splitmix64(seed) % 7u));
+            g.len1 = (uint8_t)(1u + (splitmix64(seed) % 19u));
             for (uint32_t k = 0; k < g.len1; ++k) sources.push_back(pick_src());
             g.expr0_dst = alloc_dst();
             g.expr1_dst = alloc_dst();
@@ -529,14 +571,132 @@ void test_program_all_modes(uint32_t num_inputs, uint32_t num_regs, uint32_t num
     run_gpu_pack_kernel_sim<uint8_t, false>(packed, sources, nullptr, inputs, n_t, real_used_words, num_regs, num_regs, input_u32s, 3, q, a, b);
     check("u8_smem", q, a, b);
 
-    // Hybrid u8 with small smem_regs (forcing >50% cold global spill) AND frequency remap AND multi-tile grid stride!
+    // Hybrid u32, u16, u8 with small smem_regs (forcing >50% cold global spill),
+    // both unremapped and frequency-remapped, AND smem_regs = 0 (100% global spill),
+    // AND multi-tile grid stride!
     const uint32_t hybrid_smem = std::max<uint32_t>(1u, num_regs / 3u);
+
+    run_gpu_pack_kernel_sim<uint32_t, true>(packed, sources, nullptr, inputs, n_t, real_used_words, num_regs, hybrid_smem, input_u32s, 2, q, a, b);
+    check("u32_hybrid_unremapped", q, a, b);
+    run_gpu_pack_kernel_sim<uint32_t, true>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, hybrid_smem, input_u32s, 2, q, a, b);
+    check("u32_hybrid_remapped", q, a, b);
+    run_gpu_pack_kernel_sim<uint32_t, true>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, 0u, input_u32s, 2, q, a, b);
+    check("u32_hybrid_zero_smem_remapped", q, a, b);
+
+    run_gpu_pack_kernel_sim<uint16_t, true>(packed, sources, nullptr, inputs, n_t, real_used_words, num_regs, hybrid_smem, input_u32s, 3, q, a, b);
+    check("u16_hybrid_unremapped", q, a, b);
+    run_gpu_pack_kernel_sim<uint16_t, true>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, hybrid_smem, input_u32s, 3, q, a, b);
+    check("u16_hybrid_remapped", q, a, b);
+    run_gpu_pack_kernel_sim<uint16_t, true>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, 0u, input_u32s, 3, q, a, b);
+    check("u16_hybrid_zero_smem_remapped", q, a, b);
+
+    run_gpu_pack_kernel_sim<uint8_t, true>(packed, sources, nullptr, inputs, n_t, real_used_words, num_regs, hybrid_smem, input_u32s, 2, q, a, b);
+    check("u8_hybrid_unremapped", q, a, b);
     run_gpu_pack_kernel_sim<uint8_t, true>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, hybrid_smem, input_u32s, 2, q, a, b);
     check("u8_hybrid_remapped", q, a, b);
-
-    // Also test hybrid u8 with smem_regs = 0 (100% global spill) + remap!
     run_gpu_pack_kernel_sim<uint8_t, true>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, 0u, input_u32s, 2, q, a, b);
     check("u8_hybrid_zero_smem_remapped", q, a, b);
+
+    // Also test remapped d_in_to_reg with 100%-SMEM modes (when write_ab=false is SMEM while write_ab=true is Hybrid).
+    run_gpu_pack_kernel_sim<uint8_t, false>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, num_regs, input_u32s, 3, q, a, b);
+    check("u8_smem_remapped", q, a, b);
+}
+
+// Mirror of `choose_gpu_pack_plan` from gpu_pack.cuh to verify Blackwell & 32 GiB mode selection.
+enum class PlanModeHost : uint8_t { U32Smem, U16Smem, U8Smem, U32Hybrid, U16Hybrid, U8Hybrid };
+
+struct PlanHost {
+    PlanModeHost mode;
+    uint32_t total_tiles;
+    uint32_t grid;
+    uint32_t smem_regs;
+    uint32_t cold_regs;
+    uint64_t spill_bytes;
+};
+
+template <typename PlaneT>
+PlanHost build_hybrid_host(PlanModeHost m, uint32_t n_t, uint32_t num_regs, size_t usable_smem, size_t ab_mult, uint32_t sms, uint32_t bps, uint64_t max_bytes) {
+    using T = PlaneTraitsHost<PlaneT>;
+    const size_t base = ab_mult * 32ull * T::PLANE_STRIDE * sizeof(PlaneT);
+    const uint32_t tiles = (n_t + T::ROWS_PER_TILE - 1u) >> T::SHIFT_TILE;
+    const size_t budget = (bps >= 2u) ? (usable_smem / 2ull) : usable_smem;
+    uint32_t smem_r = (budget > base) ? (uint32_t)((budget - base) / (32ull * sizeof(PlaneT))) : 0u;
+    if (smem_r >= num_regs) smem_r = num_regs - 1u;
+    const uint32_t cold_r = num_regs - smem_r;
+    const uint64_t bpw = (uint64_t)cold_r * 32ull * sizeof(PlaneT);
+    const uint32_t by_mem = (bpw > 0) ? (uint32_t)std::max<uint64_t>(1ull, max_bytes / bpw) : tiles;
+    const uint32_t grid = std::max<uint32_t>(1u, std::min<uint32_t>(tiles, std::min<uint32_t>(by_mem, sms * bps)));
+    return PlanHost{m, tiles, grid, smem_r, cold_r, (uint64_t)grid * bpw};
+}
+
+PlanHost choose_plan_host(uint32_t n_t, uint32_t num_regs, int max_smem_optin, int sm_count, bool write_ab, uint64_t max_bytes) {
+    const size_t raw_smem = (max_smem_optin > 49152) ? (size_t)max_smem_optin : 49152ull;
+    const size_t usable = raw_smem - 1024ull;
+    const size_t ab = write_ab ? 3ull : 1ull;
+    if (ab * 4224ull + (size_t)num_regs * 128ull <= usable) {
+        uint32_t t = (n_t + 1023u) >> 10;
+        return PlanHost{PlanModeHost::U32Smem, t, t, num_regs, 0, 0};
+    }
+    if (ab * 2176ull + (size_t)num_regs * 64ull <= usable) {
+        uint32_t t = (n_t + 511u) >> 9;
+        return PlanHost{PlanModeHost::U16Smem, t, t, num_regs, 0, 0};
+    }
+    if (ab * 1152ull + (size_t)num_regs * 32ull <= usable) {
+        uint32_t t = (n_t + 255u) >> 8;
+        return PlanHost{PlanModeHost::U8Smem, t, t, num_regs, 0, 0};
+    }
+    const uint32_t t8 = (n_t + 255u) >> 8;
+    const uint32_t t16 = (n_t + 511u) >> 9;
+    const uint32_t t32 = (n_t + 1023u) >> 10;
+    const uint32_t sms = (uint32_t)std::max(sm_count, 32);
+    const uint32_t half_sms = std::max<uint32_t>(1u, sms >> 1);
+    if (t8 <= sms) return build_hybrid_host<uint8_t>(PlanModeHost::U8Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
+    if (t16 <= sms) {
+        PlanHost p16 = build_hybrid_host<uint16_t>(PlanModeHost::U16Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
+        if (p16.grid >= std::min<uint32_t>(t16, half_sms)) return p16;
+        return build_hybrid_host<uint8_t>(PlanModeHost::U8Hybrid, n_t, num_regs, usable, ab, sms, 2u, max_bytes);
+    }
+    if (t32 > sms && t32 <= sms + (sms >> 2)) {
+        PlanHost p32_2 = build_hybrid_host<uint32_t>(PlanModeHost::U32Hybrid, n_t, num_regs, usable, ab, sms, 2u, max_bytes);
+        if (p32_2.grid >= t32) return p32_2;
+    }
+    PlanHost p32 = build_hybrid_host<uint32_t>(PlanModeHost::U32Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
+    if (p32.grid >= std::min<uint32_t>(t32, half_sms)) return p32;
+    PlanHost p16 = build_hybrid_host<uint16_t>(PlanModeHost::U16Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
+    if (p16.grid >= std::min<uint32_t>(t16, half_sms)) return p16;
+    return build_hybrid_host<uint8_t>(PlanModeHost::U8Hybrid, n_t, num_regs, usable, ab, sms, 2u, max_bytes);
+}
+
+void test_blackwell_plan_selection() {
+    const int smem = 101376;
+    const int sms = 188;
+    const uint64_t budget96g = 768ull << 20;
+
+    // Fp64SlotDot: 82922 rows -> 162 u16 tiles <= 188 SMs -> U16Hybrid 1-wave!
+    auto slot = choose_plan_host(82922, 37255, smem, sms, true, budget96g);
+    assert(slot.mode == PlanModeHost::U16Hybrid && slot.grid == 162 && slot.total_tiles == 162 && slot.smem_regs == 1466);
+
+    // Fp64Ext2Mul: 668439 rows -> 653 u32 tiles -> U32Hybrid 1 blk/SM!
+    auto ext2 = choose_plan_host(668439, 12032, smem, sms, true, budget96g);
+    assert(ext2.mode == PlanModeHost::U32Hybrid && ext2.grid == 188 && ext2.smem_regs == 685);
+
+    // FastBoolTernary64: 206730 rows -> 202 u32 tiles (1.07x sms) -> U32Hybrid 2 blk/SM 1-wave!
+    auto fb = choose_plan_host(206730, 8880, smem, sms, true, budget96g);
+    assert(fb.mode == PlanModeHost::U32Hybrid && fb.grid == 202 && fb.total_tiles == 202 && fb.smem_regs == 293);
+
+    // Fp64Mul2 & Fp64PseudoMersenneMul: U32Hybrid 1 blk/SM fitting in 96 MiB L2!
+    auto mul2 = choose_plan_host(255698, 4742, smem, sms, true, budget96g);
+    assert(mul2.mode == PlanModeHost::U32Hybrid && mul2.grid == 188 && mul2.spill_bytes <= (96ull << 20));
+    auto pmul = choose_plan_host(409417, 4486, smem, sms, true, budget96g);
+    assert(pmul.mode == PlanModeHost::U32Hybrid && pmul.grid == 188 && pmul.spill_bytes <= (96ull << 20));
+
+    // KeccakF1600: 8465 rows -> 34 u8 tiles <= 188 SMs -> U8Hybrid 1 blk/SM (3028 SMEM regs)!
+    auto kec = choose_plan_host(8465, 33992, smem, sms, true, budget96g);
+    assert(kec.mode == PlanModeHost::U8Hybrid && kec.grid == 34 && kec.smem_regs == 3028);
+
+    // 32 GiB GPU tight spill budget (128 MiB): Fp64SlotDot gracefully stays within 128 MiB!
+    auto slot32g = choose_plan_host(82922, 37255, smem, 170, true, 128ull << 20);
+    assert(slot32g.spill_bytes <= (128ull << 20));
 }
 
 } // namespace
@@ -553,7 +713,8 @@ int main() {
         // Case C: large register count exercising multi-word inputs
         test_program_all_modes(130u, 260u, 520u, n_t, seed++);
     }
-    std::printf("PASS: test_gpu_pack_host (all %zu row counts x 3 shapes x 5 modes bit-exact!)\n",
+    test_blackwell_plan_selection();
+    std::printf("PASS: test_gpu_pack_host (all %zu row counts x 3 shapes x 13 modes + Blackwell plan selection bit-exact!)\n",
                 sizeof(row_counts) / sizeof(row_counts[0]));
     return 0;
 }

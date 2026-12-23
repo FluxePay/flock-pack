@@ -267,7 +267,7 @@ fn run_check(args: &Args, pp: &ClientPublicParams, path: &PathBuf) {
         proofs.len() - num_dummy
     );
 
-    // Distinctness: real public inputs, nullifiers and all proof h_lat/z_digest pairwise distinct.
+    // Distinctness: real public inputs, nullifiers and all proof digest bytes pairwise distinct.
     let mut pubs = HashSet::new();
     let mut nfs = HashSet::new();
     let mut prf = HashSet::new();
@@ -277,7 +277,7 @@ fn run_check(args: &Args, pp: &ClientPublicParams, path: &PathBuf) {
             assert!(nfs.insert(p.nullifier_0), "duplicate nullifier");
             assert!(nfs.insert(p.nullifier_1), "duplicate nullifier");
         }
-        assert!(prf.insert((q.h_lat.to_vec(), q.z_digest)), "duplicate proof (h_lat, z_digest)");
+        assert!(prf.insert(q.digests_bytes.to_vec()), "duplicate proof digests_bytes");
     }
     println!("[check] distinctness OK: {} real pubs, {} nullifiers, {} proofs", pubs.len(), nfs.len(), prf.len());
 

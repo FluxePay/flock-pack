@@ -15,16 +15,13 @@ use fluxe_batch_statement::ccs_prove::{
 };
 use fluxe_batch_statement::config::{FluxeBaseField, FluxeExtField};
 use fluxe_batch_statement::field::eq_eval_table;
-use fluxe_batch_statement::v2_layout::{
-    V3_OFF_BETA1_HI, V3_OFF_BETA1_LO, V3_OFF_CONST_REG2, V3_OFF_DELTA1_HI, V3_OFF_DELTA1_LO,
-    V3_OFF_DIGESTS, V3_OFF_ETA, V3_OFF_ETA_SQ, V3_OFF_Q1_REG2, V3_OFF_Q2_A1, V3_OFF_Q2_P,
-    V3_OFF_R2COL_PT, V3_OFF_RCOL_PT, V3_OFF_RX_PT, V_OFF_BETA1_HI, V_OFF_BETA1_LO,
-    V_OFF_CONST_REG2, V_OFF_DELTA1_HI, V_OFF_DELTA1_LO, V_OFF_DIGESTS, V_OFF_ETA, V_OFF_ETA_SQ,
-    V_OFF_Q1_REG2, V_OFF_Q2_A1, V_OFF_Q2_P, V_OFF_R2COL_PT, V_OFF_RCOL_PT, V_OFF_RX_PT,
+use fluxe_batch_statement::layout::{
+    V_OFF_BETA1_HI, V_OFF_BETA1_LO, V_OFF_CONST_REG2, V_OFF_DELTA1_HI, V_OFF_DELTA1_LO,
+    V_OFF_DIGESTS, V_OFF_ETA, V_OFF_ETA_SQ, V_OFF_Q1_REG2, V_OFF_Q2_A1, V_OFF_Q2_P,
+    V_OFF_R2COL_PT, V_OFF_RCOL_PT, V_OFF_RX_PT,
 };
 use jolt_field::{Ring, Zero};
-use pq_fold::v2::{FoldParamsV2, M1_RINGS, RANK_V2, S64_DIM};
-use pq_fold::v3::FoldParamsV3;
+use pq_fold::{FoldParams, M1_RINGS, RANK, S64_DIM};
 use pq_ring::{RING_DIM_256, Rq256};
 use pq_spend_circuit::{
     CircuitParams, HASH_BITS, HASH_FP_ELEMS, MERKLE_DEPTH, NOTE_TOTAL_BITS, PRF_INPUT_BITS, layout,
@@ -32,13 +29,12 @@ use pq_spend_circuit::{
 use pq_wire::PublicInputs;
 
 use crate::circuit::{BuildMode, TraceBuilder};
-use crate::coupling::Fp64Ext2;
 use crate::fold_sponge_circuit::{SparseVClaim, alloc_public_ext2, bind_ext2_as_public};
 use crate::sponge_circuit::{
     CircuitExt2, KeccakSpongeCircuit, build_eq_table_circuit,
     dot_public_matrix_with_ext2_slot_dot, eval_eq_circuit,
 };
-use crate::tables::{FP64_MODULUS, WeightCrtTable, fp64_sub};
+use crate::tables::{FP64_MODULUS, Fp64Ext2, WeightCrtTable};
 
 /// Native Stage-B public-input binding for `SpendCcs` Region-2 public fee bits (`pubs[slot].fee`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -844,8 +840,8 @@ fn eval_a1_pub_point_circuit(
     let eq_r1 = r_rank;
 
     // 1. Compute `a_comb[r, j] = sum_{c=0}^{127} eq2_ring[c] * A1[r, c, j]` (`512` public columns of len `128`)
-    let mut cols = Vec::with_capacity(RANK_V2 * RING_DIM_256);
-    for r in 0..RANK_V2 {
+    let mut cols = Vec::with_capacity(RANK * RING_DIM_256);
+    for r in 0..RANK {
         let a_row = &a1[r * M1_RINGS..(r + 1) * M1_RINGS];
         for j in 0..RING_DIM_256 {
             cols.push((0..M1_RINGS).map(|c| a_row[c].coeffs[j].to_u64()).collect());
@@ -920,7 +916,7 @@ struct CcsOffsets {
 }
 
 impl CcsOffsets {
-    const V2: Self = Self {
+    const CANONICAL: Self = Self {
         digests: V_OFF_DIGESTS,
         rx_pt: V_OFF_RX_PT,
         rcol_pt: V_OFF_RCOL_PT,
@@ -936,27 +932,10 @@ impl CcsOffsets {
         delta1_hi: V_OFF_DELTA1_HI,
         delta1_lo: V_OFF_DELTA1_LO,
     };
-
-    const V3: Self = Self {
-        digests: V3_OFF_DIGESTS,
-        rx_pt: V3_OFF_RX_PT,
-        rcol_pt: V3_OFF_RCOL_PT,
-        r2col_pt: V3_OFF_R2COL_PT,
-        eta: V3_OFF_ETA,
-        eta_sq: V3_OFF_ETA_SQ,
-        const_reg2: V3_OFF_CONST_REG2,
-        q1_reg2: V3_OFF_Q1_REG2,
-        q2_a1: V3_OFF_Q2_A1,
-        q2_p: V3_OFF_Q2_P,
-        beta1_hi: V3_OFF_BETA1_HI,
-        beta1_lo: V3_OFF_BETA1_LO,
-        delta1_hi: V3_OFF_DELTA1_HI,
-        delta1_lo: V3_OFF_DELTA1_LO,
-    };
 }
 
-/// Complete in-circuit verifier matching `fluxe_batch_statement::ccs_prove::verify_ccs_and_q2_evals`
-/// bit-for-bit!
+/// Complete in-circuit verifier matching
+/// `fluxe_batch_statement::ccs_prove::verify_ccs_and_q2_evals` bit-for-bit!
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_ccs_and_q2_evals_circuit(
     tb: &mut TraceBuilder<'_>,
@@ -964,7 +943,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
     wcrt: &WeightCrtTable,
     proof_bytes: &[u8],
     circuit_params: &CircuitParams,
-    fold_params: &FoldParamsV2,
+    fold_params: &FoldParams,
     pubs_opt: Option<&[PublicInputs]>,
     log_n: usize,
 ) -> CcsCircuitOutput {
@@ -977,33 +956,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
         &fold_params.a1,
         pubs_opt,
         log_n,
-        CcsOffsets::V2,
-    )
-}
-
-/// Complete in-circuit Wave-3 verifier matching
-/// `fluxe_batch_statement::ccs_prove::verify_ccs_and_q2_evals_v3` bit-for-bit!
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_ccs_and_q2_evals_v3_circuit(
-    tb: &mut TraceBuilder<'_>,
-    ks: &mut KeccakSpongeCircuit,
-    wcrt: &WeightCrtTable,
-    proof_bytes: &[u8],
-    circuit_params: &CircuitParams,
-    fold_params: &FoldParamsV3,
-    pubs_opt: Option<&[PublicInputs]>,
-    log_n: usize,
-) -> CcsCircuitOutput {
-    verify_ccs_and_q2_evals_circuit_inner(
-        tb,
-        ks,
-        wcrt,
-        proof_bytes,
-        circuit_params,
-        &fold_params.a1,
-        pubs_opt,
-        log_n,
-        CcsOffsets::V3,
+        CcsOffsets::CANONICAL,
     )
 }
 
@@ -1123,7 +1076,7 @@ fn verify_ccs_and_q2_evals_circuit_inner(
         });
 
         // Expose `CcsFeeBinding` (`r_i_reg2`, `eq_x_pub_reg2[994..1058]`, `pub_fee_val`) as
-        // Stage-B public inputs verified natively in `verify_stage_b_v2`!
+        // Stage-B public inputs verified natively in `verify_stage_b`!
         let r_i_pub: Vec<Fp64Ext2> = r_i_reg2
             .iter()
             .map(|&x| bind_ext2_as_public(tb, x))
@@ -1149,17 +1102,35 @@ fn verify_ccs_and_q2_evals_circuit_inner(
                     FluxeBaseField::from_u64(eq_fee_pub[b].c1),
                 )
             });
-            let mut acc = FluxeExtField::zero();
-            for (slot, pub_i) in pubs.iter().enumerate() {
-                let mut fee = pub_i.fee;
-                let mut local = FluxeExtField::zero();
-                while fee != 0 {
-                    let b = fee.trailing_zeros() as usize;
-                    local += eq_f[b];
-                    fee &= fee - 1;
+            let acc = if pubs.len() >= 1024 {
+                use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+                pubs.par_iter()
+                    .enumerate()
+                    .map(|(slot, pub_i)| {
+                        let mut fee = pub_i.fee;
+                        let mut local = FluxeExtField::zero();
+                        while fee != 0 {
+                            let b = fee.trailing_zeros() as usize;
+                            local += eq_f[b];
+                            fee &= fee - 1;
+                        }
+                        eq_ri[slot] * local
+                    })
+                    .reduce(FluxeExtField::zero, |a, b| a + b)
+            } else {
+                let mut acc = FluxeExtField::zero();
+                for (slot, pub_i) in pubs.iter().enumerate() {
+                    let mut fee = pub_i.fee;
+                    let mut local = FluxeExtField::zero();
+                    while fee != 0 {
+                        let b = fee.trailing_zeros() as usize;
+                        local += eq_f[b];
+                        fee &= fee - 1;
+                    }
+                    acc += eq_ri[slot] * local;
                 }
-                acc += eq_ri[slot] * local;
-            }
+                acc
+            };
             Fp64Ext2::new(acc.c0().to_canonical_u64(), acc.c1().to_canonical_u64())
         } else {
             Fp64Ext2::ZERO
@@ -1386,7 +1357,6 @@ fn verify_ccs_and_q2_evals_circuit_inner(
         &mut v_claims,
     );
 
-    let _ = fp64_sub;
     CcsCircuitOutput {
         v_claims,
         fee_binding,

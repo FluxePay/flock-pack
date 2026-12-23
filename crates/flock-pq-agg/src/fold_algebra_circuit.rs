@@ -1,24 +1,13 @@
-//! Complete In-Circuit `FoldProofV2` Algebraic Verifier (`8` sumchecks: `SC_RHO_BOOL`,
+//! Complete In-Circuit `FoldProof` Algebraic Verifier (`8` sumchecks: `SC_RHO_BOOL`,
 //! `SC_FOLD_S64`, `SC_ROW_ROUNDS`, `SC_DOT_ROUNDS`, `SC_MUL3`, `SC_EQ1_PROD`, `SC_TRIPLE_DOTS`,
 //! `SC_H_LANE`) matching `fluxe_batch_statement::fold_algebra::verify_fold_algebra` bit-for-bit!
 
-use fluxe_batch_statement::fold_algebra::REG1_ONE_POS;
-use fluxe_batch_statement::v2_layout::{
-    K1_BLOCKS_V2, K2_BLOCKS_V2, K2_BLOCKS_V3, MODULE_RANK_V2, RING_DEGREE_V2, SUBRING_DEGREE_V2,
-    V3_OFF_BETA1, V3_OFF_BETA1_HI, V3_OFF_BETA1_LO, V3_OFF_CONST_EVAL, V3_OFF_CONST_REG2,
-    V3_OFF_DELTA1, V3_OFF_DELTA1_HI, V3_OFF_DELTA1_LO, V3_OFF_DELTA2, V3_OFF_DELTA2_HI,
-    V3_OFF_DELTA2_LO, V3_OFF_EQ1_HI, V3_OFF_EQ2_HI, V3_OFF_EQ2_RING, V3_OFF_EQ2_RING_MID,
-    V3_OFF_EQ2_TG_HI, V3_OFF_EQ2_TG_LO, V3_OFF_EQ2_U, V3_OFF_EQ_R1_RX, V3_OFF_ETA, V3_OFF_ETA_SQ,
-    V3_OFF_P1_FULL, V3_OFF_P2_FULL, V3_OFF_P_STAR1, V3_OFF_P_STAR2, V3_OFF_Q1_EVAL,
-    V3_OFF_Q1_REG2, V3_OFF_Q2_A1, V3_OFF_Q2_EVAL, V3_OFF_Q2_P, V3_OFF_R1_COL_CLAIMS,
-    V3_OFF_R1_COL_SC, V3_OFF_R1_COL_W_EVAL, V3_OFF_R1_PT, V3_OFF_R1_ROW_CLAIMS,
-    V3_OFF_R1_ROW_EVALS, V3_OFF_R1_ROW_SC, V3_OFF_R2COL_PT, V3_OFF_R2_CLAIMS, V3_OFF_R2_SC,
-    V3_OFF_R2_W_EVAL, V3_OFF_RCOL_PT, V3_OFF_REG1_EQ_SUF, V3_OFF_REG1_PREF,
-    V3_OFF_REG1_PREF_XY, V3_OFF_REG1_TERMS, V3_OFF_RHO_BITS, V3_OFF_RX_PT, V3_OFF_RX_SQ,
-    V3_OFF_T1, V3_OFF_T_STAR1, V3_OFF_U2, V3_OFF_U_DERIVED, V3_OFF_V_FINAL, V_OFF_BETA1,
-    V_OFF_BETA1_HI, V_OFF_BETA1_LO, V_OFF_CONST_EVAL, V_OFF_CONST_REG2, V_OFF_DELTA1,
-    V_OFF_DELTA1_HI, V_OFF_DELTA1_LO, V_OFF_DELTA2, V_OFF_DELTA2_HI, V_OFF_DELTA2_LO,
-    V_OFF_EQ1_HI, V_OFF_EQ2_HI, V_OFF_EQ2_RING, V_OFF_EQ2_TG_HI, V_OFF_EQ2_TG_LO, V_OFF_EQ2_U,
+use fluxe_batch_statement::fold_algebra::{REG1_ONE_POS, RHO_TOTAL_BITS};
+use fluxe_batch_statement::layout::{
+    K1_BLOCKS, K2_BLOCKS, MODULE_RANK, RING_DEGREE, SUBRING_DEGREE, V_OFF_BETA1, V_OFF_BETA1_HI,
+    V_OFF_BETA1_LO, V_OFF_CONST_EVAL, V_OFF_CONST_REG2, V_OFF_DELTA1, V_OFF_DELTA1_HI,
+    V_OFF_DELTA1_LO, V_OFF_DELTA2, V_OFF_DELTA2_HI, V_OFF_DELTA2_LO, V_OFF_EQ1_HI, V_OFF_EQ2_HI,
+    V_OFF_EQ2_RING, V_OFF_EQ2_RING_MID, V_OFF_EQ2_TG_HI, V_OFF_EQ2_TG_LO, V_OFF_EQ2_U,
     V_OFF_EQ_R1_RX, V_OFF_ETA, V_OFF_ETA_SQ, V_OFF_P1_FULL, V_OFF_P2_FULL, V_OFF_P_STAR1,
     V_OFF_P_STAR2, V_OFF_Q1_EVAL, V_OFF_Q1_REG2, V_OFF_Q2_A1, V_OFF_Q2_EVAL, V_OFF_Q2_P,
     V_OFF_R1_COL_CLAIMS, V_OFF_R1_COL_SC, V_OFF_R1_COL_W_EVAL, V_OFF_R1_PT, V_OFF_R1_ROW_CLAIMS,
@@ -30,16 +19,19 @@ use fluxe_batch_statement::v2_layout::{
 
 use crate::ccs_prove_circuit::push_v_ext2_entry;
 use crate::circuit::TraceBuilder;
-use crate::coupling::Fp64Ext2;
 use crate::fold_sponge_circuit::SparseVClaim;
 use crate::sponge_circuit::{
     CircuitExt2, KeccakSpongeCircuit, build_eq_table_circuit, eval_eq_circuit,
 };
-use crate::tables::FP64_MODULUS;
+use crate::tables::{FP64_MODULUS, Fp64Ext2};
+
+const RHO_BOOL_VARS: usize = 11;
+const K_TOTAL_RHOS: usize = K1_BLOCKS + K2_BLOCKS; // 8
+const S64_K_BITS: usize = 3;
+const S64_LOCAL_VARS: usize = S64_K_BITS + 6; // 9
 
 #[derive(Clone, Copy)]
 struct FoldAlgLayout {
-    is_v3: bool,
     k2_blocks: usize,
     rho_total_bits: usize,
     rho_bool_vars: usize,
@@ -103,14 +95,13 @@ struct FoldAlgLayout {
 }
 
 impl FoldAlgLayout {
-    const V2: Self = Self {
-        is_v3: false,
-        k2_blocks: K2_BLOCKS_V2,
-        rho_total_bits: 36 * 64,
-        rho_bool_vars: 12,
-        k_total_rhos: 12,
-        s64_k_bits: 4,
-        s64_local_vars: 10,
+    const CANONICAL: Self = Self {
+        k2_blocks: K2_BLOCKS,
+        rho_total_bits: RHO_TOTAL_BITS,
+        rho_bool_vars: RHO_BOOL_VARS,
+        k_total_rhos: K_TOTAL_RHOS,
+        s64_k_bits: S64_K_BITS,
+        s64_local_vars: S64_LOCAL_VARS,
         t1: V_OFF_T1,
         r1_row_sc: V_OFF_R1_ROW_SC,
         r1_row_evals: V_OFF_R1_ROW_EVALS,
@@ -141,7 +132,7 @@ impl FoldAlgLayout {
         rx_sq: V_OFF_RX_SQ,
         eq1_hi: V_OFF_EQ1_HI,
         eq2_hi: V_OFF_EQ2_HI,
-        eq2_ring_mid: 0,
+        eq2_ring_mid: V_OFF_EQ2_RING_MID,
         eq2_ring: V_OFF_EQ2_RING,
         eq2_tg_hi: V_OFF_EQ2_TG_HI,
         eq2_tg_lo: V_OFF_EQ2_TG_LO,
@@ -165,70 +156,6 @@ impl FoldAlgLayout {
         reg1_pref_xy: V_OFF_REG1_PREF_XY,
         reg1_eq_suf: V_OFF_REG1_EQ_SUF,
         reg1_terms: V_OFF_REG1_TERMS,
-    };
-
-    const V3: Self = Self {
-        is_v3: true,
-        k2_blocks: K2_BLOCKS_V3,
-        rho_total_bits: 24 * 64,
-        rho_bool_vars: 11,
-        k_total_rhos: 8,
-        s64_k_bits: 3,
-        s64_local_vars: 9,
-        t1: V3_OFF_T1,
-        r1_row_sc: V3_OFF_R1_ROW_SC,
-        r1_row_evals: V3_OFF_R1_ROW_EVALS,
-        r1_col_sc: V3_OFF_R1_COL_SC,
-        r1_col_w_eval: V3_OFF_R1_COL_W_EVAL,
-        p1_full: V3_OFF_P1_FULL,
-        u2: V3_OFF_U2,
-        r2_sc: V3_OFF_R2_SC,
-        r2_w_eval: V3_OFF_R2_W_EVAL,
-        p2_full: V3_OFF_P2_FULL,
-        u_derived: V3_OFF_U_DERIVED,
-        r1_pt: V3_OFF_R1_PT,
-        eta: V3_OFF_ETA,
-        rx_pt: V3_OFF_RX_PT,
-        rcol_pt: V3_OFF_RCOL_PT,
-        r2col_pt: V3_OFF_R2COL_PT,
-        beta1: V3_OFF_BETA1,
-        delta1: V3_OFF_DELTA1,
-        delta2: V3_OFF_DELTA2,
-        q1_eval: V3_OFF_Q1_EVAL,
-        const_eval: V3_OFF_CONST_EVAL,
-        q2_eval: V3_OFF_Q2_EVAL,
-        v_final: V3_OFF_V_FINAL,
-        r1_row_claims: V3_OFF_R1_ROW_CLAIMS,
-        r1_col_claims: V3_OFF_R1_COL_CLAIMS,
-        r2_claims: V3_OFF_R2_CLAIMS,
-        eq_r1_rx: V3_OFF_EQ_R1_RX,
-        rx_sq: V3_OFF_RX_SQ,
-        eq1_hi: V3_OFF_EQ1_HI,
-        eq2_hi: V3_OFF_EQ2_HI,
-        eq2_ring_mid: V3_OFF_EQ2_RING_MID,
-        eq2_ring: V3_OFF_EQ2_RING,
-        eq2_tg_hi: V3_OFF_EQ2_TG_HI,
-        eq2_tg_lo: V3_OFF_EQ2_TG_LO,
-        eq2_u: V3_OFF_EQ2_U,
-        delta1_lo: V3_OFF_DELTA1_LO,
-        delta1_hi: V3_OFF_DELTA1_HI,
-        delta2_lo: V3_OFF_DELTA2_LO,
-        delta2_hi: V3_OFF_DELTA2_HI,
-        beta1_lo: V3_OFF_BETA1_LO,
-        beta1_hi: V3_OFF_BETA1_HI,
-        t_star1: V3_OFF_T_STAR1,
-        p_star1: V3_OFF_P_STAR1,
-        p_star2: V3_OFF_P_STAR2,
-        rho_bits: V3_OFF_RHO_BITS,
-        eta_sq: V3_OFF_ETA_SQ,
-        const_reg2: V3_OFF_CONST_REG2,
-        q1_reg2: V3_OFF_Q1_REG2,
-        q2_a1: V3_OFF_Q2_A1,
-        q2_p: V3_OFF_Q2_P,
-        reg1_pref: V3_OFF_REG1_PREF,
-        reg1_pref_xy: V3_OFF_REG1_PREF_XY,
-        reg1_eq_suf: V3_OFF_REG1_EQ_SUF,
-        reg1_terms: V3_OFF_REG1_TERMS,
     };
 }
 
@@ -435,71 +362,33 @@ fn build_mul3_rows_circuit(tb: &mut TraceBuilder<'_>, lo: &FoldAlgLayout) -> Vec
         ]);
     }
 
-    if !lo.is_v3 {
-        // 6. eq2_hi[0..8]
-        for idx in 0..8usize {
+    // 6. eq2_hi[0..4] = eq_2_msb(r2_col[0..2])
+    for idx in 0..4usize {
+        rows.push([
+            VTermCircuit::bit_lin(tb, lo.r2col_pt, (idx >> 1) & 1),
+            VTermCircuit::bit_lin(tb, lo.r2col_pt + 2, idx & 1),
+            one,
+            VTermCircuit::ext2(tb, lo.eq2_hi + 2 * idx),
+        ]);
+    }
+    // 7a. eq2_ring_mid[0..8] = eq_3_msb(r2_col[2..5])
+    for m in 0..8usize {
+        rows.push([
+            VTermCircuit::bit_lin(tb, lo.r2col_pt + 4, (m >> 2) & 1),
+            VTermCircuit::bit_lin(tb, lo.r2col_pt + 6, (m >> 1) & 1),
+            VTermCircuit::bit_lin(tb, lo.r2col_pt + 8, m & 1),
+            VTermCircuit::ext2(tb, lo.eq2_ring_mid + 2 * m),
+        ]);
+    }
+    // 7b. eq2_ring[0..32] = eq2_ring_mid[m] * eq_2_msb(r2_col[5..7])
+    for m in 0..8usize {
+        for sub in 0..4usize {
             rows.push([
-                VTermCircuit::bit_lin(tb, lo.r2col_pt, (idx >> 2) & 1),
-                VTermCircuit::bit_lin(tb, lo.r2col_pt + 2, (idx >> 1) & 1),
-                VTermCircuit::bit_lin(tb, lo.r2col_pt + 4, idx & 1),
-                VTermCircuit::ext2(tb, lo.eq2_hi + 2 * idx),
-            ]);
-        }
-
-        // 7. eq2_ring[0..16] (24 rows)
-        for m in 0..8usize {
-            let sum_m = VTermCircuit::SumExt2 {
-                cell_a: lo.eq2_ring + 2 * (2 * m),
-                cell_b: lo.eq2_ring + 2 * (2 * m + 1),
-            };
-            rows.push([
-                VTermCircuit::bit_lin(tb, lo.r2col_pt + 6, (m >> 2) & 1),
-                VTermCircuit::bit_lin(tb, lo.r2col_pt + 8, (m >> 1) & 1),
-                VTermCircuit::bit_lin(tb, lo.r2col_pt + 10, m & 1),
-                sum_m,
-            ]);
-            rows.push([
-                sum_m,
-                VTermCircuit::one_minus(tb, lo.r2col_pt + 12),
-                one,
-                VTermCircuit::ext2(tb, lo.eq2_ring + 2 * (2 * m)),
-            ]);
-            rows.push([
-                sum_m,
-                VTermCircuit::ext2(tb, lo.r2col_pt + 12),
-                one,
-                VTermCircuit::ext2(tb, lo.eq2_ring + 2 * (2 * m + 1)),
-            ]);
-        }
-    } else {
-        // 6. V3 eq2_hi[0..4] = eq_2_msb(r2_col[0..2])
-        for idx in 0..4usize {
-            rows.push([
-                VTermCircuit::bit_lin(tb, lo.r2col_pt, (idx >> 1) & 1),
-                VTermCircuit::bit_lin(tb, lo.r2col_pt + 2, idx & 1),
-                one,
-                VTermCircuit::ext2(tb, lo.eq2_hi + 2 * idx),
-            ]);
-        }
-        // 7a. V3 eq2_ring_mid[0..8] = eq_3_msb(r2_col[2..5])
-        for m in 0..8usize {
-            rows.push([
-                VTermCircuit::bit_lin(tb, lo.r2col_pt + 4, (m >> 2) & 1),
-                VTermCircuit::bit_lin(tb, lo.r2col_pt + 6, (m >> 1) & 1),
-                VTermCircuit::bit_lin(tb, lo.r2col_pt + 8, m & 1),
                 VTermCircuit::ext2(tb, lo.eq2_ring_mid + 2 * m),
+                VTermCircuit::bit_lin(tb, lo.r2col_pt + 10, (sub >> 1) & 1),
+                VTermCircuit::bit_lin(tb, lo.r2col_pt + 12, sub & 1),
+                VTermCircuit::ext2(tb, lo.eq2_ring + 2 * (m * 4 + sub)),
             ]);
-        }
-        // 7b. V3 eq2_ring[0..32] = eq2_ring_mid[m] * eq_2_msb(r2_col[5..7])
-        for m in 0..8usize {
-            for sub in 0..4usize {
-                rows.push([
-                    VTermCircuit::ext2(tb, lo.eq2_ring_mid + 2 * m),
-                    VTermCircuit::bit_lin(tb, lo.r2col_pt + 10, (sub >> 1) & 1),
-                    VTermCircuit::bit_lin(tb, lo.r2col_pt + 12, sub & 1),
-                    VTermCircuit::ext2(tb, lo.eq2_ring + 2 * (m * 4 + sub)),
-                ]);
-            }
         }
     }
 
@@ -584,7 +473,7 @@ fn build_mul3_rows_circuit(tb: &mut TraceBuilder<'_>, lo: &FoldAlgLayout) -> Vec
         one,
         VTermCircuit::ext2(tb, lo.r2_claims + 2 * 15),
     ]);
-    debug_assert_eq!(rows.len(), if lo.is_v3 { 276 } else { 264 });
+    debug_assert_eq!(rows.len(), 276);
     rows
 }
 
@@ -672,10 +561,10 @@ fn build_triple_dot_spec_circuit(
 
     // 2: r1_col_w_eval
     push_v_ext2_entry(tb, &mut lhs_entries, lo.r1_col_w_eval, mu[2]);
-    for a in 0..K1_BLOCKS_V2 {
+    for a in 0..K1_BLOCKS {
         terms.push([
             VTermCircuit::ext2_scaled(tb, lo.eq1_hi + 2 * a, mu[2]),
-            VTermCircuit::ext2(tb, lo.p1_full + (a * SUBRING_DEGREE_V2) * 2),
+            VTermCircuit::ext2(tb, lo.p1_full + (a * SUBRING_DEGREE) * 2),
             one,
         ]);
     }
@@ -685,7 +574,7 @@ fn build_triple_dot_spec_circuit(
     for b in 0..lo.k2_blocks {
         terms.push([
             VTermCircuit::ext2_scaled(tb, lo.eq2_hi + 2 * b, mu[3]),
-            VTermCircuit::ext2(tb, lo.p2_full + (b * SUBRING_DEGREE_V2) * 2),
+            VTermCircuit::ext2(tb, lo.p2_full + (b * SUBRING_DEGREE) * 2),
             one,
         ]);
     }
@@ -765,7 +654,7 @@ fn build_triple_dot_spec_circuit(
     push_v_ext2_entry(tb, &mut lhs_entries, lo.q2_a1, neg_mu9);
     push_v_ext2_entry(tb, &mut lhs_entries, lo.q2_p, neg_mu9);
 
-    debug_assert_eq!(terms.len(), if lo.is_v3 { 678 } else { 682 });
+    debug_assert_eq!(terms.len(), 678);
     (terms, lhs_entries)
 }
 
@@ -781,30 +670,7 @@ pub(crate) fn verify_fold_algebra_circuit(
     h_lane_claim: CircuitExt2,
 ) -> Vec<SparseVClaim> {
     verify_fold_algebra_layout(
-        &FoldAlgLayout::V2,
-        tb,
-        ks,
-        proof_bytes,
-        log_n,
-        r_slot_a1,
-        gamma_p,
-        h_lane_claim,
-    )
-}
-
-/// Complete in-circuit Wave-3 verifier matching
-/// `fluxe_batch_statement::fold_algebra::verify_fold_algebra_v3` bit-for-bit!
-pub(crate) fn verify_fold_algebra_v3_circuit(
-    tb: &mut TraceBuilder<'_>,
-    ks: &mut KeccakSpongeCircuit,
-    proof_bytes: &[u8],
-    log_n: usize,
-    r_slot_a1: &[CircuitExt2],
-    gamma_p: CircuitExt2,
-    h_lane_claim: CircuitExt2,
-) -> Vec<SparseVClaim> {
-    verify_fold_algebra_layout(
-        &FoldAlgLayout::V3,
+        &FoldAlgLayout::CANONICAL,
         tb,
         ks,
         proof_bytes,
@@ -876,8 +742,8 @@ fn verify_fold_algebra_layout(
         let tau_s64 = ks.challenge_ext2(tb, log_n);
         let z_s64 = ks.challenge_ext2(tb, 1)[0];
         let chi_seed = ks.challenge_ext2(tb, 1)[0];
-        let mut z_pows = [one_c; SUBRING_DEGREE_V2];
-        for i in 1..SUBRING_DEGREE_V2 {
+        let mut z_pows = [one_c; SUBRING_DEGREE];
+        for i in 1..SUBRING_DEGREE {
             z_pows[i] = CircuitExt2::mul(tb, z_pows[i - 1], z_s64);
         }
         let mut chi = [one_c; 18];
@@ -886,33 +752,33 @@ fn verify_fold_algebra_layout(
         }
 
         let mut lhs_entries = Vec::with_capacity(1_280);
-        for r in 0..MODULE_RANK_V2 {
+        for r in 0..MODULE_RANK {
             for u in 0..4usize {
                 let c = chi[r * 4 + u];
-                for i in 0..SUBRING_DEGREE_V2 {
+                for i in 0..SUBRING_DEGREE {
                     lhs_entries.push((
-                        lo.t_star1 + r * RING_DEGREE_V2 + u + 4 * i,
+                        lo.t_star1 + r * RING_DEGREE + u + 4 * i,
                         CircuitExt2::mul(tb, c, z_pows[i]),
                     ));
                 }
             }
         }
-        for i in 0..SUBRING_DEGREE_V2 {
+        for i in 0..SUBRING_DEGREE {
             let w = CircuitExt2::mul(tb, chi[8], z_pows[i]);
             push_v_ext2_entry(tb, &mut lhs_entries, lo.p_star1 + 2 * i, w);
         }
-        for r in 0..MODULE_RANK_V2 {
+        for r in 0..MODULE_RANK {
             for u in 0..4usize {
                 let c = chi[9 + r * 4 + u];
-                for i in 0..SUBRING_DEGREE_V2 {
+                for i in 0..SUBRING_DEGREE {
                     lhs_entries.push((
-                        lo.u_derived + r * RING_DEGREE_V2 + u + 4 * i,
+                        lo.u_derived + r * RING_DEGREE + u + 4 * i,
                         CircuitExt2::mul(tb, c, z_pows[i]),
                     ));
                 }
             }
         }
-        for i in 0..SUBRING_DEGREE_V2 {
+        for i in 0..SUBRING_DEGREE {
             let w = CircuitExt2::mul(tb, chi[17], z_pows[i]);
             push_v_ext2_entry(tb, &mut lhs_entries, lo.p_star2 + 2 * i, w);
         }
@@ -971,7 +837,7 @@ fn verify_fold_algebra_layout(
         for k in 0..lo.k_total_rhos {
             let ek = eq_k[k];
             sum_eq_k = CircuitExt2::add(tb, sum_eq_k, ek);
-            for j in 0..SUBRING_DEGREE_V2 {
+            for j in 0..SUBRING_DEGREE {
                 let w = CircuitExt2::mul(tb, ek, eq_j[j]);
                 let two_w = CircuitExt2::add(tb, w, w);
                 let base = lo.rho_bits + k * 192 + 3 * j;
@@ -987,58 +853,58 @@ fn verify_fold_algebra_layout(
             target: CircuitExt2::add(tb, fin[0], two_sum_k),
         });
 
-        let z64 = CircuitExt2::mul(tb, z_pows[SUBRING_DEGREE_V2 - 1], z_s64);
+        let z64 = CircuitExt2::mul(tb, z_pows[SUBRING_DEGREE - 1], z_s64);
         let z_mod = CircuitExt2::add(tb, z64, one_c);
-        let mut w_m = [zero_c; SUBRING_DEGREE_V2];
-        for j in 0..SUBRING_DEGREE_V2 {
+        let mut w_m = [zero_c; SUBRING_DEGREE];
+        for j in 0..SUBRING_DEGREE {
             let t = CircuitExt2::mul(tb, eq_j[j], z_pows[j]);
             w_m[0] = CircuitExt2::add(tb, w_m[0], t);
         }
-        for m in 1..SUBRING_DEGREE_V2 {
+        for m in 1..SUBRING_DEGREE {
             let zw = CircuitExt2::mul(tb, z_s64, w_m[m - 1]);
-            let wrap = CircuitExt2::mul(tb, z_mod, eq_j[SUBRING_DEGREE_V2 - m]);
+            let wrap = CircuitExt2::mul(tb, z_mod, eq_j[SUBRING_DEGREE - m]);
             w_m[m] = CircuitExt2::sub(tb, zw, wrap);
         }
 
         let mut m_entries = Vec::with_capacity(7_680);
-        for a in 0..K1_BLOCKS_V2 {
+        for a in 0..K1_BLOCKS {
             let ek = eq_k[a];
-            let t1_base = lo.t1 + a * MODULE_RANK_V2 * RING_DEGREE_V2;
-            for r in 0..MODULE_RANK_V2 {
+            let t1_base = lo.t1 + a * MODULE_RANK * RING_DEGREE;
+            for r in 0..MODULE_RANK {
                 for u in 0..4usize {
                     let c = CircuitExt2::mul(tb, ek, chi[r * 4 + u]);
-                    for m in 0..SUBRING_DEGREE_V2 {
+                    for m in 0..SUBRING_DEGREE {
                         m_entries.push((
-                            t1_base + r * RING_DEGREE_V2 + u + 4 * m,
+                            t1_base + r * RING_DEGREE + u + 4 * m,
                             CircuitExt2::mul(tb, c, w_m[m]),
                         ));
                     }
                 }
             }
-            let p1_base = lo.p1_full + a * SUBRING_DEGREE_V2 * 2;
+            let p1_base = lo.p1_full + a * SUBRING_DEGREE * 2;
             let cp = CircuitExt2::mul(tb, ek, chi[8]);
-            for m in 0..SUBRING_DEGREE_V2 {
+            for m in 0..SUBRING_DEGREE {
                 let w = CircuitExt2::mul(tb, cp, w_m[m]);
                 push_v_ext2_entry(tb, &mut m_entries, p1_base + 2 * m, w);
             }
         }
         for b in 0..lo.k2_blocks {
-            let ek = eq_k[K1_BLOCKS_V2 + b];
-            let u2_base = lo.u2 + b * MODULE_RANK_V2 * RING_DEGREE_V2;
-            for r in 0..MODULE_RANK_V2 {
+            let ek = eq_k[K1_BLOCKS + b];
+            let u2_base = lo.u2 + b * MODULE_RANK * RING_DEGREE;
+            for r in 0..MODULE_RANK {
                 for u in 0..4usize {
                     let c = CircuitExt2::mul(tb, ek, chi[9 + r * 4 + u]);
-                    for m in 0..SUBRING_DEGREE_V2 {
+                    for m in 0..SUBRING_DEGREE {
                         m_entries.push((
-                            u2_base + r * RING_DEGREE_V2 + u + 4 * m,
+                            u2_base + r * RING_DEGREE + u + 4 * m,
                             CircuitExt2::mul(tb, c, w_m[m]),
                         ));
                     }
                 }
             }
-            let p2_base = lo.p2_full + b * SUBRING_DEGREE_V2 * 2;
+            let p2_base = lo.p2_full + b * SUBRING_DEGREE * 2;
             let cp = CircuitExt2::mul(tb, ek, chi[17]);
-            for m in 0..SUBRING_DEGREE_V2 {
+            for m in 0..SUBRING_DEGREE {
                 let w = CircuitExt2::mul(tb, cp, w_m[m]);
                 push_v_ext2_entry(tb, &mut m_entries, p2_base + 2 * m, w);
             }
@@ -1348,11 +1214,11 @@ fn verify_fold_algebra_layout(
 
     // 8. `SC_H_LANE`
     {
-        let mut gp_pows = [one_c; RING_DEGREE_V2 + 1];
-        for k in 1..=RING_DEGREE_V2 {
+        let mut gp_pows = [one_c; RING_DEGREE + 1];
+        for k in 1..=RING_DEGREE {
             gp_pows[k] = CircuitExt2::mul(tb, gp_pows[k - 1], gamma_p);
         }
-        let gp_mod = CircuitExt2::add(tb, gp_pows[RING_DEGREE_V2], one_c);
+        let gp_mod = CircuitExt2::add(tb, gp_pows[RING_DEGREE], one_c);
 
         let mut running = h_lane_claim;
         let mut r_tg = Vec::with_capacity(6);
@@ -1390,30 +1256,30 @@ fn verify_fold_algebra_layout(
         let (km, kc) = {
             let gp4 = gp_pows[4];
             let gp4_inv = CircuitExt2::inv_checked(tb, gp4);
-            let mut y_pows = [one_c; SUBRING_DEGREE_V2];
-            for k in 1..SUBRING_DEGREE_V2 {
+            let mut y_pows = [one_c; SUBRING_DEGREE];
+            for k in 1..SUBRING_DEGREE {
                 y_pows[k] = CircuitExt2::mul(tb, y_pows[k - 1], gp4_inv);
             }
-            let y64 = CircuitExt2::mul(tb, y_pows[SUBRING_DEGREE_V2 - 1], gp4_inv);
+            let y64 = CircuitExt2::mul(tb, y_pows[SUBRING_DEGREE - 1], gp4_inv);
             let y_mod = CircuitExt2::add(tb, y64, one_c);
             let eq_tg = build_eq_table_circuit(tb, &r_tg);
             let eq_d = build_eq_table_circuit(tb, &r_d);
 
             // `w_d[tg] = sum_{d=0}^{63} eq_d[d] * (± y^{(tg+d) mod 64})` in `O(64)`!
             let mut cur_wd = zero_c;
-            for d in 0..SUBRING_DEGREE_V2 {
+            for d in 0..SUBRING_DEGREE {
                 let t = CircuitExt2::mul(tb, eq_d[d], y_pows[d]);
                 cur_wd = CircuitExt2::add(tb, cur_wd, t);
             }
             let mut km_acc = CircuitExt2::mul(tb, eq_tg[0], cur_wd);
             let mut kc_acc = CircuitExt2::mul(tb, eq_tg[0], eq_d[0]);
-            for tg in 1..SUBRING_DEGREE_V2 {
+            for tg in 1..SUBRING_DEGREE {
                 let yw = CircuitExt2::mul(tb, gp4_inv, cur_wd);
-                let wrap = CircuitExt2::mul(tb, y_mod, eq_d[SUBRING_DEGREE_V2 - tg]);
+                let wrap = CircuitExt2::mul(tb, y_mod, eq_d[SUBRING_DEGREE - tg]);
                 cur_wd = CircuitExt2::sub(tb, yw, wrap);
                 let tk = CircuitExt2::mul(tb, eq_tg[tg], cur_wd);
                 km_acc = CircuitExt2::add(tb, km_acc, tk);
-                let tc = CircuitExt2::mul(tb, eq_tg[tg], eq_d[SUBRING_DEGREE_V2 - tg]);
+                let tc = CircuitExt2::mul(tb, eq_tg[tg], eq_d[SUBRING_DEGREE - tg]);
                 kc_acc = CircuitExt2::sub(tb, kc_acc, tc);
             }
             (km_acc, kc_acc)
@@ -1451,7 +1317,7 @@ fn verify_fold_algebra_layout(
             let neg_km = CircuitExt2::sub(tb, zero_c, km);
             let mut entries = Vec::with_capacity(8);
             for u in 0..4usize {
-                let mut w = CircuitExt2::mul(tb, neg_km, gp_pows[RING_DEGREE_V2 - u]);
+                let mut w = CircuitExt2::mul(tb, neg_km, gp_pows[RING_DEGREE - u]);
                 if u == 0 {
                     let kc_mod = CircuitExt2::mul(tb, kc, gp_mod);
                     w = CircuitExt2::add(tb, w, kc_mod);

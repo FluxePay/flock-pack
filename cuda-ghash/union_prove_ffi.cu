@@ -500,8 +500,12 @@ int32_t flock_cuda_union_ctx_create(
         };
         set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, false, false>));
         set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, false, true>));
+        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, true,  false>));
+        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, true,  true>));
         set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, false, false>));
         set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, false, true>));
+        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, true,  false>));
+        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, true,  true>));
         set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  false, false>));
         set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  false, true>));
         set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  true,  false>));
@@ -1229,6 +1233,7 @@ int32_t flock_cuda_union_ctx_register_pack_programs(
         dev.n_t = p.n_t;
         dev.real_used_words = p.real_used_words;
         dev.gates_len = p.gates_len;
+        dev.sources_len = p.sources_len;
         dev.num_regs = p.num_regs;
         dev.input_u32s = p.input_u32s;
         dev.d_in_to_reg = nullptr;
@@ -1266,12 +1271,14 @@ int32_t flock_cuda_union_ctx_register_pack_programs(
             return FLOCK_CUDA_ERR_NULL_PTR;
         }
 
-        // For spilling tables (U8Hybrid), remap register indices by descending access
-        // frequency so the hottest registers reside in 0-latency SMEM (`0..smem_regs-1`)
-        // while keeping `sink_reg = num_regs - 1` fixed.
+        // For spilling tables (U32Hybrid / U16Hybrid / U8Hybrid), remap register indices by
+        // descending access frequency so the hottest registers reside in 0-latency SMEM
+        // (`0..smem_regs-1`) while keeping `sink_reg = num_regs - 1` fixed.
+        const uint64_t remap_spill_budget =
+            (ctx->vram_total >= (48ull << 30)) ? (768ull << 20) : (128ull << 20);
         const flock_union::GpackLaunchPlan plan_ab = flock_union::choose_gpu_pack_plan(
-            p.n_t, p.num_regs, ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes, true, 512ull << 20);
-        const bool do_remap = (plan_ab.mode == flock_union::GpackMode::U8Hybrid) && (p.num_regs > 2u);
+            p.n_t, p.num_regs, ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes, true, remap_spill_budget);
+        const bool do_remap = flock_union::is_hybrid_gpack_mode(plan_ab.mode) && (p.num_regs > 2u);
         const uint16_t* src_upload_ptr = p.sources;
         if (do_remap) {
             const uint32_t sink_reg = p.num_regs - 1u;
@@ -1571,7 +1578,7 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             gpu_in_off[t] = total_in_u32s;
             total_in_u32s += (ti.len + 3ull) & ~3ull;
             uint64_t tiles = ((uint64_t)prog.n_t + 1023ull) >> 10;
-            gpu_jobs.push_back(GpuPackJob{t, (uint64_t)prog.gates_len * tiles});
+            gpu_jobs.push_back(GpuPackJob{t, ((uint64_t)prog.gates_len + (uint64_t)prog.sources_len) * tiles});
         } else if (ti.mode == FLOCK_PACK_BLAKE3_GPU) {
             const auto& tbl = ctx->tables[t];
             if (tbl.k_log != B3_K_LOG || tbl.useful_bits != B3_USEFUL_BITS ||
@@ -1668,23 +1675,54 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         flock_union::DevBuf<uint32_t> d_pack_in_all(ctx->alloc);
         flock_union::DevBuf<uint32_t> d_reg_spill_all(ctx->alloc);
 
-        // 1. LPT-schedule GPU pack tables across PACK_STREAMS non-blocking streams.
+        // 1. L2-aware multi-stream scheduling across PACK_STREAMS non-blocking streams:
+        //    - Saturating Hybrid tables (`grid >= sm_count/2`, e.g. Fp64SlotDot, Fp64Ext2Mul,
+        //      FastBoolTernary64, Fp64Mul2, Fp64PseudoMersenneMul) serialize on stream 0 so each
+        //      gets exclusive L2 residency and a single shared spill buffer.
+        //    - Non-saturating Hybrid tables (e.g. KeccakF1600, F128LiftEval) and 100%-SMEM tables
+        //      LPT-schedule across streams 1..NS-1 (or 0..NS-1 if stream 0 is empty) to fill idle SMs.
         constexpr int NS = FlockUnionGpuContext::PACK_STREAMS;
         std::vector<uint32_t> stream_jobs[NS];
         uint64_t stream_load[NS] = {0, 0, 0, 0};
         uint64_t stream_spill_u32s[NS] = {0, 0, 0, 0};
         uint64_t stream_spill_off[NS] = {0, 0, 0, 0};
-        const uint64_t per_stream_spill_budget =
-            (ctx->vram_total >= (48ull << 30)) ? (512ull << 20) : (128ull << 20);
+        const uint64_t primary_spill_budget =
+            (ctx->vram_total >= (48ull << 30)) ? (768ull << 20) : (128ull << 20);
+        const uint64_t aux_spill_budget = 128ull << 20;
+        const uint32_t sat_grid_thresh = (uint32_t)std::max(ctx->sm_count / 2, 16);
 
+        std::vector<GpuPackJob> aux_jobs;
+        aux_jobs.reserve(gpu_jobs.size());
         for (const auto& j : gpu_jobs) {
-            int best_s = 0;
-            for (int s = 1; s < NS; ++s) {
+            const bool t_write_ab = precompute_full_ab || (use_table_pre && d_a_table_pre[j.t] != nullptr);
+            const flock_union::GpackLaunchPlan plan0 = flock_union::choose_gpu_pack_plan(
+                ctx->pack_progs[j.t].n_t,
+                ctx->pack_progs[j.t].num_regs,
+                ctx->max_smem_optin,
+                ctx->sm_count,
+                ctx->l2_bytes,
+                t_write_ab,
+                primary_spill_budget);
+            if (flock_union::is_hybrid_gpack_mode(plan0.mode) && plan0.grid >= sat_grid_thresh) {
+                stream_jobs[0].push_back(j.t);
+                stream_load[0] += j.work;
+                if (plan0.total_scratch_u32s > stream_spill_u32s[0]) {
+                    stream_spill_u32s[0] = plan0.total_scratch_u32s;
+                }
+            } else {
+                aux_jobs.push_back(j);
+            }
+        }
+        const int aux_start = stream_jobs[0].empty() ? 0 : 1;
+        for (const auto& j : aux_jobs) {
+            int best_s = aux_start;
+            for (int s = aux_start + 1; s < NS; ++s) {
                 if (stream_load[s] < stream_load[best_s]) best_s = s;
             }
             stream_jobs[best_s].push_back(j.t);
             stream_load[best_s] += j.work;
             const bool t_write_ab = precompute_full_ab || (use_table_pre && d_a_table_pre[j.t] != nullptr);
+            const uint64_t budget = (best_s == 0) ? primary_spill_budget : aux_spill_budget;
             uint64_t need = flock_union::compute_gpu_pack_scratch_u32s(
                 ctx->pack_progs[j.t].n_t,
                 ctx->pack_progs[j.t].num_regs,
@@ -1692,7 +1730,7 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                 ctx->sm_count,
                 ctx->l2_bytes,
                 t_write_ab,
-                per_stream_spill_budget);
+                budget);
             if (need > stream_spill_u32s[best_s]) stream_spill_u32s[best_s] = need;
         }
         uint64_t total_spill_u32s = 0ull;
@@ -1700,6 +1738,31 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             stream_spill_off[s] = total_spill_u32s;
             total_spill_u32s += stream_spill_u32s[s];
         }
+
+        const char* gpack_prof_env = std::getenv("FLOCK_GPACK_PROFILE");
+        const bool gpack_profile = (gpack_prof_env != nullptr && gpack_prof_env[0] != '\0' && gpack_prof_env[0] != '0');
+        struct GpackProfRecord {
+            uint32_t t;
+            int stream_idx;
+            bool is_blake3;
+            uint32_t n_t;
+            uint32_t gates_len;
+            uint32_t num_regs;
+            flock_union::GpackLaunchPlan plan;
+            cudaEvent_t ev_start = nullptr;
+            cudaEvent_t ev_stop = nullptr;
+        };
+        std::vector<GpackProfRecord> gpack_prof_recs;
+        if (gpack_profile) {
+            gpack_prof_recs.reserve(gpu_jobs.size() + b3_jobs.size());
+        }
+        auto destroy_prof_events = [&]() {
+            for (auto& rec : gpack_prof_recs) {
+                if (rec.ev_start) cudaEventDestroy(rec.ev_start);
+                if (rec.ev_stop) cudaEventDestroy(rec.ev_stop);
+            }
+            gpack_prof_recs.clear();
+        };
 
         std::vector<const void*> gpu_pinned_src(num_tables, nullptr);
         if (total_in_u32s > 0) {
@@ -1772,6 +1835,27 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                     a_slot = const_cast<F128*>(d_a_table_pre[t]);
                     b_slot = const_cast<F128*>(d_b_table_pre[t]);
                 }
+                GpackProfRecord* prec = nullptr;
+                if (gpack_profile) {
+                    const uint64_t avail_b = (stream_spill_u32s[s] > 0)
+                        ? (stream_spill_u32s[s] * sizeof(uint32_t))
+                        : (512ull << 20);
+                    GpackProfRecord r{};
+                    r.t = t;
+                    r.stream_idx = s;
+                    r.is_blake3 = false;
+                    r.n_t = prog.n_t;
+                    r.gates_len = prog.gates_len;
+                    r.num_regs = prog.num_regs;
+                    r.plan = flock_union::choose_gpu_pack_plan(
+                        prog.n_t, prog.num_regs, ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes,
+                        (a_slot != nullptr && b_slot != nullptr), avail_b);
+                    cudaEventCreate(&r.ev_start);
+                    cudaEventCreate(&r.ev_stop);
+                    gpack_prof_recs.push_back(r);
+                    prec = &gpack_prof_recs.back();
+                    cudaEventRecord(prec->ev_start, ctx->pack_streams[s]);
+                }
                 cudaError_t le = flock_union::launch_gpu_pack_gate_program(
                     prog,
                     d_in_t,
@@ -1784,7 +1868,11 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                     ctx->sm_count,
                     ctx->l2_bytes,
                     ctx->pack_streams[s]);
+                if (prec) {
+                    cudaEventRecord(prec->ev_stop, ctx->pack_streams[s]);
+                }
                 if (le != cudaSuccess) {
+                    destroy_prof_events();
                     return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
                 }
                 if (precompute_full_ab) {
@@ -1842,6 +1930,21 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                     a_slot = const_cast<F128*>(d_a_table_pre[bj.t]);
                     b_slot = const_cast<F128*>(d_b_table_pre[bj.t]);
                 }
+                GpackProfRecord* prec = nullptr;
+                if (gpack_profile) {
+                    GpackProfRecord r{};
+                    r.t = bj.t;
+                    r.stream_idx = -1;
+                    r.is_blake3 = true;
+                    r.n_t = (uint32_t)bj.n_t;
+                    r.gates_len = bj.used_cols * 128u;
+                    r.num_regs = 0;
+                    cudaEventCreate(&r.ev_start);
+                    cudaEventCreate(&r.ev_stop);
+                    gpack_prof_recs.push_back(r);
+                    prec = &gpack_prof_recs.back();
+                    cudaEventRecord(prec->ev_start, ctx->stream);
+                }
                 cudaError_t le = launch_blake3_gpu_pack_dense(
                     ctx->d_b3_in.ptr + bj.in_off,
                     bj.n_t,
@@ -1850,7 +1953,11 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                     a_slot,
                     b_slot,
                     ctx->stream);
+                if (prec) {
+                    cudaEventRecord(prec->ev_stop, ctx->stream);
+                }
                 if (le != cudaSuccess) {
+                    destroy_prof_events();
                     return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
                 }
                 if (precompute_full_ab) {
@@ -1904,8 +2011,40 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         // temporary buffers and recording accurate `out->gpu_pack_ns`.
         if (total_in_u32s > 0 || total_spill_u32s > 0 || total_b3_rows > 0 || any_host_upload) {
             if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+                destroy_prof_events();
                 return fail_with(FLOCK_CUDA_ERR_CUDA, "CUDA sync failed after multi-stream GPU pack");
             }
+        }
+        if (gpack_profile && !gpack_prof_recs.empty()) {
+            double sum_ms = 0.0;
+            std::fprintf(stderr, "[FLOCK_GPACK_PROFILE] sm_count=%d max_smem=%d l2=%.1fMiB full_ab=%d\n",
+                         ctx->sm_count, ctx->max_smem_optin, (double)ctx->l2_bytes / (1024.0 * 1024.0),
+                         precompute_full_ab ? 1 : 0);
+            for (const auto& rec : gpack_prof_recs) {
+                float ms = 0.0f;
+                if (rec.ev_start && rec.ev_stop) {
+                    cudaEventElapsedTime(&ms, rec.ev_start, rec.ev_stop);
+                }
+                sum_ms += (double)ms;
+                if (rec.is_blake3) {
+                    std::fprintf(stderr, "  t=%02u s=b3 mode=Blake3Gpu  n_t=%7u kernel_ms=%7.2f\n",
+                                 rec.t, rec.n_t, (double)ms);
+                } else {
+                    const double spill_mib =
+                        (double)rec.plan.total_scratch_u32s * 4.0 / (1024.0 * 1024.0);
+                    std::fprintf(stderr,
+                                 "  t=%02u s=%d  mode=%-9s n_t=%7u gates=%6u regs=%5u smem_r=%4u cold_r=%5u grid=%4u/%-4u spill=%6.1fMiB kernel_ms=%7.2f\n",
+                                 rec.t, rec.stream_idx, flock_union::gpack_mode_name(rec.plan.mode),
+                                 rec.n_t, rec.gates_len, rec.num_regs,
+                                 rec.plan.smem_regs, rec.plan.cold_regs,
+                                 rec.plan.grid, rec.plan.total_tiles,
+                                 spill_mib, (double)ms);
+                }
+            }
+            const double wall_ms = (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t_total_start).count() * 1e-6;
+            std::fprintf(stderr, "  [FLOCK_GPACK_PROFILE] sum_kernel_ms=%.2f wall_ms=%.2f\n", sum_ms, wall_ms);
+            destroy_prof_events();
         }
     }
     {

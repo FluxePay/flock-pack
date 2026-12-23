@@ -14,11 +14,17 @@
 //   1. `uint32_t` 100%-SMEM (1,024 rows/warp, 128 B/reg): up to ~685 regs (AB)
 //   2. `uint16_t` 100%-SMEM (  512 rows/warp,  64 B/reg): up to ~1,466 regs (AB)
 //   3. `uint8_t`  100%-SMEM (  256 rows/warp,  32 B/reg): up to ~3,028 regs (AB)
-//   4. `uint8_t`  Hybrid SMEM+Global (256 rows/warp, 32 B/reg):
-//      hottest `smem_regs` live in shared memory (0-latency), cold tail spills
-//      as compact 32-byte coalesced L2 sectors (4x smaller than u32 spill) with
-//      2 blocks/SM occupancy (1 block/SM when `tiles <= sm_count`) and full SM
-//      saturation across wide tables like `Fp64SlotDot`.
+//   4. Hybrid SMEM+Global (`U8Hybrid` / `U16Hybrid` / `U32Hybrid`):
+//      - Small row counts (`tiles_u8 <= sm_count`, e.g. KeccakF1600): `U8Hybrid`
+//        at 1 block/SM (1 wave, max `~3,028` SMEM regs, smallest L2 footprint).
+//      - Medium row counts (`tiles_u16 <= sm_count`, e.g. Fp64SlotDot: 162 tiles
+//        on 188 SMs): `U16Hybrid` at 1 block/SM (1 wave, `~1,466` SMEM regs,
+//        2x fewer gate/source decodes than U8Hybrid, 64B coalesced spills).
+//      - Large row counts (`tiles_u16 > sm_count`, e.g. Fp64Ext2Mul,
+//        FastBoolTernary64, Fp64Mul2, Fp64PseudoMersenneMul): `U32Hybrid`
+//        (4x fewer gate/source decodes than U8Hybrid, 128B full-line coalesced
+//        spills, 1 block/SM for max SMEM & L2 residency, or 2 blocks/SM when
+//        `tiles_u32` slightly exceeds `sm_count` to avoid a short tail wave).
 // ============================================================================
 
 #include <cuda_runtime.h>
@@ -52,6 +58,7 @@ struct GpuPackProgramDev {
     uint32_t      n_t = 0;
     uint32_t      real_used_words = 0;
     uint32_t      gates_len = 0;
+    uint32_t      sources_len = 0;
     uint32_t      num_regs = 0;
     uint32_t      input_u32s = 0;
     bool          enabled = false;
@@ -101,8 +108,26 @@ enum class GpackMode : uint8_t {
     U32Smem   = 0,
     U16Smem   = 1,
     U8Smem    = 2,
-    U8Hybrid  = 3,
+    U32Hybrid = 3,
+    U16Hybrid = 4,
+    U8Hybrid  = 5,
 };
+
+inline bool is_hybrid_gpack_mode(GpackMode m) {
+    return m == GpackMode::U32Hybrid || m == GpackMode::U16Hybrid || m == GpackMode::U8Hybrid;
+}
+
+inline const char* gpack_mode_name(GpackMode m) {
+    switch (m) {
+        case GpackMode::U32Smem:   return "U32Smem";
+        case GpackMode::U16Smem:   return "U16Smem";
+        case GpackMode::U8Smem:    return "U8Smem";
+        case GpackMode::U32Hybrid: return "U32Hybrid";
+        case GpackMode::U16Hybrid: return "U16Hybrid";
+        case GpackMode::U8Hybrid:  return "U8Hybrid";
+    }
+    return "Unknown";
+}
 
 struct GpackLaunchPlan {
     GpackMode mode = GpackMode::U32Smem;
@@ -115,6 +140,52 @@ struct GpackLaunchPlan {
     uint64_t  total_scratch_u32s = 0;
 };
 
+template <typename PlaneT>
+inline GpackLaunchPlan build_hybrid_gpack_plan(
+    GpackMode mode,
+    uint32_t n_t,
+    uint32_t num_regs,
+    size_t usable_smem,
+    size_t ab_mult,
+    uint32_t sms,
+    uint32_t blocks_per_sm,
+    uint64_t max_bytes)
+{
+    using Traits = GpackPlaneTraits<PlaneT>;
+    const size_t base = ab_mult * (size_t)Traits::PLANE_BYTES;
+    const uint32_t tiles = (n_t + Traits::ROWS_PER_TILE - 1u) >> Traits::SHIFT_TILE;
+    const size_t smem_budget = (blocks_per_sm >= 2u) ? (usable_smem / 2ull) : usable_smem;
+
+    uint32_t smem_regs = 0u;
+    if (smem_budget > base) {
+        smem_regs = (uint32_t)((smem_budget - base) / (32ull * sizeof(PlaneT)));
+    }
+    if (smem_regs >= num_regs) {
+        smem_regs = num_regs - 1u;
+    }
+    const uint32_t cold_regs = num_regs - smem_regs;
+    const uint64_t bytes_per_warp = (uint64_t)cold_regs * 32ull * sizeof(PlaneT);
+    const uint64_t u32s_per_warp = bytes_per_warp / sizeof(uint32_t); // exact for u32/u16/u8
+
+    const uint32_t by_mem = (bytes_per_warp > 0)
+        ? (uint32_t)std::max<uint64_t>(1ull, max_bytes / bytes_per_warp)
+        : tiles;
+    const uint32_t target_warps = sms * blocks_per_sm;
+    const uint32_t grid = std::max<uint32_t>(
+        1u, std::min<uint32_t>(tiles, std::min<uint32_t>(by_mem, target_warps)));
+
+    GpackLaunchPlan plan{};
+    plan.mode = mode;
+    plan.total_tiles = tiles;
+    plan.grid = grid;
+    plan.smem_regs = smem_regs;
+    plan.cold_regs = cold_regs;
+    plan.smem_bytes = base + (size_t)smem_regs * 32ull * sizeof(PlaneT);
+    plan.scratch_u32s_per_warp = u32s_per_warp;
+    plan.total_scratch_u32s = (uint64_t)grid * u32s_per_warp;
+    return plan;
+}
+
 inline GpackLaunchPlan choose_gpu_pack_plan(
     uint32_t n_t,
     uint32_t num_regs,
@@ -124,6 +195,7 @@ inline GpackLaunchPlan choose_gpu_pack_plan(
     bool write_ab,
     uint64_t max_bytes)
 {
+    (void)l2_bytes;
     GpackLaunchPlan plan{};
     if (n_t == 0 || num_regs == 0) return plan;
 
@@ -176,44 +248,62 @@ inline GpackLaunchPlan choose_gpu_pack_plan(
         }
     }
 
-    // 4. Hybrid SMEM+Global uint8_t (256 rows/warp, 32 B/reg).
-    // Target 2 concurrent warps/SM for latency hiding when tiles > sm_count,
-    // or 1 warp/SM with maximum SMEM residency when tiles <= sm_count.
-    const size_t base_u8 = ab_mult * (size_t)GpackPlaneTraits<uint8_t>::PLANE_BYTES;
-    const uint32_t tiles_u8 = (n_t + 255u) >> 8;
+    // 4. Hybrid SMEM+Global: choose width (U8Hybrid / U16Hybrid / U32Hybrid) to minimize
+    //    waves * gate-decode work per SM while preserving high SMEM residency and spill budget.
+    const uint32_t tiles_u8  = (n_t + 255u) >> 8;
+    const uint32_t tiles_u16 = (n_t + 511u) >> 9;
+    const uint32_t tiles_u32 = (n_t + 1023u) >> 10;
     const uint32_t sms = (uint32_t)std::max(sm_count, 32);
-    const uint32_t blocks_per_sm = (tiles_u8 <= sms) ? 1u : 2u;
-    const size_t smem_budget = (blocks_per_sm == 2u) ? (usable_smem / 2ull) : usable_smem;
+    const uint32_t half_sms = std::max<uint32_t>(1u, sms >> 1);
 
-    uint32_t smem_regs = 0u;
-    if (smem_budget > base_u8) {
-        smem_regs = (uint32_t)((smem_budget - base_u8) / (32ull * sizeof(uint8_t)));
+    // 4a. Small row counts (`tiles_u8 <= sms`): finishes in 1 single wave even in u8,
+    //     so U8Hybrid at 1 block/SM maximizes SMEM registers (~3,028) and minimizes L2 spill.
+    if (tiles_u8 <= sms) {
+        return build_hybrid_gpack_plan<uint8_t>(
+            GpackMode::U8Hybrid, n_t, num_regs, usable_smem, ab_mult, sms, 1u, max_bytes);
     }
-    if (smem_regs >= num_regs) {
-        smem_regs = num_regs - 1u;
+
+    // 4b. Medium row counts (`tiles_u16 <= sms`, e.g. Fp64SlotDot: 162 tiles on 188 SMs):
+    //     U16Hybrid at 1 block/SM finishes in 1 single wave with 2x fewer gate/source decodes
+    //     than U8Hybrid, full ~1,466 SMEM regs, and 64B coalesced spills.
+    if (tiles_u16 <= sms) {
+        GpackLaunchPlan p16 = build_hybrid_gpack_plan<uint16_t>(
+            GpackMode::U16Hybrid, n_t, num_regs, usable_smem, ab_mult, sms, 1u, max_bytes);
+        if (p16.grid >= std::min<uint32_t>(tiles_u16, half_sms)) {
+            return p16;
+        }
+        return build_hybrid_gpack_plan<uint8_t>(
+            GpackMode::U8Hybrid, n_t, num_regs, usable_smem, ab_mult, sms, 2u, max_bytes);
     }
-    const uint32_t cold_regs = num_regs - smem_regs;
-    const uint64_t bytes_per_warp = (uint64_t)cold_regs * 32ull * sizeof(uint8_t);
-    const uint64_t u32s_per_warp = bytes_per_warp / sizeof(uint32_t); // exact: 8 * cold_regs
 
-    const uint32_t by_mem = (bytes_per_warp > 0)
-        ? (uint32_t)std::max<uint64_t>(1ull, max_bytes / bytes_per_warp)
-        : tiles_u8;
-    const uint32_t by_l2 = (l2_bytes > 0 && bytes_per_warp > 0)
-        ? (uint32_t)std::max<uint64_t>(1ull, (uint64_t)l2_bytes / bytes_per_warp)
-        : sms;
-    const uint32_t target_warps = std::max<uint32_t>(sms * blocks_per_sm, std::min<uint32_t>(by_l2, sms * 4u));
-    const uint32_t grid = std::min<uint32_t>(tiles_u8, std::min<uint32_t>(by_mem, target_warps));
-
-    plan.mode = GpackMode::U8Hybrid;
-    plan.total_tiles = tiles_u8;
-    plan.grid = std::max<uint32_t>(1u, grid);
-    plan.smem_regs = smem_regs;
-    plan.cold_regs = cold_regs;
-    plan.smem_bytes = base_u8 + (size_t)smem_regs * 32ull * sizeof(uint8_t);
-    plan.scratch_u32s_per_warp = u32s_per_warp;
-    plan.total_scratch_u32s = (uint64_t)plan.grid * u32s_per_warp;
-    return plan;
+    // 4c. Large row counts (`tiles_u16 > sms`): U32Hybrid cuts gate/source/ALU instructions
+    //     by 4x vs U8Hybrid (2x vs U16Hybrid) with 100%-coalesced 128B cache-line spills.
+    //     When `tiles_u32` slightly exceeds 1 wave (`sms < tiles_u32 <= 1.25 * sms`, e.g.
+    //     FastBoolTernary64 with 202 tiles on 188 SMs), try 2 blocks/SM so all tiles complete
+    //     in 1 wave without a long tail wave; otherwise use 1 block/SM for max SMEM & L2 fit.
+    if (tiles_u32 > sms && tiles_u32 <= sms + (sms >> 2)) {
+        GpackLaunchPlan p32_2 = build_hybrid_gpack_plan<uint32_t>(
+            GpackMode::U32Hybrid, n_t, num_regs, usable_smem, ab_mult, sms, 2u, max_bytes);
+        if (p32_2.grid >= tiles_u32) {
+            return p32_2;
+        }
+    }
+    {
+        GpackLaunchPlan p32 = build_hybrid_gpack_plan<uint32_t>(
+            GpackMode::U32Hybrid, n_t, num_regs, usable_smem, ab_mult, sms, 1u, max_bytes);
+        if (p32.grid >= std::min<uint32_t>(tiles_u32, half_sms)) {
+            return p32;
+        }
+    }
+    {
+        GpackLaunchPlan p16 = build_hybrid_gpack_plan<uint16_t>(
+            GpackMode::U16Hybrid, n_t, num_regs, usable_smem, ab_mult, sms, 1u, max_bytes);
+        if (p16.grid >= std::min<uint32_t>(tiles_u16, half_sms)) {
+            return p16;
+        }
+    }
+    return build_hybrid_gpack_plan<uint8_t>(
+        GpackMode::U8Hybrid, n_t, num_regs, usable_smem, ab_mult, sms, 2u, max_bytes);
 }
 
 template <typename PlaneT, bool HYBRID_REGS, bool WRITE_AB>
@@ -271,7 +361,7 @@ __global__ void __launch_bounds__(32, 8) gpu_pack_bitslice_warp_kernel(
         } else {
             return (r < smem_regs)
                 ? s_regs[(r << 5) | lane]
-                : g_regs[((uint64_t)(r - smem_regs) << 5) | lane];
+                : g_regs[((r - smem_regs) << 5) | lane];
         }
     };
 
@@ -282,7 +372,7 @@ __global__ void __launch_bounds__(32, 8) gpu_pack_bitslice_warp_kernel(
             if (r < smem_regs) {
                 s_regs[(r << 5) | lane] = v;
             } else {
-                g_regs[((uint64_t)(r - smem_regs) << 5) | lane] = v;
+                g_regs[((r - smem_regs) << 5) | lane] = v;
             }
         }
     };
@@ -290,18 +380,45 @@ __global__ void __launch_bounds__(32, 8) gpu_pack_bitslice_warp_kernel(
     auto eval_xor = [&](uint32_t src_off, uint32_t len) __attribute__((always_inline)) -> PlaneT {
         uint32_t x = 0u;
         uint32_t k = 0u;
-        for (; k + 4u <= len; k += 4u) {
-            const uint32_t s0 = (uint32_t)__ldg(d_sources + src_off + k);
-            const uint32_t s1 = (uint32_t)__ldg(d_sources + src_off + k + 1u);
-            const uint32_t s2 = (uint32_t)__ldg(d_sources + src_off + k + 2u);
-            const uint32_t s3 = (uint32_t)__ldg(d_sources + src_off + k + 3u);
-            const uint32_t v0 = (uint32_t)load_reg(s0);
-            const uint32_t v1 = (uint32_t)load_reg(s1);
-            const uint32_t v2 = (uint32_t)load_reg(s2);
-            const uint32_t v3 = (uint32_t)load_reg(s3);
-            x ^= v0 ^ v1 ^ v2 ^ v3;
+        // Peel 1 element when `src_off` is odd so paired 32-bit loads are strictly 4-byte aligned.
+        if (len > 0u && ((src_off & 1u) != 0u)) {
+            const uint32_t s0 = (uint32_t)__ldg(d_sources + src_off);
+            x ^= (uint32_t)load_reg(s0);
+            k = 1u;
         }
-        for (; k < len; ++k) {
+        for (; k + 8u <= len; k += 8u) {
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(d_sources + src_off + k);
+            const uint32_t p01 = __ldg(p);
+            const uint32_t p23 = __ldg(p + 1u);
+            const uint32_t p45 = __ldg(p + 2u);
+            const uint32_t p67 = __ldg(p + 3u);
+            const uint32_t v0 = (uint32_t)load_reg(p01 & 0xFFFFu);
+            const uint32_t v1 = (uint32_t)load_reg(p01 >> 16);
+            const uint32_t v2 = (uint32_t)load_reg(p23 & 0xFFFFu);
+            const uint32_t v3 = (uint32_t)load_reg(p23 >> 16);
+            const uint32_t v4 = (uint32_t)load_reg(p45 & 0xFFFFu);
+            const uint32_t v5 = (uint32_t)load_reg(p45 >> 16);
+            const uint32_t v6 = (uint32_t)load_reg(p67 & 0xFFFFu);
+            const uint32_t v7 = (uint32_t)load_reg(p67 >> 16);
+            x ^= (v0 ^ v1) ^ (v2 ^ v3) ^ (v4 ^ v5) ^ (v6 ^ v7);
+        }
+        for (; k + 4u <= len; k += 4u) {
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(d_sources + src_off + k);
+            const uint32_t p01 = __ldg(p);
+            const uint32_t p23 = __ldg(p + 1u);
+            const uint32_t v0 = (uint32_t)load_reg(p01 & 0xFFFFu);
+            const uint32_t v1 = (uint32_t)load_reg(p01 >> 16);
+            const uint32_t v2 = (uint32_t)load_reg(p23 & 0xFFFFu);
+            const uint32_t v3 = (uint32_t)load_reg(p23 >> 16);
+            x ^= (v0 ^ v1) ^ (v2 ^ v3);
+        }
+        for (; k + 2u <= len; k += 2u) {
+            const uint32_t p01 = __ldg(reinterpret_cast<const uint32_t*>(d_sources + src_off + k));
+            const uint32_t v0 = (uint32_t)load_reg(p01 & 0xFFFFu);
+            const uint32_t v1 = (uint32_t)load_reg(p01 >> 16);
+            x ^= v0 ^ v1;
+        }
+        if (k < len) {
             const uint32_t s0 = (uint32_t)__ldg(d_sources + src_off + k);
             x ^= (uint32_t)load_reg(s0);
         }
@@ -579,6 +696,8 @@ inline cudaError_t launch_gpu_pack_gate_program(
             }
             return cudaGetLastError();
 
+        case GpackMode::U32Hybrid:
+        case GpackMode::U16Hybrid:
         case GpackMode::U8Hybrid: {
             if (!d_global_reg_scratch || plan.scratch_u32s_per_warp == 0) {
                 return cudaErrorMemoryAllocation;
@@ -588,18 +707,48 @@ inline cudaError_t launch_gpu_pack_gate_program(
                 return cudaErrorMemoryAllocation;
             }
             const unsigned grid = (plan.grid < max_warps) ? plan.grid : max_warps;
-            if (write_ab) {
-                gpu_pack_bitslice_warp_kernel<uint8_t, true, true><<<grid, 32, plan.smem_bytes, stream>>>(
-                    prog.d_gates, prog.d_sources, prog.d_in_to_reg, d_inputs, d_global_reg_scratch,
-                    d_q_slot, d_a_slot, d_b_slot,
-                    prog.n_t, prog.real_used_words, prog.gates_len,
-                    prog.num_regs, plan.smem_regs, prog.input_u32s);
+            if (plan.mode == GpackMode::U32Hybrid) {
+                if (write_ab) {
+                    gpu_pack_bitslice_warp_kernel<uint32_t, true, true><<<grid, 32, plan.smem_bytes, stream>>>(
+                        prog.d_gates, prog.d_sources, prog.d_in_to_reg, d_inputs, d_global_reg_scratch,
+                        d_q_slot, d_a_slot, d_b_slot,
+                        prog.n_t, prog.real_used_words, prog.gates_len,
+                        prog.num_regs, plan.smem_regs, prog.input_u32s);
+                } else {
+                    gpu_pack_bitslice_warp_kernel<uint32_t, true, false><<<grid, 32, plan.smem_bytes, stream>>>(
+                        prog.d_gates, prog.d_sources, prog.d_in_to_reg, d_inputs, d_global_reg_scratch,
+                        d_q_slot, nullptr, nullptr,
+                        prog.n_t, prog.real_used_words, prog.gates_len,
+                        prog.num_regs, plan.smem_regs, prog.input_u32s);
+                }
+            } else if (plan.mode == GpackMode::U16Hybrid) {
+                if (write_ab) {
+                    gpu_pack_bitslice_warp_kernel<uint16_t, true, true><<<grid, 32, plan.smem_bytes, stream>>>(
+                        prog.d_gates, prog.d_sources, prog.d_in_to_reg, d_inputs, d_global_reg_scratch,
+                        d_q_slot, d_a_slot, d_b_slot,
+                        prog.n_t, prog.real_used_words, prog.gates_len,
+                        prog.num_regs, plan.smem_regs, prog.input_u32s);
+                } else {
+                    gpu_pack_bitslice_warp_kernel<uint16_t, true, false><<<grid, 32, plan.smem_bytes, stream>>>(
+                        prog.d_gates, prog.d_sources, prog.d_in_to_reg, d_inputs, d_global_reg_scratch,
+                        d_q_slot, nullptr, nullptr,
+                        prog.n_t, prog.real_used_words, prog.gates_len,
+                        prog.num_regs, plan.smem_regs, prog.input_u32s);
+                }
             } else {
-                gpu_pack_bitslice_warp_kernel<uint8_t, true, false><<<grid, 32, plan.smem_bytes, stream>>>(
-                    prog.d_gates, prog.d_sources, prog.d_in_to_reg, d_inputs, d_global_reg_scratch,
-                    d_q_slot, nullptr, nullptr,
-                    prog.n_t, prog.real_used_words, prog.gates_len,
-                    prog.num_regs, plan.smem_regs, prog.input_u32s);
+                if (write_ab) {
+                    gpu_pack_bitslice_warp_kernel<uint8_t, true, true><<<grid, 32, plan.smem_bytes, stream>>>(
+                        prog.d_gates, prog.d_sources, prog.d_in_to_reg, d_inputs, d_global_reg_scratch,
+                        d_q_slot, d_a_slot, d_b_slot,
+                        prog.n_t, prog.real_used_words, prog.gates_len,
+                        prog.num_regs, plan.smem_regs, prog.input_u32s);
+                } else {
+                    gpu_pack_bitslice_warp_kernel<uint8_t, true, false><<<grid, 32, plan.smem_bytes, stream>>>(
+                        prog.d_gates, prog.d_sources, prog.d_in_to_reg, d_inputs, d_global_reg_scratch,
+                        d_q_slot, nullptr, nullptr,
+                        prog.n_t, prog.real_used_words, prog.gates_len,
+                        prog.num_regs, plan.smem_regs, prog.input_u32s);
+                }
             }
             return cudaGetLastError();
         }

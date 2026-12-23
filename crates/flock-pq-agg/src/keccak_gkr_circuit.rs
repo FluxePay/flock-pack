@@ -127,7 +127,7 @@ pub(crate) trait F128TranscriptCircuit {
 /// In-circuit `AkitaGf128Challenger` adapter backed directly by [`KeccakSpongeCircuit`],
 /// matching `fluxe_batch_statement::keccak_batch::AkitaGf128Challenger` bit-for-bit
 /// (length-framed labels, canonical 16-byte LE `GF(2^128)` observations, 16-byte challenge draws,
-/// `PoW = 0` bits per `PROTOCOL_CONTRACT_V2.md` §4.5).
+/// `PoW = 0` bits).
 pub(crate) struct AkitaSpongeGf128Circuit<'a, 'b> {
     pub ks: &'a mut KeccakSpongeCircuit,
     pub messages: &'b [F128],
@@ -200,9 +200,9 @@ pub struct GkrChainParams {
 }
 
 impl GkrChainParams {
-    /// Locked Fluxe Wave-2 client Fiat-Shamir chain (`PROTOCOL_CONTRACT_V2.md` §4.5):
+    /// Canonical Fluxe client Fiat-Shamir chain:
     /// 4 challenge absorbs, 0 sampler blocks, 32-byte seed (`pieces = 8, PIECE_VARS = 3, cuts = 7`).
-    pub const FLUXE_V2: Self = Self::new(4, 0, 4);
+    pub const FLUXE: Self = Self::new(4, 0, 4);
     #[allow(dead_code)]
     pub const ML_DSA_44: Self = Self::new(7, 1, 4);
 
@@ -1619,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn test_fluxe_v2_keccak_batch_akita_sponge_circuit_e2e_and_fault_injection() {
+    fn test_fluxe_keccak_batch_akita_sponge_circuit_e2e_and_fault_injection() {
         use fluxe_keccak_gkr::chain::{ChainParams, ChainShape, ChainWitness, RATE_LANES};
         use fluxe_batch_statement::keccak_batch::{
             KeccakHashLayout, build_shake256_chain_inputs, prove_keccak_gkr_and_batch,
@@ -1630,7 +1630,7 @@ mod tests {
         let wcrt = WeightCrtTable::new();
         let n_log = 6usize;
         let n = 1usize << n_log;
-        let shape = ChainShape::with_params(n_log, ChainParams::FLUXE_V2).unwrap();
+        let shape = ChainShape::with_params(n_log, ChainParams::FLUXE).unwrap();
         let layout = KeccakHashLayout::new(shape).unwrap();
 
         // Build deterministic 4-block SHAKE-256 inputs for all N = 64 records.
@@ -1644,22 +1644,19 @@ mod tests {
                 }
             }
         }
-        let inputs = build_shake256_chain_inputs(ChainParams::FLUXE_V2, &rate_blocks, n);
+        let inputs = build_shake256_chain_inputs(ChainParams::FLUXE, &rate_blocks, n);
         let witness = ChainWitness::generate(shape, &inputs).unwrap();
         let g_hash = layout.pack_witness(&witness).unwrap();
 
-        // Build locked Wave-2 session: "FLUXE-PQ-STAGEA-V2" || N (u64 LE) || D_pub (32 B)
+        // Build canonical session: "FLUXE-PQ-STAGEA-V3" || N (u64 LE) || D_pub (32 B)
         let d_pub: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(5));
-        let mut session_v2 = Vec::with_capacity(58);
-        session_v2.extend_from_slice(b"FLUXE-PQ-STAGEA-V2");
-        session_v2.extend_from_slice(&(n as u64).to_le_bytes());
-        session_v2.extend_from_slice(&d_pub);
+        let session = fluxe_batch_statement::layout::build_session(n, &d_pub);
 
-        let mut p_chan = akita_transcript::new_prover_channel(&session_v2);
+        let mut p_chan = akita_transcript::new_prover_channel(&session);
         let (proof, p_res) =
             prove_keccak_gkr_and_batch(&mut p_chan, &layout, &witness, &g_hash).unwrap();
         let narg = p_chan.narg_string().to_vec();
-        let mut v_chan = akita_transcript::new_verifier_channel(&session_v2, &narg);
+        let mut v_chan = akita_transcript::new_verifier_channel(&session, &narg);
         let v_res = verify_keccak_gkr_and_batch(&mut v_chan, &layout, &proof).unwrap();
         assert_eq!(p_res.point_lsb, v_res.point_lsb);
         assert_eq!(p_res.value, v_res.value);
@@ -1680,7 +1677,7 @@ mod tests {
         let vh_f128 = to_f128(proof.v_h);
         let exp_pt: Vec<F128> = v_res.point_lsb.iter().map(|&x| to_f128(x)).collect();
 
-        let circ_layout = GkrHashLayoutCircuit::new(GkrChainParams::FLUXE_V2, n_log);
+        let circ_layout = GkrHashLayoutCircuit::new(GkrChainParams::FLUXE, n_log);
         assert_eq!(circ_layout.total_vars, layout.total_vars);
         assert_eq!(circ_layout.lane_vars, layout.lane_vars);
         assert_eq!(circ_layout.padded_lanes_per_record, layout.padded_lanes_per_record);
@@ -1697,7 +1694,7 @@ mod tests {
                     u64::from_le_bytes(d_pub[24..32].try_into().unwrap()),
                 )),
             ];
-            let mut ks = KeccakSpongeCircuit::new_standalone_verifier_with_v2_session(&mut tb, n, d_pub_w);
+            let mut ks = KeccakSpongeCircuit::new_standalone_verifier_with_session(&mut tb, n, d_pub_w);
             let out = verify_keccak_batch_circuit(&mut tb, &mut ks, &circ_layout, gkr_m, r_m, vh);
             for (got, &exp) in out.point_lsb.iter().zip(&exp_pt) {
                 let ew = tb.pub_input(exp);
@@ -1712,7 +1709,7 @@ mod tests {
         assert_eq!(honest.violations, 0);
         let prepared = PreparedStageB::compile(&tables, honest);
         eprintln!(
-            "[FLUXE_V2 Keccak-GKR + BinaryBatch N=64] dense_words={} ({:.2}M) dense_m={} f128_muls={} xors={} keccaks={}",
+            "[FLUXE Keccak-GKR + BinaryBatch N=64] dense_words={} ({:.2}M) dense_m={} f128_muls={} xors={} keccaks={}",
             prepared.geometry.dense_words,
             prepared.geometry.dense_words as f64 / 1e6,
             prepared.geometry.dense_m,
@@ -1723,7 +1720,7 @@ mod tests {
         debug_check_wiring_values(&tables, &prepared);
         let (bundle, _) = prove_cpu(&tables, &prepared);
         verify_cpu(&tables, &prepared, &bundle)
-            .expect("honest FLUXE_V2 Keccak-GKR + BinaryBatch Flock proof must verify");
+            .expect("honest FLUXE Keccak-GKR + BinaryBatch Flock proof must verify");
 
         // Fault injection: forge a BinaryBatch round -> Flock MUST reject!
         let mut bad_rounds = rounds_f128.clone();
