@@ -9,9 +9,12 @@
 
 use fluxe_bit_test::engine::{GROUPS, OUTPUTS, Parameters, SAMPLER};
 use flock_field::F128;
+use flock_hash::blake3_compress;
 use flock_prover::r1cs_hashes::blake3 as hash;
+use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 
-use crate::circuit::{TraceBuilder, WireId};
+use crate::circuit::{Blake3RowData, FastBoolTernary64RowData, TraceBuilder, WireId};
+use crate::tables::FastBoolTernary64Table;
 use crate::sponge_circuit::{
     CircuitExt2, KeccakSpongeCircuit, build_eq_table_circuit, split_u64_halves32, unpack_pair64,
 };
@@ -253,35 +256,172 @@ pub(crate) fn projection_weight_blake3_circuit(
             };
 
             let mut xof_ctr = 0u64;
-            for g in 0..params.config.groups {
-                for blk in 0..blocks {
-                    let start_o = blk * 4;
-                    let active_chans = (output - start_o).min(4);
-                    for i in 0..input {
-                        let chan_tot: [CircuitExt2; 4] = if hi_bits == 0 {
-                            let mut acc_c0 = zero_acc;
-                            let mut acc_c1 = zero_acc;
-                            for chunk in 0..chunks_per_lo {
-                                let (out_lo, out_hi) = tb.emit_blake3_block(
-                                    cv2,
-                                    m2,
-                                    xof_ctr,
-                                    rem_len,
-                                    BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT,
-                                );
-                                xof_ctr += 1;
-                                let sel = [out_lo[0], out_lo[1], out_hi[0], out_hi[1]];
-                                let ((ref w0, idx0), (ref w1, idx1)) = eq_lo_packed[chunk];
-                                acc_c0 = tb.emit_fast_bool_ternary64(&sel, w0, idx0, &acc_c0);
-                                acc_c1 = tb.emit_fast_bool_ternary64(&sel, w1, idx1, &acc_c1);
+            if !tb.record_wiring {
+                let flags = BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT;
+                let f128_to_u32s = |v: F128| -> [u32; 4] {
+                    [
+                        v.lo as u32,
+                        (v.lo >> 32) as u32,
+                        v.hi as u32,
+                        (v.hi >> 32) as u32,
+                    ]
+                };
+                let c0 = f128_to_u32s(tb.wires[cv2[0].0 as usize].val);
+                let c1 = f128_to_u32s(tb.wires[cv2[1].0 as usize].val);
+                let cv_u32: [u32; 8] = [c0[0], c0[1], c0[2], c0[3], c1[0], c1[1], c1[2], c1[3]];
+                let mut m_u32 = [0u32; 16];
+                for j in 0..4 {
+                    let parts = f128_to_u32s(tb.wires[m2[j].0 as usize].val);
+                    m_u32[j * 4..(j + 1) * 4].copy_from_slice(&parts);
+                }
+                let u32s_to_f128 = |s: &[u32]| -> F128 {
+                    let lo = (s[0] as u64) | ((s[1] as u64) << 32);
+                    let hi = (s[2] as u64) | ((s[3] as u64) << 32);
+                    F128::new(lo, hi)
+                };
+                let w_indices: Vec<(u32, u32)> = eq_lo_packed
+                    .iter()
+                    .map(|((_, idx0), (_, idx1))| (*idx0, *idx1))
+                    .collect();
+                let weights_pool = &tb.fast_bool_ternary64_weights;
+                let chains_per_item = if hi_bits == 0 { 1usize } else { hi_len };
+                let total_chains = params.config.groups * blocks * input * chains_per_item;
+
+                let chain_results: Vec<(
+                    Vec<Blake3RowData>,
+                    Vec<FastBoolTernary64RowData>,
+                    [u64; 4],
+                    [u64; 4],
+                )> = (0..total_chains)
+                    .into_par_iter()
+                    .map(|chain_idx| {
+                        let base_ctr = (chain_idx * chunks_per_lo) as u64;
+                        let mut b3 = Vec::with_capacity(chunks_per_lo);
+                        let mut fb = Vec::with_capacity(chunks_per_lo * 2);
+                        let mut acc0 = [0u64; 4];
+                        let mut acc1 = [0u64; 4];
+                        for (c_off, &(idx0, idx1)) in w_indices.iter().enumerate() {
+                            let ctr = base_ctr + c_off as u64;
+                            let out_state =
+                                blake3_compress(&cv_u32, &m_u32, ctr, rem_len, flags);
+                            let sel = [
+                                u32s_to_f128(&out_state[0..4]),
+                                u32s_to_f128(&out_state[4..8]),
+                                u32s_to_f128(&out_state[8..12]),
+                                u32s_to_f128(&out_state[12..16]),
+                            ];
+                            b3.push(Blake3RowData {
+                                cv: cv_u32,
+                                m: m_u32,
+                                counter: ctr,
+                                block_len: rem_len,
+                                flags,
+                            });
+                            let (_, next0) = FastBoolTernary64Table::advice(
+                                &sel,
+                                &weights_pool[idx0 as usize],
+                                &acc0,
+                            );
+                            fb.push(FastBoolTernary64RowData {
+                                sel,
+                                weights_idx: idx0,
+                                acc_in: acc0,
+                            });
+                            acc0 = next0;
+                            let (_, next1) = FastBoolTernary64Table::advice(
+                                &sel,
+                                &weights_pool[idx1 as usize],
+                                &acc1,
+                            );
+                            fb.push(FastBoolTernary64RowData {
+                                sel,
+                                weights_idx: idx1,
+                                acc_in: acc1,
+                            });
+                            acc1 = next1;
+                        }
+                        (b3, fb, acc0, acc1)
+                    })
+                    .collect();
+
+                tb.blake3_rows.reserve(total_xof_blocks);
+                tb.fast_bool_ternary64_rows.reserve(total_xof_blocks * 2);
+                let mut chain_iter = chain_results.into_iter();
+                let flags_hi = (rem_len as u64) | ((flags as u64) << 32);
+
+                for g in 0..params.config.groups {
+                    for blk in 0..blocks {
+                        let start_o = blk * 4;
+                        let active_chans = (output - start_o).min(4);
+                        for i in 0..input {
+                            let chan_tot: [CircuitExt2; 4] = if hi_bits == 0 {
+                                let (b3, fb, acc0, acc1) = chain_iter.next().unwrap();
+                                for _ in 0..chunks_per_lo {
+                                    let _ = tb.pub_const(F128::new(xof_ctr, flags_hi));
+                                    xof_ctr += 1;
+                                }
+                                tb.blake3_rows.extend(b3);
+                                tb.fast_bool_ternary64_rows.extend(fb);
+                                let acc_c0 = [
+                                    tb.new_wire(F128::new(acc0[0], acc0[1])),
+                                    tb.new_wire(F128::new(acc0[2], acc0[3])),
+                                ];
+                                let acc_c1 = [
+                                    tb.new_wire(F128::new(acc1[0], acc1[1])),
+                                    tb.new_wire(F128::new(acc1[2], acc1[3])),
+                                ];
+                                unpack_4_channel_ext2s(tb, acc_c0, acc_c1)
+                            } else {
+                                let mut tot = [zero_c; 4];
+                                for hi in 0..hi_len {
+                                    let (b3, fb, acc0, acc1) = chain_iter.next().unwrap();
+                                    for _ in 0..chunks_per_lo {
+                                        let _ = tb.pub_const(F128::new(xof_ctr, flags_hi));
+                                        xof_ctr += 1;
+                                    }
+                                    tb.blake3_rows.extend(b3);
+                                    tb.fast_bool_ternary64_rows.extend(fb);
+                                    let acc_c0 = [
+                                        tb.new_wire(F128::new(acc0[0], acc0[1])),
+                                        tb.new_wire(F128::new(acc0[2], acc0[3])),
+                                    ];
+                                    let acc_c1 = [
+                                        tb.new_wire(F128::new(acc1[0], acc1[1])),
+                                        tb.new_wire(F128::new(acc1[2], acc1[3])),
+                                    ];
+                                    let chan_sums = unpack_4_channel_ext2s(tb, acc_c0, acc_c1);
+                                    let hi_w = eq_hi[hi];
+                                    for k in 0..active_chans {
+                                        let scaled = CircuitExt2::mul(tb, hi_w, chan_sums[k]);
+                                        tot[k] = if hi == 0 {
+                                            scaled
+                                        } else {
+                                            CircuitExt2::add(tb, tot[k], scaled)
+                                        };
+                                    }
+                                }
+                                tot
+                            };
+                            let dst_idx = if level == 0 { 0 } else { g * input + i };
+                            for k in 0..active_chans {
+                                let b_w = boundary[g * output + start_o + k];
+                                let prod = CircuitExt2::mul(tb, b_w, chan_tot[k]);
+                                next_boundary[dst_idx] =
+                                    CircuitExt2::add(tb, next_boundary[dst_idx], prod);
                             }
-                            unpack_4_channel_ext2s(tb, acc_c0, acc_c1)
-                        } else {
-                            let mut tot = [zero_c; 4];
-                            for hi in 0..hi_len {
+                        }
+                    }
+                }
+            } else {
+                for g in 0..params.config.groups {
+                    for blk in 0..blocks {
+                        let start_o = blk * 4;
+                        let active_chans = (output - start_o).min(4);
+                        for i in 0..input {
+                            let chan_tot: [CircuitExt2; 4] = if hi_bits == 0 {
                                 let mut acc_c0 = zero_acc;
                                 let mut acc_c1 = zero_acc;
-                                for lo_chunk in 0..chunks_per_lo {
+                                for chunk in 0..chunks_per_lo {
                                     let (out_lo, out_hi) = tb.emit_blake3_block(
                                         cv2,
                                         m2,
@@ -291,29 +431,53 @@ pub(crate) fn projection_weight_blake3_circuit(
                                     );
                                     xof_ctr += 1;
                                     let sel = [out_lo[0], out_lo[1], out_hi[0], out_hi[1]];
-                                    let ((ref w0, idx0), (ref w1, idx1)) = eq_lo_packed[lo_chunk];
+                                    let ((ref w0, idx0), (ref w1, idx1)) = eq_lo_packed[chunk];
                                     acc_c0 = tb.emit_fast_bool_ternary64(&sel, w0, idx0, &acc_c0);
                                     acc_c1 = tb.emit_fast_bool_ternary64(&sel, w1, idx1, &acc_c1);
                                 }
-                                let chan_sums = unpack_4_channel_ext2s(tb, acc_c0, acc_c1);
-                                let hi_w = eq_hi[hi];
-                                for k in 0..active_chans {
-                                    let scaled = CircuitExt2::mul(tb, hi_w, chan_sums[k]);
-                                    tot[k] = if hi == 0 {
-                                        scaled
-                                    } else {
-                                        CircuitExt2::add(tb, tot[k], scaled)
-                                    };
+                                unpack_4_channel_ext2s(tb, acc_c0, acc_c1)
+                            } else {
+                                let mut tot = [zero_c; 4];
+                                for hi in 0..hi_len {
+                                    let mut acc_c0 = zero_acc;
+                                    let mut acc_c1 = zero_acc;
+                                    for lo_chunk in 0..chunks_per_lo {
+                                        let (out_lo, out_hi) = tb.emit_blake3_block(
+                                            cv2,
+                                            m2,
+                                            xof_ctr,
+                                            rem_len,
+                                            BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT,
+                                        );
+                                        xof_ctr += 1;
+                                        let sel = [out_lo[0], out_lo[1], out_hi[0], out_hi[1]];
+                                        let ((ref w0, idx0), (ref w1, idx1)) =
+                                            eq_lo_packed[lo_chunk];
+                                        acc_c0 =
+                                            tb.emit_fast_bool_ternary64(&sel, w0, idx0, &acc_c0);
+                                        acc_c1 =
+                                            tb.emit_fast_bool_ternary64(&sel, w1, idx1, &acc_c1);
+                                    }
+                                    let chan_sums = unpack_4_channel_ext2s(tb, acc_c0, acc_c1);
+                                    let hi_w = eq_hi[hi];
+                                    for k in 0..active_chans {
+                                        let scaled = CircuitExt2::mul(tb, hi_w, chan_sums[k]);
+                                        tot[k] = if hi == 0 {
+                                            scaled
+                                        } else {
+                                            CircuitExt2::add(tb, tot[k], scaled)
+                                        };
+                                    }
                                 }
+                                tot
+                            };
+                            let dst_idx = if level == 0 { 0 } else { g * input + i };
+                            for k in 0..active_chans {
+                                let b_w = boundary[g * output + start_o + k];
+                                let prod = CircuitExt2::mul(tb, b_w, chan_tot[k]);
+                                next_boundary[dst_idx] =
+                                    CircuitExt2::add(tb, next_boundary[dst_idx], prod);
                             }
-                            tot
-                        };
-                        let dst_idx = if level == 0 { 0 } else { g * input + i };
-                        for k in 0..active_chans {
-                            let b_w = boundary[g * output + start_o + k];
-                            let prod = CircuitExt2::mul(tb, b_w, chan_tot[k]);
-                            next_boundary[dst_idx] =
-                                CircuitExt2::add(tb, next_boundary[dst_idx], prod);
                         }
                     }
                 }

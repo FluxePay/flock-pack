@@ -12,6 +12,7 @@ pub(crate) mod fold_algebra_circuit;
 pub(crate) mod fold_sponge_circuit;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub(crate) mod gpu_stage;
 pub(crate) mod keccak_gkr_circuit;
 pub(crate) mod lift_circuit;
 pub(crate) mod poseidon2_gkr_circuit;

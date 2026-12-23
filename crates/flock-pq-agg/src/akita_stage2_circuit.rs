@@ -3188,7 +3188,9 @@ fn evaluate_direct_scan_lifted_circuit(
         eprintln!("[debug] ring_weights[0..{required}] MATCHED rw_nat 100%!");
     }
     let dots = if let Some(setup_nat) = ctx.setup.get_native_slice(0, required * base_d) {
+        use rayon::prelude::{IntoParallelIterator, ParallelIterator};
         let cols: Vec<Vec<u64>> = (0..base_d)
+            .into_par_iter()
             .map(|c| (0..required).map(|b| setup_nat[b * base_d + c]).collect())
             .collect();
         dot_public_matrix_with_ext2_slot_dot(ctx.tb, ctx.wcrt, &ring_weights, &cols)

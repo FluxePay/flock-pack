@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use flock_core::{
-    circuit::Circuit,
+    circuit::{Cell, Circuit},
     lincheck::LincheckCircuit,
     pcs::{
         Commitment, PcsParams,
@@ -146,6 +146,178 @@ impl StageBCompiledShape {
         let trace =
             crate::circuit::build_stage_b_v3_shape_trace(pp, matrices, verifier_setup, n_slots);
         Self::compile(tables, trace)
+    }
+
+    /// Persist this precompiled Stage-B circuit shape to disk (cryptographically pinned by
+    /// `registry.digest()` and `circuit.digest()`) so repeated benchmark runs skip tracing
+    /// the batch-invariant shape circuit.
+    pub fn save_to_file(&self, path: &std::path::Path) -> Result<(), String> {
+        #[derive(serde::Serialize)]
+        struct ShapeCacheWire<'a> {
+            magic: [u8; 8],
+            num_slots: usize,
+            nu: usize,
+            registry_digest: [u8; 32],
+            circuit_digest: [u8; 32],
+            counts: &'a [usize],
+            fixed_public: Vec<Option<(u64, u64)>>,
+            public_template: Vec<(u64, u64)>,
+            pub_input_indices: &'a [usize],
+            geometry: &'a GeometryReport,
+            wire_offsets: Vec<u32>,
+            wire_cells: Vec<u32>,
+        }
+
+        let wires = self.circuit.wires();
+        let total_cells: usize = wires.iter().map(Vec::len).sum();
+        let mut wire_offsets = Vec::with_capacity(wires.len() + 1);
+        let mut wire_cells = Vec::with_capacity(total_cells);
+        wire_offsets.push(0u32);
+        for class in wires {
+            for &idx in class {
+                wire_cells.push(idx as u32);
+            }
+            wire_offsets.push(wire_cells.len() as u32);
+        }
+
+        let payload = ShapeCacheWire {
+            magic: *b"FLKSHP01",
+            num_slots: self.num_slots,
+            nu: self.registry.nu(),
+            registry_digest: self.registry.digest(),
+            circuit_digest: self.circuit.digest(),
+            counts: &self.counts,
+            fixed_public: self
+                .fixed_public
+                .iter()
+                .map(|o| o.map(|v| (v.lo, v.hi)))
+                .collect(),
+            public_template: self.public_template.iter().map(|v| (v.lo, v.hi)).collect(),
+            pub_input_indices: &self.pub_input_indices,
+            geometry: &self.geometry,
+            wire_offsets,
+            wire_cells,
+        };
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+            }
+        }
+        let file = std::fs::File::create(path)
+            .map_err(|e| format!("create shape cache {}: {e}", path.display()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        bincode::serialize_into(&mut writer, &payload)
+            .map_err(|e| format!("serialize shape cache {}: {e}", path.display()))?;
+        std::io::Write::flush(&mut writer)
+            .map_err(|e| format!("flush shape cache {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    /// Load a precompiled Stage-B circuit shape from disk and verify exact `num_slots`,
+    /// `registry.digest()`, and `circuit.digest()` parity.
+    pub fn load_from_file(
+        tables: &PqTables,
+        path: &std::path::Path,
+        expected_num_slots: usize,
+    ) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        struct ShapeCacheOwned {
+            magic: [u8; 8],
+            num_slots: usize,
+            nu: usize,
+            registry_digest: [u8; 32],
+            circuit_digest: [u8; 32],
+            counts: Vec<usize>,
+            fixed_public: Vec<Option<(u64, u64)>>,
+            public_template: Vec<(u64, u64)>,
+            pub_input_indices: Vec<usize>,
+            geometry: GeometryReport,
+            wire_offsets: Vec<u32>,
+            wire_cells: Vec<u32>,
+        }
+
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("open shape cache {}: {e}", path.display()))?;
+        let reader = std::io::BufReader::new(file);
+        let cached: ShapeCacheOwned = bincode::deserialize_from(reader)
+            .map_err(|e| format!("deserialize shape cache {}: {e}", path.display()))?;
+        if cached.magic != *b"FLKSHP01" {
+            return Err("invalid StageBCompiledShape cache magic".to_string());
+        }
+        if cached.num_slots != expected_num_slots {
+            return Err(format!(
+                "shape cache num_slots {} != expected {}",
+                cached.num_slots, expected_num_slots
+            ));
+        }
+
+        let order = tables.ordered_kinds();
+        let registry = Registry::new(tables.table_types(), cached.nu);
+        if registry.digest() != cached.registry_digest {
+            return Err("shape cache registry_digest mismatch (PqTables changed)".to_string());
+        }
+
+        let fixed_public: Vec<Option<F128>> = cached
+            .fixed_public
+            .into_iter()
+            .map(|o| o.map(|(lo, hi)| F128::new(lo, hi)))
+            .collect();
+        let public_template: Vec<F128> = cached
+            .public_template
+            .into_iter()
+            .map(|(lo, hi)| F128::new(lo, hi))
+            .collect();
+
+        let nu = cached.nu;
+        let row_mask = (1usize << nu) - 1;
+        let mut wires: Vec<Vec<Cell>> = Vec::with_capacity(cached.wire_offsets.len().saturating_sub(1));
+        for win in cached.wire_offsets.windows(2) {
+            let start = win[0] as usize;
+            let end = win[1] as usize;
+            if end < start || end > cached.wire_cells.len() {
+                return Err("corrupt wire_offsets in shape cache".to_string());
+            }
+            let class = cached.wire_cells[start..end]
+                .iter()
+                .map(|&idx| {
+                    let u = idx as usize;
+                    Cell {
+                        slot: u >> nu,
+                        row: u & row_mask,
+                    }
+                })
+                .collect();
+            wires.push(class);
+        }
+
+        let circuit = Circuit::new_with_fixed_public(
+            &registry,
+            cached.counts.clone(),
+            fixed_public.clone(),
+            wires,
+        )
+        .map_err(|e| format!("cached circuit invalid: {e:?}"))?
+        .with_unwired_pruned()
+        .with_public_columns_opened()
+        .with_live_slots_packed();
+
+        if circuit.digest() != cached.circuit_digest {
+            return Err("shape cache circuit_digest mismatch after reconstruction".to_string());
+        }
+
+        Ok(Self {
+            num_slots: cached.num_slots,
+            order,
+            registry,
+            circuit,
+            counts: cached.counts,
+            fixed_public,
+            public_template,
+            pub_input_indices: cached.pub_input_indices,
+            geometry: cached.geometry,
+        })
     }
 
     /// Reconstructs the exact Stage-B public-value vector for any batch statement `st` in `< 1 ms`

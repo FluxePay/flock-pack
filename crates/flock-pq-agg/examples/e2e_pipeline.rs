@@ -84,6 +84,8 @@ fn vm_rss_mib() -> u64 {
 fn main() {
     let mut n: usize = 65_536;
     let mut path: Option<PathBuf> = None;
+    let mut shape_cache: Option<PathBuf> = None;
+    let mut v3_proofs_cache: Option<PathBuf> = None;
     let mut use_gpu = false;
     let mut mode = ProtocolMode::V3;
     let mut iters: usize = 2;
@@ -91,6 +93,12 @@ fn main() {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--path" => path = Some(PathBuf::from(it.next().expect("--path PATH"))),
+            "--shape-cache" => {
+                shape_cache = Some(PathBuf::from(it.next().expect("--shape-cache PATH")))
+            }
+            "--v3-cache-sanitized" | "--v3-cache-proofs" => {
+                v3_proofs_cache = Some(PathBuf::from(it.next().expect("--v3-cache-sanitized PATH")))
+            }
             "--gpu" => use_gpu = true,
             "--v1" => mode = ProtocolMode::V1,
             "--v2" => mode = ProtocolMode::V2,
@@ -120,15 +128,94 @@ fn main() {
                 let path = path.unwrap_or_else(|| default_cache_path(n));
                 run_pipeline(n, path, use_gpu, iters);
             }
-            ProtocolMode::V2 => run_pipeline_v2(n, use_gpu, iters),
-            ProtocolMode::V3 => run_pipeline_v3(n, use_gpu, iters),
+            ProtocolMode::V2 => run_pipeline_v2(n, use_gpu, iters, shape_cache),
+            ProtocolMode::V3 => run_pipeline_v3(n, use_gpu, iters, shape_cache, v3_proofs_cache),
         })
         .expect("spawn e2e_pipeline thread")
         .join()
         .expect("e2e_pipeline panicked");
 }
 
-fn run_pipeline_v3(n: usize, use_gpu: bool, iters: usize) {
+fn load_or_generate_v3_client_proofs(
+    pp: &ClientPublicParamsV3,
+    cache_path: Option<&std::path::Path>,
+) -> (ClientPqProofV3, Vec<(pq_wire::PublicInputs, ClientPqProofV3)>, bool) {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct V3ProofCache {
+        magic: [u8; 8],
+        dummy_proof: Vec<u8>,
+        base_proofs: Vec<Vec<u8>>,
+    }
+    const MAGIC: [u8; 8] = *b"FLKV3PR1";
+
+    if let Some(p) = cache_path {
+        if p.exists() {
+            if let Ok(file) = std::fs::File::open(p) {
+                let reader = std::io::BufReader::new(file);
+                if let Ok(c) = bincode::deserialize_from::<_, V3ProofCache>(reader) {
+                    if c.magic == MAGIC && c.base_proofs.len() == 64 {
+                        if let Ok(dummy) = ClientPqProofV3::from_bytes(&c.dummy_proof) {
+                            let parsed: Result<Vec<_>, _> = c
+                                .base_proofs
+                                .iter()
+                                .map(|b| ClientPqProofV3::from_bytes(b).map(|pr| (DUMMY_NOOP_PUB, pr)))
+                                .collect();
+                            if let Ok(base) = parsed {
+                                return (dummy, base, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dummy_wit = SpendWitness::dummy_noop();
+    let dummy_proof = prove_client_proof_v3(pp, &DUMMY_NOOP_PUB, &dummy_wit, &[0x66u8; 32])
+        .expect("prove real ClientPqProofV3 dummy_noop");
+    let base_proofs: Vec<_> = (0..64usize)
+        .into_par_iter()
+        .map(|k| {
+            let mut rng_seed = [0x66u8; 32];
+            rng_seed[0] = k as u8;
+            rng_seed[1] = (k >> 8) as u8;
+            let pr = prove_client_proof_v3(pp, &DUMMY_NOOP_PUB, &dummy_wit, &rng_seed)
+                .expect("prove real ClientPqProofV3");
+            (DUMMY_NOOP_PUB, pr)
+        })
+        .collect();
+
+    if let Some(p) = cache_path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let cache = V3ProofCache {
+            magic: MAGIC,
+            dummy_proof: dummy_proof.to_bytes().expect("serialize dummy_proof"),
+            base_proofs: base_proofs
+                .iter()
+                .map(|(_, pr)| pr.to_bytes().expect("serialize ClientPqProofV3"))
+                .collect(),
+        };
+        if let Ok(file) = std::fs::File::create(p) {
+            let mut w = std::io::BufWriter::new(file);
+            if let Err(e) = bincode::serialize_into(&mut w, &cache) {
+                eprintln!("[warn] failed to write v3 proof cache {}: {e}", p.display());
+            }
+        }
+    }
+    (dummy_proof, base_proofs, false)
+}
+
+fn run_pipeline_v3(
+    n: usize,
+    use_gpu: bool,
+    iters: usize,
+    shape_cache: Option<PathBuf>,
+    v3_proofs_cache: Option<PathBuf>,
+) {
     let (nv_g, nv_v) = batch_nv_gv_v3(n).expect("supported Wave-3 batch size (64..=65536)");
     println!(
         "protocol=v3 mode={} N={n} nv_G={nv_g} nv_V={nv_v} threads={} iters={iters}",
@@ -142,20 +229,8 @@ fn run_pipeline_v3(n: usize, use_gpu: bool, iters: usize) {
     let t_setup = Instant::now();
     let pp = ClientPublicParamsV3::from_seed([0x42u8; 32]);
     let matrices = V3PublicMatrices::from_client_pp(&pp);
-    let dummy_wit = SpendWitness::dummy_noop();
-    let dummy_proof = prove_client_proof_v3(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &[0x66u8; 32])
-        .expect("prove real ClientPqProofV3 dummy_noop");
-    let base_proofs: Vec<_> = (0..64usize)
-        .into_par_iter()
-        .map(|k| {
-            let mut rng_seed = [0x66u8; 32];
-            rng_seed[0] = k as u8;
-            rng_seed[1] = (k >> 8) as u8;
-            let pr = prove_client_proof_v3(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &rng_seed)
-                .expect("prove real ClientPqProofV3");
-            (DUMMY_NOOP_PUB, pr)
-        })
-        .collect();
+    let (dummy_proof, base_proofs, proofs_from_cache) =
+        load_or_generate_v3_client_proofs(&pp, v3_proofs_cache.as_deref());
     let raw: Vec<(pq_wire::PublicInputs, ClientPqProofV3)> =
         (0..n).map(|i| base_proofs[i % base_proofs.len()].clone()).collect();
     drop(base_proofs);
@@ -166,7 +241,8 @@ fn run_pipeline_v3(n: usize, use_gpu: bool, iters: usize) {
     let tables = PqTables::new();
     let t_setup_clients = t_setup.elapsed().as_secs_f64();
     println!(
-        "[one-time setup v3] {n} real ClientPqProofV3 slots (64 distinct) + params + B3 catalog in {t_setup_clients:.2}s"
+        "[one-time setup v3] {n} real ClientPqProofV3 slots (64 distinct, {}) + params + B3 catalog in {t_setup_clients:.2}s",
+        if proofs_from_cache { "cached" } else { "fresh" }
     );
 
     // =========================================================================
@@ -214,16 +290,57 @@ fn run_pipeline_v3(n: usize, use_gpu: bool, iters: usize) {
 
     let compile_shape = || {
         let t_sh = Instant::now();
-        let shape = StageBCompiledShape::compile_v3_from_catalog(
-            &tables,
-            &pp,
-            &matrices,
-            &prover.verifier_setup,
-            n,
-        );
+        let (shape, from_cache) = if let Some(ref p) = shape_cache {
+            if p.exists() {
+                match StageBCompiledShape::load_from_file(&tables, p, n) {
+                    Ok(sh) => (sh, true),
+                    Err(e) => {
+                        eprintln!(
+                            "[warn] shape cache {} unusable ({e}); recompiling fresh",
+                            p.display()
+                        );
+                        let sh = StageBCompiledShape::compile_v3_from_catalog(
+                            &tables,
+                            &pp,
+                            &matrices,
+                            &prover.verifier_setup,
+                            n,
+                        );
+                        if let Err(se) = sh.save_to_file(p) {
+                            eprintln!("[warn] failed to save shape cache {}: {se}", p.display());
+                        }
+                        (sh, false)
+                    }
+                }
+            } else {
+                let sh = StageBCompiledShape::compile_v3_from_catalog(
+                    &tables,
+                    &pp,
+                    &matrices,
+                    &prover.verifier_setup,
+                    n,
+                );
+                if let Err(se) = sh.save_to_file(p) {
+                    eprintln!("[warn] failed to save shape cache {}: {se}", p.display());
+                }
+                (sh, false)
+            }
+        } else {
+            (
+                StageBCompiledShape::compile_v3_from_catalog(
+                    &tables,
+                    &pp,
+                    &matrices,
+                    &prover.verifier_setup,
+                    n,
+                ),
+                false,
+            )
+        };
         let g = &shape.geometry;
         println!(
-            "[one-time setup v3] Stage-B shape compiled in {:.3}s | dense_words={} ({:.2}M) dense_m={} committed_words={} copy_cells={} cap={} ops={} | liveRSS {} MiB HWM {} MiB",
+            "[one-time setup v3] Stage-B shape {} in {:.3}s | dense_words={} ({:.2}M) dense_m={} committed_words={} copy_cells={} cap={} ops={} | liveRSS {} MiB HWM {} MiB",
+            if from_cache { "loaded from cache" } else { "compiled" },
             t_sh.elapsed().as_secs_f64(),
             g.dense_words,
             g.dense_words as f64 / 1e6,
@@ -362,7 +479,8 @@ fn run_pipeline_v3(n: usize, use_gpu: bool, iters: usize) {
                 let t_prove = gt.prove_ns as f64 / 1e9;
                 let t_total = t_b.elapsed().as_secs_f64();
                 println!(
-                    "[iter {iter} stage-B v3 GPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s (commit={:.3}s zc={:.3}s lc={:.3}s wir={:.3}s open={:.3}s gpu_tot={:.3}s) | Stage-B={t_total:.3}s | peak VRAM {:.1} MiB",
+                    "[iter {iter} stage-B v3 GPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s (gpack={:.3}s commit={:.3}s zc={:.3}s lc={:.3}s wir={:.3}s open={:.3}s gpu_tot={:.3}s) | Stage-B={t_total:.3}s | peak VRAM {:.1} MiB",
+                    gt.gpu_pack_ns as f64 / 1e9,
                     gt.commit_ns as f64 / 1e9,
                     gt.zerocheck_ns as f64 / 1e9,
                     gt.lincheck_ns as f64 / 1e9,
@@ -410,7 +528,7 @@ fn run_pipeline_v3(n: usize, use_gpu: bool, iters: usize) {
     }
 }
 
-fn run_pipeline_v2(n: usize, use_gpu: bool, iters: usize) {
+fn run_pipeline_v2(n: usize, use_gpu: bool, iters: usize, shape_cache: Option<PathBuf>) {
     let (nv_g, nv_v) = batch_nv_gv(n).expect("supported Wave-2 batch size (64..=65536)");
     println!(
         "protocol=v2 mode={} N={n} nv_G={nv_g} nv_V={nv_v} threads={} iters={iters}",
@@ -486,16 +604,53 @@ fn run_pipeline_v2(n: usize, use_gpu: bool, iters: usize) {
 
     let shape = {
         let t_sh = Instant::now();
-        let shape = StageBCompiledShape::compile_v2_from_catalog(
-            &tables,
-            &pp,
-            &matrices,
-            &prover.verifier_setup,
-            n,
-        );
+        let (shape, from_cache) = if let Some(ref p) = shape_cache {
+            if p.exists() {
+                match StageBCompiledShape::load_from_file(&tables, p, n) {
+                    Ok(sh) => (sh, true),
+                    Err(e) => {
+                        eprintln!(
+                            "[warn] shape cache {} unusable ({e}); recompiling fresh",
+                            p.display()
+                        );
+                        let sh = StageBCompiledShape::compile_v2_from_catalog(
+                            &tables,
+                            &pp,
+                            &matrices,
+                            &prover.verifier_setup,
+                            n,
+                        );
+                        let _ = sh.save_to_file(p);
+                        (sh, false)
+                    }
+                }
+            } else {
+                let sh = StageBCompiledShape::compile_v2_from_catalog(
+                    &tables,
+                    &pp,
+                    &matrices,
+                    &prover.verifier_setup,
+                    n,
+                );
+                let _ = sh.save_to_file(p);
+                (sh, false)
+            }
+        } else {
+            (
+                StageBCompiledShape::compile_v2_from_catalog(
+                    &tables,
+                    &pp,
+                    &matrices,
+                    &prover.verifier_setup,
+                    n,
+                ),
+                false,
+            )
+        };
         let g = &shape.geometry;
         println!(
-            "[one-time setup v2] Stage-B shape compiled in {:.3}s | dense_words={} ({:.2}M) dense_m={} committed_words={} copy_cells={} cap={} ops={}",
+            "[one-time setup v2] Stage-B shape {} in {:.3}s | dense_words={} ({:.2}M) dense_m={} committed_words={} copy_cells={} cap={} ops={}",
+            if from_cache { "loaded from cache" } else { "compiled" },
             t_sh.elapsed().as_secs_f64(),
             g.dense_words,
             g.dense_words as f64 / 1e6,
@@ -610,7 +765,8 @@ fn run_pipeline_v2(n: usize, use_gpu: bool, iters: usize) {
                 let t_prove = gt.prove_ns as f64 / 1e9;
                 let t_total = t_b.elapsed().as_secs_f64();
                 println!(
-                    "[iter {iter} stage-B v2 GPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s (commit={:.3}s zc={:.3}s lc={:.3}s wir={:.3}s open={:.3}s gpu_tot={:.3}s) | Stage-B={t_total:.3}s | peak VRAM {:.1} MiB",
+                    "[iter {iter} stage-B v2 GPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s (gpack={:.3}s commit={:.3}s zc={:.3}s lc={:.3}s wir={:.3}s open={:.3}s gpu_tot={:.3}s) | Stage-B={t_total:.3}s | peak VRAM {:.1} MiB",
+                    gt.gpu_pack_ns as f64 / 1e9,
                     gt.commit_ns as f64 / 1e9,
                     gt.zerocheck_ns as f64 / 1e9,
                     gt.lincheck_ns as f64 / 1e9,
@@ -920,7 +1076,8 @@ fn run_pipeline(n: usize, path: PathBuf, use_gpu: bool, iters: usize) {
                 let t_prove = gt.prove_ns as f64 / 1e9;
                 let t_total = t_b.elapsed().as_secs_f64();
                 println!(
-                    "[iter {iter} stage-B GPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s (commit={:.3}s zc={:.3}s lc={:.3}s wir={:.3}s open={:.3}s gpu_tot={:.3}s) | Stage-B={t_total:.3}s | peak VRAM {:.1} MiB",
+                    "[iter {iter} stage-B GPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s (gpack={:.3}s commit={:.3}s zc={:.3}s lc={:.3}s wir={:.3}s open={:.3}s gpu_tot={:.3}s) | Stage-B={t_total:.3}s | peak VRAM {:.1} MiB",
+                    gt.gpu_pack_ns as f64 / 1e9,
                     gt.commit_ns as f64 / 1e9,
                     gt.zerocheck_ns as f64 / 1e9,
                     gt.lincheck_ns as f64 / 1e9,

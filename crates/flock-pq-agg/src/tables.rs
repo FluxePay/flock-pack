@@ -32,6 +32,23 @@ pub const FP64_OFFSET: u64 = 59;
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
+pub const fn div_rem_fp64(rem: u128) -> (u128, u64) {
+    let hi = (rem >> 64) as u64;
+    let lo = rem as u64;
+    let s = (lo as u128) + (hi as u128) * (FP64_OFFSET as u128);
+    let s_hi = (s >> 64) as u64;
+    let s_lo = s as u64;
+    let r2 = (s_lo as u128) + (s_hi as u128) * (FP64_OFFSET as u128);
+    let q_tot = (hi as u128) + (s_hi as u128);
+    let p = FP64_MODULUS as u128;
+    if r2 >= p {
+        (q_tot + 1, (r2 - p) as u64)
+    } else {
+        (q_tot, r2 as u64)
+    }
+}
+
+#[inline(always)]
 pub const fn fp64_canonical(x: u64) -> u64 {
     if x >= FP64_MODULUS {
         x - FP64_MODULUS
@@ -809,16 +826,18 @@ impl GateProgram {
             }
         }
         let num_input_regs = next_reg as usize;
-        let mut free_regs: Vec<u32> = Vec::new();
-        let alloc_reg = |free: &mut Vec<u32>, next: &mut u32| -> u32 {
-            if let Some(r) = free.pop() {
-                r
-            } else {
-                let r = *next;
-                *next += 1;
-                r
-            }
-        };
+        let mut free_regs: std::collections::BinaryHeap<std::cmp::Reverse<u32>> =
+            std::collections::BinaryHeap::new();
+        let alloc_reg =
+            |free: &mut std::collections::BinaryHeap<std::cmp::Reverse<u32>>, next: &mut u32| -> u32 {
+                if let Some(std::cmp::Reverse(r)) = free.pop() {
+                    r
+                } else {
+                    let r = *next;
+                    *next += 1;
+                    r
+                }
+            };
 
         let mut wide_gates = Vec::with_capacity(num_gates);
         let mut reg_sources: Vec<u32> = Vec::with_capacity(raw_sources.len());
@@ -832,7 +851,7 @@ impl GateProgram {
                     let r = ssa_reg[i];
                     if last_use[i] == t {
                         ssa_reg[i] = NO_REG_WIDE;
-                        free_regs.push(r);
+                        free_regs.push(std::cmp::Reverse(r));
                     }
                     wide_gates.push(WideGate {
                         tag_and_dst: (TAG_INPUT << 30) | r,
@@ -853,7 +872,7 @@ impl GateProgram {
                         reg_sources.push(r);
                         if last_use[s as usize] == t {
                             ssa_reg[s as usize] = NO_REG_WIDE;
-                            free_regs.push(r);
+                            free_regs.push(std::cmp::Reverse(r));
                         }
                     }
                     let expr0_dst = if last_use[num_gates + e] > t {
@@ -891,7 +910,7 @@ impl GateProgram {
                         reg_sources.push(r);
                         if last_use[s as usize] == t {
                             ssa_reg[s as usize] = NO_REG_WIDE;
-                            free_regs.push(r);
+                            free_regs.push(std::cmp::Reverse(r));
                         }
                     }
                     let expr0_dst = if last_use[num_gates + e] > t {
@@ -913,7 +932,7 @@ impl GateProgram {
                         reg_sources.push(r);
                         if last_use[s as usize] == t {
                             ssa_reg[s as usize] = NO_REG_WIDE;
-                            free_regs.push(r);
+                            free_regs.push(std::cmp::Reverse(r));
                         }
                     }
                     let expr1_dst = if last_use[num_gates + e] > t {
@@ -952,7 +971,7 @@ impl GateProgram {
                         reg_sources.push(r);
                         if last_use[s as usize] == t {
                             ssa_reg[s as usize] = NO_REG_WIDE;
-                            free_regs.push(r);
+                            free_regs.push(std::cmp::Reverse(r));
                         }
                     }
                     let expr0_dst = if last_use[num_gates + e] > t {
@@ -2887,7 +2906,16 @@ impl Fp64SlotDotTable {
         acc_in: &[[u64; 2]; 2],
     ) -> ([u64; 4], [u64; 4], [[u64; 2]; 2]) {
         let bias = Self::compute_bias(w1, w2);
-        let p = FP64_MODULUS as u128;
+        Self::advice_with_bias(w, w1, w2, &bias, acc_in)
+    }
+
+    pub fn advice_with_bias(
+        w: &[u64; Self::M_WORDS],
+        w1: &[[u64; 2]; Self::M_WORDS],
+        w2: &[[u64; 2]; Self::M_WORDS],
+        bias: &[u64; 4],
+        acc_in: &[[u64; 2]; 2],
+    ) -> ([u64; 4], [u64; 4], [[u64; 2]; 2]) {
         let ws: [[u64; Self::M_WORDS]; 4] = [
             std::array::from_fn(|k| w1[k][0]),
             std::array::from_fn(|k| w1[k][1]),
@@ -2928,10 +2956,11 @@ impl Fp64SlotDotTable {
                 q_top += 1;
                 rem += (FP64_OFFSET as u128) << 64;
             }
-            let q = (q_top << 64) + (rem / p);
+            let (q_rem, r_rem) = div_rem_fp64(rem);
+            let q = (q_top << 64) + q_rem;
             q_lo[r] = q as u64;
             q_hi[r] = (q >> 64) as u64;
-            acc_out[r] = (rem % p) as u64;
+            acc_out[r] = r_rem;
         }
         (q_lo, q_hi, [[acc_out[0], acc_out[1]], [acc_out[2], acc_out[3]]])
     }
@@ -3060,29 +3089,37 @@ impl WeightCrtTable {
         }
     }
 
+    #[inline(always)]
     pub fn eval_crt_109(&self, x: u64) -> u128 {
         debug_assert!(x < FP64_MODULUS, "WeightCrtTable requires canonical x < p");
-        let mut out = 0u128;
-        let mut bit_off = 0u32;
-        for d in Fp64SlotDotTable::CRT_MERSENNE_D {
-            let m = (1u64 << d) - 1;
-            let res = if x == 0 {
-                0
-            } else {
-                let r = x % m;
-                if r == 0 { m } else { r }
-            };
-            out |= u128::from(res) << bit_off;
-            bit_off += d as u32;
+        #[inline(always)]
+        fn mod_m<const D: u32>(x: u64) -> u128 {
+            if x == 0 {
+                return 0;
+            }
+            let m = (1u64 << D) - 1;
+            let r = x % m;
+            u128::from(if r == 0 { m } else { r })
         }
-        for df in Fp64SlotDotTable::CRT_FERMAT_D {
-            let m = (1u64 << df) + 1;
-            let res = x % m;
-            out |= u128::from(res) << bit_off;
-            bit_off += (df + 1) as u32;
+        #[inline(always)]
+        fn mod_f<const DF: u32>(x: u64) -> u128 {
+            u128::from(x % ((1u64 << DF) + 1))
         }
-        debug_assert_eq!(bit_off, Fp64SlotDotTable::CRT_TOTAL_BITS as u32);
-        out
+        // Exact bit offsets matching CRT_MERSENNE_D = [5, 7, 9, 11, 13, 17] (62b)
+        // and CRT_FERMAT_D = [5, 6, 7, 8, 9, 11, 12] (65b), total = 127b.
+        mod_m::<5>(x)
+            | (mod_m::<7>(x) << 5)
+            | (mod_m::<9>(x) << 12)
+            | (mod_m::<11>(x) << 21)
+            | (mod_m::<13>(x) << 32)
+            | (mod_m::<17>(x) << 45)
+            | (mod_f::<5>(x) << 62)
+            | (mod_f::<6>(x) << 68)
+            | (mod_f::<7>(x) << 75)
+            | (mod_f::<8>(x) << 83)
+            | (mod_f::<9>(x) << 92)
+            | (mod_f::<11>(x) << 102)
+            | (mod_f::<12>(x) << 114)
     }
 
     pub fn eval_crt_109_table_ref(&self, x: u64) -> u128 {
@@ -6072,23 +6109,43 @@ impl FastBoolTernary64Table {
     }
 
     /// Computes exact `(q_u[0..4], acc_out[0..4])` for all 4 channels.
+    #[inline]
     pub fn advice(sel: &[F128; 4], weights: &[u64; 64], acc_in: &[u64; 4]) -> ([u8; 4], [u64; 4]) {
         let bytes = Self::unpack_sel_bytes(sel);
-        let p = FP64_MODULUS as i128;
+        const BIAS_P: u128 = (FastBoolTernary64Table::Q_BIAS as u128) * (FP64_MODULUS as u128);
+        let mut pos = [0u128; 4];
+        let mut neg = [0u128; 4];
+        for j in 0..64usize {
+            let b = bytes[j];
+            if b == 0 {
+                continue;
+            }
+            let w = weights[j];
+            let p0 = u64::from(b & 1);
+            let n0 = u64::from((b >> 1) & 1);
+            let p1 = u64::from((b >> 2) & 1);
+            let n1 = u64::from((b >> 3) & 1);
+            let p2 = u64::from((b >> 4) & 1);
+            let n2 = u64::from((b >> 5) & 1);
+            let p3 = u64::from((b >> 6) & 1);
+            let n3 = u64::from((b >> 7) & 1);
+            pos[0] += u128::from(w & 0u64.wrapping_sub(p0));
+            neg[0] += u128::from(w & 0u64.wrapping_sub(n0));
+            pos[1] += u128::from(w & 0u64.wrapping_sub(p1));
+            neg[1] += u128::from(w & 0u64.wrapping_sub(n1));
+            pos[2] += u128::from(w & 0u64.wrapping_sub(p2));
+            neg[2] += u128::from(w & 0u64.wrapping_sub(n2));
+            pos[3] += u128::from(w & 0u64.wrapping_sub(p3));
+            neg[3] += u128::from(w & 0u64.wrapping_sub(n3));
+        }
         let mut q_u = [0u8; 4];
         let mut out = [0u64; 4];
         for c in 0..4usize {
-            let mut sum = acc_in[c] as i128;
-            for j in 0..64usize {
-                let pair = (bytes[j] >> (2 * c)) & 3;
-                let coeff = (pair & 1) as i128 - ((pair >> 1) & 1) as i128;
-                sum += coeff * (weights[j] as i128);
-            }
-            let q = sum.div_euclid(p);
-            let r = sum.rem_euclid(p);
-            debug_assert!((-Self::Q_BIAS..=Self::Q_BIAS).contains(&q));
-            q_u[c] = (q + Self::Q_BIAS) as u8;
-            out[c] = r as u64;
+            let shifted = (acc_in[c] as u128) + BIAS_P + pos[c] - neg[c];
+            let (q, r) = div_rem_fp64(shifted);
+            debug_assert!(q <= (2 * Self::Q_BIAS) as u128);
+            q_u[c] = q as u8;
+            out[c] = r;
         }
         (q_u, out)
     }

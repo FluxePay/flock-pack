@@ -546,26 +546,28 @@ pub(crate) fn verify_stage_a_v2_statement_circuit(
                     *l = *l + *h;
                 }
             }
-            let mut acc = F128::ZERO;
-            for (rec, pub_i) in pubs.iter().enumerate() {
-                let pb = pub_i.to_bytes();
-                let er = eq[rec];
-                let mut loc = F128::ZERO;
-                for l in 0..lanes {
-                    let mut word = u64::from_le_bytes(
-                        pb[byte_off + l * 8..byte_off + (l + 1) * 8]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    while word != 0 {
-                        let b = word.trailing_zeros() as usize;
-                        loc = loc + ws[l * 64 + b];
-                        word &= word - 1;
+            use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+            pubs.par_iter()
+                .enumerate()
+                .map(|(rec, pub_i)| {
+                    let pb = pub_i.to_bytes();
+                    let er = eq[rec];
+                    let mut loc = F128::ZERO;
+                    for l in 0..lanes {
+                        let mut word = u64::from_le_bytes(
+                            pb[byte_off + l * 8..byte_off + (l + 1) * 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        while word != 0 {
+                            let b = word.trailing_zeros() as usize;
+                            loc = loc + ws[l * 64 + b];
+                            word &= word - 1;
+                        }
                     }
-                }
-                acc = acc + er * loc;
-            }
-            acc
+                    er * loc
+                })
+                .reduce(|| F128::ZERO, |a, b| a + b)
         };
 
     let mut r_b1_pub = Vec::new();
@@ -1890,26 +1892,28 @@ pub(crate) fn verify_stage_a_v3_statement_circuit(
                     *l = *l + *h;
                 }
             }
-            let mut acc = F128::ZERO;
-            for (rec, pub_i) in pubs.iter().enumerate() {
-                let pb = pub_i.to_bytes();
-                let er = eq[rec];
-                let mut loc = F128::ZERO;
-                for l in 0..lanes {
-                    let mut word = u64::from_le_bytes(
-                        pb[byte_off + l * 8..byte_off + (l + 1) * 8]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    while word != 0 {
-                        let b = word.trailing_zeros() as usize;
-                        loc = loc + ws[l * 64 + b];
-                        word &= word - 1;
+            use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
+            pubs.par_iter()
+                .enumerate()
+                .map(|(rec, pub_i)| {
+                    let pb = pub_i.to_bytes();
+                    let er = eq[rec];
+                    let mut loc = F128::ZERO;
+                    for l in 0..lanes {
+                        let mut word = u64::from_le_bytes(
+                            pb[byte_off + l * 8..byte_off + (l + 1) * 8]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        while word != 0 {
+                            let b = word.trailing_zeros() as usize;
+                            loc = loc + ws[l * 64 + b];
+                            word &= word - 1;
+                        }
                     }
-                }
-                acc = acc + er * loc;
-            }
-            acc
+                    er * loc
+                })
+                .reduce(|| F128::ZERO, |a, b| a + b)
         };
 
     let mut r_b1_pub = Vec::new();

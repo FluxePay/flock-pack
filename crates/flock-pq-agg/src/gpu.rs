@@ -29,20 +29,13 @@ use flock_cuda_ffi::union_ffi::{
     FlockUnionCtxConfig, FlockWiringDesc, UnionGpuContext,
 };
 use flock_field::F128;
-use rayon::prelude::{
-    IndexedParallelIterator, IntoParallelRefIterator, ParallelExtend, ParallelIterator,
-    ParallelSliceMut,
-};
+use rayon::prelude::{IntoParallelRefIterator, ParallelExtend, ParallelIterator};
 
 use crate::{
     backend::{PreparedStageB, STAGE_B_DOMAIN, StageBProofBundle, pcs_params, program_for_kind},
     circuit::{PqTables, PqTrace, TableKind},
-    tables::{
-        CompactGate, Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSub2Table, Fp64ModAddSubTable,
-        Fp64Mul2Table, Fp64PseudoMersenneMulTable, Fp64SlotDotTable, Fp64TailDotTable,
-        GateProgram, GolombStepTable, NO_REG_WIDE, ProgramTape, TernaryFsDeriveTable,
-        Word64CheckTable,
-    },
+    gpu_stage::stage_gpu_input_bits,
+    tables::{CompactGate, ProgramTape},
 };
 
 // Compile-time ABI guard ensuring `CompactGate` can be zero-copy cast to `FlockPackGate`.
@@ -82,6 +75,7 @@ pub struct StageBGpuTiming {
     pub lincheck_ns: u64,
     pub wiring_ns: u64,
     pub merged_open_ns: u64,
+    pub gpu_pack_ns: u64,
     pub gpu_total_ns: u64,
     pub peak_vram_bytes: u64,
 }
@@ -616,557 +610,6 @@ pub(crate) fn build_union_gpu_context_parts(
     Ok(ctx)
 }
 
-// ---------------------------------------------------------------------------
-// Per-row bit-packed GPU input staging (exact mirror of `backend::stage_rows_for_kind`)
-// ---------------------------------------------------------------------------
-
-#[inline(always)]
-fn stage_u64_bits(
-    program: &GateProgram,
-    gate_base: usize,
-    nbits: usize,
-    val: u64,
-    row_bits: &mut [u32],
-) {
-    let mut v = if nbits >= 64 {
-        val
-    } else if nbits == 0 {
-        return;
-    } else {
-        val & ((1u64 << nbits) - 1)
-    };
-    while v != 0 {
-        let b = v.trailing_zeros() as usize;
-        v &= v - 1;
-        let reg = program.input_regs[gate_base + b];
-        if reg != NO_REG_WIDE {
-            let r = reg as usize;
-            row_bits[r >> 5] |= 1u32 << (r & 31);
-        }
-    }
-}
-
-#[inline(always)]
-fn stage_u128_bits(
-    program: &GateProgram,
-    gate_base: usize,
-    nbits: usize,
-    val: u128,
-    row_bits: &mut [u32],
-) {
-    let lo_bits = nbits.min(64);
-    stage_u64_bits(program, gate_base, lo_bits, val as u64, row_bits);
-    if nbits > 64 {
-        stage_u64_bits(
-            program,
-            gate_base + 64,
-            nbits - 64,
-            (val >> 64) as u64,
-            row_bits,
-        );
-    }
-}
-
-#[inline(always)]
-fn stage_bytes_bits(
-    program: &GateProgram,
-    gate_base: usize,
-    bytes: &[u8],
-    row_bits: &mut [u32],
-) {
-    for (byte_idx, &byte) in bytes.iter().enumerate() {
-        let mut bmask = byte;
-        if bmask == 0 {
-            continue;
-        }
-        let base = gate_base + byte_idx * 8;
-        while bmask != 0 {
-            let b = bmask.trailing_zeros() as usize;
-            bmask &= bmask - 1;
-            let reg = program.input_regs[base + b];
-            if reg != NO_REG_WIDE {
-                let r = reg as usize;
-                row_bits[r >> 5] |= 1u32 << (r & 31);
-            }
-        }
-    }
-}
-
-/// Stage per-row bit-packed input registers (`n_t * prog.num_input_regs.div_ceil(32)` `u32`s)
-/// in parallel for direct GPU `GateProgram` execution (`gpu_pack.cuh`).
-///
-/// Sets `one_reg = prog.input_regs[one_gate]` and every input register bit for all 15 non-Blake3
-/// tables identically to `stage_const_one` + `stage_rows_for_kind` in `backend.rs`.
-fn stage_gpu_input_bits(
-    trace: &PqTrace,
-    kind: TableKind,
-    prog: &GateProgram,
-    one_gate: usize,
-    n_t: usize,
-    out_bits: &mut [u32],
-) {
-    let input_u32s = prog.num_input_regs.div_ceil(32);
-    assert_eq!(out_bits.len(), n_t * input_u32s);
-    if n_t == 0 || input_u32s == 0 {
-        return;
-    }
-
-    let one_reg = prog.input_regs[one_gate];
-    let chunk_rows = if n_t >= 2048 {
-        (n_t / (rayon::current_num_threads().max(1) * 4)).clamp(256, 4096)
-    } else {
-        n_t
-    };
-
-    out_bits
-        .par_chunks_mut(chunk_rows * input_u32s)
-        .enumerate()
-        .for_each(|(chunk_idx, chunk)| {
-            chunk.fill(0);
-            let row_base = chunk_idx * chunk_rows;
-            let rows_in_chunk = chunk.len() / input_u32s;
-
-            for local_row in 0..rows_in_chunk {
-                let global_row = row_base + local_row;
-                let row_bits = &mut chunk[local_row * input_u32s..(local_row + 1) * input_u32s];
-
-                if one_reg != NO_REG_WIDE {
-                    let r = one_reg as usize;
-                    row_bits[r >> 5] |= 1u32 << (r & 31);
-                }
-
-                match kind {
-                    TableKind::TernaryFsDerive => {
-                        let row = &trace.ternary_rows[global_row];
-                        stage_bytes_bits(prog, 0, &row.xof_bytes, row_bits);
-                        let mut xof100 = [0u8; 100];
-                        xof100.copy_from_slice(&row.xof_bytes[..100]);
-                        let trits = TernaryFsDeriveTable::derive_native(&xof100);
-                        let packed = TernaryFsDeriveTable::pack_trits_62(&trits);
-                        stage_u64_bits(prog, 7 * 128, 62, packed[0], row_bits);
-                        stage_u64_bits(prog, 7 * 128 + 64, 62, packed[1], row_bits);
-                        stage_u64_bits(prog, 8 * 128, 4, packed[2], row_bits);
-                    }
-                    TableKind::SlotPack62 => {
-                        let row = &trace.slot_pack_rows[global_row];
-                        stage_bytes_bits(prog, 0, &row.fs_preimage, row_bits);
-                        stage_u64_bits(prog, 28 * 128, 10, row.header, row_bits);
-                        let c_packed = TernaryFsDeriveTable::pack_trits_62(&row.c_trits);
-                        stage_u64_bits(prog, 29 * 128, 62, c_packed[0], row_bits);
-                        stage_u64_bits(prog, 29 * 128 + 64, 62, c_packed[1], row_bits);
-                        stage_u64_bits(prog, 30 * 128, 4, c_packed[2], row_bits);
-                        stage_bytes_bits(prog, 31 * 128, &row.z_digest, row_bits);
-                    }
-                    TableKind::Fp64SlotDot => {
-                        let row = &trace.slot_dot_rows[global_row];
-                        let pre = &trace.slot_dot_chunks[row.chunk as usize];
-                        let (q_lo, q_hi, acc_out) =
-                            Fp64SlotDotTable::advice(&row.w, &pre.w1, &pre.w2, &row.acc_in);
-                        for k in 0..Fp64SlotDotTable::M_WORDS {
-                            let wi = k / 2;
-                            let off = (k % 2) * 64;
-                            stage_u64_bits(prog, wi * 128 + off, 64, row.w[k], row_bits);
-                            for r in 0..4 {
-                                let w_idx =
-                                    Fp64SlotDotTable::WGT_CRT_START + r * Fp64SlotDotTable::M_WORDS + k;
-                                stage_u128_bits(
-                                    prog,
-                                    w_idx * 128,
-                                    Fp64SlotDotTable::CRT_TOTAL_BITS,
-                                    pre.wgt_crt[r / 2][k][r % 2],
-                                    row_bits,
-                                );
-                            }
-                            stage_u128_bits(
-                                prog,
-                                (Fp64SlotDotTable::WGT_MOD29_START + k) * 128,
-                                Fp64SlotDotTable::CRT_POW2_PACK_BITS,
-                                pre.wgt_mod29[k],
-                                row_bits,
-                            );
-                        }
-                        for idx in 0..2 {
-                            let bi = (Fp64SlotDotTable::ACC_IN_START + idx) * 128;
-                            let bo = (Fp64SlotDotTable::ACC_OUT_START + idx) * 128;
-                            stage_u64_bits(prog, bi, 64, row.acc_in[idx][0], row_bits);
-                            stage_u64_bits(prog, bi + 64, 64, row.acc_in[idx][1], row_bits);
-                            stage_u64_bits(prog, bo, 64, acc_out[idx][0], row_bits);
-                            stage_u64_bits(prog, bo + 64, 64, acc_out[idx][1], row_bits);
-                        }
-                        for r in 0..4 {
-                            stage_u128_bits(
-                                prog,
-                                (Fp64SlotDotTable::BIAS_CRT_START + r) * 128,
-                                Fp64SlotDotTable::CRT_TOTAL_BITS,
-                                pre.bias_crt[r],
-                                row_bits,
-                            );
-                        }
-                        stage_u128_bits(
-                            prog,
-                            Fp64SlotDotTable::BIAS_MOD29_WORD * 128,
-                            Fp64SlotDotTable::CRT_POW2_PACK_BITS,
-                            pre.bias_mod29,
-                            row_bits,
-                        );
-                        for r in 0..4 {
-                            let qbase = Fp64SlotDotTable::QUOTIENT_BIT
-                                + r * Fp64SlotDotTable::Q_BITS_PER_COORD;
-                            stage_u64_bits(prog, qbase, 64, q_lo[r], row_bits);
-                            stage_u64_bits(
-                                prog,
-                                qbase + 64,
-                                Fp64SlotDotTable::Q_BITS_PER_COORD - 64,
-                                q_hi[r],
-                                row_bits,
-                            );
-                        }
-                    }
-                    TableKind::Fp64TailDot => {
-                        let row = &trace.tail_dot_rows[global_row];
-                        let (q, acc_out) =
-                            Fp64TailDotTable::advice(row.w, &row.w1, &row.w2, &row.acc_in);
-                        let packed = Fp64TailDotTable::pack_tail_words(row.w);
-                        stage_u128_bits(prog, 0, 66, packed, row_bits);
-                        for t in 0..5 {
-                            let b1 = (Fp64TailDotTable::W1_START + t) * 128;
-                            let b2 = (Fp64TailDotTable::W2_START + t) * 128;
-                            stage_u64_bits(prog, b1, 64, row.w1[t][0], row_bits);
-                            stage_u64_bits(prog, b1 + 64, 64, row.w1[t][1], row_bits);
-                            stage_u64_bits(prog, b2, 64, row.w2[t][0], row_bits);
-                            stage_u64_bits(prog, b2 + 64, 64, row.w2[t][1], row_bits);
-                        }
-                        for coord in 0..2 {
-                            let bi = (Fp64TailDotTable::ACC_IN_START + coord) * 128;
-                            let bo = (Fp64TailDotTable::ACC_OUT_START + coord) * 128;
-                            stage_u64_bits(prog, bi, 64, row.acc_in[coord][0], row_bits);
-                            stage_u64_bits(prog, bi + 64, 64, row.acc_in[coord][1], row_bits);
-                            stage_u64_bits(prog, bo, 64, acc_out[coord][0], row_bits);
-                            stage_u64_bits(prog, bo + 64, 64, acc_out[coord][1], row_bits);
-                        }
-                        for r in 0..4 {
-                            stage_u64_bits(
-                                prog,
-                                Fp64TailDotTable::QUOTIENT_BIT
-                                    + r * Fp64TailDotTable::Q_BITS_PER_COORD,
-                                Fp64TailDotTable::Q_BITS_PER_COORD,
-                                q[r],
-                                row_bits,
-                            );
-                        }
-                    }
-                    TableKind::Fp64Ext2Fold => {
-                        let row = &trace.ext2_fold_rows[global_row];
-                        let (d, qd, q0, q1, c) =
-                            Fp64Ext2FoldTable::advice(row.a, row.b, row.r);
-                        stage_u64_bits(prog, 0, 64, row.a[0], row_bits);
-                        stage_u64_bits(prog, 64, 64, row.a[1], row_bits);
-                        stage_u64_bits(prog, 128, 64, row.b[0], row_bits);
-                        stage_u64_bits(prog, 192, 64, row.b[1], row_bits);
-                        stage_u64_bits(prog, 256, 64, row.r[0], row_bits);
-                        stage_u64_bits(prog, 320, 64, row.r[1], row_bits);
-                        stage_u64_bits(prog, 384, 64, c[0], row_bits);
-                        stage_u64_bits(prog, 448, 64, c[1], row_bits);
-                        stage_u64_bits(prog, Fp64Ext2FoldTable::D0_BIT, 64, d[0], row_bits);
-                        stage_u64_bits(prog, Fp64Ext2FoldTable::D1_BIT, 64, d[1], row_bits);
-                        stage_u64_bits(
-                            prog,
-                            Fp64Ext2FoldTable::QD0_BIT,
-                            1,
-                            u64::from(qd[0]),
-                            row_bits,
-                        );
-                        stage_u64_bits(
-                            prog,
-                            Fp64Ext2FoldTable::QD1_BIT,
-                            1,
-                            u64::from(qd[1]),
-                            row_bits,
-                        );
-                        stage_u128_bits(prog, Fp64Ext2FoldTable::Q0_BIT, 66, q0, row_bits);
-                        stage_u128_bits(prog, Fp64Ext2FoldTable::Q1_BIT, 65, q1, row_bits);
-                    }
-                    TableKind::Fp64Ext2Mul => {
-                        let row = &trace.ext2_mul_rows[global_row];
-                        let (q0, q1, c0, c1) =
-                            Fp64Ext2MulTable::advice(row.a0, row.a1, row.b0, row.b1);
-                        stage_u64_bits(prog, 0, 64, row.a0, row_bits);
-                        stage_u64_bits(prog, 128, 64, row.a1, row_bits);
-                        stage_u64_bits(prog, 256, 64, row.b0, row_bits);
-                        stage_u64_bits(prog, 384, 64, row.b1, row_bits);
-                        stage_u64_bits(prog, 512, 64, c0, row_bits);
-                        stage_u64_bits(prog, 640, 64, c1, row_bits);
-                        stage_u128_bits(prog, Fp64Ext2MulTable::Q0_BIT, 66, q0, row_bits);
-                        stage_u128_bits(prog, Fp64Ext2MulTable::Q1_BIT, 65, q1, row_bits);
-                    }
-                    TableKind::WeightCrt => {
-                        let row = &trace.weight_crt_rows[global_row];
-                        stage_u64_bits(prog, 0, 64, row.x, row_bits);
-                    }
-                    TableKind::Pack4x29 => {
-                        let row = &trace.pack_4x29_rows[global_row];
-                        for r in 0..4 {
-                            stage_u64_bits(prog, r * 128, 64, row.v[r], row_bits);
-                        }
-                    }
-                    TableKind::Fp64PseudoMersenneMul => {
-                        let row = &trace.mul_rows[global_row];
-                        let (q, c) = Fp64PseudoMersenneMulTable::advice(row.a, row.b);
-                        stage_u64_bits(prog, 0, 64, row.a, row_bits);
-                        stage_u64_bits(prog, 128, 64, row.b, row_bits);
-                        stage_u64_bits(prog, 256, 64, c, row_bits);
-                        stage_u64_bits(
-                            prog,
-                            Fp64PseudoMersenneMulTable::QUOTIENT_BIT,
-                            64,
-                            q,
-                            row_bits,
-                        );
-                    }
-                    TableKind::Fp64Mul2 => {
-                        let row = &trace.mul2_rows[global_row];
-                        let (q0, c0) = Fp64PseudoMersenneMulTable::advice(row.a0, row.b0);
-                        let (q1, c1) = Fp64PseudoMersenneMulTable::advice(row.a1, row.b1);
-                        stage_u64_bits(prog, 0, 64, row.a0, row_bits);
-                        stage_u64_bits(prog, 128, 64, row.b0, row_bits);
-                        stage_u64_bits(prog, 256, 64, row.a1, row_bits);
-                        stage_u64_bits(prog, 384, 64, row.b1, row_bits);
-                        stage_u64_bits(prog, 512, 64, c0, row_bits);
-                        stage_u64_bits(prog, 640, 64, c1, row_bits);
-                        stage_u64_bits(prog, Fp64Mul2Table::QUOTIENT0_BIT, 64, q0, row_bits);
-                        stage_u64_bits(prog, Fp64Mul2Table::QUOTIENT1_BIT, 64, q1, row_bits);
-                    }
-                    TableKind::Fp64ModAddSub => {
-                        let row = &trace.add_sub_rows[global_row];
-                        let (q, c) = Fp64ModAddSubTable::advice(row.a, row.b, row.is_sub);
-                        stage_u64_bits(prog, 0, 64, row.a, row_bits);
-                        stage_u64_bits(prog, 128, 64, row.b, row_bits);
-                        stage_u64_bits(prog, 256, 1, u64::from(row.is_sub), row_bits);
-                        stage_u64_bits(prog, 384, 64, c, row_bits);
-                        stage_u64_bits(prog, Fp64ModAddSubTable::QUOTIENT_BIT, 1, q, row_bits);
-                    }
-                    TableKind::Fp64ModAddSub2 => {
-                        let row = &trace.add_sub2_rows[global_row];
-                        let (q0, c0) = Fp64ModAddSubTable::advice(row.a0, row.b0, row.is_sub0);
-                        let (q1, c1) = Fp64ModAddSubTable::advice(row.a1, row.b1, row.is_sub1);
-                        let flags = u64::from(row.is_sub0) | (u64::from(row.is_sub1) << 1);
-                        stage_u64_bits(prog, 0, 64, row.a0, row_bits);
-                        stage_u64_bits(prog, 128, 64, row.b0, row_bits);
-                        stage_u64_bits(prog, 256, 64, row.a1, row_bits);
-                        stage_u64_bits(prog, 384, 64, row.b1, row_bits);
-                        stage_u64_bits(prog, 512, 2, flags, row_bits);
-                        stage_u64_bits(prog, 640, 64, c0, row_bits);
-                        stage_u64_bits(prog, 768, 64, c1, row_bits);
-                        stage_u64_bits(prog, Fp64ModAddSub2Table::QUOTIENT0_BIT, 1, q0, row_bits);
-                        stage_u64_bits(prog, Fp64ModAddSub2Table::QUOTIENT1_BIT, 1, q1, row_bits);
-                    }
-                    TableKind::KeccakF1600 => {
-                        let row = &trace.keccak_rows[global_row];
-                        for st_lane in 0..25 {
-                            let w = st_lane / 2;
-                            let off = (st_lane % 2) * 64;
-                            stage_u64_bits(
-                                prog,
-                                w * 128 + off,
-                                64,
-                                row.state_in[st_lane],
-                                row_bits,
-                            );
-                        }
-                    }
-                    TableKind::Word64Xor => {
-                        let row = &trace.xor_rows[global_row];
-                        stage_u64_bits(prog, 0, 64, row.x.lo, row_bits);
-                        stage_u64_bits(prog, 64, 64, row.x.hi, row_bits);
-                        stage_u64_bits(prog, 128, 64, row.y.lo, row_bits);
-                        stage_u64_bits(prog, 192, 64, row.y.hi, row_bits);
-                    }
-                    TableKind::PairPack64 => {
-                        let row = &trace.pair_pack_rows[global_row];
-                        stage_u64_bits(prog, 0, 64, row.a, row_bits);
-                        stage_u64_bits(prog, 128, 64, row.b, row_bits);
-                    }
-                    TableKind::Word64Check => {
-                        let row = &trace.word_check_rows[global_row];
-                        let (canon, is_canon) = Word64CheckTable::advice(row.val);
-                        stage_u64_bits(prog, 0, 64, row.val, row_bits);
-                        stage_u64_bits(prog, 64, 64, row.mask, row_bits);
-                        stage_u64_bits(prog, 128, 64, row.flags, row_bits);
-                        stage_u64_bits(prog, 256, 64, canon, row_bits);
-                        stage_u64_bits(prog, 320, 64, is_canon, row_bits);
-                    }
-                    TableKind::GolombStep => {
-                        let row = &trace.golomb_step_rows[global_row];
-                        let st_in = GolombStepTable::pack_state_in(
-                            row.bit_pos,
-                            row.q_acc,
-                            row.is_active,
-                        );
-                        let (z_fp64, acc_l2_out, st_out) = GolombStepTable::advice(
-                            row.w0,
-                            row.w1,
-                            row.bit_pos,
-                            row.q_acc,
-                            row.is_active,
-                            row.acc_l2_in,
-                        );
-                        let bit_pos_out = (st_out & 63) as u8;
-                        let q_acc_out = ((st_out >> 6) & 0xff) as u8;
-                        let is_cont_out = ((st_out >> 15) & 1) != 0;
-                        let word_adv = ((st_out >> 17) & 1) != 0;
-                        let (next_st_in, chain_flags) = GolombStepTable::pack_chain_out(
-                            bit_pos_out,
-                            q_acc_out,
-                            row.is_active,
-                            word_adv,
-                            is_cont_out,
-                        );
-                        stage_u64_bits(prog, 0, 64, row.w0, row_bits);
-                        stage_u64_bits(prog, 64, 64, row.w1, row_bits);
-                        stage_u64_bits(prog, 128, 64, st_in, row_bits);
-                        stage_u64_bits(prog, 192, 64, row.acc_l2_in, row_bits);
-                        stage_u64_bits(prog, 256, 64, z_fp64, row_bits);
-                        stage_u64_bits(prog, 320, 64, acc_l2_out, row_bits);
-                        stage_u64_bits(prog, 384, 64, st_out, row_bits);
-                        stage_u64_bits(prog, 512, 64, next_st_in, row_bits);
-                        stage_u64_bits(prog, 576, 64, chain_flags, row_bits);
-                    }
-                    TableKind::Select256 => {
-                        let row = &trace.select256_rows[global_row];
-                        let o0 = if row.cond { row.a0 } else { row.b0 };
-                        let o1 = if row.cond { row.a1 } else { row.b1 };
-                        stage_u64_bits(prog, 0, 1, u64::from(row.cond), row_bits);
-                        stage_u64_bits(prog, 128, 64, row.a0.lo, row_bits);
-                        stage_u64_bits(prog, 192, 64, row.a0.hi, row_bits);
-                        stage_u64_bits(prog, 256, 64, row.a1.lo, row_bits);
-                        stage_u64_bits(prog, 320, 64, row.a1.hi, row_bits);
-                        stage_u64_bits(prog, 384, 64, row.b0.lo, row_bits);
-                        stage_u64_bits(prog, 448, 64, row.b0.hi, row_bits);
-                        stage_u64_bits(prog, 512, 64, row.b1.lo, row_bits);
-                        stage_u64_bits(prog, 576, 64, row.b1.hi, row_bits);
-                        stage_u64_bits(prog, 640, 64, o0.lo, row_bits);
-                        stage_u64_bits(prog, 704, 64, o0.hi, row_bits);
-                        stage_u64_bits(prog, 768, 64, o1.lo, row_bits);
-                        stage_u64_bits(prog, 832, 64, o1.hi, row_bits);
-                    }
-                    TableKind::SparseToDense64 => {
-                        let row = &trace.sparse_to_dense64_rows[global_row];
-                        let (dense, sel) = crate::tables::SparseToDense64Table::advice_with_sel(
-                            row.pos_u64,
-                            row.signs,
-                            row.active_mask,
-                            row.pm2_mask,
-                            row.block_idx,
-                        );
-                        for chunk in 0..8usize {
-                            let base = (chunk / 2) * 128 + (chunk % 2) * 64;
-                            stage_u64_bits(prog, base, 48, row.pos_u64[chunk], row_bits);
-                        }
-                        stage_u64_bits(prog, 4 * 128, 48, row.signs, row_bits);
-                        stage_u64_bits(prog, 4 * 128 + 64, 48, row.active_mask, row_bits);
-                        stage_u64_bits(prog, 5 * 128, 48, row.pm2_mask, row_bits);
-                        stage_u64_bits(prog, 5 * 128 + 64, 2, u64::from(row.block_idx), row_bits);
-                        for j in 0..64usize {
-                            let base =
-                                (crate::tables::SparseToDense64Table::OUT_WORD_START + j) * 128;
-                            stage_u64_bits(prog, base, 64, dense[j], row_bits);
-                        }
-                        for w in 0..4usize {
-                            let base =
-                                (crate::tables::SparseToDense64Table::SEL_WORD_START + w) * 128;
-                            stage_u64_bits(prog, base, 64, sel[w].lo, row_bits);
-                            stage_u64_bits(prog, base + 64, 64, sel[w].hi, row_bits);
-                        }
-                    }
-                    TableKind::F128TowerMul => {
-                        let row = &trace.f128_tower_mul_rows[global_row];
-                        stage_u64_bits(prog, 0, 64, row.a.lo, row_bits);
-                        stage_u64_bits(prog, 64, 64, row.a.hi, row_bits);
-                        stage_u64_bits(prog, 128, 64, row.b.lo, row_bits);
-                        stage_u64_bits(prog, 192, 64, row.b.hi, row_bits);
-                        stage_u64_bits(prog, 256, 64, row.c.lo, row_bits);
-                        stage_u64_bits(prog, 320, 64, row.c.hi, row_bits);
-                    }
-                    TableKind::F128LiftEval => {
-                        use crate::tables::F128LiftEvalTable;
-                        let row = &trace.f128_lift_eval_rows[global_row];
-                        let xi_pows = &trace.f128_lift_eval_precomps[row.precomp as usize].xi_pows;
-                        let (q, out) = F128LiftEvalTable::advice(row.e, xi_pows);
-                        stage_u64_bits(prog, 0, 64, row.e.lo, row_bits);
-                        stage_u64_bits(prog, 64, 64, row.e.hi, row_bits);
-                        for idx in 0..128 {
-                            let base = (F128LiftEvalTable::XI_POW_START + idx) * 128;
-                            stage_u64_bits(prog, base, 64, xi_pows[idx][0], row_bits);
-                            stage_u64_bits(prog, base + 64, 64, xi_pows[idx][1], row_bits);
-                        }
-                        let out_base = F128LiftEvalTable::OUT_WORD * 128;
-                        stage_u64_bits(prog, out_base, 64, out[0], row_bits);
-                        stage_u64_bits(prog, out_base + 64, 64, out[1], row_bits);
-                        for coord in 0..2 {
-                            let q_base = F128LiftEvalTable::QUOTIENT_BIT
-                                + coord * F128LiftEvalTable::Q_BITS_PER_COORD;
-                            stage_u64_bits(
-                                prog,
-                                q_base,
-                                F128LiftEvalTable::Q_BITS_PER_COORD,
-                                u64::from(q[coord]),
-                                row_bits,
-                            );
-                        }
-                    }
-                    TableKind::LiftCoeffCheck32 => {
-                        use crate::tables::LiftCoeffCheck32Table;
-                        let row = &trace.lift_coeff_check32_rows[global_row];
-                        for j in 0..LiftCoeffCheck32Table::NUM_COEFFS {
-                            stage_u64_bits(prog, j * 128, 64, row.coeffs[j], row_bits);
-                        }
-                    }
-                    TableKind::FastBoolTernary64 => {
-                        use crate::tables::FastBoolTernary64Table;
-                        let row = &trace.fast_bool_ternary64_rows[global_row];
-                        let weights = &trace.fast_bool_ternary64_weights[row.weights_idx as usize];
-                        let (q_u, acc_out) =
-                            FastBoolTernary64Table::advice(&row.sel, weights, &row.acc_in);
-                        for i in 0..4 {
-                            let base = (FastBoolTernary64Table::SEL_START + i) * 128;
-                            stage_u64_bits(prog, base, 64, row.sel[i].lo, row_bits);
-                            stage_u64_bits(prog, base + 64, 64, row.sel[i].hi, row_bits);
-                        }
-                        for j in 0..64 {
-                            let base = (FastBoolTernary64Table::WEIGHTS_START + j / 2) * 128
-                                + (j % 2) * 64;
-                            stage_u64_bits(prog, base, 64, weights[j], row_bits);
-                        }
-                        for c in 0..4 {
-                            let in_base = (FastBoolTernary64Table::ACC_IN_START + c / 2) * 128
-                                + (c % 2) * 64;
-                            let out_base = (FastBoolTernary64Table::ACC_OUT_START + c / 2) * 128
-                                + (c % 2) * 64;
-                            let q_base = FastBoolTernary64Table::QUOTIENT_BIT
-                                + c * FastBoolTernary64Table::Q_BITS_PER_CHAN;
-                            stage_u64_bits(prog, in_base, 64, row.acc_in[c], row_bits);
-                            stage_u64_bits(prog, out_base, 64, acc_out[c], row_bits);
-                            stage_u64_bits(
-                                prog,
-                                q_base,
-                                FastBoolTernary64Table::Q_BITS_PER_CHAN,
-                                u64::from(q_u[c]),
-                                row_bits,
-                            );
-                        }
-                    }
-                    TableKind::FactLookup256 => {
-                        let x = trace.fact_lookup256_rows[global_row];
-                        stage_u64_bits(prog, 0, 8, u64::from(x), row_bits);
-                    }
-                    TableKind::Blake3 => {
-                        unreachable!("Blake3 uses FlockGpuPackMode::Blake3Gpu")
-                    }
-                }
-            }
-        });
-}
-
 /// Reusable Stage-B GPU proving session holding a compiled `UnionGpuContext` and pre-allocated
 /// host staging buffers so repeated per-batch proves incur zero `ctx_create` and zero host
 /// buffer reallocations.
@@ -1178,7 +621,6 @@ pub struct StageBGpuSession {
     dense_slots: Vec<flock_core::union::BooleanDenseSlot>,
     geometry: crate::circuit::GeometryReport,
     ctx_create_ns: u128,
-    gpu_input_bufs: Vec<Vec<u32>>,
     b3_input_bufs: Vec<Vec<FlockBlake3Input>>,
     host_z_bufs: Vec<Vec<F128>>,
     host_a_bufs: Vec<Vec<F128>>,
@@ -1217,7 +659,6 @@ impl StageBGpuSession {
             dense_slots,
             geometry: shape.geometry.clone(),
             ctx_create_ns,
-            gpu_input_bufs: vec![Vec::new(); nb],
             b3_input_bufs: vec![Vec::new(); nb],
             host_z_bufs: vec![Vec::new(); nb],
             host_a_bufs: vec![Vec::new(); nb],
@@ -1243,7 +684,6 @@ impl StageBGpuSession {
             dense_slots,
             geometry: prepared.geometry.clone(),
             ctx_create_ns,
-            gpu_input_bufs: vec![Vec::new(); nb],
             b3_input_bufs: vec![Vec::new(); nb],
             host_z_bufs: vec![Vec::new(); nb],
             host_a_bufs: vec![Vec::new(); nb],
@@ -1296,6 +736,9 @@ impl StageBGpuSession {
             let pack_t0 = Instant::now();
             let nb = self.order.len();
             let mut modes: Vec<FlockGpuPackMode> = vec![FlockGpuPackMode::Skip; nb];
+            let mut gpu_offs: Vec<usize> = vec![0usize; nb];
+            let mut gpu_lens: Vec<usize> = vec![0usize; nb];
+            let mut total_in_u32s: usize = 0;
 
             for (t_idx, (&kind, slot)) in self.order.iter().zip(self.dense_slots.iter()).enumerate()
             {
@@ -1321,7 +764,7 @@ impl StageBGpuSession {
                     continue;
                 }
 
-                let (prog, one_gate, gates_len) = program_for_kind(tables, kind);
+                let (prog, _one_gate, gates_len) = program_for_kind(tables, kind);
                 let can_gpu = matches!(prog.tape, ProgramTape::Compact { .. })
                     && gates_len > 0
                     && prog.num_regs > 0
@@ -1329,10 +772,10 @@ impl StageBGpuSession {
 
                 if can_gpu {
                     let input_u32s = prog.num_input_regs.div_ceil(32);
-                    let total_u32s = n_t * input_u32s;
-                    let buf = &mut self.gpu_input_bufs[t_idx];
-                    buf.resize(total_u32s, 0);
-                    stage_gpu_input_bits(trace, kind, prog, one_gate, n_t, buf);
+                    let len_u32s = n_t * input_u32s;
+                    gpu_offs[t_idx] = total_in_u32s;
+                    gpu_lens[t_idx] = len_u32s;
+                    total_in_u32s += (len_u32s + 3) & !3;
                     modes[t_idx] = FlockGpuPackMode::Gpu;
                 } else {
                     return Err(format!(
@@ -1340,6 +783,31 @@ impl StageBGpuSession {
                         kind.name(),
                         prog.num_regs
                     ));
+                }
+            }
+
+            // Acquire context-owned cached pinned DMA staging buffer so `stage_gpu_input_bits`
+            // writes directly into pinned memory with zero intermediate `Vec<u32>` or `memcpy`.
+            let staging_base: *mut u32 = if total_in_u32s > 0 {
+                // SAFETY: Pointer stays valid until a larger `pack_staging_ptr` call or context drop.
+                unsafe { self.ctx.pack_staging_ptr(total_in_u32s) }.map_err(|e| e.to_string())?
+            } else {
+                core::ptr::null_mut()
+            };
+
+            if total_in_u32s > 0 {
+                // SAFETY: `staging_base` owns at least `total_in_u32s` contiguous `u32` words
+                // and no GPU DMA reads it until `prove_gpu_pack` is invoked below.
+                let staging = unsafe { core::slice::from_raw_parts_mut(staging_base, total_in_u32s) };
+                for (t_idx, &kind) in self.order.iter().enumerate() {
+                    if modes[t_idx] != FlockGpuPackMode::Gpu {
+                        continue;
+                    }
+                    let n_t = self.counts[t_idx];
+                    let off = gpu_offs[t_idx];
+                    let len = gpu_lens[t_idx];
+                    let (prog, one_gate, _) = program_for_kind(tables, kind);
+                    stage_gpu_input_bits(trace, kind, prog, one_gate, n_t, &mut staging[off..off + len]);
                 }
             }
 
@@ -1358,13 +826,18 @@ impl StageBGpuSession {
                         });
                     }
                     FlockGpuPackMode::Gpu => {
-                        let buf = &self.gpu_input_bufs[t_idx];
+                        let ptr = if gpu_lens[t_idx] > 0 {
+                            // SAFETY: `gpu_offs[t_idx] + gpu_lens[t_idx] <= total_in_u32s`.
+                            unsafe { staging_base.add(gpu_offs[t_idx]) }.cast()
+                        } else {
+                            core::ptr::null()
+                        };
                         table_inputs.push(FlockGpuPackTableInput {
                             mode: FlockGpuPackMode::Gpu as u32,
                             _pad0: 0,
                             dense_word_start: slot.dense_word_start as u64,
-                            len: buf.len() as u64,
-                            data: buf.as_ptr().cast(),
+                            len: gpu_lens[t_idx] as u64,
+                            data: ptr,
                             a_data: core::ptr::null(),
                             b_data: core::ptr::null(),
                         });
@@ -1400,8 +873,8 @@ impl StageBGpuSession {
             let pack_ns = pack_t0.elapsed().as_nanos();
 
             let prove_t0 = Instant::now();
-            // SAFETY: All backing buffers (`gpu_input_bufs`, `b3_input_bufs`, `host_{z,a,b}_bufs`,
-            // `public_ffi`) remain alive and immutable for the entire duration of `prove_gpu_pack`.
+            // SAFETY: All backing buffers (`h_pinned_pack` via `staging_base`, `b3_input_bufs`,
+            // `host_{z,a,b}_bufs`, `public_ffi`) remain alive and unmodified during `prove_gpu_pack`.
             let out = unsafe {
                 self.ctx
                     .prove_gpu_pack(&table_inputs, self.dense_words as u64, &public_ffi)
@@ -1420,6 +893,7 @@ impl StageBGpuSession {
             lincheck_ns: out.lincheck_ns(),
             wiring_ns: out.wiring_ns(),
             merged_open_ns: out.merged_open_ns(),
+            gpu_pack_ns: out.gpu_pack_ns(),
             gpu_total_ns: out.total_ns(),
             peak_vram_bytes: out.peak_vram_bytes(),
         };

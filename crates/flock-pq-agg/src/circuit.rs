@@ -2,6 +2,55 @@
 //! typed-table graph, and `geometry.json` telemetry.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_ne_bytes(c.try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct BuildFxHasher;
+
+impl BuildHasher for BuildFxHasher {
+    type Hasher = FxHasher;
+    #[inline(always)]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+const CONST_CACHE_SHARDS: usize = 64;
+
+#[inline(always)]
+fn const_cache_shard(v: F128) -> usize {
+    let h = (v.lo ^ v.hi.rotate_left(17)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    ((h >> 58) as usize) & (CONST_CACHE_SHARDS - 1)
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildFxHasher>;
 
 use flock_core::{
     circuit::{Cell, Circuit},
@@ -732,10 +781,11 @@ pub(crate) struct TraceBuilder<'a> {
     pub(crate) violations: usize,
     pub(crate) first_violation: Option<String>,
     profile_last: [usize; NUM_TABLE_KINDS],
+    profile_t: Option<std::time::Instant>,
     pub(crate) wires: Vec<WireEntry>,
     uf_parent: Vec<u32>,
-    const_cache: HashMap<F128, WireId>,
-    sink_const_cache: HashMap<F128, WireId>,
+    const_cache: Box<[FastHashMap<F128, WireId>; CONST_CACHE_SHARDS]>,
+    sink_const_cache: FastHashMap<F128, WireId>,
     is_shared_const: Vec<bool>,
     fixed_public: Vec<Option<F128>>,
     public_values: Vec<F128>,
@@ -791,10 +841,13 @@ impl<'a> TraceBuilder<'a> {
             violations: 0,
             first_violation: None,
             profile_last: [0; NUM_TABLE_KINDS],
+            profile_t: std::env::var_os("PQ_PROFILE").map(|_| std::time::Instant::now()),
             wires: Vec::new(),
             uf_parent: Vec::new(),
-            const_cache: HashMap::new(),
-            sink_const_cache: HashMap::new(),
+            const_cache: Box::new(std::array::from_fn(|_| {
+                FastHashMap::with_hasher(BuildFxHasher)
+            })),
+            sink_const_cache: FastHashMap::with_hasher(BuildFxHasher),
             is_shared_const: Vec::new(),
             fixed_public: Vec::new(),
             public_values: Vec::new(),
@@ -864,21 +917,121 @@ impl<'a> TraceBuilder<'a> {
     }
 
     pub(crate) fn pub_const(&mut self, val: F128) -> WireId {
-        if let Some(&w) = self.const_cache.get(&val) {
-            return w;
+        use std::collections::hash_map::Entry;
+        let shard = const_cache_shard(val);
+        match self.const_cache[shard].entry(val) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(v) => {
+                let pub_idx = self.public_values.len() as u32;
+                self.fixed_public.push(Some(val));
+                self.public_values.push(val);
+                let id = self.wires.len() as u32;
+                let mut cells = Vec::new();
+                if self.record_wiring {
+                    cells.push(CellRef::Public { idx: pub_idx });
+                    self.uf_parent.push(id);
+                }
+                self.wires.push(WireEntry { val, cells });
+                self.is_shared_const.push(true);
+                let w = WireId(id);
+                v.insert(w);
+                w
+            }
         }
-        let pub_idx = self.public_values.len() as u32;
-        self.fixed_public.push(Some(val));
-        self.public_values.push(val);
-        let w = self.new_wire(val);
-        if self.record_wiring {
-            self.wires[w.0 as usize]
-                .cells
-                .push(CellRef::Public { idx: pub_idx });
+    }
+
+    /// Batch-registers `vals` as `pub_const`s in exact first-occurrence order when `!record_wiring`,
+    /// using parallel 64-shard dedup & insertion across all CPU cores while preserving 100%
+    /// bit-exact `public_values`, `fixed_public`, `wires`, and `const_cache` state!
+    pub(crate) fn pub_const_batch_ignore_wires(&mut self, vals: &[F128]) {
+        use rayon::prelude::{
+            IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator,
+            IntoParallelRefMutIterator, ParallelIterator, ParallelSlice,
+        };
+        if vals.len() < 4096 || self.record_wiring {
+            for &v in vals {
+                let _ = self.pub_const(v);
+            }
+            return;
         }
-        self.is_shared_const[w.0 as usize] = true;
-        self.const_cache.insert(val, w);
-        w
+        let n = vals.len();
+        // 1. Parallel chunked bucketing of `(idx, val)` into 64 shards (preserves ascending `idx`).
+        let chunk_sz = (n / (rayon::current_num_threads().max(1) * 2)).clamp(4096, 65536);
+        let chunk_buckets: Vec<Vec<Vec<(u32, F128)>>> = vals
+            .par_chunks(chunk_sz)
+            .enumerate()
+            .map(|(ci, ch)| {
+                let base = ci * chunk_sz;
+                let mut local: Vec<Vec<(u32, F128)>> = (0..CONST_CACHE_SHARDS)
+                    .map(|_| Vec::with_capacity(ch.len() / CONST_CACHE_SHARDS + 16))
+                    .collect();
+                for (off, &v) in ch.iter().enumerate() {
+                    local[const_cache_shard(v)].push(((base + off) as u32, v));
+                }
+                local
+            })
+            .collect();
+        // 2. Parallel per-shard membership + intra-batch dedup (read-only against `const_cache[s]`).
+        let mut is_new = vec![0u8; n];
+        let shard_new_lists: Vec<Vec<(u32, F128)>> = (0..CONST_CACHE_SHARDS)
+            .into_par_iter()
+            .map(|s| {
+                let existing = &self.const_cache[s];
+                let est: usize = chunk_buckets.iter().map(|cb| cb[s].len()).sum();
+                let mut seen: FastHashMap<F128, ()> =
+                    FastHashMap::with_capacity_and_hasher(est.min(65536), BuildFxHasher);
+                let mut newly = Vec::new();
+                for cb in &chunk_buckets {
+                    for &(idx, v) in &cb[s] {
+                        if !existing.contains_key(&v) && seen.insert(v, ()).is_none() {
+                            newly.push((idx, v));
+                        }
+                    }
+                }
+                newly
+            })
+            .collect();
+        let total_new: usize = shard_new_lists.iter().map(Vec::len).sum();
+        if total_new == 0 {
+            return;
+        }
+        for newly in &shard_new_lists {
+            for &(idx, _) in newly {
+                is_new[idx as usize] = 1;
+            }
+        }
+        // 3. Linear sequential allocation in exact first-occurrence order (100% cache-prefetchable).
+        self.fixed_public.reserve(total_new);
+        self.public_values.reserve(total_new);
+        self.wires.reserve(total_new);
+        self.is_shared_const.reserve(total_new);
+        let mut assigned_wire = vec![0u32; n];
+        for (idx, &flag) in is_new.iter().enumerate() {
+            if flag != 0 {
+                let v = vals[idx];
+                self.fixed_public.push(Some(v));
+                self.public_values.push(v);
+                let id = self.wires.len() as u32;
+                self.wires.push(WireEntry {
+                    val: v,
+                    cells: Vec::new(),
+                });
+                self.is_shared_const.push(true);
+                assigned_wire[idx] = id;
+            }
+        }
+        // 4. Parallel per-shard insertion of `(val, WireId)` into `const_cache[s]`.
+        self.const_cache
+            .par_iter_mut()
+            .zip(shard_new_lists.par_iter())
+            .for_each(|(map, newly)| {
+                if !newly.is_empty() {
+                    map.reserve(newly.len());
+                    for &(idx, v) in newly {
+                        map.insert(v, WireId(assigned_wire[idx as usize]));
+                    }
+                }
+            });
     }
 
     fn sink_const(&mut self, val: F128) -> WireId {
@@ -1781,6 +1934,11 @@ impl<'a> TraceBuilder<'a> {
         if !*ENABLED.get_or_init(|| std::env::var_os("PQ_PROFILE").is_some()) {
             return;
         }
+        let dt_ms = if let Some(ref mut t) = self.profile_t {
+            t.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
         static BITS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
         let bits = BITS.get_or_init(|| {
             PqTables::new()
@@ -1802,8 +1960,15 @@ impl<'a> TraceBuilder<'a> {
         }
         parts.sort_by(|a, b| b.0.cmp(&a.0));
         let s: Vec<String> = parts.into_iter().map(|p| p.1).collect();
-        eprintln!("[PQ_PROFILE] {label:<40} +{:.2}M words  {}", total as f64 / 1e6, s.join(" "));
+        eprintln!(
+            "[PQ_PROFILE] {label:<40} {dt_ms:7.1}ms +{:.2}M words  {}",
+            total as f64 / 1e6,
+            s.join(" ")
+        );
         self.profile_last = now;
+        if let Some(ref mut t) = self.profile_t {
+            *t = std::time::Instant::now();
+        }
     }
 
     pub(crate) fn finish(mut self, num_slots: usize, mut extra_slot_dot_chunks: Vec<SlotDotChunkPrecomp>) -> PqTrace {
@@ -2080,7 +2245,15 @@ fn build_stage_b_trace_inner(
     let mut tb = if record_wiring {
         TraceBuilder::new_with_mode(wcrt, mode)
     } else {
-        TraceBuilder::new_witness_only(wcrt, mode)
+        let mut tb = TraceBuilder::new_witness_only(wcrt, mode);
+        if n >= 1024 {
+            tb.slot_dot_rows.reserve(90_000);
+            tb.slot_dot_chunks.reserve(45_000);
+            tb.fast_bool_ternary64_rows.reserve(220_000);
+            tb.blake3_rows.reserve(120_000);
+            tb.ext2_mul_rows.reserve(700_000);
+        }
+        tb
     };
 
     // ---- Public inputs (all derived from the public statement) ----
@@ -2977,7 +3150,15 @@ fn build_stage_b_v2_trace_inner(
     let mut tb = if record_wiring {
         TraceBuilder::new_with_mode(wcrt, mode)
     } else {
-        TraceBuilder::new_witness_only(wcrt, mode)
+        let mut tb = TraceBuilder::new_witness_only(wcrt, mode);
+        if n >= 1024 {
+            tb.slot_dot_rows.reserve(90_000);
+            tb.slot_dot_chunks.reserve(45_000);
+            tb.fast_bool_ternary64_rows.reserve(220_000);
+            tb.blake3_rows.reserve(120_000);
+            tb.ext2_mul_rows.reserve(700_000);
+        }
+        tb
     };
     if mode == BuildMode::Lenient {
         tb.soft_assert(pa.protocol_version == PROTOCOL_VERSION_V2, || {
@@ -3314,7 +3495,15 @@ fn build_stage_b_v3_trace_inner(
     let mut tb = if record_wiring {
         TraceBuilder::new_with_mode(wcrt, mode)
     } else {
-        TraceBuilder::new_witness_only(wcrt, mode)
+        let mut tb = TraceBuilder::new_witness_only(wcrt, mode);
+        if n >= 1024 {
+            tb.slot_dot_rows.reserve(90_000);
+            tb.slot_dot_chunks.reserve(45_000);
+            tb.fast_bool_ternary64_rows.reserve(220_000);
+            tb.blake3_rows.reserve(120_000);
+            tb.ext2_mul_rows.reserve(700_000);
+        }
+        tb
     };
     if mode == BuildMode::Lenient {
         tb.soft_assert(pa.protocol_version == PROTOCOL_VERSION_V3, || {
@@ -3426,4 +3615,396 @@ fn build_stage_b_v3_trace_inner(
     let mut trace = tb.finish(n, Vec::new());
     trace.v2_pub_bindings = Some(out.p0_pub_bindings);
     trace
+}
+
+#[cfg(test)]
+mod perf_profile_tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn profile_v3_n65536_trace_and_tables() {
+        use akita_config::TrustedScheduleCatalog;
+        use akita_params::{ChunkedWitnessCfg, OpeningScheduleSelection, schedule_row_digest};
+        use akita_serialization::{AkitaSerialize, Compress};
+        use akita_types::{Commitment, CommittedGroup, RingVec};
+        use fluxe_batch_statement::config::{
+            FluxeBaseField, FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
+        };
+        use fluxe_batch_statement::v2_layout::{V3PublicMatrices, batch_nv_gv_v3};
+        use fluxe_batch_statement::v2_statement::{
+            StageAV3DigestsCheck, StageAV3PublicCheck, StageAV3StatementProof,
+        };
+        use fluxe_keccak_gkr::F as Gf128;
+        use fluxe_keccak_gkr::chain::{ChainParams, ChainShape};
+        use fluxe_stage_a_prover::v2::StageAProverV2;
+        use jolt_field::Zero;
+        use pq_lnps_zk::v3::ClientPublicParamsV3;
+
+        let n_slots = 65_536usize;
+        let (nv_g, nv_v) = batch_nv_gv_v3(n_slots).unwrap();
+        let log_n = n_slots.ilog2() as usize;
+        let pp = ClientPublicParamsV3::from_seed([0x42u8; 32]);
+        let matrices = V3PublicMatrices::from_client_pp(&pp);
+        let prover = StageAProverV2::from_pinned_catalog(nv_g).unwrap();
+        let tables = PqTables::new();
+
+        let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+            PINNED_SCHEDULE_ARTIFACT_BYTES,
+            ChunkedWitnessCfg::default_non_chunked(),
+        )
+        .unwrap();
+        let row = catalog
+            .catalog()
+            .rows()
+            .find(|r| {
+                r.profiles().precommitteds.len() == 1
+                    && r.profiles().precommitteds[0].group.num_vars() == nv_g
+                    && r.profiles().final_group.group.num_vars() == nv_v
+            })
+            .unwrap();
+        let make_zero_commit = |prof: akita_params::GroupCommitPhaseParams| -> Vec<u8> {
+            let n_coeffs = prof.outer_compression_plan().unwrap().terminal_coefficients();
+            let cg = CommittedGroup::new(
+                prof,
+                Commitment::new(RingVec::from_coeffs(vec![FluxeBaseField::zero(); n_coeffs])),
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            cg.serialize_with_mode(&mut out, Compress::Yes).unwrap();
+            out
+        };
+        let commit_g_bytes = make_zero_commit(row.profiles().precommitteds[0]);
+        let commit_v_bytes = make_zero_commit(row.profiles().final_group);
+        let selection = OpeningScheduleSelection {
+            row_digest: schedule_row_digest(row.profiles(), row.schedule()).unwrap(),
+        };
+        let mut selection_bytes = Vec::new();
+        selection.serialize_with_mode(&mut selection_bytes, Compress::Yes).unwrap();
+        let gkr_shape = ChainShape::with_params(log_n, ChainParams::FLUXE_V2).unwrap();
+        let statement_proof = StageAV3StatementProof {
+            gkr_messages: vec![Gf128::ZERO; gkr_shape.proof_len()],
+            binary_batch_rounds: vec![[Gf128::ZERO; 2]; 14 + log_n],
+            v_h: Gf128::ZERO,
+        };
+        let stage_a_pub = StageAPublicInputsV3 {
+            protocol_version: PROTOCOL_VERSION_V3,
+            n_slots,
+            nv_g,
+            nv_v,
+            matrix_seed: matrices.matrix_seed,
+            d_pub: [0u8; 32],
+            commit_g_bytes,
+            commit_v_bytes,
+            public_check: StageAV3PublicCheck {
+                r_bot: vec![Gf128::ZERO; log_n],
+                w_bot_pub: vec![Gf128::ZERO; 15 * 64],
+                v_pub_bot: Gf128::ZERO,
+                r_b1: vec![Gf128::ZERO; log_n],
+                w_b1_pub: vec![Gf128::ZERO; 6 * 64],
+                v_pub_b1: Gf128::ZERO,
+            },
+            digests_check: StageAV3DigestsCheck {
+                r_dig_slot: vec![FluxeExtField::zero(); log_n],
+                r_dig_idx: vec![FluxeExtField::zero(); 7],
+                v_dig_claim: FluxeExtField::zero(),
+            },
+        };
+        let stage_a_proof = StageAProofV3 {
+            selection_bytes,
+            statement_proof,
+            embedded_transcript: vec![0u8; 8 * 1024 * 1024],
+            statement_proof_bytes: 0,
+            pcs_proof_bytes: 0,
+        };
+        let pubs = vec![pq_wire::DUMMY_NOOP_PUB; n_slots];
+        let st = StageBStatementV3 {
+            pp: &pp,
+            matrices: &matrices,
+            verifier_setup: &prover.verifier_setup,
+            stage_a_pub: &stage_a_pub,
+            stage_a_proof: &stage_a_proof,
+            pubs: &pubs,
+            digests: &[],
+        };
+
+        let t0 = std::time::Instant::now();
+        let trace1 = build_stage_b_v3_witness_only(&st, BuildMode::VerifierShape);
+        let dt1 = t0.elapsed().as_secs_f64() * 1e3;
+        drop(trace1);
+        let t1 = std::time::Instant::now();
+        let trace = build_stage_b_v3_witness_only(&st, BuildMode::VerifierShape);
+        let dt = t1.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "\n=== N=65536 build_stage_b_v3_witness_only: cold={dt1:.1}ms warm={dt:.1}ms | slot_dot_chunks={} fast_bool_weights={} public_values={} ===",
+            trace.slot_dot_chunks.len(),
+            trace.fast_bool_ternary64_weights.len(),
+            trace.public_values.len(),
+        );
+        let raw_counts = trace.raw_counts();
+        for kind in TableKind::ALL {
+            let n_t = raw_counts[kind as usize];
+            if n_t == 0 {
+                continue;
+            }
+            if kind == TableKind::Blake3 {
+                eprintln!("  {:24} n_t={:8} [Blake3Gpu]", kind.name(), n_t);
+                continue;
+            }
+            let (prog, _one, gates_len) = crate::backend::program_for_kind(&tables, kind);
+            let sources_len = match &prog.tape {
+                crate::tables::ProgramTape::Compact { sources, .. } => sources.len(),
+                crate::tables::ProgramTape::Wide { sources, .. } => sources.len(),
+            };
+            let smem_ab = 12672 + prog.num_regs * 128;
+            let spills = if smem_ab > 101376 { "SPILL!" } else { "smem" };
+            let tiles = (n_t + 1023) / 1024;
+            let work = (gates_len as u64) * (tiles as u64);
+            eprintln!(
+                "  {:24} n_t={:8} tiles={:4} gates={:7} srcs={:8} in_regs={:6} num_regs={:6} smem_ab={:7}B ({:6}) work={:7.2}M",
+                kind.name(),
+                n_t,
+                tiles,
+                gates_len,
+                sources_len,
+                prog.num_input_regs,
+                prog.num_regs,
+                smem_ab,
+                spills,
+                work as f64 / 1e6,
+            );
+        }
+
+        // Analyze register access heatmap for top spilling tables
+        // Benchmark `stage_gpu_input_bits` across all non-Blake3 tables at N=65,536 (32T and 8T)
+        let mut total_in_u32s = 0usize;
+        for kind in TableKind::ALL {
+            let n_t = raw_counts[kind as usize];
+            if n_t == 0 || kind == TableKind::Blake3 {
+                continue;
+            }
+            let (prog, _, _) = crate::backend::program_for_kind(&tables, kind);
+            let len = n_t * prog.num_input_regs.div_ceil(32);
+            total_in_u32s += (len + 3) & !3;
+        }
+        let mut staging = vec![0u32; total_in_u32s];
+        let run_stage_all = |buf: &mut [u32]| {
+            let mut off = 0usize;
+            for kind in TableKind::ALL {
+                let n_t = raw_counts[kind as usize];
+                if n_t == 0 || kind == TableKind::Blake3 {
+                    continue;
+                }
+                let (prog, one_gate, _) = crate::backend::program_for_kind(&tables, kind);
+                let len = n_t * prog.num_input_regs.div_ceil(32);
+                crate::gpu_stage::stage_gpu_input_bits(
+                    &trace,
+                    kind,
+                    prog,
+                    one_gate,
+                    n_t,
+                    &mut buf[off..off + len],
+                );
+                off += (len + 3) & !3;
+            }
+        };
+        let ts0 = std::time::Instant::now();
+        run_stage_all(&mut staging);
+        let stage_32t_cold_ms = ts0.elapsed().as_secs_f64() * 1e3;
+        let ts1 = std::time::Instant::now();
+        run_stage_all(&mut staging);
+        let stage_32t_warm_ms = ts1.elapsed().as_secs_f64() * 1e3;
+
+        let pool8 = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .stack_size(16 * 1024 * 1024)
+            .build()
+            .unwrap();
+        let (trace_8t_ms, stage_8t_ms) = pool8.install(|| {
+            let tb0 = std::time::Instant::now();
+            let tr8 = build_stage_b_v3_witness_only(&st, BuildMode::VerifierShape);
+            let tb_ms = tb0.elapsed().as_secs_f64() * 1e3;
+            drop(tr8);
+            let ts8 = std::time::Instant::now();
+            run_stage_all(&mut staging);
+            let s8_ms = ts8.elapsed().as_secs_f64() * 1e3;
+            (tb_ms, s8_ms)
+        });
+        eprintln!(
+            "\n=== N=65536 stage_gpu_input_bits ({:.1} MiB): 32T cold={stage_32t_cold_ms:.1}ms warm={stage_32t_warm_ms:.1}ms | 8T (g7e-like): trace_build={trace_8t_ms:.1}ms stage_pack={stage_8t_ms:.1}ms ===",
+            (total_in_u32s * 4) as f64 / (1024.0 * 1024.0),
+        );
+    }
+
+    #[test]
+    fn test_stage_b_v3_witness_only_bit_exact_and_shape_cache() {
+        use akita_config::TrustedScheduleCatalog;
+        use akita_params::{ChunkedWitnessCfg, OpeningScheduleSelection, schedule_row_digest};
+        use akita_serialization::{AkitaSerialize, Compress};
+        use akita_types::{Commitment, CommittedGroup, RingVec};
+        use fluxe_batch_statement::config::{
+            FluxeBaseField, FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
+        };
+        use fluxe_batch_statement::v2_layout::{V3PublicMatrices, batch_nv_gv_v3};
+        use fluxe_batch_statement::v2_statement::{
+            StageAV3DigestsCheck, StageAV3PublicCheck, StageAV3StatementProof,
+        };
+        use fluxe_keccak_gkr::F as Gf128;
+        use fluxe_keccak_gkr::chain::{ChainParams, ChainShape};
+        use fluxe_stage_a_prover::v2::StageAProverV2;
+        use jolt_field::Zero;
+        use pq_lnps_zk::v3::ClientPublicParamsV3;
+
+        let n_slots = 64usize;
+        let (nv_g, nv_v) = batch_nv_gv_v3(n_slots).unwrap();
+        let log_n = n_slots.ilog2() as usize;
+        let pp = ClientPublicParamsV3::from_seed([0x42u8; 32]);
+        let matrices = V3PublicMatrices::from_client_pp(&pp);
+        let prover = StageAProverV2::from_pinned_catalog(nv_g).unwrap();
+        let tables = PqTables::new();
+
+        let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+            PINNED_SCHEDULE_ARTIFACT_BYTES,
+            ChunkedWitnessCfg::default_non_chunked(),
+        )
+        .unwrap();
+        let row = catalog
+            .catalog()
+            .rows()
+            .find(|r| {
+                r.profiles().precommitteds.len() == 1
+                    && r.profiles().precommitteds[0].group.num_vars() == nv_g
+                    && r.profiles().final_group.group.num_vars() == nv_v
+            })
+            .unwrap();
+        let make_zero_commit = |prof: akita_params::GroupCommitPhaseParams| -> Vec<u8> {
+            let n_coeffs = prof.outer_compression_plan().unwrap().terminal_coefficients();
+            let cg = CommittedGroup::new(
+                prof,
+                Commitment::new(RingVec::from_coeffs(vec![FluxeBaseField::zero(); n_coeffs])),
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            cg.serialize_with_mode(&mut out, Compress::Yes).unwrap();
+            out
+        };
+        let commit_g_bytes = make_zero_commit(row.profiles().precommitteds[0]);
+        let commit_v_bytes = make_zero_commit(row.profiles().final_group);
+        let selection = OpeningScheduleSelection {
+            row_digest: schedule_row_digest(row.profiles(), row.schedule()).unwrap(),
+        };
+        let mut selection_bytes = Vec::new();
+        selection.serialize_with_mode(&mut selection_bytes, Compress::Yes).unwrap();
+        let gkr_shape = ChainShape::with_params(log_n, ChainParams::FLUXE_V2).unwrap();
+        let statement_proof = StageAV3StatementProof {
+            gkr_messages: vec![Gf128::ZERO; gkr_shape.proof_len()],
+            binary_batch_rounds: vec![[Gf128::ZERO; 2]; 14 + log_n],
+            v_h: Gf128::ZERO,
+        };
+        let stage_a_pub = StageAPublicInputsV3 {
+            protocol_version: PROTOCOL_VERSION_V3,
+            n_slots,
+            nv_g,
+            nv_v,
+            matrix_seed: matrices.matrix_seed,
+            d_pub: [0u8; 32],
+            commit_g_bytes,
+            commit_v_bytes,
+            public_check: StageAV3PublicCheck {
+                r_bot: vec![Gf128::ZERO; log_n],
+                w_bot_pub: vec![Gf128::ZERO; 15 * 64],
+                v_pub_bot: Gf128::ZERO,
+                r_b1: vec![Gf128::ZERO; log_n],
+                w_b1_pub: vec![Gf128::ZERO; 6 * 64],
+                v_pub_b1: Gf128::ZERO,
+            },
+            digests_check: StageAV3DigestsCheck {
+                r_dig_slot: vec![FluxeExtField::zero(); log_n],
+                r_dig_idx: vec![FluxeExtField::zero(); 7],
+                v_dig_claim: FluxeExtField::zero(),
+            },
+        };
+        let stage_a_proof = StageAProofV3 {
+            selection_bytes,
+            statement_proof,
+            embedded_transcript: vec![0u8; 2 * 1024 * 1024],
+            statement_proof_bytes: 0,
+            pcs_proof_bytes: 0,
+        };
+        let pubs = vec![pq_wire::DUMMY_NOOP_PUB; n_slots];
+        let st = StageBStatementV3 {
+            pp: &pp,
+            matrices: &matrices,
+            verifier_setup: &prover.verifier_setup,
+            stage_a_pub: &stage_a_pub,
+            stage_a_proof: &stage_a_proof,
+            pubs: &pubs,
+            digests: &[],
+        };
+
+        // Full wiring trace (`record_wiring = true`) vs parallel witness-only (`record_wiring = false`)
+        let full = build_stage_b_v3_trace_inner(&tables.weight_crt, &st, BuildMode::VerifierShape, true);
+        let wit = build_stage_b_v3_witness_only(&st, BuildMode::VerifierShape);
+
+        assert_eq!(full.raw_counts(), wit.raw_counts(), "raw_counts mismatch");
+        assert_eq!(full.public_values, wit.public_values, "public_values mismatch");
+        assert_eq!(full.fixed_public, wit.fixed_public, "fixed_public mismatch");
+        assert_eq!(full.blake3_rows.len(), wit.blake3_rows.len());
+        for (i, (a, b)) in full.blake3_rows.iter().zip(&wit.blake3_rows).enumerate() {
+            assert_eq!(
+                (a.cv, a.m, a.counter, a.block_len, a.flags),
+                (b.cv, b.m, b.counter, b.block_len, b.flags),
+                "blake3 row {i}"
+            );
+        }
+        assert_eq!(full.slot_dot_chunks.len(), wit.slot_dot_chunks.len());
+        assert_eq!(full.slot_dot_rows.len(), wit.slot_dot_rows.len());
+        for (i, (a, b)) in full.slot_dot_rows.iter().zip(&wit.slot_dot_rows).enumerate() {
+            assert_eq!((a.w, a.acc_in, a.chunk), (b.w, b.acc_in, b.chunk), "slot_dot row {i}");
+        }
+        assert_eq!(full.fast_bool_ternary64_weights, wit.fast_bool_ternary64_weights);
+        assert_eq!(full.fast_bool_ternary64_rows.len(), wit.fast_bool_ternary64_rows.len());
+        for (i, (a, b)) in full
+            .fast_bool_ternary64_rows
+            .iter()
+            .zip(&wit.fast_bool_ternary64_rows)
+            .enumerate()
+        {
+            assert_eq!(
+                (a.sel, a.weights_idx, a.acc_in),
+                (b.sel, b.weights_idx, b.acc_in),
+                "fast_bool row {i}"
+            );
+        }
+        assert_eq!(full.ext2_mul_rows.len(), wit.ext2_mul_rows.len());
+        for (i, (a, b)) in full.ext2_mul_rows.iter().zip(&wit.ext2_mul_rows).enumerate() {
+            assert_eq!((a.a0, a.a1, a.b0, a.b1), (b.a0, b.a1, b.b0, b.b1), "ext2_mul row {i}");
+        }
+        assert_eq!(full.mul2_rows.len(), wit.mul2_rows.len());
+        assert_eq!(full.mul_rows.len(), wit.mul_rows.len());
+        assert_eq!(full.keccak_rows.len(), wit.keccak_rows.len());
+        assert_eq!(full.f128_tower_mul_rows.len(), wit.f128_tower_mul_rows.len());
+        assert_eq!(full.golomb_step_rows.len(), wit.golomb_step_rows.len());
+        assert_eq!(full.fact_lookup256_rows, wit.fact_lookup256_rows);
+
+        // Verify StageBCompiledShape save/load round-trip preserves exact digests & metadata
+        let shape = crate::backend::StageBCompiledShape::compile(&tables, full);
+        let cache_path = std::env::temp_dir().join(format!(
+            "flock_stage_b_shape_cache_test_{}.bin",
+            std::process::id()
+        ));
+        shape.save_to_file(&cache_path).expect("save_to_file");
+        let loaded =
+            crate::backend::StageBCompiledShape::load_from_file(&tables, &cache_path, n_slots)
+                .expect("load_from_file");
+        let _ = std::fs::remove_file(&cache_path);
+        assert_eq!(shape.registry.digest(), loaded.registry.digest());
+        assert_eq!(shape.circuit.digest(), loaded.circuit.digest());
+        assert_eq!(shape.counts, loaded.counts);
+        assert_eq!(shape.fixed_public, loaded.fixed_public);
+        assert_eq!(shape.public_template, loaded.public_template);
+        assert_eq!(shape.pub_input_indices, loaded.pub_input_indices);
+        assert_eq!(shape.geometry.dense_words, loaded.geometry.dense_words);
+        assert_eq!(shape.geometry.copy_classes, loaded.geometry.copy_classes);
+    }
 }

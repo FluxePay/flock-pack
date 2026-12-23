@@ -298,6 +298,7 @@ typedef struct FlockUnionProofOutput {
     uint64_t lincheck_ns;
     uint64_t wiring_ns;
     uint64_t merged_open_ns;
+    uint64_t gpu_pack_ns;
     uint64_t total_ns;
     uint64_t peak_vram_bytes;
     int32_t  cuda_error;
@@ -381,6 +382,13 @@ int32_t flock_cuda_union_ctx_register_pack_programs(
     char* err_buf,
     uint32_t err_buf_len);
 
+int32_t flock_cuda_union_ctx_get_pack_staging(
+    FlockUnionGpuContext* ctx,
+    uint64_t min_u32s,
+    uint32_t** out_ptr,
+    char* err_buf,
+    uint32_t err_buf_len);
+
 int32_t flock_cuda_prove_union_circuit(
     FlockUnionGpuContext* ctx,
     const FlockQInput* q_in,
@@ -422,7 +430,7 @@ static_assert(sizeof(FlockPcsConfig) == 4848, "FlockPcsConfig size mismatch");
 static_assert(sizeof(void*) != 8 || sizeof(FlockTableDesc) == 152, "FlockTableDesc size mismatch");
 static_assert(sizeof(void*) != 8 || sizeof(FlockWiringDesc) == 128, "FlockWiringDesc size mismatch");
 static_assert(sizeof(void*) != 8 || sizeof(FlockQInput) == 32, "FlockQInput size mismatch");
-static_assert(sizeof(void*) != 8 || sizeof(FlockUnionProofOutput) == 344, "FlockUnionProofOutput size mismatch");
+static_assert(sizeof(void*) != 8 || sizeof(FlockUnionProofOutput) == 352, "FlockUnionProofOutput size mismatch");
 static_assert(sizeof(void*) != 8 || sizeof(FlockUnionCtxConfig) == 5264, "FlockUnionCtxConfig size mismatch");
 
 static_assert(sizeof(void*) != 8 || offsetof(FlockTableDesc, a_num_rows) == 56, "FlockTableDesc::a_num_rows offset");
@@ -442,7 +450,8 @@ static_assert(sizeof(void*) != 8 || offsetof(FlockUnionCtxConfig, wiring) == 192
 static_assert(sizeof(void*) != 8 || offsetof(FlockUnionCtxConfig, pcs) == 320, "FlockUnionCtxConfig::pcs offset");
 static_assert(sizeof(void*) != 8 || offsetof(FlockUnionCtxConfig, grinding) == 5168, "FlockUnionCtxConfig::grinding offset");
 static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, proof_byte_len) == 16, "FlockUnionProofOutput::proof_byte_len offset");
-static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, total_ns) == 64, "FlockUnionProofOutput::total_ns offset");
-static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, cuda_error) == 80, "FlockUnionProofOutput::cuda_error offset");
-static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, error_msg) == 88, "FlockUnionProofOutput::error_msg offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, gpu_pack_ns) == 64, "FlockUnionProofOutput::gpu_pack_ns offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, total_ns) == 72, "FlockUnionProofOutput::total_ns offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, cuda_error) == 88, "FlockUnionProofOutput::cuda_error offset");
+static_assert(sizeof(void*) != 8 || offsetof(FlockUnionProofOutput, error_msg) == 96, "FlockUnionProofOutput::error_msg offset");
 #endif

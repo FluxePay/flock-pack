@@ -3042,6 +3042,27 @@ pub(crate) fn verify_akita_proof_circuit(
 }
 
 /// Top-level constrained verifier circuit for 1-group or multi-group `(G, V)` `AkitaVerifier::batched_verify_embedded`
+fn cached_setup_u64s(
+    setup: &akita_types::AkitaVerifierSetup<FluxeBaseField>,
+) -> std::sync::Arc<Vec<u64>> {
+    use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<([u8; 32], usize), Arc<Vec<u64>>>>> = OnceLock::new();
+    let seed = setup.expanded().descriptor().setup_seed.seed;
+    let slice = setup.expanded().shared_matrix.as_field_slice();
+    let key = (seed, slice.len());
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = map.lock().unwrap().get(&key) {
+        return Arc::clone(hit);
+    }
+    let vals: Vec<u64> = slice.par_iter().map(|c| c.to_canonical_u64()).collect();
+    let arc = Arc::new(vals);
+    map.lock().unwrap().insert(key, Arc::clone(&arc));
+    arc
+}
+
 /// (supports arbitrary `G`/`V` committed groups and B3 multi-slot setup prefix offload).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_akita_groups_proof_circuit(
@@ -3055,11 +3076,15 @@ pub(crate) fn verify_akita_groups_proof_circuit(
     root_groups: &[(&[u8], &[CircuitExt2], CircuitExt2)],
 ) {
     assert!(!root_groups.is_empty(), "Akita verifier requires at least 1 root group");
-    let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
-        PINNED_SCHEDULE_ARTIFACT_BYTES,
-        ChunkedWitnessCfg::default_non_chunked(),
-    )
-    .expect("pinned catalog");
+    static PINNED_CATALOG: std::sync::OnceLock<TrustedScheduleCatalog<FluxeFp64Config>> =
+        std::sync::OnceLock::new();
+    let catalog = PINNED_CATALOG.get_or_init(|| {
+        TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+            PINNED_SCHEDULE_ARTIFACT_BYTES,
+            ChunkedWitnessCfg::default_non_chunked(),
+        )
+        .expect("pinned catalog")
+    });
     let committed_groups: Vec<CommittedGroup<FluxeBaseField>> = root_groups
         .iter()
         .map(|(bytes, _, _)| {
@@ -3101,13 +3126,7 @@ pub(crate) fn verify_akita_groups_proof_circuit(
         .unwrap();
 
     let _ = setup_seed_wires;
-    let setup_u64s: Vec<u64> = setup
-        .expanded()
-        .shared_matrix
-        .as_field_slice()
-        .iter()
-        .map(|c| c.to_canonical_u64())
-        .collect();
+    let setup_u64s = cached_setup_u64s(setup);
     let mut setup_pages = CachedSetupPages::from_public_setup(setup_u64s);
     let mut ctx = AkitaCtx {
         tb,

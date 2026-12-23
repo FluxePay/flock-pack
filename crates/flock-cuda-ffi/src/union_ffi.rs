@@ -355,6 +355,7 @@ pub struct FlockUnionProofOutput {
     pub lincheck_ns: u64,
     pub wiring_ns: u64,
     pub merged_open_ns: u64,
+    pub gpu_pack_ns: u64,
     pub total_ns: u64,
     pub peak_vram_bytes: u64,
     pub cuda_error: i32,
@@ -373,6 +374,7 @@ impl Default for FlockUnionProofOutput {
             lincheck_ns: 0,
             wiring_ns: 0,
             merged_open_ns: 0,
+            gpu_pack_ns: 0,
             total_ns: 0,
             peak_vram_bytes: 0,
             cuda_error: 0,
@@ -462,6 +464,14 @@ unsafe extern "C" {
         ctx: *mut FlockUnionGpuContext,
         num_programs: u32,
         programs: *const FlockPackProgramDesc,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> i32;
+
+    pub fn flock_cuda_union_ctx_get_pack_staging(
+        ctx: *mut FlockUnionGpuContext,
+        min_u32s: u64,
+        out_ptr: *mut *mut u32,
         err_buf: *mut c_char,
         err_buf_len: u32,
     ) -> i32;
@@ -641,6 +651,49 @@ impl UnionGpuContext {
         Ok(())
     }
 
+    /// Obtain a reusable pinned host staging buffer of at least `min_u32s` `u32` words
+    /// owned by this context so callers can stage `FLOCK_PACK_GPU` inputs directly into
+    /// pinned DMA memory with zero intermediate `memcpy`.
+    ///
+    /// # Safety
+    /// The returned pointer remains valid for writes/reads until the next call to
+    /// `pack_staging_ptr` with a larger `min_u32s` or until `self` is dropped.
+    pub unsafe fn pack_staging_ptr(&mut self, min_u32s: usize) -> Result<*mut u32, UnionFfiError> {
+        let mut raw_ptr: *mut u32 = std::ptr::null_mut();
+        let mut err_buf = [0 as c_char; FLOCK_ERR_MSG_LEN];
+        let rc = unsafe {
+            flock_cuda_union_ctx_get_pack_staging(
+                self.ptr.as_ptr(),
+                min_u32s as u64,
+                &mut raw_ptr as *mut *mut u32,
+                err_buf.as_mut_ptr(),
+                FLOCK_ERR_MSG_LEN as u32,
+            )
+        };
+        if rc != FlockUnionStatus::Ok as i32 {
+            let msg = if err_buf[0] != 0 {
+                unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                format!("flock_cuda_union_ctx_get_pack_staging failed with status {rc}")
+            };
+            return Err(UnionFfiError {
+                code: rc,
+                cuda_error: 0,
+                message: msg,
+            });
+        }
+        if min_u32s > 0 && raw_ptr.is_null() {
+            return Err(UnionFfiError {
+                code: FlockUnionStatus::Internal as i32,
+                cuda_error: 0,
+                message: "flock_cuda_union_ctx_get_pack_staging returned OK with null ptr".to_owned(),
+            });
+        }
+        Ok(raw_ptr)
+    }
+
     /// Prove a union circuit using registered GPU GatePrograms to pack `d_q` directly on GPU.
     ///
     /// # Safety
@@ -723,6 +776,9 @@ impl UnionProofOutput {
     pub fn merged_open_ns(&self) -> u64 {
         self.raw.merged_open_ns
     }
+    pub fn gpu_pack_ns(&self) -> u64 {
+        self.raw.gpu_pack_ns
+    }
     pub fn total_ns(&self) -> u64 {
         self.raw.total_ns
     }
@@ -766,7 +822,7 @@ const _: () = {
         assert!(size_of::<FlockTableDesc>() == 152);
         assert!(size_of::<FlockWiringDesc>() == 128);
         assert!(size_of::<FlockQInput>() == 32);
-        assert!(size_of::<FlockUnionProofOutput>() == 344);
+        assert!(size_of::<FlockUnionProofOutput>() == 352);
         assert!(size_of::<FlockUnionCtxConfig>() == 5264);
 
         assert!(offset_of!(FlockTableDesc, a_num_rows) == 56);
@@ -784,9 +840,10 @@ const _: () = {
         assert!(offset_of!(FlockUnionCtxConfig, pcs) == 320);
         assert!(offset_of!(FlockUnionCtxConfig, grinding) == 5168);
         assert!(offset_of!(FlockUnionProofOutput, proof_byte_len) == 16);
-        assert!(offset_of!(FlockUnionProofOutput, total_ns) == 64);
-        assert!(offset_of!(FlockUnionProofOutput, cuda_error) == 80);
-        assert!(offset_of!(FlockUnionProofOutput, error_msg) == 88);
+        assert!(offset_of!(FlockUnionProofOutput, gpu_pack_ns) == 64);
+        assert!(offset_of!(FlockUnionProofOutput, total_ns) == 72);
+        assert!(offset_of!(FlockUnionProofOutput, cuda_error) == 88);
+        assert!(offset_of!(FlockUnionProofOutput, error_msg) == 96);
     }
 };
 
@@ -821,7 +878,7 @@ mod tests {
             assert_eq!(size_of::<FlockQInput>(), 32);
             assert_eq!(
                 size_of::<FlockUnionProofOutput>(),
-                10 * 8 + 8 + FLOCK_ERR_MSG_LEN
+                11 * 8 + 8 + FLOCK_ERR_MSG_LEN
             );
             assert_eq!(
                 size_of::<FlockPcsConfig>(),
