@@ -24,9 +24,9 @@ use flock_core::{
 use flock_cuda_ffi::union_ffi::{
     FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FLOCK_UNION_ABI_VERSION, FlockBlake3Input,
     FlockCellSlotDesc, FlockCellSlotKind, FlockF128, FlockGpuPackMode, FlockGpuPackTableInput,
-    FlockGrindingConfig, FlockHashKind, FlockLiveInterval, FlockPackGate, FlockPackProgramDesc,
-    FlockPaddingRun, FlockPcsConfig, FlockPcsProfileKind, FlockQInput, FlockTableDesc,
-    FlockUnionCtxConfig, FlockWiringDesc, UnionGpuContext,
+    FlockGrindingConfig, FlockHashKind, FlockKeccakInput, FlockLiveInterval, FlockPackGate,
+    FlockPackProgramDesc, FlockPaddingRun, FlockPcsConfig, FlockPcsProfileKind, FlockQInput,
+    FlockTableDesc, FlockUnionCtxConfig, FlockWiringDesc, UnionGpuContext,
 };
 use flock_field::F128;
 use rayon::prelude::{IntoParallelRefIterator, ParallelExtend, ParallelIterator};
@@ -559,12 +559,16 @@ pub(crate) fn build_union_gpu_context_parts(
     let mut ctx = unsafe { UnionGpuContext::create(&ctx_cfg) }.map_err(|e| e.to_string())?;
 
     // Register one `FlockPackProgramDesc` per boolean table in `order` (= `dense_slots` order).
-    // `Blake3` uses `FlockGpuPackMode::Blake3Gpu`; empty tables use `Skip`; every other live
-    // table MUST be `ProgramTape::Compact` so all witness packing runs on GPU (no silent CPU
-    // `HostWords` fallback).
+    // `Blake3` uses `FlockGpuPackMode::Blake3Gpu`; `KeccakF1600` uses `FlockGpuPackMode::KeccakGpu`;
+    // empty tables use `Skip`; every other live table MUST be `ProgramTape::Compact` so all witness
+    // packing runs on GPU (no silent CPU `HostWords` fallback).
     let mut pack_descs = Vec::with_capacity(nb);
     for (&kind, slot) in order.iter().zip(dense_slots.iter()) {
-        if kind != TableKind::Blake3 && slot.n_t > 0 && slot.used_cols > 0 {
+        if kind != TableKind::Blake3
+            && kind != TableKind::KeccakF1600
+            && slot.n_t > 0
+            && slot.used_cols > 0
+        {
             let (prog, _, gates_len) = program_for_kind(tables, kind);
             if gates_len > 0 && prog.num_regs > 0 && prog.num_input_regs > 0 {
                 if let ProgramTape::Compact { gates, sources } = &prog.tape {
@@ -622,6 +626,7 @@ pub struct StageBGpuSession {
     geometry: crate::circuit::GeometryReport,
     ctx_create_ns: u128,
     b3_input_bufs: Vec<Vec<FlockBlake3Input>>,
+    keccak_input_bufs: Vec<Vec<FlockKeccakInput>>,
     host_z_bufs: Vec<Vec<F128>>,
     host_a_bufs: Vec<Vec<F128>>,
     host_b_bufs: Vec<Vec<F128>>,
@@ -660,6 +665,7 @@ impl StageBGpuSession {
             geometry: shape.geometry.clone(),
             ctx_create_ns,
             b3_input_bufs: vec![Vec::new(); nb],
+            keccak_input_bufs: vec![Vec::new(); nb],
             host_z_bufs: vec![Vec::new(); nb],
             host_a_bufs: vec![Vec::new(); nb],
             host_b_bufs: vec![Vec::new(); nb],
@@ -685,6 +691,7 @@ impl StageBGpuSession {
             geometry: prepared.geometry.clone(),
             ctx_create_ns,
             b3_input_bufs: vec![Vec::new(); nb],
+            keccak_input_bufs: vec![Vec::new(); nb],
             host_z_bufs: vec![Vec::new(); nb],
             host_a_bufs: vec![Vec::new(); nb],
             host_b_bufs: vec![Vec::new(); nb],
@@ -714,10 +721,36 @@ impl StageBGpuSession {
             }
         }
         let public = &trace.public_values;
-        let public_ffi: Vec<FlockF128> = public
-            .iter()
-            .map(|v| FlockF128 { lo: v.lo, hi: v.hi })
-            .collect();
+        // Stage public words directly into persistent context-owned pinned host memory
+        // (eliminates fresh 52 MiB pageable `Vec<FlockF128>` allocation + ~11 ms pageable H2D stall).
+        const _: () = {
+            assert!(core::mem::size_of::<F128>() == core::mem::size_of::<FlockF128>());
+            assert!(core::mem::offset_of!(F128, lo) == core::mem::offset_of!(FlockF128, lo));
+            assert!(core::mem::offset_of!(F128, hi) == core::mem::offset_of!(FlockF128, hi));
+        };
+        let pub_pinned_ptr: *mut FlockF128 = if !public.is_empty() {
+            // SAFETY: Pointer stays valid until a larger `public_staging_ptr` call or context drop.
+            let p = unsafe { self.ctx.public_staging_ptr(public.len()) }
+                .map_err(|e| e.to_string())?;
+            // SAFETY: `F128` and `FlockF128` are layout-identical `{ lo: u64, hi: u64 }`; `p`
+            // owns at least `public.len()` contiguous elements and no GPU DMA reads it yet.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    public.as_ptr().cast::<FlockF128>(),
+                    p,
+                    public.len(),
+                );
+            }
+            p
+        } else {
+            core::ptr::null_mut()
+        };
+        let public_ffi: &[FlockF128] = if public.is_empty() {
+            &[]
+        } else {
+            // SAFETY: `pub_pinned_ptr` was just initialized with `public.len()` elements.
+            unsafe { core::slice::from_raw_parts(pub_pinned_ptr, public.len()) }
+        };
 
         let (out, pack_ns, prove_ns) = if self.dense_words == 0 {
             let prove_t0 = Instant::now();
@@ -729,7 +762,7 @@ impl StageBGpuSession {
                 q_cb_user_data: core::ptr::null_mut(),
             };
             // SAFETY: `q_in` and `public_ffi` remain valid for the duration of `prove`.
-            let out = unsafe { self.ctx.prove(&q_in, &public_ffi) }.map_err(|e| e.to_string())?;
+            let out = unsafe { self.ctx.prove(&q_in, public_ffi) }.map_err(|e| e.to_string())?;
             let prove_ns = prove_t0.elapsed().as_nanos();
             (out, 0u128, prove_ns)
         } else {
@@ -761,6 +794,20 @@ impl StageBGpuSession {
                         flags: r.flags,
                     }));
                     modes[t_idx] = FlockGpuPackMode::Blake3Gpu;
+                    continue;
+                }
+
+                if kind == TableKind::KeccakF1600 {
+                    let kec_buf = &mut self.keccak_input_bufs[t_idx];
+                    kec_buf.clear();
+                    kec_buf.reserve(n_t);
+                    kec_buf.par_extend(
+                        trace
+                            .keccak_rows
+                            .par_iter()
+                            .map(|r| FlockKeccakInput { state: r.state_in }),
+                    );
+                    modes[t_idx] = FlockGpuPackMode::KeccakGpu;
                     continue;
                 }
 
@@ -854,6 +901,18 @@ impl StageBGpuSession {
                             b_data: core::ptr::null(),
                         });
                     }
+                    FlockGpuPackMode::KeccakGpu => {
+                        let kec_buf = &self.keccak_input_bufs[t_idx];
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::KeccakGpu as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: kec_buf.len() as u64,
+                            data: kec_buf.as_ptr().cast(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                    }
                     FlockGpuPackMode::HostWords => {
                         let z = &self.host_z_bufs[t_idx];
                         let a = &self.host_a_bufs[t_idx];
@@ -877,7 +936,7 @@ impl StageBGpuSession {
             // `host_{z,a,b}_bufs`, `public_ffi`) remain alive and unmodified during `prove_gpu_pack`.
             let out = unsafe {
                 self.ctx
-                    .prove_gpu_pack(&table_inputs, self.dense_words as u64, &public_ffi)
+                    .prove_gpu_pack(&table_inputs, self.dense_words as u64, public_ffi)
             }
             .map_err(|e| e.to_string())?;
             let prove_ns = prove_t0.elapsed().as_nanos();

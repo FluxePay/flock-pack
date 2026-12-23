@@ -345,6 +345,7 @@ typedef enum FlockGpuPackMode {
     FLOCK_PACK_GPU        = 1,
     FLOCK_PACK_HOST_WORDS = 2,
     FLOCK_PACK_BLAKE3_GPU = 3,
+    FLOCK_PACK_KECCAK_GPU = 4,
 } FlockGpuPackMode;
 
 // Compact BLAKE3 compression input for FLOCK_PACK_BLAKE3_GPU (112 bytes/row).
@@ -357,6 +358,11 @@ typedef struct FlockBlake3Input {
     uint32_t flags;
 } FlockBlake3Input;
 
+// Compact Keccak-f[1600] input for FLOCK_PACK_KECCAK_GPU (200 bytes/row).
+typedef struct FlockKeccakInput {
+    uint64_t state[25];
+} FlockKeccakInput;
+
 typedef struct FlockGpuPackTableInput {
     uint32_t mode;
     uint32_t _pad0;
@@ -366,6 +372,7 @@ typedef struct FlockGpuPackTableInput {
     //   FLOCK_PACK_GPU:        `len` u32 input words (`n_t * input_u32s`), `data` = const uint32_t*
     //   FLOCK_PACK_HOST_WORDS: `len` F128 words (`used_cols * n_t`), `data` = const FlockF128*
     //   FLOCK_PACK_BLAKE3_GPU: `len` BLAKE3 rows (`n_t`), `data` = const FlockBlake3Input*
+    //   FLOCK_PACK_KECCAK_GPU: `len` Keccak-f[1600] rows (`n_t`), `data` = const FlockKeccakInput*
     uint64_t len;
     const void* data;
     // Optional precomputed dense `(A_0 * z, B_0 * z)` for FLOCK_PACK_HOST_WORDS tables
@@ -386,6 +393,13 @@ int32_t flock_cuda_union_ctx_get_pack_staging(
     FlockUnionGpuContext* ctx,
     uint64_t min_u32s,
     uint32_t** out_ptr,
+    char* err_buf,
+    uint32_t err_buf_len);
+
+int32_t flock_cuda_union_ctx_get_public_staging(
+    FlockUnionGpuContext* ctx,
+    uint64_t min_words,
+    FlockF128** out_ptr,
     char* err_buf,
     uint32_t err_buf_len);
 
@@ -418,6 +432,9 @@ static_assert(offsetof(FlockBlake3Input, m) == 32, "FlockBlake3Input::m offset")
 static_assert(offsetof(FlockBlake3Input, counter) == 96, "FlockBlake3Input::counter offset");
 static_assert(offsetof(FlockBlake3Input, block_len) == 104, "FlockBlake3Input::block_len offset");
 static_assert(offsetof(FlockBlake3Input, flags) == 108, "FlockBlake3Input::flags offset");
+static_assert(sizeof(FlockKeccakInput) == 200, "FlockKeccakInput size mismatch");
+static_assert(alignof(FlockKeccakInput) == 8, "FlockKeccakInput align mismatch");
+static_assert(offsetof(FlockKeccakInput, state) == 0, "FlockKeccakInput::state offset");
 static_assert(sizeof(void*) != 8 || sizeof(FlockPackProgramDesc) == 48, "FlockPackProgramDesc size mismatch");
 static_assert(sizeof(void*) != 8 || sizeof(FlockGpuPackTableInput) == 48, "FlockGpuPackTableInput size mismatch");
 static_assert(sizeof(FlockF128) == 16, "FlockF128 size mismatch");

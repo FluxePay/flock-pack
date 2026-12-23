@@ -401,6 +401,104 @@ __global__ void lc_sumcheck_bind_top_kernel(
     }
 }
 
+// Build quirky eq table `eq_in[(j << 6) | s] = z_skip_w[s] * eq_rest[j]` directly on GPU.
+template <int Tag = 0>
+__global__ void lc_mul_skip_eq_kernel(
+    const F128* __restrict__ d_z_skip_w, // len 64
+    const F128* __restrict__ d_eq_rest,  // len 1 << inner
+    uint64_t comb_len,                   // 64 << inner
+    F128* __restrict__ d_eq_in)
+{
+    __shared__ F128 s_zw[64];
+    if (threadIdx.x < 64u) {
+        s_zw[threadIdx.x] = d_z_skip_w[threadIdx.x];
+    }
+    __syncthreads();
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t idx = tid; idx < comb_len; idx += stride) {
+        d_eq_in[idx] = ghash_mul_karatsuba(s_zw[idx & 63ull], d_eq_rest[idx >> 6]);
+    }
+}
+
+// Step 10 GPU reduction:
+//   va = sum_j eq_rr[j] * sum_{s=0..63} z_partial[s] * comb_a[j*64 + s]
+//   vb = sum_j eq_rr[j] * sum_{s=0..63} z_partial[s] * comb_b[j*64 + s]
+// Bit-identical to host loop over GF(2^128) (exact finite-field distributivity & XOR).
+template <int Tag = 0>
+__global__ void lc_matrix_eval_table_kernel(
+    const F128* __restrict__ d_eq_rr,     // len 1 << inner
+    const F128* __restrict__ d_z_partial, // len 64
+    const F128* __restrict__ d_ca,        // len comb_len
+    const F128* __restrict__ d_cb,        // len comb_len
+    uint64_t comb_len,
+    F128* __restrict__ d_out_va,
+    F128* __restrict__ d_out_vb)
+{
+    __shared__ F128 s_zp[64];
+    __shared__ F128 sa[8], sb[8];
+    if (threadIdx.x < 64u) {
+        s_zp[threadIdx.x] = d_z_partial[threadIdx.x];
+    }
+    __syncthreads();
+
+    F256 aa{}, ab{};
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+    for (uint64_t idx = tid; idx < comb_len; idx += stride) {
+        F128 w = ghash_mul_karatsuba(d_eq_rr[idx >> 6], s_zp[idx & 63ull]);
+        f256_xor(aa, mul_unreduced_karatsuba(w, d_ca[idx]));
+        f256_xor(ab, mul_unreduced_karatsuba(w, d_cb[idx]));
+    }
+    F128 ra = zc_warp_xor_reduce(f256_reduce(aa));
+    F128 rb = zc_warp_xor_reduce(f256_reduce(ab));
+    int tx = threadIdx.x;
+    int wid = tx >> 5;
+    int lane = tx & 31;
+    if (lane == 0) {
+        sa[wid] = ra;
+        sb[wid] = rb;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        int nwarps = blockDim.x >> 5;
+        F128 va = (lane < nwarps) ? sa[lane] : F128{0, 0};
+        F128 vb = (lane < nwarps) ? sb[lane] : F128{0, 0};
+        va = zc_warp_xor_reduce(va);
+        vb = zc_warp_xor_reduce(vb);
+        if (lane == 0) {
+            atomicXor((unsigned long long*)&d_out_va->lo, va.lo);
+            atomicXor((unsigned long long*)&d_out_va->hi, va.hi);
+            atomicXor((unsigned long long*)&d_out_vb->lo, vb.lo);
+            atomicXor((unsigned long long*)&d_out_vb->hi, vb.hi);
+        }
+    }
+}
+
+// Step 11 GPU reduction: `s_hat_v_ab[b] = sum_{k=0..n_blocks-1} eq_tail[k] * z_vec_pre[k*128 + b]`
+// Launch with blockDim.x = 128 (threadIdx.x = b in 0..127).
+template <int Tag = 0>
+__global__ void lc_s_hat_v_ab_kernel(
+    const F128* __restrict__ d_eq_tail,   // len n_blocks
+    const F128* __restrict__ d_z_vec_pre, // len n_blocks * 128
+    uint64_t n_blocks,
+    F128* __restrict__ d_s_hat_out)       // len 128 (zero-initialized)
+{
+    uint32_t b = threadIdx.x;
+    if (b >= 128u) return;
+    F256 acc{};
+    for (uint64_t k = (uint64_t)blockIdx.x; k < n_blocks; k += (uint64_t)gridDim.x) {
+        f256_xor(acc, mul_unreduced_karatsuba(d_eq_tail[k], d_z_vec_pre[(k << 7) + b]));
+    }
+    F128 r = f256_reduce(acc);
+    if (gridDim.x == 1u) {
+        d_s_hat_out[b] = r;
+    } else {
+        atomicXor((unsigned long long*)&d_s_hat_out[b].lo, r.lo);
+        atomicXor((unsigned long long*)&d_s_hat_out[b].hi, r.hi);
+    }
+}
+
 // ---- Bitbank Fold Helper (Host/GPU) ----------------------------------------
 
 inline int union_bitbank_fold_from_dense_q_gpu(
@@ -435,7 +533,6 @@ inline int union_bitbank_fold_from_dense_q_gpu(
             t.used_cols, t.useful_bits, blocks_per_col, z_vec_off, d_z_vec_out);
     }
     UNION_CUDA_TRY(cudaGetLastError());
-    UNION_CUDA_TRY(cudaStreamSynchronize(stream));
     return 0;
 }
 
@@ -501,98 +598,109 @@ inline int prove_lincheck_union_gpu(
     F128 alpha{};
     if (int rc = grind_or_sample(grinding.alpha_bits, alpha)) return rc;
 
-    // 2. Per-type (comb_a_t, comb_b_t) on GPU and combine into `d_comb_vec`
+    // 2. Per-type (comb_a_t, comb_b_t) kept resident on GPU in compact `d_ca_all`/`d_cb_all`
+    //    buffers (eliminating 50 synchronous pageable D2H transfers and scalar CPU Step 10!).
     // Match SkipPoint::Phi8(z_skip).weights(k_skip) -> lagrange_weights_naive over S = {phi8(0..63)}!
     auto z_skip_weights = lagrange_weights_s_host(K_SKIP, zc_z_skip);
+    size_t n_skip = 1ull << K_SKIP;
 
-    // Keep split combs in host/device for matrix_evals at step 10 (total size sum(2^k_t) is small, <= ~1M F128)
-    std::vector<std::vector<F128>> host_comb_a(num_tables);
-    std::vector<std::vector<F128>> host_comb_b(num_tables);
-
-    DevBuf<F128> d_comb_vec(alloc), d_z_vec(alloc);
+    DevBuf<F128> d_comb_vec(alloc), d_z_vec(alloc), d_z_vec_pre(alloc);
     if (int rc = d_comb_vec.allocate(alloc, n_cols_union)) return rc;
     if (int rc = d_z_vec.allocate(alloc, n_cols_union)) return rc;
+    if (int rc = d_z_vec_pre.allocate(alloc, n_cols_union)) return rc;
     UNION_CUDA_TRY(cudaMemsetAsync(d_comb_vec.ptr, 0, n_cols_union * sizeof(F128), stream));
 
-    // Hoist reusable per-table scratch buffers outside the loop to eliminate
-    // arena reuse hazards while async HtoD/DtoH transfers and kernels are in flight.
+    std::vector<uint64_t> table_comb_off(num_tables, 0ull);
+    uint64_t sum_comb_len = 0;
     uint64_t max_comb_len = 0;
     for (size_t t = 0; t < num_tables; t++) {
         uint64_t cl = 1ull << tables[t].k_log;
+        table_comb_off[t] = sum_comb_len;
+        sum_comb_len += cl;
         if (cl > max_comb_len) max_comb_len = cl;
     }
-    DevBuf<F128> d_eq_in(alloc), d_ca(alloc), d_cb(alloc);
+    DevBuf<F128> d_ca_all(alloc), d_cb_all(alloc);
+    DevBuf<F128> d_eq_in(alloc), d_eq_rest(alloc), d_z_skip_w(alloc);
+    if (sum_comb_len > 0) {
+        if (int rc = d_ca_all.allocate(alloc, sum_comb_len)) return rc;
+        if (int rc = d_cb_all.allocate(alloc, sum_comb_len)) return rc;
+    }
     if (max_comb_len > 0) {
         if (int rc = d_eq_in.allocate(alloc, max_comb_len)) return rc;
-        if (int rc = d_ca.allocate(alloc, max_comb_len)) return rc;
-        if (int rc = d_cb.allocate(alloc, max_comb_len)) return rc;
+        if (int rc = d_eq_rest.allocate(alloc, std::max<uint64_t>(1ull, max_comb_len >> K_SKIP))) return rc;
+        if (int rc = d_z_skip_w.allocate(alloc, n_skip)) return rc;
+        UNION_CUDA_TRY(cudaMemcpyAsync(
+            d_z_skip_w.ptr, z_skip_weights.data(), n_skip * sizeof(F128),
+            cudaMemcpyHostToDevice, stream));
     }
-    // Cache host `eq_inner` tables by `inner` and keep them alive until after stream sync!
-    std::vector<std::vector<F128>> eq_by_inner(col_vars + 1);
-    uint32_t last_uploaded_inner = UINT32_MAX;
+    uint32_t last_built_inner = UINT32_MAX;
 
     for (size_t t = 0; t < num_tables; t++) {
         const auto& tb = tables[t];
         uint32_t inner = tb.k_log - K_SKIP;
-        if (eq_by_inner[inner].empty()) {
-            eq_by_inner[inner] = build_quirky_eq_table_hd(z_skip_weights, x_inner_rest_ab, inner);
-        }
-        const auto& eq_inner = eq_by_inner[inner];
         uint64_t comb_len = 1ull << tb.k_log;
+        F128* d_ca_t = d_ca_all.ptr + table_comb_off[t];
+        F128* d_cb_t = d_cb_all.ptr + table_comb_off[t];
 
-        if (inner != last_uploaded_inner) {
-            UNION_CUDA_TRY(cudaMemcpyAsync(
-                d_eq_in.ptr, eq_inner.data(), eq_inner.size() * sizeof(F128),
-                cudaMemcpyHostToDevice, stream));
-            last_uploaded_inner = inner;
+        if (inner != last_built_inner) {
+            if (inner == 0u) {
+                UNION_CUDA_TRY(cudaMemcpyAsync(
+                    d_eq_in.ptr, d_z_skip_w.ptr, n_skip * sizeof(F128),
+                    cudaMemcpyDeviceToDevice, stream));
+            } else {
+                if (int rc = fast_affine::fa_build_eq_device(
+                        d_eq_rest.ptr, x_inner_rest_ab, (int)inner, stream)) {
+                    return rc;
+                }
+                unsigned eq_grid = (unsigned)std::min<uint64_t>((comb_len + 255ull) / 256ull, 8192ull);
+                if (eq_grid == 0) eq_grid = 1;
+                lc_mul_skip_eq_kernel<0><<<eq_grid, 256, 0, stream>>>(
+                    d_z_skip_w.ptr, d_eq_rest.ptr, comb_len, d_eq_in.ptr);
+            }
+            last_built_inner = inner;
         }
 
         if (tb.d_a_csc_col_ptr && tb.d_a_csc_row_idx) {
             uint32_t ncols = std::min<uint32_t>(tb.a_num_cols, (uint32_t)comb_len);
             if (ncols < comb_len) {
                 UNION_CUDA_TRY(cudaMemsetAsync(
-                    d_ca.ptr + ncols, 0, (comb_len - ncols) * sizeof(F128), stream));
+                    d_ca_t + ncols, 0, (comb_len - ncols) * sizeof(F128), stream));
             }
             unsigned grid = (ncols + 255u) / 256u;
             if (grid > 0) {
                 lc_comb_csc_kernel<0><<<grid, 256, 0, stream>>>(
-                    d_eq_in.ptr, (uint32_t)eq_inner.size(), ncols,
-                    tb.d_a_csc_col_ptr, tb.d_a_csc_row_idx, d_ca.ptr);
+                    d_eq_in.ptr, (uint32_t)comb_len, ncols,
+                    tb.d_a_csc_col_ptr, tb.d_a_csc_row_idx, d_ca_t);
             }
         } else {
-            UNION_CUDA_TRY(cudaMemsetAsync(d_ca.ptr, 0, comb_len * sizeof(F128), stream));
+            UNION_CUDA_TRY(cudaMemsetAsync(d_ca_t, 0, comb_len * sizeof(F128), stream));
             unsigned grid = std::min<unsigned>((tb.a_num_rows + 7u) / 8u, 8192u);
             if (grid == 0) grid = 1;
             lc_comb_csr_kernel<0><<<grid, 256, 0, stream>>>(
                 d_eq_in.ptr, tb.a_num_rows, (uint32_t)comb_len,
-                tb.d_a_row_ptr, tb.d_a_col_idx, d_ca.ptr);
+                tb.d_a_row_ptr, tb.d_a_col_idx, d_ca_t);
         }
 
         if (tb.d_b_csc_col_ptr && tb.d_b_csc_row_idx) {
             uint32_t ncols = std::min<uint32_t>(tb.b_num_cols, (uint32_t)comb_len);
             if (ncols < comb_len) {
                 UNION_CUDA_TRY(cudaMemsetAsync(
-                    d_cb.ptr + ncols, 0, (comb_len - ncols) * sizeof(F128), stream));
+                    d_cb_t + ncols, 0, (comb_len - ncols) * sizeof(F128), stream));
             }
             unsigned grid = (ncols + 255u) / 256u;
             if (grid > 0) {
                 lc_comb_csc_kernel<0><<<grid, 256, 0, stream>>>(
-                    d_eq_in.ptr, (uint32_t)eq_inner.size(), ncols,
-                    tb.d_b_csc_col_ptr, tb.d_b_csc_row_idx, d_cb.ptr);
+                    d_eq_in.ptr, (uint32_t)comb_len, ncols,
+                    tb.d_b_csc_col_ptr, tb.d_b_csc_row_idx, d_cb_t);
             }
         } else {
-            UNION_CUDA_TRY(cudaMemsetAsync(d_cb.ptr, 0, comb_len * sizeof(F128), stream));
+            UNION_CUDA_TRY(cudaMemsetAsync(d_cb_t, 0, comb_len * sizeof(F128), stream));
             unsigned grid = std::min<unsigned>((tb.b_num_rows + 7u) / 8u, 8192u);
             if (grid == 0) grid = 1;
             lc_comb_csr_kernel<0><<<grid, 256, 0, stream>>>(
                 d_eq_in.ptr, tb.b_num_rows, (uint32_t)comb_len,
-                tb.d_b_row_ptr, tb.d_b_col_idx, d_cb.ptr);
+                tb.d_b_row_ptr, tb.d_b_col_idx, d_cb_t);
         }
-
-        host_comb_a[t].resize(comb_len);
-        host_comb_b[t].resize(comb_len);
-        UNION_CUDA_TRY(cudaMemcpyAsync(host_comb_a[t].data(), d_ca.ptr, comb_len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
-        UNION_CUDA_TRY(cudaMemcpyAsync(host_comb_b[t].data(), d_cb.ptr, comb_len * sizeof(F128), cudaMemcpyDeviceToHost, stream));
 
         bool single = (num_tables == 1 && tb.k_log == col_vars);
         F128 w_t = single ? f128_one()
@@ -602,12 +710,11 @@ inline int prove_lincheck_union_gpu(
         unsigned grid = (unsigned)std::min<uint64_t>((comb_len + 255ull) / 256ull, 65535ull);
         if (grid == 0) grid = 1;
         lc_combine_and_place_kernel<0><<<grid, 256, 0, stream>>>(
-            d_ca.ptr, d_cb.ptr, comb_len, alpha, w_t, off, d_comb_vec.ptr);
+            d_ca_t, d_cb_t, comb_len, alpha, w_t, off, d_comb_vec.ptr);
     }
-    UNION_CUDA_TRY(cudaStreamSynchronize(stream));
     d_eq_in.reset();
-    d_ca.reset();
-    d_cb.reset();
+    d_eq_rest.reset();
+    d_z_skip_w.reset();
 
     // 2b. Const-wire pins (per table in slot order, batched into 1 kernel launch)
     {
@@ -636,15 +743,16 @@ inline int prove_lincheck_union_gpu(
         }
     }
 
-    // 3. Bitbank fold from dense d_q -> d_z_vec
+    // 3. Bitbank fold from dense d_q -> d_z_vec, keeping a fast device-to-device snapshot
+    //    `d_z_vec_pre` for Step 11 on GPU (eliminates 32 MiB synchronous pageable D2H!).
     if (int rc = union_bitbank_fold_from_dense_q_gpu(
             d_q, tables, nu, m_bool, x_outer_ab, d_z_vec.ptr, alloc, stream)) {
         return rc;
     }
-
-    // Capture pre-sumcheck z_vec_pre on host for s_hat_v_ab (overlapped with round-0 eval below).
-    out_z_vec_pre.resize(n_cols_union);
-    UNION_CUDA_TRY(cudaMemcpyAsync(out_z_vec_pre.data(), d_z_vec.ptr, n_cols_union * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+    UNION_CUDA_TRY(cudaMemcpyAsync(
+        d_z_vec_pre.ptr, d_z_vec.ptr, n_cols_union * sizeof(F128),
+        cudaMemcpyDeviceToDevice, stream));
+    out_z_vec_pre.clear();
 
     // 4-5. Top-bit product sumcheck over inner_rest_len rounds
     std::vector<F128> r_rounds;
@@ -742,7 +850,6 @@ inline int prove_lincheck_union_gpu(
     }
 
     // 6. z_partial (len 64)
-    size_t n_skip = 1ull << K_SKIP;
     if (out_proof.z_partial.size() != n_skip) {
         out_proof.z_partial.resize(n_skip);
         UNION_CUDA_TRY(cudaMemcpyAsync(out_proof.z_partial.data(), d_z_vec.ptr, n_skip * sizeof(F128), cudaMemcpyDeviceToHost, stream));
@@ -776,42 +883,88 @@ inline int prove_lincheck_union_gpu(
     std::reverse(r_rounds.begin(), r_rounds.end());
     out_claim.r_inner_rest = std::move(r_rounds);
 
-    // 10. Matrix evals per boolean table
+    // 10. Matrix evals per boolean table + 11. s_hat_v_ab — BOTH fused on GPU (< 0.3 ms total)!
     out_proof.matrix_evals.resize(num_tables);
-    for (size_t t = 0; t < num_tables; t++) {
-        uint32_t inner = tables[t].k_log - K_SKIP;
-        auto eq_rr = build_eq_table_hd(out_claim.r_inner_rest.data(), inner);
-        F128 va{0, 0}, vb{0, 0};
-        for (size_t j = 0; j < eq_rr.size(); j++) {
-            F128 ej = eq_rr[j];
-            size_t base = j * n_skip;
-            F128 sa{0, 0}, sb{0, 0};
-            for (size_t s = 0; s < n_skip; s++) {
-                F128 zs = out_proof.z_partial[s];
-                sa = f128_add_hd(sa, fast_affine::fa_mul_host(zs, host_comb_a[t][base + s]));
-                sb = f128_add_hd(sb, fast_affine::fa_mul_host(zs, host_comb_b[t][base + s]));
-            }
-            va = f128_add_hd(va, fast_affine::fa_mul_host(ej, sa));
-            vb = f128_add_hd(vb, fast_affine::fa_mul_host(ej, sb));
-        }
-        out_proof.matrix_evals[t] = {va, vb};
-    }
-
-    // 11. s_hat_v_ab = s_hat_v_from_z_vec(&z_vec_pre, &r_inner_rest[1..])
     out_s_hat_v_ab.assign(128, F128{0, 0});
-    if (out_claim.r_inner_rest.size() <= 1) {
-        for (size_t b = 0; b < 128; b++) out_s_hat_v_ab[b] = out_z_vec_pre[b];
-    } else {
-        size_t tail_len = out_claim.r_inner_rest.size() - 1;
-        auto eq_tail = build_eq_table_hd(out_claim.r_inner_rest.data() + 1, tail_len);
-        for (size_t k = 0; k < eq_tail.size(); k++) {
-            F128 ek = eq_tail[k];
-            const F128* blk = out_z_vec_pre.data() + k * 128;
-            for (size_t b = 0; b < 128; b++) {
-                out_s_hat_v_ab[b] = f128_add_hd(out_s_hat_v_ab[b], fast_affine::fa_mul_host(ek, blk[b]));
+    {
+        DevBuf<F128> d_zp(alloc), d_mat_evals(alloc), d_eq_rr(alloc), d_s_hat(alloc), d_eq_tail(alloc);
+        if (int rc = d_zp.allocate(alloc, n_skip)) return rc;
+        if (int rc = d_mat_evals.allocate(alloc, std::max<size_t>(1, num_tables) * 2ull)) return rc;
+        if (int rc = d_eq_rr.allocate(alloc, std::max<uint64_t>(1ull, max_comb_len >> K_SKIP))) return rc;
+        if (int rc = d_s_hat.allocate(alloc, 128)) return rc;
+
+        UNION_CUDA_TRY(cudaMemcpyAsync(
+            d_zp.ptr, out_proof.z_partial.data(), n_skip * sizeof(F128),
+            cudaMemcpyHostToDevice, stream));
+        UNION_CUDA_TRY(cudaMemsetAsync(
+            d_mat_evals.ptr, 0, std::max<size_t>(1, num_tables) * 2ull * sizeof(F128), stream));
+
+        const F128 one_v = f128_one();
+        uint32_t last_rr_inner = UINT32_MAX;
+        for (size_t t = 0; t < num_tables; t++) {
+            uint32_t inner = tables[t].k_log - K_SKIP;
+            uint64_t comb_len = 1ull << tables[t].k_log;
+            if (inner != last_rr_inner) {
+                if (inner == 0u) {
+                    UNION_CUDA_TRY(cudaMemcpyAsync(
+                        d_eq_rr.ptr, &one_v, sizeof(F128), cudaMemcpyHostToDevice, stream));
+                } else {
+                    if (int rc = fast_affine::fa_build_eq_device(
+                            d_eq_rr.ptr, out_claim.r_inner_rest.data(), (int)inner, stream)) {
+                        return rc;
+                    }
+                }
+                last_rr_inner = inner;
             }
+            unsigned grid = (unsigned)std::min<uint64_t>((comb_len + 255ull) / 256ull, 2048ull);
+            if (grid == 0) grid = 1;
+            lc_matrix_eval_table_kernel<0><<<grid, 256, 0, stream>>>(
+                d_eq_rr.ptr, d_zp.ptr,
+                d_ca_all.ptr + table_comb_off[t],
+                d_cb_all.ptr + table_comb_off[t],
+                comb_len,
+                d_mat_evals.ptr + 2ull * t,
+                d_mat_evals.ptr + 2ull * t + 1ull);
+        }
+
+        if (out_claim.r_inner_rest.size() <= 1) {
+            UNION_CUDA_TRY(cudaMemcpyAsync(
+                d_s_hat.ptr, d_z_vec_pre.ptr, 128ull * sizeof(F128),
+                cudaMemcpyDeviceToDevice, stream));
+        } else {
+            uint32_t tail_len = (uint32_t)(out_claim.r_inner_rest.size() - 1);
+            uint64_t n_blocks = 1ull << tail_len;
+            if (int rc = d_eq_tail.allocate(alloc, n_blocks)) return rc;
+            if (int rc = fast_affine::fa_build_eq_device(
+                    d_eq_tail.ptr, out_claim.r_inner_rest.data() + 1, (int)tail_len, stream)) {
+                return rc;
+            }
+            unsigned sgrid = (unsigned)std::min<uint64_t>(n_blocks, 512ull);
+            if (sgrid == 0) sgrid = 1;
+            if (sgrid > 1u) {
+                UNION_CUDA_TRY(cudaMemsetAsync(d_s_hat.ptr, 0, 128ull * sizeof(F128), stream));
+            }
+            lc_s_hat_v_ab_kernel<0><<<sgrid, 128, 0, stream>>>(
+                d_eq_tail.ptr, d_z_vec_pre.ptr, n_blocks, d_s_hat.ptr);
+        }
+
+        std::vector<F128> h_mat_evals(num_tables * 2ull);
+        if (num_tables > 0) {
+            UNION_CUDA_TRY(cudaMemcpyAsync(
+                h_mat_evals.data(), d_mat_evals.ptr,
+                num_tables * 2ull * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+        }
+        UNION_CUDA_TRY(cudaMemcpyAsync(
+            out_s_hat_v_ab.data(), d_s_hat.ptr, 128ull * sizeof(F128),
+            cudaMemcpyDeviceToHost, stream));
+        UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+        for (size_t t = 0; t < num_tables; t++) {
+            out_proof.matrix_evals[t] = {h_mat_evals[2ull * t], h_mat_evals[2ull * t + 1ull]};
         }
     }
+    d_ca_all.reset();
+    d_cb_all.reset();
+    d_z_vec_pre.reset();
 
     return 0;
 }

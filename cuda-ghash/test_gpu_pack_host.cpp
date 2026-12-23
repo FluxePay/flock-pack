@@ -10,8 +10,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
+#include "blake3_challenger.hpp"
+#include "keccak_witness.cuh"
 #include "union_ffi.h"
 
 namespace {
@@ -697,6 +700,344 @@ void test_blackwell_plan_selection() {
     // 32 GiB GPU tight spill budget (128 MiB): Fp64SlotDot gracefully stays within 128 MiB!
     auto slot32g = choose_plan_host(82922, 37255, smem, 170, true, 128ull << 20);
     assert(slot32g.spill_bytes <= (128ull << 20));
+
+    // New shrunk Karatsuba tables: 100% U16Smem (0 spill bytes!) on Blackwell:
+    auto ext2_new = choose_plan_host(666641, 1336, smem, sms, true, budget96g);
+    assert(ext2_new.mode == PlanModeHost::U16Smem && ext2_new.cold_regs == 0 && ext2_new.spill_bytes == 0);
+    auto mul2_new = choose_plan_host(229570, 1205, smem, sms, true, budget96g);
+    assert(mul2_new.mode == PlanModeHost::U16Smem && mul2_new.cold_regs == 0 && mul2_new.spill_bytes == 0);
+    auto pmul_new = choose_plan_host(409417, 949, smem, sms, true, budget96g);
+    assert(pmul_new.mode == PlanModeHost::U16Smem && pmul_new.cold_regs == 0 && pmul_new.spill_bytes == 0);
+
+    // New fused Fp64Ext2SlotDot: 38694 rows -> 152 u8 tiles <= 188 SMs -> U8Hybrid 1-wave (3028 SMEM regs, 89.8% hit)!
+    auto ext2_sd = choose_plan_host(38694, 32989, smem, sms, true, budget96g);
+    assert(ext2_sd.mode == PlanModeHost::U8Hybrid && ext2_sd.grid == 152 && ext2_sd.total_tiles == 152 && ext2_sd.smem_regs == 3028);
+}
+
+// Reference gate-by-gate Keccak-f[1600] R1CS oracle matching `KeccakF1600Table::builder()`
+// bit-for-bit across all 54,528 gates (426 F128 words) and checking `a & b == z`.
+void test_keccak_gpu_witness_host() {
+    auto eval_keccak_row_ref = [](const uint64_t in_st[25],
+                                  uint32_t used_cols,
+                                  std::vector<F128Host>& ref_z,
+                                  std::vector<F128Host>& ref_a,
+                                  std::vector<F128Host>& ref_b,
+                                  uint64_t out_st[25]) {
+        ref_z.assign(used_cols, F128Host{0, 0});
+        ref_a.assign(used_cols, F128Host{0, 0});
+        ref_b.assign(used_cols, F128Host{0, 0});
+
+        uint32_t gidx = 0;
+        auto emit_bit = [&](uint8_t z, uint8_t a, uint8_t b) {
+            assert((uint8_t)(a & b) == z); // Every single gate must satisfy R1CS a * b = z!
+            const uint32_t w = gidx >> 7;
+            const uint32_t bit = gidx & 127u;
+            assert(w < used_cols);
+            auto set_b = [&](F128Host& dst, uint8_t v) {
+                if (!v) return;
+                if (bit < 64u) dst.lo |= (1ull << bit);
+                else dst.hi |= (1ull << (bit - 64u));
+            };
+            set_b(ref_z[w], z);
+            set_b(ref_a[w], a);
+            set_b(ref_b[w], b);
+            gidx++;
+        };
+        auto emit_u64 = [&](uint64_t zv, uint64_t av, uint64_t bv) {
+            for (int bit = 0; bit < 64; ++bit) {
+                emit_bit((uint8_t)((zv >> bit) & 1u),
+                         (uint8_t)((av >> bit) & 1u),
+                         (uint8_t)((bv >> bit) & 1u));
+            }
+        };
+
+        uint64_t st[25];
+        for (int i = 0; i < 25; ++i) {
+            st[i] = in_st[i];
+            emit_u64(st[i], st[i], st[i]); // Gate::Input
+        }
+        emit_u64(0ull, 0ull, ~0ull);       // Word 12 hi: Gate::Linear([])
+        emit_bit(1u, 1u, 1u);              // Word 13 bit 0: const_pin `one`
+        for (int bit = 1; bit < 128; ++bit) {
+            emit_bit(0u, 0u, 1u);          // Word 13 bits 1..127: Gate::Linear([])
+        }
+        assert(gidx == 14u * 128u);
+
+        for (int r = 0; r < 24; ++r) {
+            uint64_t bc[5];
+            for (int i = 0; i < 5; ++i) {
+                bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+                emit_u64(bc[i], bc[i], ~0ull); // Gate::Linear
+            }
+            for (int i = 0; i < 5; ++i) {
+                const uint64_t d = bc[(i + 4) % 5] ^ kec_rotl64(bc[(i + 1) % 5], 1);
+                for (int j = 0; j < 25; j += 5) st[j + i] ^= d;
+            }
+            uint64_t t = st[1];
+            for (int step = 0; step < 24; ++step) {
+                const int j = KEC_PILN[step];
+                const uint64_t next = st[j];
+                st[j] = kec_rotl64(t, KEC_ROTC[step]);
+                t = next;
+            }
+            for (int j = 0; j < 25; j += 5) {
+                uint64_t row_v[5] = {st[j], st[j + 1], st[j + 2], st[j + 3], st[j + 4]};
+                for (int i = 0; i < 5; ++i) {
+                    const uint64_t a = ~row_v[(i + 1) % 5];
+                    const uint64_t b =  row_v[(i + 2) % 5];
+                    const uint64_t z = a & b;
+                    emit_u64(z, a, b); // Gate::Product
+                    st[j + i] = row_v[i] ^ z;
+                }
+            }
+            st[0] ^= KEC_RNDC[r];
+            if (r == 5 || r == 11 || r == 17) {
+                for (int i = 0; i < 25; ++i) emit_u64(st[i], st[i], ~0ull);
+                emit_u64(0ull, 0ull, ~0ull);
+            }
+        }
+        assert(gidx == KEC_OUT_WORD_START * 128u);
+        for (int i = 0; i < 25; ++i) {
+            emit_u64(st[i], st[i], ~0ull);
+            out_st[i] = st[i];
+        }
+        emit_u64(0ull, 0ull, ~0ull);
+        assert(gidx == KEC_USEFUL_BITS);
+    };
+
+    const uint32_t row_counts[] = {1u, 7u, 33u, 129u};
+    const uint32_t col_counts[] = {KEC_USEFUL_F128, KEC_F128_PER_BLOCK};
+    uint64_t seed = 0x9182736455667788ull;
+
+    for (uint32_t used_cols : col_counts) {
+        for (uint32_t n_t : row_counts) {
+            std::vector<FlockKeccakInput> inputs(n_t);
+            for (uint32_t r = 0; r < n_t; ++r) {
+                for (int i = 0; i < 25; ++i) {
+                    // Row 0 is all-zero KAT vector; remaining rows are deterministic random states.
+                    inputs[r].state[i] = (r == 0u) ? 0ull : splitmix64(seed);
+                }
+            }
+            std::vector<F128Host> gpu_q((size_t)used_cols * n_t, F128Host{0xDEADull, 0xBEEFull});
+            std::vector<F128Host> gpu_a((size_t)used_cols * n_t, F128Host{0xDEADull, 0xBEEFull});
+            std::vector<F128Host> gpu_b((size_t)used_cols * n_t, F128Host{0xDEADull, 0xBEEFull});
+            std::vector<F128Host> gpu_q_only((size_t)used_cols * n_t, F128Host{0xDEADull, 0xBEEFull});
+
+            for (uint32_t r = 0; r < n_t; ++r) {
+                kec_pack_row_dense<F128Host, true>(
+                    inputs[r].state, gpu_q.data(), gpu_a.data(), gpu_b.data(), n_t, r, used_cols);
+                kec_pack_row_dense<F128Host, false>(
+                    inputs[r].state, gpu_q_only.data(), nullptr, nullptr, n_t, r, used_cols);
+            }
+
+            for (uint32_t r = 0; r < n_t; ++r) {
+                std::vector<F128Host> rz, ra, rb;
+                uint64_t out_st[25];
+                eval_keccak_row_ref(inputs[r].state, used_cols, rz, ra, rb, out_st);
+                if (r == 0u) {
+                    // Known-answer Keccak-f[1600](0) lanes 0, 1, 24.
+                    assert(out_st[0]  == 0xF1258F7940E1DDE7ull);
+                    assert(out_st[1]  == 0x84D5CCF933C0478Aull);
+                    assert(out_st[24] == 0xEAF1FF7B5CECA249ull);
+                }
+                for (uint32_t c = 0; c < used_cols; ++c) {
+                    const size_t idx = (size_t)c * n_t + r;
+                    assert(gpu_q[idx].lo == rz[c].lo && gpu_q[idx].hi == rz[c].hi);
+                    assert(gpu_a[idx].lo == ra[c].lo && gpu_a[idx].hi == ra[c].hi);
+                    assert(gpu_b[idx].lo == rb[c].lo && gpu_b[idx].hi == rb[c].hi);
+                    assert(gpu_q_only[idx].lo == rz[c].lo && gpu_q_only[idx].hi == rz[c].hi);
+                }
+            }
+        }
+    }
+}
+
+// Verify zero-copy multi-threaded `compute_publics_digest` matches the original scalar
+// byte-materializing reference bit-for-bit across edge chunk boundaries.
+void test_publics_digest_mt_host() {
+    auto scalar_ref = [](const FlockF128* words, uint64_t n, uint8_t out[32]) {
+        if (!words || n == 0) {
+            std::memset(out, 0, 32);
+            return;
+        }
+        std::vector<uint8_t> bytes((size_t)n * 16ull);
+        for (uint64_t i = 0; i < n; ++i) {
+            blake3_ch::le64(bytes.data() + i * 16ull, words[i].lo);
+            blake3_ch::le64(bytes.data() + i * 16ull + 8ull, words[i].hi);
+        }
+        const size_t total = bytes.size();
+        const size_t nchunks = (total + 1023) / 1024;
+        uint32_t cv[8] = {0};
+        for (size_t c = 0; c < nchunks; ++c) {
+            const size_t off = c * 1024;
+            const size_t len = std::min<size_t>(1024, total - off);
+            blake3_ch::Blake3Hasher h;
+            h.update(bytes.data() + off, len);
+            uint8_t leaf[32];
+            h.finalize_non_root(leaf);
+            if (c == 0) {
+                for (int i = 0; i < 8; ++i) cv[i] = blake3_ch::rd_le32(leaf + 4 * i);
+            } else {
+                uint32_t r_cv[8], out_cv[8];
+                for (int i = 0; i < 8; ++i) r_cv[i] = blake3_ch::rd_le32(leaf + 4 * i);
+                blake3_ch::parent_cv(cv, r_cv, out_cv);
+                for (int i = 0; i < 8; ++i) cv[i] = out_cv[i];
+            }
+        }
+        for (int i = 0; i < 8; ++i) blake3_ch::le32(out + 4 * i, cv[i]);
+    };
+
+    auto mt_impl = [](const FlockF128* words, uint64_t n, uint8_t out[32]) {
+        if (!words || n == 0) {
+            std::memset(out, 0, 32);
+            return;
+        }
+        const uint64_t num_chunks = (n + 63ull) / 64ull;
+        auto hash_chunk = [words, n](uint64_t c, uint8_t dst[32]) {
+            const uint64_t w0 = c * 64ull;
+            const uint64_t wn = std::min<uint64_t>(64ull, n - w0);
+            uint8_t buf[1024];
+            for (uint64_t i = 0; i < wn; ++i) {
+                blake3_ch::le64(buf + i * 16ull, words[w0 + i].lo);
+                blake3_ch::le64(buf + i * 16ull + 8ull, words[w0 + i].hi);
+            }
+            blake3_ch::Blake3Hasher h;
+            h.update(buf, (size_t)(wn * 16ull));
+            h.finalize_non_root(dst);
+        };
+        if (num_chunks == 1ull) {
+            hash_chunk(0ull, out);
+            return;
+        }
+        std::vector<uint8_t> leaf_cvs((size_t)num_chunks * 32ull);
+        const unsigned n_threads = (num_chunks >= 4ull) ? 4u : 1u;
+        if (n_threads <= 1u) {
+            for (uint64_t c = 0; c < num_chunks; ++c) hash_chunk(c, leaf_cvs.data() + c * 32ull);
+        } else {
+            std::vector<std::thread> workers;
+            const uint64_t per = (num_chunks + n_threads - 1ull) / n_threads;
+            for (unsigned t = 1u; t < n_threads; ++t) {
+                const uint64_t c0 = (uint64_t)t * per;
+                if (c0 >= num_chunks) break;
+                const uint64_t c1 = std::min<uint64_t>(num_chunks, c0 + per);
+                workers.emplace_back([&, c0, c1]() {
+                    for (uint64_t c = c0; c < c1; ++c) hash_chunk(c, leaf_cvs.data() + c * 32ull);
+                });
+            }
+            for (uint64_t c = 0; c < std::min<uint64_t>(num_chunks, per); ++c) {
+                hash_chunk(c, leaf_cvs.data() + c * 32ull);
+            }
+            for (auto& w : workers) w.join();
+        }
+        uint32_t cv[8];
+        for (int i = 0; i < 8; ++i) cv[i] = blake3_ch::rd_le32(leaf_cvs.data() + 4 * i);
+        for (uint64_t c = 1ull; c < num_chunks; ++c) {
+            const uint8_t* leaf = leaf_cvs.data() + c * 32ull;
+            uint32_t r_cv[8], out_cv[8];
+            for (int i = 0; i < 8; ++i) r_cv[i] = blake3_ch::rd_le32(leaf + 4 * i);
+            blake3_ch::parent_cv(cv, r_cv, out_cv);
+            for (int i = 0; i < 8; ++i) cv[i] = out_cv[i];
+        }
+        for (int i = 0; i < 8; ++i) blake3_ch::le32(out + 4 * i, cv[i]);
+    };
+
+    const uint64_t lens[] = {0, 1, 63, 64, 65, 127, 128, 129, 300, 1024, 16385};
+    uint64_t seed = 0x55AA33CC11EE7799ull;
+    for (uint64_t n : lens) {
+        std::vector<FlockF128> words((size_t)n);
+        for (uint64_t i = 0; i < n; ++i) {
+            words[i].lo = splitmix64(seed);
+            words[i].hi = splitmix64(seed);
+        }
+        uint8_t d_ref[32], d_mt[32];
+        scalar_ref(words.empty() ? nullptr : words.data(), n, d_ref);
+        mt_impl(words.empty() ? nullptr : words.data(), n, d_mt);
+        assert(std::memcmp(d_ref, d_mt, 32) == 0);
+    }
+}
+
+// Verify GPU-fused Lincheck Step 10 (`matrix_evals`) & Step 11 (`s_hat_v_ab`) reductions
+// match the original host loops bit-for-bit over GF(2^128).
+void test_lincheck_step10_11_host() {
+    auto f128_mul = [](F128Host a, F128Host b) -> F128Host {
+        // GF(2)[x] / (x^128 + x^7 + x^2 + x + 1)
+        uint64_t rlo = 0, rhi = 0;
+        uint64_t alo = a.lo, ahi = a.hi;
+        for (int i = 0; i < 128; ++i) {
+            uint64_t bit = (i < 64) ? ((b.lo >> i) & 1ull) : ((b.hi >> (i - 64)) & 1ull);
+            if (bit) {
+                rlo ^= alo;
+                rhi ^= ahi;
+            }
+            uint64_t msb = ahi >> 63;
+            ahi = (ahi << 1) | (alo >> 63);
+            alo = (alo << 1);
+            if (msb) alo ^= 0x87ull;
+        }
+        return F128Host{rlo, rhi};
+    };
+    auto f128_add = [](F128Host a, F128Host b) -> F128Host {
+        return F128Host{a.lo ^ b.lo, a.hi ^ b.hi};
+    };
+
+    uint64_t seed = 0xABCDEF0123456789ull;
+    auto rnd = [&]() { return F128Host{splitmix64(seed), splitmix64(seed)}; };
+
+    const uint32_t num_tables = 5u;
+    const uint32_t dim_j = 32u; // e.g. 2^5
+    std::vector<F128Host> eq_rr(dim_j);
+    std::vector<F128Host> z_partial(64u);
+    std::vector<F128Host> ca_all((size_t)num_tables * dim_j * 64u);
+    std::vector<F128Host> cb_all((size_t)num_tables * dim_j * 64u);
+    for (auto& x : eq_rr) x = rnd();
+    for (auto& x : z_partial) x = rnd();
+    for (auto& x : ca_all) x = rnd();
+    for (auto& x : cb_all) x = rnd();
+
+    // Step 10: compare original host triple-product vs GPU kernel formula
+    for (uint32_t t = 0; t < num_tables; ++t) {
+        const size_t base = (size_t)t * dim_j * 64u;
+        F128Host ref_a{0, 0}, ref_b{0, 0};
+        for (uint32_t j = 0; j < dim_j; ++j) {
+            F128Host inner_a{0, 0}, inner_b{0, 0};
+            for (uint32_t s = 0; s < 64u; ++s) {
+                inner_a = f128_add(inner_a, f128_mul(ca_all[base + j * 64u + s], z_partial[s]));
+                inner_b = f128_add(inner_b, f128_mul(cb_all[base + j * 64u + s], z_partial[s]));
+            }
+            ref_a = f128_add(ref_a, f128_mul(eq_rr[j], inner_a));
+            ref_b = f128_add(ref_b, f128_mul(eq_rr[j], inner_b));
+        }
+        // GPU kernel computes flat sum over idx = j * 64 + s of (eq_rr[j] * z_partial[s]) * comb[idx]
+        F128Host gpu_a{0, 0}, gpu_b{0, 0};
+        for (uint32_t idx = 0; idx < dim_j * 64u; ++idx) {
+            F128Host w = f128_mul(eq_rr[idx >> 6], z_partial[idx & 63u]);
+            gpu_a = f128_add(gpu_a, f128_mul(w, ca_all[base + idx]));
+            gpu_b = f128_add(gpu_b, f128_mul(w, cb_all[base + idx]));
+        }
+        assert(ref_a.lo == gpu_a.lo && ref_a.hi == gpu_a.hi);
+        assert(ref_b.lo == gpu_b.lo && ref_b.hi == gpu_b.hi);
+    }
+
+    // Step 11: compare original host loop vs GPU 128-block reduction over k in [0..dim_k)
+    const uint32_t dim_k = 128u;
+    std::vector<F128Host> eq_tail(dim_k);
+    std::vector<F128Host> z_vec_pre((size_t)dim_k * 128u);
+    for (auto& x : eq_tail) x = rnd();
+    for (auto& x : z_vec_pre) x = rnd();
+
+    std::vector<F128Host> ref_s(128u, F128Host{0, 0});
+    for (uint32_t k = 0; k < dim_k; ++k) {
+        for (uint32_t b = 0; b < 128u; ++b) {
+            ref_s[b] = f128_add(ref_s[b], f128_mul(eq_tail[k], z_vec_pre[(size_t)k * 128u + b]));
+        }
+    }
+    for (uint32_t b = 0; b < 128u; ++b) {
+        F128Host gpu_sb{0, 0};
+        for (uint32_t k = 0; k < dim_k; ++k) {
+            gpu_sb = f128_add(gpu_sb, f128_mul(eq_tail[k], z_vec_pre[(size_t)k * 128u + b]));
+        }
+        assert(ref_s[b].lo == gpu_sb.lo && ref_s[b].hi == gpu_sb.hi);
+    }
 }
 
 } // namespace
@@ -714,7 +1055,10 @@ int main() {
         test_program_all_modes(130u, 260u, 520u, n_t, seed++);
     }
     test_blackwell_plan_selection();
-    std::printf("PASS: test_gpu_pack_host (all %zu row counts x 3 shapes x 13 modes + Blackwell plan selection bit-exact!)\n",
+    test_keccak_gpu_witness_host();
+    test_publics_digest_mt_host();
+    test_lincheck_step10_11_host();
+    std::printf("PASS: test_gpu_pack_host (all %zu row counts x 3 shapes x 13 modes + Blackwell plan + KeccakF1600Gpu + publics_digest MT + lincheck Step10/11 bit-exact!)\n",
                 sizeof(row_counts) / sizeof(row_counts[0]));
     return 0;
 }

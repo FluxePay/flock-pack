@@ -755,6 +755,21 @@ pub(crate) fn program_for_kind(tables: &PqTables, kind: TableKind) -> (&GateProg
             tables.fact_lookup256.table.one,
             tables.fact_lookup256.table.gates.len(),
         ),
+        TableKind::Fp64SmallCrtChunk => (
+            &tables.small_crt_chunk.program,
+            tables.small_crt_chunk.table.one,
+            tables.small_crt_chunk.table.gates.len(),
+        ),
+        TableKind::Fp64Ext2SlotDot => (
+            &tables.ext2_slot_dot.program,
+            tables.ext2_slot_dot.table.one,
+            tables.ext2_slot_dot.table.gates.len(),
+        ),
+        TableKind::Fp64CrtReduce => (
+            &tables.crt_reduce.program,
+            tables.crt_reduce.table.one,
+            tables.crt_reduce.table.gates.len(),
+        ),
         TableKind::Blake3 => unreachable!("Blake3 uses hash::generate_z_dense_into_indexed"),
     }
 }
@@ -1278,6 +1293,309 @@ pub(crate) fn stage_rows_for_kind(
                 stage_bits(prog, 0, 8, u64::from(x), lane, bp, regs);
             }
         }
+        TableKind::Fp64SmallCrtChunk => {
+            use crate::tables::{
+                Fp64SmallCrtChunkTable, SMALL_CRT_M, SMALL_CRT_NUM_ODD, SMALL_CRT_ODD_BITS,
+                SMALL_CRT_POW2_BITS, SMALL_CRT_TOTAL_ODD_BITS,
+            };
+            for r_off in 0..live {
+                let row = &trace.small_crt_chunk_rows[start_row + r_off];
+                let lane = r_off / 64;
+                let bp = r_off % 64;
+                let (x_crt_odd, _x_mod16, bx_odd, bx_pow2, qx, qbx) =
+                    Fp64SmallCrtChunkTable::advice(&row.x);
+                for j in 0..SMALL_CRT_M {
+                    stage_bits(prog, (Fp64SmallCrtChunkTable::X_START + j) * 128, 64, row.x[j], lane, bp, regs);
+                    stage_bits_u128(
+                        prog,
+                        (Fp64SmallCrtChunkTable::X_CRT_ODD_START + j) * 128,
+                        SMALL_CRT_TOTAL_ODD_BITS,
+                        x_crt_odd[j],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                    for i in 0..SMALL_CRT_NUM_ODD {
+                        let q_base = Fp64SmallCrtChunkTable::QX_BIT_START
+                            + (j * SMALL_CRT_NUM_ODD + i) * Fp64SmallCrtChunkTable::QX_BITS;
+                        stage_bits(
+                            prog,
+                            q_base,
+                            Fp64SmallCrtChunkTable::QX_BITS,
+                            u64::from(qx[j][i]),
+                            lane,
+                            bp,
+                            regs,
+                        );
+                    }
+                }
+                stage_bits_u128(
+                    prog,
+                    Fp64SmallCrtChunkTable::BX_ODD_WORD * 128,
+                    SMALL_CRT_TOTAL_ODD_BITS,
+                    bx_odd,
+                    lane,
+                    bp,
+                    regs,
+                );
+                stage_bits(
+                    prog,
+                    Fp64SmallCrtChunkTable::BX_POW2_WORD * 128,
+                    SMALL_CRT_POW2_BITS,
+                    u64::from(bx_pow2),
+                    lane,
+                    bp,
+                    regs,
+                );
+                for i in 0..SMALL_CRT_NUM_ODD {
+                    stage_bits(
+                        prog,
+                        Fp64SmallCrtChunkTable::qbx_bit_offset(i),
+                        SMALL_CRT_ODD_BITS[i] + 4,
+                        u64::from(qbx[i]),
+                        lane,
+                        bp,
+                        regs,
+                    );
+                }
+            }
+        }
+        TableKind::Fp64Ext2SlotDot => {
+            use crate::tables::{
+                Fp64Ext2SlotDotTable, SMALL_CRT_M, SMALL_CRT_NUM_ODD, SMALL_CRT_ODD_BITS,
+                SMALL_CRT_TOTAL_ODD_BITS,
+            };
+            for r_off in 0..live {
+                let row = &trace.ext2_slot_dot_rows[start_row + r_off];
+                let mat = &trace.ext2_slot_dot_mats[row.mat_idx as usize];
+                let w_pre = &mat.chunks[row.chunk_idx as usize];
+                let x_pre = &trace.ext2_slot_dot_x_chunks[row.x_chunk_idx as usize];
+                let lane = r_off / 64;
+                let bp = r_off % 64;
+                let (acc_out_odd, acc_out_pow2, q_dot) = Fp64Ext2SlotDotTable::advice(
+                    &x_pre.x_crt_odd,
+                    &x_pre.x_mod16,
+                    &x_pre.bx_odd,
+                    &x_pre.bx_pow2,
+                    &w_pre.w_crt_odd,
+                    &w_pre.w_mod16,
+                    &w_pre.bw_odd,
+                    w_pre.bw_pow2,
+                    &row.acc_in_odd,
+                    row.acc_in_pow2,
+                );
+                for j in 0..SMALL_CRT_M {
+                    stage_bits_u128(
+                        prog,
+                        (Fp64Ext2SlotDotTable::X0_CRT_ODD_START + j) * 128,
+                        SMALL_CRT_TOTAL_ODD_BITS,
+                        x_pre.x_crt_odd[0][j],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                    stage_bits_u128(
+                        prog,
+                        (Fp64Ext2SlotDotTable::X1_CRT_ODD_START + j) * 128,
+                        SMALL_CRT_TOTAL_ODD_BITS,
+                        x_pre.x_crt_odd[1][j],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                }
+                for g in 0..4 {
+                    stage_bits_u128(
+                        prog,
+                        (Fp64Ext2SlotDotTable::X0_MOD16_START + g) * 128,
+                        128,
+                        x_pre.x_mod16[0][g],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                    stage_bits_u128(
+                        prog,
+                        (Fp64Ext2SlotDotTable::X1_MOD16_START + g) * 128,
+                        128,
+                        x_pre.x_mod16[1][g],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                }
+                for c in 0..2 {
+                    stage_bits_u128(
+                        prog,
+                        (Fp64Ext2SlotDotTable::BX_ODD_START + c) * 128,
+                        SMALL_CRT_TOTAL_ODD_BITS,
+                        x_pre.bx_odd[c],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                    stage_bits(
+                        prog,
+                        (Fp64Ext2SlotDotTable::BX_POW2_START + c) * 128,
+                        16,
+                        u64::from(x_pre.bx_pow2[c]),
+                        lane,
+                        bp,
+                        regs,
+                    );
+                }
+                for r in 0..4 {
+                    for j in 0..SMALL_CRT_M {
+                        stage_bits_u128(
+                            prog,
+                            (Fp64Ext2SlotDotTable::W_CRT_ODD_START + r * SMALL_CRT_M + j) * 128,
+                            SMALL_CRT_TOTAL_ODD_BITS,
+                            w_pre.w_crt_odd[r][j],
+                            lane,
+                            bp,
+                            regs,
+                        );
+                    }
+                    for g in 0..4 {
+                        stage_bits_u128(
+                            prog,
+                            (Fp64Ext2SlotDotTable::W_MOD16_START + r * 4 + g) * 128,
+                            128,
+                            w_pre.w_mod16[r][g],
+                            lane,
+                            bp,
+                            regs,
+                        );
+                    }
+                    stage_bits_u128(
+                        prog,
+                        (Fp64Ext2SlotDotTable::BW_ODD_START + r) * 128,
+                        SMALL_CRT_TOTAL_ODD_BITS,
+                        w_pre.bw_odd[r],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                }
+                stage_bits(
+                    prog,
+                    Fp64Ext2SlotDotTable::BW_POW2_WORD * 128,
+                    64,
+                    w_pre.bw_pow2,
+                    lane,
+                    bp,
+                    regs,
+                );
+                for l in 0..8 {
+                    stage_bits_u128(
+                        prog,
+                        (Fp64Ext2SlotDotTable::ACC_IN_ODD_START + l) * 128,
+                        SMALL_CRT_TOTAL_ODD_BITS,
+                        row.acc_in_odd[l],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                    stage_bits_u128(
+                        prog,
+                        (Fp64Ext2SlotDotTable::ACC_OUT_ODD_START + l) * 128,
+                        SMALL_CRT_TOTAL_ODD_BITS,
+                        acc_out_odd[l],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                    for i in 0..SMALL_CRT_NUM_ODD {
+                        stage_bits(
+                            prog,
+                            Fp64Ext2SlotDotTable::q_bit_offset(l, i),
+                            SMALL_CRT_ODD_BITS[i] + 6,
+                            u64::from(q_dot[l][i]),
+                            lane,
+                            bp,
+                            regs,
+                        );
+                    }
+                }
+                stage_bits_u128(
+                    prog,
+                    Fp64Ext2SlotDotTable::ACC_IN_POW2_WORD * 128,
+                    128,
+                    row.acc_in_pow2,
+                    lane,
+                    bp,
+                    regs,
+                );
+                stage_bits_u128(
+                    prog,
+                    Fp64Ext2SlotDotTable::ACC_OUT_POW2_WORD * 128,
+                    128,
+                    acc_out_pow2,
+                    lane,
+                    bp,
+                    regs,
+                );
+            }
+        }
+        TableKind::Fp64CrtReduce => {
+            use crate::tables::{
+                Fp64CrtReduceTable, SMALL_CRT_NUM_ODD, SMALL_CRT_Q_BITS, SMALL_CRT_TOTAL_ODD_BITS,
+            };
+            for r_off in 0..live {
+                let row = &trace.crt_reduce_rows[start_row + r_off];
+                let lane = r_off / 64;
+                let bp = r_off % 64;
+                let (acc_next, q_arr, q_red) = Fp64CrtReduceTable::advice(
+                    &row.acc_prev,
+                    &row.dot_u192,
+                    &row.dot_crt_odd,
+                );
+                for l in 0..8 {
+                    let prev_base = (Fp64CrtReduceTable::ACC_PREV_START + l / 2) * 128 + (l % 2) * 64;
+                    let next_base = (Fp64CrtReduceTable::ACC_NEXT_START + l / 2) * 128 + (l % 2) * 64;
+                    stage_bits(prog, prev_base, 64, row.acc_prev[l], lane, bp, regs);
+                    stage_bits(prog, next_base, 64, acc_next[l], lane, bp, regs);
+                    stage_bits_u128(
+                        prog,
+                        (Fp64CrtReduceTable::DOT_CRT_ODD_START + l) * 128,
+                        SMALL_CRT_TOTAL_ODD_BITS,
+                        row.dot_crt_odd[l],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                    stage_bits_u128(
+                        prog,
+                        Fp64CrtReduceTable::q_bit_offset(l),
+                        SMALL_CRT_Q_BITS,
+                        q_arr[l],
+                        lane,
+                        bp,
+                        regs,
+                    );
+                    for i in 0..SMALL_CRT_NUM_ODD {
+                        stage_bits(
+                            prog,
+                            Fp64CrtReduceTable::q_red_bit_offset(l, i),
+                            Fp64CrtReduceTable::Q_RED_BITS,
+                            u64::from(q_red[l][i]),
+                            lane,
+                            bp,
+                            regs,
+                        );
+                    }
+                }
+                stage_bits_u128(
+                    prog,
+                    Fp64CrtReduceTable::DOT_CRT_POW2_WORD * 128,
+                    128,
+                    row.dot_crt_pow2,
+                    lane,
+                    bp,
+                    regs,
+                );
+            }
+        }
         TableKind::Blake3 => unreachable!(),
     }
 }
@@ -1468,6 +1786,15 @@ pub fn bool_lincheck_circuits<'a>(
                 }
                 TableKind::FactLookup256 => {
                     tables.fact_lookup256.table.r1cs.csc_lincheck_circuit()
+                }
+                TableKind::Fp64SmallCrtChunk => {
+                    tables.small_crt_chunk.table.r1cs.csc_lincheck_circuit()
+                }
+                TableKind::Fp64Ext2SlotDot => {
+                    tables.ext2_slot_dot.table.r1cs.csc_lincheck_circuit()
+                }
+                TableKind::Fp64CrtReduce => {
+                    tables.crt_reduce.table.r1cs.csc_lincheck_circuit()
                 }
             }
         })

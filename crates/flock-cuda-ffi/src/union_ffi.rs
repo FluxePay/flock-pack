@@ -422,6 +422,7 @@ pub enum FlockGpuPackMode {
     Gpu = 1,
     HostWords = 2,
     Blake3Gpu = 3,
+    KeccakGpu = 4,
 }
 
 /// Compact BLAKE3 compression input for [`FlockGpuPackMode::Blake3Gpu`]
@@ -434,6 +435,14 @@ pub struct FlockBlake3Input {
     pub counter: u64,
     pub block_len: u32,
     pub flags: u32,
+}
+
+/// Compact Keccak-f[1600] permutation input for [`FlockGpuPackMode::KeccakGpu`]
+/// (200 bytes/row, 102x smaller PCIe H2D transfer than dense `(z, a, b)` words).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlockKeccakInput {
+    pub state: [u64; 25],
 }
 
 #[repr(C)]
@@ -472,6 +481,14 @@ unsafe extern "C" {
         ctx: *mut FlockUnionGpuContext,
         min_u32s: u64,
         out_ptr: *mut *mut u32,
+        err_buf: *mut c_char,
+        err_buf_len: u32,
+    ) -> i32;
+
+    pub fn flock_cuda_union_ctx_get_public_staging(
+        ctx: *mut FlockUnionGpuContext,
+        min_words: u64,
+        out_ptr: *mut *mut FlockF128,
         err_buf: *mut c_char,
         err_buf_len: u32,
     ) -> i32;
@@ -694,6 +711,53 @@ impl UnionGpuContext {
         Ok(raw_ptr)
     }
 
+    /// Obtain a reusable pinned host staging buffer of at least `min_words` `FlockF128` public
+    /// words owned by this context so callers avoid fresh pageable `Vec<FlockF128>` allocation
+    /// and pageable H2D stalls on every batch.
+    ///
+    /// # Safety
+    /// The returned pointer remains valid for writes/reads until the next call to
+    /// `public_staging_ptr` with a larger `min_words` or until `self` is dropped.
+    pub unsafe fn public_staging_ptr(
+        &mut self,
+        min_words: usize,
+    ) -> Result<*mut FlockF128, UnionFfiError> {
+        let mut raw_ptr: *mut FlockF128 = std::ptr::null_mut();
+        let mut err_buf = [0 as c_char; FLOCK_ERR_MSG_LEN];
+        let rc = unsafe {
+            flock_cuda_union_ctx_get_public_staging(
+                self.ptr.as_ptr(),
+                min_words as u64,
+                &mut raw_ptr as *mut *mut FlockF128,
+                err_buf.as_mut_ptr(),
+                FLOCK_ERR_MSG_LEN as u32,
+            )
+        };
+        if rc != FlockUnionStatus::Ok as i32 {
+            let msg = if err_buf[0] != 0 {
+                unsafe { CStr::from_ptr(err_buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                format!("flock_cuda_union_ctx_get_public_staging failed with status {rc}")
+            };
+            return Err(UnionFfiError {
+                code: rc,
+                cuda_error: 0,
+                message: msg,
+            });
+        }
+        if min_words > 0 && raw_ptr.is_null() {
+            return Err(UnionFfiError {
+                code: FlockUnionStatus::Internal as i32,
+                cuda_error: 0,
+                message: "flock_cuda_union_ctx_get_public_staging returned OK with null ptr"
+                    .to_owned(),
+            });
+        }
+        Ok(raw_ptr)
+    }
+
     /// Prove a union circuit using registered GPU GatePrograms to pack `d_q` directly on GPU.
     ///
     /// # Safety
@@ -807,6 +871,9 @@ const _: () = {
     assert!(offset_of!(FlockBlake3Input, counter) == 96);
     assert!(offset_of!(FlockBlake3Input, block_len) == 104);
     assert!(offset_of!(FlockBlake3Input, flags) == 108);
+    assert!(size_of::<FlockKeccakInput>() == 200);
+    assert!(align_of::<FlockKeccakInput>() == 8);
+    assert!(offset_of!(FlockKeccakInput, state) == 0);
     assert!(size_of::<FlockPaddingRun>() == 24);
     assert!(size_of::<FlockLiveInterval>() == 16);
     assert!(size_of::<FlockCellSlotDesc>() == 56);
@@ -855,9 +922,9 @@ mod tests {
     use super::{
         FLOCK_ERR_MSG_LEN, FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FLOCK_UNION_ABI_VERSION,
         FlockBlake3Input, FlockCellSlotDesc, FlockF128, FlockGpuPackMode, FlockGpuPackTableInput,
-        FlockGrindingConfig, FlockLevelSchedule, FlockLiveInterval, FlockPaddingRun,
-        FlockPcsConfig, FlockQInput, FlockTableDesc, FlockUnionCtxConfig, FlockUnionProofOutput,
-        FlockWiringDesc, cstr_buf_to_string,
+        FlockGrindingConfig, FlockKeccakInput, FlockLevelSchedule, FlockLiveInterval,
+        FlockPaddingRun, FlockPcsConfig, FlockQInput, FlockTableDesc, FlockUnionCtxConfig,
+        FlockUnionProofOutput, FlockWiringDesc, cstr_buf_to_string,
     };
 
     #[test]
@@ -897,6 +964,7 @@ mod tests {
         assert_eq!(FlockGpuPackMode::Gpu as u32, 1);
         assert_eq!(FlockGpuPackMode::HostWords as u32, 2);
         assert_eq!(FlockGpuPackMode::Blake3Gpu as u32, 3);
+        assert_eq!(FlockGpuPackMode::KeccakGpu as u32, 4);
 
         assert_eq!(size_of::<FlockBlake3Input>(), 112);
         assert_eq!(align_of::<FlockBlake3Input>(), 8);
@@ -905,6 +973,9 @@ mod tests {
         assert_eq!(offset_of!(FlockBlake3Input, counter), 96);
         assert_eq!(offset_of!(FlockBlake3Input, block_len), 104);
         assert_eq!(offset_of!(FlockBlake3Input, flags), 108);
+        assert_eq!(size_of::<FlockKeccakInput>(), 200);
+        assert_eq!(align_of::<FlockKeccakInput>(), 8);
+        assert_eq!(offset_of!(FlockKeccakInput, state), 0);
         if size_of::<usize>() == 8 {
             assert_eq!(size_of::<FlockGpuPackTableInput>(), 48);
         }

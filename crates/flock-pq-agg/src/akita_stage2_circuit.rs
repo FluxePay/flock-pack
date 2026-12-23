@@ -1937,70 +1937,128 @@ pub(crate) fn evaluate_compression_oracle_circuit(
         }
     }
 
-    // 3. Setup map columns (`QuotientLift` vs `ReducedEvaluation`):
+    // 3. Setup map columns (`QuotientLift` vs `ReducedEvaluation`), transposed to
+    //    `rd` cols × `iw` len (matching `DirectScan`'s `view_kind = 1` cache!) to eliminate
+    //    `iw`-times-per-row tail `Fp64Mul2`s and per-`j` `ce * eq_hi` `Fp64Ext2Mul`s.
     let mut map_eval = ctx.zero();
+    let eval_transposed_setup_dots = |ctx: &mut AkitaCtx<'_, '_>,
+                                      iw: usize,
+                                      rd: usize,
+                                      weights: &[CircuitExt2]|
+     -> Vec<CircuitExt2> {
+        if let Some(setup_arc) = ctx.setup.get_native_arc() {
+            use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+            let setup_seed = ctx.setup.setup_seed();
+            let setup_len = setup_arc.len();
+            let setup_nat = &setup_arc[..iw * rd];
+            dot_public_setup_view_with_ext2_slot_dot(
+                ctx.tb,
+                ctx.wcrt,
+                weights,
+                setup_seed,
+                setup_len,
+                1,
+                iw,
+                rd,
+                0,
+                || {
+                    (0..rd)
+                        .into_par_iter()
+                        .map(|c| (0..iw).map(|j| setup_nat[j * rd + c]).collect())
+                        .collect()
+                },
+            )
+        } else {
+            let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
+            let mut dots = Vec::with_capacity(rd);
+            for c in 0..rd {
+                let col: Vec<WireId> = (0..iw).map(|j| setup_wires[j * rd + c]).collect();
+                dots.push(dot_wires_ext2(ctx, &col, weights));
+            }
+            dots
+        }
+    };
+    let build_weighted_eq_vec = |ctx: &mut AkitaCtx<'_, '_>,
+                                     hi_eq_lookups: &mut BTreeMap<usize, CircuitEqLookup>,
+                                     low_bits: usize,
+                                     iw: usize,
+                                     rows: &[(usize, CircuitExt2)]|
+     -> (Vec<CircuitExt2>, Option<CircuitExt2>) {
+        // Fast path A: all rows are `iw`-aligned (`base_hi % iw == 0`) with power-of-2 `iw`
+        // fitting in `point[low_bits..]`. Factor `eq_hi(base_hi + j) = eq_top(base_hi >> iw_bits) * eq_sub(j)`,
+        // building `eq_sub` ONCE (`iw` muls total) and collapsing all rows into ONE scalar `outer_scale`!
+        let iw_bits = iw.trailing_zeros() as usize;
+        let all_aligned = iw.is_power_of_two()
+            && low_bits + iw_bits <= point.len()
+            && rows.iter().all(|(base_hi, _)| (*base_hi & (iw - 1)) == 0);
+        if all_aligned {
+            let weights = ctx.build_eq(&point[low_bits..low_bits + iw_bits]);
+            let mut scale = ctx.zero();
+            for &(base_hi, rw) in rows {
+                let eq_top = eval_eq_hi_cached(ctx, hi_eq_lookups, low_bits + iw_bits, base_hi >> iw_bits);
+                let term = ctx.mul(rw, eq_top);
+                scale = ctx.add(scale, term);
+            }
+            return (weights, Some(scale));
+        }
+        // Fast path B: single row — skip multiplying `rw` by every `j`, multiply scalar result once!
+        if rows.len() == 1 {
+            let (base_hi, rw) = rows[0];
+            let weights: Vec<CircuitExt2> = (0..iw)
+                .map(|j| eval_eq_hi_cached(ctx, hi_eq_lookups, low_bits, base_hi + j))
+                .collect();
+            return (weights, Some(rw));
+        }
+        // General path: accumulate `W_j = sum_m rw_m * eq_hi(base_hi_m + j)`.
+        let mut weights = vec![ctx.zero(); iw];
+        for &(base_hi, rw) in rows {
+            for j in 0..iw {
+                let eq_hi = eval_eq_hi_cached(ctx, hi_eq_lookups, low_bits, base_hi + j);
+                let t = ctx.mul(rw, eq_hi);
+                weights[j] = ctx.add(weights[j], t);
+            }
+        }
+        (weights, None)
+    };
+
     match lp.ring_relation_mode {
         RingRelationMode::QuotientLift => {
-            let mut cached_cols: Vec<(usize, usize, Vec<CircuitExt2>)> = Vec::new();
+            // Group map_rows by `(iw, rd)` in deterministic encounter order.
+            let mut groups: Vec<((usize, usize), Vec<(usize, CircuitExt2)>)> = Vec::new();
             for (_m_idx, span, rw) in map_rows {
                 let map = span.map();
                 let rd = map.ring_dimension();
                 let iw = map.input_width();
-                let cols_eval = if let Some((_, _, v)) =
-                    cached_cols.iter().find(|(w, d, _)| *w == iw && *d == rd)
-                {
-                    v.clone()
-                } else {
-                    let pows_rd = &alpha_pows[..rd];
-                    let v = if let Some(setup_arc) = ctx.setup.get_native_arc() {
-                        let setup_seed = ctx.setup.setup_seed();
-                        let setup_len = setup_arc.len();
-                        let setup_nat = &setup_arc[..iw * rd];
-                        dot_public_setup_view_with_ext2_slot_dot(
-                            ctx.tb,
-                            ctx.wcrt,
-                            pows_rd,
-                            setup_seed,
-                            setup_len,
-                            2,
-                            iw,
-                            rd,
-                            0,
-                            || {
-                                (0..iw)
-                                    .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
-                                    .collect()
-                            },
-                        )
-                    } else {
-                        let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
-                        let mut v = Vec::with_capacity(iw);
-                        for col in 0..iw {
-                            let slice = &setup_wires[col * rd..(col + 1) * rd];
-                            v.push(dot_wires_ext2(ctx, slice, pows_rd));
-                        }
-                        v
-                    };
-                    cached_cols.push((iw, rd, v.clone()));
-                    v
-                };
-                let low_bits = rd.trailing_zeros() as usize;
                 assert_eq!(
                     span.range().start % rd,
                     0,
                     "unaligned map row span start={} rd={rd}",
                     span.range().start
                 );
-                let low_m = evaluate_power_sequence_mle_circuit(ctx, alpha, &point[..low_bits]);
-                let rw_low = ctx.mul(rw, low_m);
-                let mut row_sum = ctx.zero();
-                for (j, &ce) in cols_eval.iter().enumerate() {
-                    let phys = span.range().start + j * rd;
-                    let eq_hi = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, low_bits, phys >> low_bits);
-                    let t = ctx.mul(ce, eq_hi);
-                    row_sum = ctx.add(row_sum, t);
+                let low_bits = rd.trailing_zeros() as usize;
+                let base_hi = span.range().start >> low_bits;
+                if let Some((_, rows)) = groups.iter_mut().find(|(k, _)| *k == (iw, rd)) {
+                    rows.push((base_hi, rw));
+                } else {
+                    groups.push(((iw, rd), vec![(base_hi, rw)]));
                 }
-                let term = ctx.mul(rw_low, row_sum);
+            }
+            for ((iw, rd), rows) in groups {
+                let low_bits = rd.trailing_zeros() as usize;
+                let low_m = evaluate_power_sequence_mle_circuit(ctx, alpha, &point[..low_bits]);
+                let (weights, outer_scale) =
+                    build_weighted_eq_vec(ctx, &mut hi_eq_lookups, low_bits, iw, &rows);
+                let dots = eval_transposed_setup_dots(ctx, iw, rd, &weights);
+                let mut group_sum = ctx.zero();
+                for (c, dot_ext) in dots.into_iter().enumerate() {
+                    let t = ctx.mul(alpha_pows[c], dot_ext);
+                    group_sum = ctx.add(group_sum, t);
+                }
+                let final_scale = match outer_scale {
+                    Some(s) => ctx.mul(s, low_m),
+                    None => low_m,
+                };
+                let term = ctx.mul(final_scale, group_sum);
                 map_eval = ctx.add(map_eval, term);
             }
             // Quotient recomposition for CompressionF / CompressionH (`compression_relation_weights.rs:799-816`)
@@ -2036,135 +2094,81 @@ pub(crate) fn evaluate_compression_oracle_circuit(
             }
         }
         RingRelationMode::ReducedEvaluation => {
-            // `EvaluatedReducedCompressionMatrix`: split at `coefficient_bits = rd.trailing_zeros()`
-            let mut cached: Vec<(usize, usize, usize, Vec<[CircuitExt2; 2]>, Vec<CircuitExt2>, bool)> = Vec::new();
+            // `EvaluatedReducedCompressionMatrix`: group by `(iw, rd, low_off)` and transpose!
+            let mut groups: Vec<((usize, usize, usize), Vec<(usize, CircuitExt2)>)> = Vec::new();
             for (_m_idx, span, rw) in map_rows {
                 let map = span.map();
                 let rd = map.ring_dimension();
                 let iw = map.input_width();
                 let low_off = span.range().start % rd;
-                let (c_aligned, c_split) = if let Some(entry) = cached
-                    .iter()
-                    .find(|(w, d, lo, _, _, _)| *w == iw && *d == rd && *lo == low_off)
-                {
-                    (entry.4.clone(), entry.3.clone())
-                } else {
-                    let coeff_bits = rd.trailing_zeros() as usize;
-                    let low_eq = ctx.build_eq(&point[..coeff_bits]);
-                    if low_off == 0 {
-                        let kernel = residue_field_kernel_circuit(ctx, alpha, &low_eq);
-                        let aligned = if let Some(setup_arc) = ctx.setup.get_native_arc() {
-                            let setup_seed = ctx.setup.setup_seed();
-                            let setup_len = setup_arc.len();
-                            let setup_nat = &setup_arc[..iw * rd];
-                            dot_public_setup_view_with_ext2_slot_dot(
-                                ctx.tb,
-                                ctx.wcrt,
-                                &kernel,
-                                setup_seed,
-                                setup_len,
-                                2,
-                                iw,
-                                rd,
-                                0,
-                                || {
-                                    (0..iw)
-                                        .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
-                                        .collect()
-                                },
-                            )
-                        } else {
-                            let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
-                            let mut aligned = Vec::with_capacity(iw);
-                            for col in 0..iw {
-                                aligned.push(dot_wires_ext2(ctx, &setup_wires[col * rd..(col + 1) * rd], &kernel));
-                            }
-                            aligned
-                        };
-                        cached.push((iw, rd, low_off, Vec::new(), aligned.clone(), true));
-                        (aligned, Vec::new())
-                    } else {
-                        let first_len = rd - low_off;
-                        let z = ctx.zero();
-                        let mut first_eq = vec![z; rd];
-                        let mut second_eq = vec![z; rd];
-                        first_eq[..first_len].copy_from_slice(&low_eq[low_off..]);
-                        second_eq[first_len..].copy_from_slice(&low_eq[..low_off]);
-                        let k1 = residue_field_kernel_circuit(ctx, alpha, &first_eq);
-                        let k2 = residue_field_kernel_circuit(ctx, alpha, &second_eq);
-                        let split = if let Some(setup_arc) = ctx.setup.get_native_arc() {
-                            let setup_seed = ctx.setup.setup_seed();
-                            let setup_len = setup_arc.len();
-                            let setup_nat = &setup_arc[..iw * rd];
-                            let d1 = dot_public_setup_view_with_ext2_slot_dot(
-                                ctx.tb,
-                                ctx.wcrt,
-                                &k1,
-                                setup_seed,
-                                setup_len,
-                                2,
-                                iw,
-                                rd,
-                                0,
-                                || {
-                                    (0..iw)
-                                        .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
-                                        .collect()
-                                },
-                            );
-                            let d2 = dot_public_setup_view_with_ext2_slot_dot(
-                                ctx.tb,
-                                ctx.wcrt,
-                                &k2,
-                                setup_seed,
-                                setup_len,
-                                2,
-                                iw,
-                                rd,
-                                0,
-                                || {
-                                    (0..iw)
-                                        .map(|col| setup_nat[col * rd..(col + 1) * rd].to_vec())
-                                        .collect()
-                                },
-                            );
-                            d1.into_iter().zip(d2).map(|(a, b)| [a, b]).collect()
-                        } else {
-                            let setup_wires = ctx.setup.get_slice(ctx.tb, 0, iw * rd);
-                            let mut split = Vec::with_capacity(iw);
-                            for col in 0..iw {
-                                let s = &setup_wires[col * rd..(col + 1) * rd];
-                                split.push([dot_wires_ext2(ctx, s, &k1), dot_wires_ext2(ctx, s, &k2)]);
-                            }
-                            split
-                        };
-                        cached.push((iw, rd, low_off, split.clone(), Vec::new(), false));
-                        (Vec::new(), split)
-                    }
-                };
                 let coeff_bits = rd.trailing_zeros() as usize;
-                let mut sum = ctx.zero();
-                if low_off == 0 {
-                    let base_hi = span.range().start >> coeff_bits;
-                    for (col, &ce) in c_aligned.iter().enumerate() {
-                        let eq_hi = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, coeff_bits, base_hi + col);
-                        let t = ctx.mul(ce, eq_hi);
-                        sum = ctx.add(sum, t);
-                    }
+                let base_hi = span.range().start >> coeff_bits;
+                if let Some((_, rows)) = groups.iter_mut().find(|(k, _)| *k == (iw, rd, low_off)) {
+                    rows.push((base_hi, rw));
                 } else {
-                    for (col, &[c1, c2]) in c_split.iter().enumerate() {
-                        let phys = span.range().start + col * rd;
-                        let hi0 = phys >> coeff_bits;
-                        let e0 = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, coeff_bits, hi0);
-                        let e1 = eval_eq_hi_cached(ctx, &mut hi_eq_lookups, coeff_bits, hi0 + 1);
-                        let t0 = ctx.mul(c1, e0);
-                        let t1 = ctx.mul(c2, e1);
-                        let t = ctx.add(t0, t1);
-                        sum = ctx.add(sum, t);
-                    }
+                    groups.push(((iw, rd, low_off), vec![(base_hi, rw)]));
                 }
-                let term = ctx.mul(rw, sum);
-                map_eval = ctx.add(map_eval, term);
+            }
+            let mut low_eq_cache: BTreeMap<usize, Vec<CircuitExt2>> = BTreeMap::new();
+            for ((iw, rd, low_off), rows) in groups {
+                let coeff_bits = rd.trailing_zeros() as usize;
+                let low_eq = low_eq_cache
+                    .entry(rd)
+                    .or_insert_with(|| ctx.build_eq(&point[..coeff_bits]))
+                    .clone();
+                if low_off == 0 {
+                    let kernel = residue_field_kernel_circuit(ctx, alpha, &low_eq);
+                    let (weights, outer_scale) =
+                        build_weighted_eq_vec(ctx, &mut hi_eq_lookups, coeff_bits, iw, &rows);
+                    let dots = eval_transposed_setup_dots(ctx, iw, rd, &weights);
+                    let mut group_sum = ctx.zero();
+                    for (c, dot_ext) in dots.into_iter().enumerate() {
+                        let t = ctx.mul(kernel[c], dot_ext);
+                        group_sum = ctx.add(group_sum, t);
+                    }
+                    let term = match outer_scale {
+                        Some(s) => ctx.mul(s, group_sum),
+                        None => group_sum,
+                    };
+                    map_eval = ctx.add(map_eval, term);
+                } else {
+                    let first_len = rd - low_off;
+                    let z = ctx.zero();
+                    let mut first_eq = vec![z; rd];
+                    let mut second_eq = vec![z; rd];
+                    first_eq[..first_len].copy_from_slice(&low_eq[low_off..]);
+                    second_eq[first_len..].copy_from_slice(&low_eq[..low_off]);
+                    let k1 = residue_field_kernel_circuit(ctx, alpha, &first_eq);
+                    let k2 = residue_field_kernel_circuit(ctx, alpha, &second_eq);
+
+                    let rows_next: Vec<(usize, CircuitExt2)> =
+                        rows.iter().map(|&(base_hi, rw)| (base_hi + 1, rw)).collect();
+                    let (w1, scale1) =
+                        build_weighted_eq_vec(ctx, &mut hi_eq_lookups, coeff_bits, iw, &rows);
+                    let (w2, scale2) =
+                        build_weighted_eq_vec(ctx, &mut hi_eq_lookups, coeff_bits, iw, &rows_next);
+                    let dots1 = eval_transposed_setup_dots(ctx, iw, rd, &w1);
+                    let dots2 = eval_transposed_setup_dots(ctx, iw, rd, &w2);
+
+                    let mut sum1 = ctx.zero();
+                    let mut sum2 = ctx.zero();
+                    for c in 0..rd {
+                        let t1 = ctx.mul(k1[c], dots1[c]);
+                        sum1 = ctx.add(sum1, t1);
+                        let t2 = ctx.mul(k2[c], dots2[c]);
+                        sum2 = ctx.add(sum2, t2);
+                    }
+                    let term1 = match scale1 {
+                        Some(s) => ctx.mul(s, sum1),
+                        None => sum1,
+                    };
+                    let term2 = match scale2 {
+                        Some(s) => ctx.mul(s, sum2),
+                        None => sum2,
+                    };
+                    let term = ctx.add(term1, term2);
+                    map_eval = ctx.add(map_eval, term);
+                }
             }
         }
     }

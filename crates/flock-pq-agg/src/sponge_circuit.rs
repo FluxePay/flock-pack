@@ -2,9 +2,16 @@
 //! `SHAKE256` setup-matrix expansion, `ChallengeCodec`, `Ext2` arithmetic,
 //! and batched `Fp64SlotDotTable` dot products.
 
-use crate::circuit::{SlotDotChunkPrecomp, SlotDotRowData, TableKind, TraceBuilder, WireId};
+use crate::circuit::{
+    CachedPublicExt2SlotDotMatrix, CrtReduceRowData, Ext2SlotDotChunkPrecomp, Ext2SlotDotRowData,
+    Ext2SlotDotXChunkPrecomp, SlotDotChunkPrecomp, SlotDotRowData, SmallCrtChunkRowData, TableKind,
+    TraceBuilder, WireId,
+};
 use crate::tables::{
-    FP64_MODULUS, Fp64Ext2, Fp64SlotDotTable, WeightCrtTable, fp64_add, fp64_mul, fp64_sub,
+    FP64_MODULUS, Fp64CrtReduceTable, Fp64Ext2, Fp64Ext2SlotDotTable, Fp64SlotDotTable,
+    Fp64SmallCrtChunkTable, SMALL_CRT_CHUNKS_PER_FLUSH, SMALL_CRT_M, WeightCrtTable, add_u192,
+    div_rem_fp64_u192, fp64_add, fp64_mul, fp64_sub, small_crt_chunk_bias_from_packed,
+    small_crt_pack_8x16, small_crt_pack_odd_u64,
 };
 use akita_transcript::{COMMITMENT_DIGEST_TAG, PROTOCOL_TAG, STANDALONE_SESSION_TAG};
 use flock_field::F128;
@@ -500,160 +507,144 @@ pub(crate) fn dot_many_x_shared_weights_with_slot_dot(
 /// Computes `out[col] = sum_{i=0..len-1} weights[i] * pub_cols[col][i]` in `CircuitExt2`
 /// where `pub_cols` are **public compile-time constants** (`< FP64_MODULUS`).
 ///
-/// Swaps `x` (`weights.c0`, `weights.c1`) and `w` (4 public columns per `Fp64SlotDot` quad) so:
-/// - All 4 lanes of every `Fp64SlotDot` row do real work (2x fewer `Fp64SlotDot` rows vs `w2 = 0`).
-/// - All `WeightCrt`, `Pack4x29`, and Winograd `bias` ports are bound directly to `pub_const` wires
-///   (ZERO `WeightCrt` / `Pack4x29` / bias `Mul` / bias `AddSub` rows).
-/// - `PairPack64` packing of `weights` is shared across ALL columns.
-struct CachedPublicSlotDotMatrix {
-    num_cols: usize,
-    len: usize,
-    num_quads: usize,
-    num_chunks: usize,
-    tail_start: usize,
-    /// Flat row-major `[q * num_chunks + c]` precomputed chunk descriptors (`len == num_quads * num_chunks`).
-    chunks: Vec<SlotDotChunkPrecomp>,
-    /// Tail column entries (`tail_start..len`) per column when `tail_start < len`.
-    tail_cols: Vec<Vec<u64>>,
-    /// Pre-deduplicated, pre-bucketed constants in exact first-occurrence order when
-    /// `tail_start == len || tail_weights_non_const`.
-    unique_consts: Vec<F128>,
-    shard_buckets: Box<[Vec<(u32, F128)>; crate::circuit::CONST_CACHE_SHARDS]>,
-}
+/// Uses the fused `(c0, c1)` CRT-accumulating `Fp64Ext2SlotDotTable` (`R=4, K=2, M=32`, 256 MACs/row):
+/// - Shares ONE set of public CRT weights & Winograd biases across BOTH `weights.c0` and `weights.c1`!
+/// - Accumulates directly in small prime-power CRT across up to `8` chunks (`256` elements) before
+///   flushing once via `Fp64CrtReduceTable` (eliminating per-chunk `q*p` & `acc` folding).
+/// - Zero-clone: stores `Arc<CachedPublicExt2SlotDotMatrix>` directly on `TraceBuilder` (0 bytes copied!).
+fn build_cached_public_ext2_slot_dot_matrix(pub_cols: &[Vec<u64>]) -> CachedPublicExt2SlotDotMatrix {
+    let num_cols = pub_cols.len();
+    let len = pub_cols.first().map_or(0, Vec::len);
+    for col in pub_cols {
+        assert_eq!(col.len(), len);
+    }
+    let m_words = SMALL_CRT_M;
+    let rem = len % m_words;
+    let pad_tail = rem >= 16;
+    let num_chunks = if pad_tail {
+        len / m_words + 1
+    } else {
+        len / m_words
+    };
+    let tail_start = if pad_tail { len } else { num_chunks * m_words };
+    let num_quads = num_cols.div_ceil(4);
 
-impl CachedPublicSlotDotMatrix {
-    fn build(wcrt: &WeightCrtTable, pub_cols: &[Vec<u64>]) -> Self {
-        let num_cols = pub_cols.len();
-        let len = pub_cols.first().map_or(0, Vec::len);
-        for col in pub_cols {
-            assert_eq!(col.len(), len);
-        }
-        let m_words = Fp64SlotDotTable::M_WORDS;
-        let rem = len % m_words;
-        let pad_tail = rem >= 15;
-        let num_chunks = if pad_tail {
-            len / m_words + 1
-        } else {
-            len / m_words
-        };
-        let tail_start = if pad_tail { len } else { num_chunks * m_words };
-        let num_quads = num_cols.div_ceil(4);
-
-        let build_quad = |q: usize| -> Vec<SlotDotChunkPrecomp> {
-            let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
-            let mut res = Vec::with_capacity(num_chunks);
-            for c in 0..num_chunks {
-                let base = c * m_words;
-                let get_val = |slot: usize, m: usize| -> u64 {
-                    let ci = col_ids[slot];
+    let build_quad = |q: usize| -> Vec<Ext2SlotDotChunkPrecomp> {
+        let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
+        let mut res = Vec::with_capacity(num_chunks);
+        for c in 0..num_chunks {
+            let base = c * m_words;
+            let mut w = [[0u64; SMALL_CRT_M]; 4];
+            let mut w_crt_odd = [[0u128; SMALL_CRT_M]; 4];
+            let mut w_mod16 = [[0u128; 4]; 4];
+            let mut bw_odd = [0u128; 4];
+            let mut bw_pow2 = 0u64;
+            for r in 0..4usize {
+                let ci = col_ids[r];
+                for m in 0..m_words {
                     let idx = base + m;
-                    if ci < num_cols && idx < len {
+                    let val = if ci < num_cols && idx < len {
                         pub_cols[ci][idx]
                     } else {
                         0
-                    }
-                };
-                let w1_nat: [[u64; 2]; Fp64SlotDotTable::M_WORDS] =
-                    std::array::from_fn(|m| [get_val(0, m), get_val(1, m)]);
-                let w2_nat: [[u64; 2]; Fp64SlotDotTable::M_WORDS] =
-                    std::array::from_fn(|m| [get_val(2, m), get_val(3, m)]);
-
-                let mut wgt_crt_nat = [[[0u128; 2]; Fp64SlotDotTable::M_WORDS]; 2];
-                let mut wgt_mod29_nat = [0u128; Fp64SlotDotTable::M_WORDS];
-                for m in 0..m_words {
-                    let vals = [w1_nat[m][0], w1_nat[m][1], w2_nat[m][0], w2_nat[m][1]];
-                    wgt_crt_nat[0][m] = [wcrt.eval_crt_109(vals[0]), wcrt.eval_crt_109(vals[1])];
-                    wgt_crt_nat[1][m] = [wcrt.eval_crt_109(vals[2]), wcrt.eval_crt_109(vals[3])];
-                    wgt_mod29_nat[m] = Fp64SlotDotTable::pack_4x29(vals);
+                    };
+                    w[r][m] = val;
+                    w_crt_odd[r][m] = small_crt_pack_odd_u64(val);
                 }
-                let bias_nat = Fp64SlotDotTable::compute_bias(&w1_nat, &w2_nat);
-                let bias_crt: [u128; 4] = std::array::from_fn(|r| wcrt.eval_crt_109(bias_nat[r]));
-                let bias_mod29 = Fp64SlotDotTable::pack_4x29(bias_nat);
-                res.push(SlotDotChunkPrecomp {
-                    w1: w1_nat,
-                    w2: w2_nat,
-                    bias: bias_nat,
-                    wgt_crt: wgt_crt_nat,
-                    bias_crt,
-                    wgt_mod29: wgt_mod29_nat,
-                    bias_mod29,
-                });
+                for g in 0..4usize {
+                    let vals: [u16; 8] = std::array::from_fn(|k| w[r][g * 8 + k] as u16);
+                    w_mod16[r][g] = small_crt_pack_8x16(vals);
+                }
+                let (bo, bp2) = small_crt_chunk_bias_from_packed(&w_crt_odd[r], &w[r]);
+                bw_odd[r] = bo;
+                bw_pow2 |= (bp2 as u64) << (r * 16);
             }
-            res
-        };
-
-        let quad_vecs: Vec<Vec<SlotDotChunkPrecomp>> = if num_quads >= 2 && num_chunks >= 2 {
-            (0..num_quads).into_par_iter().map(build_quad).collect()
-        } else {
-            (0..num_quads).map(build_quad).collect()
-        };
-        let mut chunks = Vec::with_capacity(num_quads * num_chunks);
-        for qv in quad_vecs {
-            chunks.extend(qv);
+            res.push(Ext2SlotDotChunkPrecomp {
+                w,
+                w_crt_odd,
+                w_mod16,
+                bw_odd,
+                bw_pow2,
+            });
         }
+        res
+    };
 
-        let tail_cols: Vec<Vec<u64>> = if tail_start < len {
-            pub_cols.iter().map(|col| col[tail_start..len].to_vec()).collect()
-        } else {
-            Vec::new()
-        };
+    let quad_vecs: Vec<Vec<Ext2SlotDotChunkPrecomp>> = if num_quads >= 2 && num_chunks >= 2 {
+        (0..num_quads).into_par_iter().map(build_quad).collect()
+    } else {
+        (0..num_quads).map(build_quad).collect()
+    };
+    let mut chunks = Vec::with_capacity(num_quads * num_chunks);
+    for qv in quad_vecs {
+        chunks.extend(qv);
+    }
 
-        let u128_to_f128 = |v: u128| F128::new(v as u64, (v >> 64) as u64);
-        let consts_per_chunk = m_words * 5 + 5;
-        let tail_len = len - tail_start;
-        let mut batch_consts =
-            Vec::with_capacity(num_quads * (num_chunks * consts_per_chunk + 4 * tail_len));
-        for q in 0..num_quads {
-            let q_base = q * num_chunks;
-            for c in 0..num_chunks {
-                let pre = &chunks[q_base + c];
+    let tail_cols: Vec<Vec<u64>> = if tail_start < len {
+        pub_cols.iter().map(|col| col[tail_start..len].to_vec()).collect()
+    } else {
+        Vec::new()
+    };
+
+    let u128_to_f128 = |v: u128| F128::new(v as u64, (v >> 64) as u64);
+    let consts_per_chunk = 4 * (m_words + 4 + 1) + 1; // 149
+    let tail_len = len - tail_start;
+    let mut batch_consts =
+        Vec::with_capacity(num_quads * (num_chunks * consts_per_chunk + 4 * tail_len));
+    for q in 0..num_quads {
+        let q_base = q * num_chunks;
+        for c in 0..num_chunks {
+            let pre = &chunks[q_base + c];
+            for r in 0..4 {
                 for m in 0..m_words {
-                    batch_consts.push(u128_to_f128(pre.wgt_crt[0][m][0]));
-                    batch_consts.push(u128_to_f128(pre.wgt_crt[0][m][1]));
-                    batch_consts.push(u128_to_f128(pre.wgt_crt[1][m][0]));
-                    batch_consts.push(u128_to_f128(pre.wgt_crt[1][m][1]));
-                    batch_consts.push(u128_to_f128(pre.wgt_mod29[m]));
+                    batch_consts.push(u128_to_f128(pre.w_crt_odd[r][m]));
                 }
-                for r in 0..4 {
-                    batch_consts.push(u128_to_f128(pre.bias_crt[r]));
+                for g in 0..4 {
+                    batch_consts.push(u128_to_f128(pre.w_mod16[r][g]));
                 }
-                batch_consts.push(u128_to_f128(pre.bias_mod29));
+                batch_consts.push(u128_to_f128(pre.bw_odd[r]));
             }
-            if tail_start < len {
-                let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
-                for slot in 0..4 {
-                    let ci = col_ids[slot];
-                    if ci >= num_cols {
-                        continue;
-                    }
-                    for &cv in &tail_cols[ci] {
-                        if cv != 0 {
-                            batch_consts.push(F128::new(cv, 0));
-                        }
-                    }
-                }
-            }
+            batch_consts.push(F128::new(pre.bw_pow2, 0));
         }
-        let (unique_consts, shard_buckets) = crate::circuit::prebucket_unique_consts(&batch_consts);
-
-        Self {
-            num_cols,
-            len,
-            num_quads,
-            num_chunks,
-            tail_start,
-            chunks,
-            tail_cols,
-            unique_consts,
-            shard_buckets,
+        if tail_start < len {
+            let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
+            for slot in 0..4 {
+                let ci = col_ids[slot];
+                if ci >= num_cols {
+                    continue;
+                }
+                for &cv in &tail_cols[ci] {
+                    if cv != 0 {
+                        batch_consts.push(F128::new(cv, 0));
+                    }
+                }
+            }
         }
     }
+    let (unique_consts, shard_buckets) = crate::circuit::prebucket_unique_consts(&batch_consts);
+
+    CachedPublicExt2SlotDotMatrix {
+        num_cols,
+        len,
+        num_quads,
+        num_chunks,
+        tail_start,
+        chunks,
+        tail_cols,
+        unique_consts,
+        shard_buckets,
+    }
+}
+
+#[inline(always)]
+fn u192_pack_odd_crt(hi: u64, lo: u128) -> u128 {
+    crate::tables::small_crt_pack_odd_u192(hi, lo)
 }
 
 fn dot_public_matrix_with_ext2_slot_dot_cached(
     tb: &mut TraceBuilder<'_>,
     weights: &[CircuitExt2],
-    cached: &CachedPublicSlotDotMatrix,
+    cached: &std::sync::Arc<CachedPublicExt2SlotDotMatrix>,
 ) -> Vec<CircuitExt2> {
     let num_cols = cached.num_cols;
     if num_cols == 0 {
@@ -662,155 +653,301 @@ fn dot_public_matrix_with_ext2_slot_dot_cached(
     let len = cached.len;
     assert_eq!(weights.len(), len);
     let zero_w = tb.pub_const(F128::ZERO);
-    let m_words = Fp64SlotDotTable::M_WORDS;
+    let m_words = SMALL_CRT_M;
     let num_chunks = cached.num_chunks;
     let num_quads = cached.num_quads;
     let tail_start = cached.tail_start;
-
-    // Pre-pack `weights.c0` and `weights.c1` once per chunk across all column quads.
-    let mut x_c0_packed = Vec::with_capacity(num_chunks);
-    let mut x_c1_packed = Vec::with_capacity(num_chunks);
-    let mut x_c0_nat = Vec::with_capacity(num_chunks);
-    let mut x_c1_nat = Vec::with_capacity(num_chunks);
-    for c in 0..num_chunks {
-        let base = c * m_words;
-        let c0_w: [WireId; Fp64SlotDotTable::M_WORDS] = std::array::from_fn(|m| {
-            let idx = base + m;
-            if idx < len { weights[idx].c0 } else { zero_w }
-        });
-        let c1_w: [WireId; Fp64SlotDotTable::M_WORDS] = std::array::from_fn(|m| {
-            let idx = base + m;
-            if idx < len { weights[idx].c1 } else { zero_w }
-        });
-        let p0: [WireId; Fp64SlotDotTable::PACKED_W_WORDS] =
-            std::array::from_fn(|j| tb.emit_pair_pack(c0_w[2 * j], c0_w[2 * j + 1]));
-        let p1: [WireId; Fp64SlotDotTable::PACKED_W_WORDS] =
-            std::array::from_fn(|j| tb.emit_pair_pack(c1_w[2 * j], c1_w[2 * j + 1]));
-        let n0: [u64; Fp64SlotDotTable::M_WORDS] =
-            std::array::from_fn(|m| tb.wires[c0_w[m].0 as usize].val.lo);
-        let n1: [u64; Fp64SlotDotTable::M_WORDS] =
-            std::array::from_fn(|m| tb.wires[c1_w[m].0 as usize].val.lo);
-        x_c0_packed.push(p0);
-        x_c1_packed.push(p1);
-        x_c0_nat.push(n0);
-        x_c1_nat.push(n1);
-    }
-
     let u128_to_f128 = |v: u128| F128::new(v as u64, (v >> 64) as u64);
-    let mut out = vec![CircuitExt2::zero(tb); num_cols];
 
-    struct QuadChunkAcc {
-        acc_c0_in: [[u64; 2]; 2],
-        acc_c0_out: [[u64; 2]; 2],
-        acc_c1_in: [[u64; 2]; 2],
-        acc_c1_out: [[u64; 2]; 2],
+    // 1. Convert `weights.c0` and `weights.c1` into small prime-power CRT + Winograd self-biases
+    //    ONCE per chunk (shared across all `num_quads` column quads!).
+    struct XChunkWires {
+        crt_odd: [[WireId; SMALL_CRT_M]; 2],
+        mod16: [[WireId; 4]; 2],
+        bx_odd: [WireId; 2],
+        bx_pow2: [WireId; 2],
     }
 
-    let compute_quad_acc = |q: usize| -> Vec<QuadChunkAcc> {
-        let q_base = q * num_chunks;
-        let mut acc_c0_nat = [[0u64; 2]; 2];
-        let mut acc_c1_nat = [[0u64; 2]; 2];
-        let mut res = Vec::with_capacity(num_chunks);
-        for c in 0..num_chunks {
-            let pre = &cached.chunks[q_base + c];
-            let (_, _, next_c0) = Fp64SlotDotTable::advice_with_bias(
-                &x_c0_nat[c],
-                &pre.w1,
-                &pre.w2,
-                &pre.bias,
-                &acc_c0_nat,
-            );
-            let (_, _, next_c1) = Fp64SlotDotTable::advice_with_bias(
-                &x_c1_nat[c],
-                &pre.w1,
-                &pre.w2,
-                &pre.bias,
-                &acc_c1_nat,
-            );
-            res.push(QuadChunkAcc {
-                acc_c0_in: acc_c0_nat,
-                acc_c0_out: next_c0,
-                acc_c1_in: acc_c1_nat,
-                acc_c1_out: next_c1,
-            });
-            acc_c0_nat = next_c0;
-            acc_c1_nat = next_c1;
-        }
-        res
-    };
-
-    let all_quads: Vec<Vec<QuadChunkAcc>> = if num_quads >= 2 && num_chunks >= 2 {
-        (0..num_quads).into_par_iter().map(compute_quad_acc).collect()
+    let x_chunk_base = tb.ext2_slot_dot_x_chunks.len() as u32;
+    let mut x_nat: Vec<[[u64; SMALL_CRT_M]; 2]> = Vec::with_capacity(num_chunks);
+    let mut x_wires: Vec<XChunkWires> = if tb.record_wiring {
+        Vec::with_capacity(num_chunks)
     } else {
-        (0..num_quads).map(compute_quad_acc).collect()
+        Vec::new()
     };
 
-    tb.slot_dot_chunks.reserve(num_quads * num_chunks);
-    tb.slot_dot_rows.reserve(num_quads * num_chunks * 2);
+    if num_chunks > 0 {
+        tb.small_crt_chunk_rows.reserve(num_chunks * 2);
+        tb.ext2_slot_dot_x_chunks.reserve(num_chunks);
+        for c in 0..num_chunks {
+            let base = c * m_words;
+            let c0_w: [WireId; SMALL_CRT_M] = std::array::from_fn(|m| {
+                let idx = base + m;
+                if idx < len { weights[idx].c0 } else { zero_w }
+            });
+            let c1_w: [WireId; SMALL_CRT_M] = std::array::from_fn(|m| {
+                let idx = base + m;
+                if idx < len { weights[idx].c1 } else { zero_w }
+            });
+            let n0: [u64; SMALL_CRT_M] =
+                std::array::from_fn(|m| tb.wires[c0_w[m].0 as usize].val.lo);
+            let n1: [u64; SMALL_CRT_M] =
+                std::array::from_fn(|m| tb.wires[c1_w[m].0 as usize].val.lo);
+            let (x0_odd, x0_m16, bx0_odd, bx0_p2) = Fp64SmallCrtChunkTable::eval_outputs(&n0);
+            let (x1_odd, x1_m16, bx1_odd, bx1_p2) = Fp64SmallCrtChunkTable::eval_outputs(&n1);
 
-    if !tb.record_wiring && num_chunks > 0 {
+            tb.ext2_slot_dot_x_chunks.push(Ext2SlotDotXChunkPrecomp {
+                x_crt_odd: [x0_odd, x1_odd],
+                x_mod16: [x0_m16, x1_m16],
+                bx_odd: [bx0_odd, bx1_odd],
+                bx_pow2: [bx0_p2, bx1_p2],
+            });
+            x_nat.push([n0, n1]);
+
+            let row0 = tb.small_crt_chunk_rows.len();
+            tb.small_crt_chunk_rows.push(SmallCrtChunkRowData { x: n0 });
+            let row1 = tb.small_crt_chunk_rows.len();
+            tb.small_crt_chunk_rows.push(SmallCrtChunkRowData { x: n1 });
+
+            if tb.record_wiring {
+                let mut bind_half = |row: usize,
+                                     in_w: &[WireId; SMALL_CRT_M],
+                                     odd_vals: &[u128; SMALL_CRT_M],
+                                     m16_vals: &[u128; 4],
+                                     bx_o: u128,
+                                     bx_p2: u16|
+                 -> ([WireId; SMALL_CRT_M], [WireId; 4], WireId, WireId) {
+                    let mut odd_w = [zero_w; SMALL_CRT_M];
+                    for j in 0..SMALL_CRT_M {
+                        tb.bind_gate(
+                            in_w[j],
+                            TableKind::Fp64SmallCrtChunk,
+                            row,
+                            Fp64SmallCrtChunkTable::X_START + j,
+                        );
+                        odd_w[j] = tb.new_wire(u128_to_f128(odd_vals[j]));
+                        tb.bind_gate(
+                            odd_w[j],
+                            TableKind::Fp64SmallCrtChunk,
+                            row,
+                            Fp64SmallCrtChunkTable::X_CRT_ODD_START + j,
+                        );
+                    }
+                    let mut m16_w = [zero_w; 4];
+                    for g in 0..4 {
+                        m16_w[g] = tb.new_wire(u128_to_f128(m16_vals[g]));
+                        tb.bind_gate(
+                            m16_w[g],
+                            TableKind::Fp64SmallCrtChunk,
+                            row,
+                            Fp64SmallCrtChunkTable::X_MOD16_START + g,
+                        );
+                    }
+                    let bx_ow = tb.new_wire(u128_to_f128(bx_o));
+                    tb.bind_gate(
+                        bx_ow,
+                        TableKind::Fp64SmallCrtChunk,
+                        row,
+                        Fp64SmallCrtChunkTable::BX_ODD_WORD,
+                    );
+                    let bx_p2w = tb.new_wire(F128::new(u64::from(bx_p2), 0));
+                    tb.bind_gate(
+                        bx_p2w,
+                        TableKind::Fp64SmallCrtChunk,
+                        row,
+                        Fp64SmallCrtChunkTable::BX_POW2_WORD,
+                    );
+                    (odd_w, m16_w, bx_ow, bx_p2w)
+                };
+                let (o0, m0, bo0, bp0) =
+                    bind_half(row0, &c0_w, &x0_odd, &x0_m16, bx0_odd, bx0_p2);
+                let (o1, m1, bo1, bp1) =
+                    bind_half(row1, &c1_w, &x1_odd, &x1_m16, bx1_odd, bx1_p2);
+                x_wires.push(XChunkWires {
+                    crt_odd: [o0, o1],
+                    mod16: [m0, m1],
+                    bx_odd: [bo0, bo1],
+                    bx_pow2: [bp0, bp1],
+                });
+            }
+        }
+    }
+
+    let mut out = vec![CircuitExt2::zero(tb); num_cols];
+    if num_chunks == 0 {
+        for ci in 0..num_cols {
+            for (off, &cv) in cached.tail_cols[ci].iter().enumerate() {
+                if cv != 0 {
+                    let cw = tb.pub_const(F128::new(cv, 0));
+                    let t = CircuitExt2::mul_scalar(tb, weights[tail_start + off], cw);
+                    out[ci] = CircuitExt2::add(tb, out[ci], t);
+                }
+            }
+        }
+        return out;
+    }
+
+    // 2. Compute per-quad CRT chunk accumulators & 256-MAC block reductions in parallel.
+    struct QuadChunkTrace {
+        acc_in_odd: [u128; 8],
+        acc_in_pow2: u128,
+        acc_out_odd: [u128; 8],
+        acc_out_pow2: u128,
+        flush: Option<QuadFlushTrace>,
+    }
+    struct QuadFlushTrace {
+        acc_prev: [u64; 8],
+        dot_u192: [(u64, u128); 8],
+        dot_crt_odd: [u128; 8],
+        dot_crt_pow2: u128,
+        acc_next: [u64; 8],
+    }
+
+    let compute_quad = |q: usize| -> (Vec<QuadChunkTrace>, [u64; 8]) {
+        let q_base = q * num_chunks;
+        let mut acc_fp64 = [0u64; 8];
+        let mut acc_crt_odd = [0u128; 8];
+        let mut acc_crt_pow2 = 0u128;
+        let mut dot_u192 = [(0u64, 0u128); 8];
+        let mut res = Vec::with_capacity(num_chunks);
+
+        for c in 0..num_chunks {
+            let w_pre = &cached.chunks[q_base + c];
+            let acc_in_odd = acc_crt_odd;
+            let acc_in_pow2 = acc_crt_pow2;
+            let mut next_odd = [0u128; 8];
+            let mut next_p2 = [0u16; 8];
+            for r in 0..4usize {
+                for half in 0..2usize {
+                    let lane = r * 2 + half;
+                    let mut acc = dot_u192[lane];
+                    for j in 0..m_words {
+                        add_u192(&mut acc, (w_pre.w[r][j] as u128) * (x_nat[c][half][j] as u128));
+                    }
+                    dot_u192[lane] = acc;
+                    next_odd[lane] = u192_pack_odd_crt(acc.0, acc.1);
+                    next_p2[lane] = acc.1 as u16;
+                }
+            }
+            let next_pow2 = small_crt_pack_8x16(next_p2);
+            let is_flush = (c + 1) % SMALL_CRT_CHUNKS_PER_FLUSH == 0 || c + 1 == num_chunks;
+            let flush = if is_flush {
+                let mut acc_next = [0u64; 8];
+                for lane in 0..8usize {
+                    let mut total = dot_u192[lane];
+                    add_u192(&mut total, acc_fp64[lane] as u128);
+                    let (_q, rem) = div_rem_fp64_u192(total.0, total.1);
+                    acc_next[lane] = rem;
+                }
+                let f = QuadFlushTrace {
+                    acc_prev: acc_fp64,
+                    dot_u192,
+                    dot_crt_odd: next_odd,
+                    dot_crt_pow2: next_pow2,
+                    acc_next,
+                };
+                acc_fp64 = acc_next;
+                acc_crt_odd = [0u128; 8];
+                acc_crt_pow2 = 0u128;
+                dot_u192 = [(0u64, 0u128); 8];
+                Some(f)
+            } else {
+                acc_crt_odd = next_odd;
+                acc_crt_pow2 = next_pow2;
+                None
+            };
+            res.push(QuadChunkTrace {
+                acc_in_odd,
+                acc_in_pow2,
+                acc_out_odd: next_odd,
+                acc_out_pow2: next_pow2,
+                flush,
+            });
+        }
+        (res, acc_fp64)
+    };
+
+    let all_quads: Vec<(Vec<QuadChunkTrace>, [u64; 8])> = if num_quads >= 2 && num_chunks >= 2 {
+        (0..num_quads).into_par_iter().map(compute_quad).collect()
+    } else {
+        (0..num_quads).map(compute_quad).collect()
+    };
+
+    // 3. Zero-clone registration of `Arc<CachedPublicExt2SlotDotMatrix>`!
+    let mat_idx = tb.ext2_slot_dot_mats.len() as u32;
+    tb.ext2_slot_dot_mats.push(std::sync::Arc::clone(cached));
+
+    let num_flushes_per_quad = num_chunks.div_ceil(SMALL_CRT_CHUNKS_PER_FLUSH);
+    tb.ext2_slot_dot_rows.reserve(num_quads * num_chunks);
+    tb.crt_reduce_rows.reserve(num_quads * num_flushes_per_quad);
+
+    if !tb.record_wiring {
         let tail_weights_non_const = (tail_start..len).all(|idx| {
             tb.const_u64(weights[idx].c0).is_none() && tb.const_u64(weights[idx].c1).is_none()
         });
         if tail_start == len || tail_weights_non_const {
             tb.pub_const_batch_prebucketed(&cached.unique_consts, &cached.shard_buckets);
-            let chunk_base = tb.slot_dot_chunks.len() as u32;
-            if cached.chunks.len() >= 1024 {
-                use rayon::prelude::{IntoParallelRefIterator, ParallelExtend};
-                tb.slot_dot_chunks
-                    .par_extend(cached.chunks.par_iter().cloned());
-                let total_rows = num_quads * num_chunks * 2;
-                tb.slot_dot_rows.par_extend(
-                    (0..total_rows).into_par_iter().map(|idx| {
-                        let pair = idx >> 1;
-                        let q = pair / num_chunks;
-                        let c = pair - q * num_chunks;
-                        let chunk_idx = chunk_base + pair as u32;
-                        let qc = &all_quads[q][c];
-                        if (idx & 1) == 0 {
-                            SlotDotRowData {
-                                chunk: chunk_idx,
-                                w: x_c0_nat[c],
-                                acc_in: qc.acc_c0_in,
-                            }
-                        } else {
-                            SlotDotRowData {
-                                chunk: chunk_idx,
-                                w: x_c1_nat[c],
-                                acc_in: qc.acc_c1_in,
-                            }
-                        }
-                    }),
-                );
-                for (q, quad_chunks) in all_quads.iter().enumerate() {
-                    let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
-                    let last = &quad_chunks[num_chunks - 1];
-                    let acc_c0_wires = [
-                        tb.new_wire(F128::new(last.acc_c0_out[0][0], last.acc_c0_out[0][1])),
-                        tb.new_wire(F128::new(last.acc_c0_out[1][0], last.acc_c0_out[1][1])),
-                    ];
-                    let acc_c1_wires = [
-                        tb.new_wire(F128::new(last.acc_c1_out[0][0], last.acc_c1_out[0][1])),
-                        tb.new_wire(F128::new(last.acc_c1_out[1][0], last.acc_c1_out[1][1])),
-                    ];
-                    let (c0_0, c0_1) = unpack_pair64(tb, acc_c0_wires[0]);
-                    let (c0_2, c0_3) = unpack_pair64(tb, acc_c0_wires[1]);
-                    let (c1_0, c1_1) = unpack_pair64(tb, acc_c1_wires[0]);
-                    let (c1_2, c1_3) = unpack_pair64(tb, acc_c1_wires[1]);
-                    let c0s = [c0_0, c0_1, c0_2, c0_3];
-                    let c1s = [c1_0, c1_1, c1_2, c1_3];
-                    for slot in 0..4 {
-                        let ci = col_ids[slot];
-                        if ci < num_cols {
-                            out[ci] = CircuitExt2 { c0: c0s[slot], c1: c1s[slot] };
+            if num_quads * num_chunks >= 1024 {
+                use rayon::prelude::ParallelExtend;
+                let total_rows = num_quads * num_chunks;
+                tb.ext2_slot_dot_rows.par_extend((0..total_rows).into_par_iter().map(|idx| {
+                    let q = idx / num_chunks;
+                    let c = idx - q * num_chunks;
+                    let qc = &all_quads[q].0[c];
+                    Ext2SlotDotRowData {
+                        mat_idx,
+                        chunk_idx: idx as u32,
+                        x_chunk_idx: x_chunk_base + c as u32,
+                        acc_in_odd: qc.acc_in_odd,
+                        acc_in_pow2: qc.acc_in_pow2,
+                    }
+                }));
+                for (quad_chunks, final_fp64) in &all_quads {
+                    for qc in quad_chunks {
+                        if let Some(ref f) = qc.flush {
+                            tb.crt_reduce_rows.push(CrtReduceRowData {
+                                acc_prev: f.acc_prev,
+                                dot_u192: f.dot_u192,
+                                dot_crt_odd: f.dot_crt_odd,
+                                dot_crt_pow2: f.dot_crt_pow2,
+                            });
                         }
                     }
-                    if tail_start < len {
-                        for slot in 0..4 {
-                            let ci = col_ids[slot];
-                            if ci >= num_cols {
-                                continue;
-                            }
+                    let _ = final_fp64;
+                }
+            } else {
+                for (q, (quad_chunks, _)) in all_quads.iter().enumerate() {
+                    let q_base = (q * num_chunks) as u32;
+                    for (c, qc) in quad_chunks.iter().enumerate() {
+                        tb.ext2_slot_dot_rows.push(Ext2SlotDotRowData {
+                            mat_idx,
+                            chunk_idx: q_base + c as u32,
+                            x_chunk_idx: x_chunk_base + c as u32,
+                            acc_in_odd: qc.acc_in_odd,
+                            acc_in_pow2: qc.acc_in_pow2,
+                        });
+                        if let Some(ref f) = qc.flush {
+                            tb.crt_reduce_rows.push(CrtReduceRowData {
+                                acc_prev: f.acc_prev,
+                                dot_u192: f.dot_u192,
+                                dot_crt_odd: f.dot_crt_odd,
+                                dot_crt_pow2: f.dot_crt_pow2,
+                            });
+                        }
+                    }
+                }
+            }
+            for (q, (_, final_fp64)) in all_quads.iter().enumerate() {
+                for slot in 0..4usize {
+                    let ci = 4 * q + slot;
+                    if ci < num_cols {
+                        let packed_w = tb.new_wire(F128::new(
+                            final_fp64[slot * 2],
+                            final_fp64[slot * 2 + 1],
+                        ));
+                        let (c0, c1) = unpack_pair64(tb, packed_w);
+                        out[ci] = CircuitExt2 { c0, c1 };
+                        if tail_start < len {
                             for (off, &cv) in cached.tail_cols[ci].iter().enumerate() {
                                 if cv != 0 {
                                     let cw = tb.pub_const(F128::new(cv, 0));
@@ -821,55 +958,49 @@ fn dot_public_matrix_with_ext2_slot_dot_cached(
                         }
                     }
                 }
-                return out;
             }
-            tb.slot_dot_chunks.extend_from_slice(&cached.chunks);
-            for (q, quad_chunks) in all_quads.into_iter().enumerate() {
-                let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
-                let q_chunk_base = chunk_base + (q * num_chunks) as u32;
-                let mut acc_c0_wires = [zero_w, zero_w];
-                let mut acc_c1_wires = [zero_w, zero_w];
-                for (c, qc) in quad_chunks.into_iter().enumerate() {
-                    let chunk_idx = q_chunk_base + c as u32;
-                    tb.slot_dot_rows.push(SlotDotRowData {
-                        chunk: chunk_idx,
-                        w: x_c0_nat[c],
-                        acc_in: qc.acc_c0_in,
-                    });
-                    tb.slot_dot_rows.push(SlotDotRowData {
-                        chunk: chunk_idx,
-                        w: x_c1_nat[c],
-                        acc_in: qc.acc_c1_in,
-                    });
-                    if c + 1 == num_chunks {
-                        acc_c0_wires = [
-                            tb.new_wire(F128::new(qc.acc_c0_out[0][0], qc.acc_c0_out[0][1])),
-                            tb.new_wire(F128::new(qc.acc_c0_out[1][0], qc.acc_c0_out[1][1])),
-                        ];
-                        acc_c1_wires = [
-                            tb.new_wire(F128::new(qc.acc_c1_out[0][0], qc.acc_c1_out[0][1])),
-                            tb.new_wire(F128::new(qc.acc_c1_out[1][0], qc.acc_c1_out[1][1])),
-                        ];
+            return out;
+        }
+
+        // Fallback witness-only path (when some tail weight is a compile-time constant):
+        for (q, (quad_chunks, final_fp64)) in all_quads.into_iter().enumerate() {
+            let q_base = q * num_chunks;
+            for (c, qc) in quad_chunks.into_iter().enumerate() {
+                let pre = &cached.chunks[q_base + c];
+                for r in 0..4 {
+                    for m in 0..m_words {
+                        let _ = tb.pub_const(u128_to_f128(pre.w_crt_odd[r][m]));
                     }
-                }
-                let (c0_0, c0_1) = unpack_pair64(tb, acc_c0_wires[0]);
-                let (c0_2, c0_3) = unpack_pair64(tb, acc_c0_wires[1]);
-                let (c1_0, c1_1) = unpack_pair64(tb, acc_c1_wires[0]);
-                let (c1_2, c1_3) = unpack_pair64(tb, acc_c1_wires[1]);
-                let c0s = [c0_0, c0_1, c0_2, c0_3];
-                let c1s = [c1_0, c1_1, c1_2, c1_3];
-                for slot in 0..4 {
-                    let ci = col_ids[slot];
-                    if ci < num_cols {
-                        out[ci] = CircuitExt2 { c0: c0s[slot], c1: c1s[slot] };
+                    for g in 0..4 {
+                        let _ = tb.pub_const(u128_to_f128(pre.w_mod16[r][g]));
                     }
+                    let _ = tb.pub_const(u128_to_f128(pre.bw_odd[r]));
                 }
-                if tail_start < len {
-                    for slot in 0..4 {
-                        let ci = col_ids[slot];
-                        if ci >= num_cols {
-                            continue;
-                        }
+                let _ = tb.pub_const(F128::new(pre.bw_pow2, 0));
+                tb.ext2_slot_dot_rows.push(Ext2SlotDotRowData {
+                    mat_idx,
+                    chunk_idx: (q_base + c) as u32,
+                    x_chunk_idx: x_chunk_base + c as u32,
+                    acc_in_odd: qc.acc_in_odd,
+                    acc_in_pow2: qc.acc_in_pow2,
+                });
+                if let Some(f) = qc.flush {
+                    tb.crt_reduce_rows.push(CrtReduceRowData {
+                        acc_prev: f.acc_prev,
+                        dot_u192: f.dot_u192,
+                        dot_crt_odd: f.dot_crt_odd,
+                        dot_crt_pow2: f.dot_crt_pow2,
+                    });
+                }
+            }
+            for slot in 0..4usize {
+                let ci = 4 * q + slot;
+                if ci < num_cols {
+                    let packed_w =
+                        tb.new_wire(F128::new(final_fp64[slot * 2], final_fp64[slot * 2 + 1]));
+                    let (c0, c1) = unpack_pair64(tb, packed_w);
+                    out[ci] = CircuitExt2 { c0, c1 };
+                    if tail_start < len {
                         for (off, &cv) in cached.tail_cols[ci].iter().enumerate() {
                             if cv != 0 {
                                 let cw = tb.pub_const(F128::new(cv, 0));
@@ -880,190 +1011,208 @@ fn dot_public_matrix_with_ext2_slot_dot_cached(
                     }
                 }
             }
-            return out;
         }
+        return out;
     }
 
-    for (q, quad_chunks) in all_quads.into_iter().enumerate() {
-        let col_ids = [4 * q, 4 * q + 1, 4 * q + 2, 4 * q + 3];
+    // 4. Full wiring path (`record_wiring == true`):
+    for (q, (quad_chunks, _)) in all_quads.into_iter().enumerate() {
         let q_base = q * num_chunks;
-        let mut acc_c0_wires = [zero_w, zero_w];
-        let mut acc_c1_wires = [zero_w, zero_w];
+        let mut acc_fp64_wires = [zero_w; 4];
+        let mut acc_crt_odd_wires = [zero_w; 8];
+        let mut acc_crt_pow2_wire = zero_w;
 
-        if !tb.record_wiring {
-            for (c, qc) in quad_chunks.into_iter().enumerate() {
-                let pre = cached.chunks[q_base + c].clone();
+        for (c, qc) in quad_chunks.into_iter().enumerate() {
+            let pre = &cached.chunks[q_base + c];
+            let mut w_crt_w = [[zero_w; SMALL_CRT_M]; 4];
+            let mut w_mod16_w = [[zero_w; 4]; 4];
+            let mut bw_odd_w = [zero_w; 4];
+            for r in 0..4 {
                 for m in 0..m_words {
-                    let _ = tb.pub_const(u128_to_f128(pre.wgt_crt[0][m][0]));
-                    let _ = tb.pub_const(u128_to_f128(pre.wgt_crt[0][m][1]));
-                    let _ = tb.pub_const(u128_to_f128(pre.wgt_crt[1][m][0]));
-                    let _ = tb.pub_const(u128_to_f128(pre.wgt_crt[1][m][1]));
-                    let _ = tb.pub_const(u128_to_f128(pre.wgt_mod29[m]));
+                    w_crt_w[r][m] = tb.pub_const(u128_to_f128(pre.w_crt_odd[r][m]));
                 }
-                for r in 0..4 {
-                    let _ = tb.pub_const(u128_to_f128(pre.bias_crt[r]));
+                for g in 0..4 {
+                    w_mod16_w[r][g] = tb.pub_const(u128_to_f128(pre.w_mod16[r][g]));
                 }
-                let _ = tb.pub_const(u128_to_f128(pre.bias_mod29));
-
-                let chunk_idx = tb.slot_dot_chunks.len() as u32;
-                tb.slot_dot_chunks.push(pre);
-                tb.slot_dot_rows.push(SlotDotRowData {
-                    chunk: chunk_idx,
-                    w: x_c0_nat[c],
-                    acc_in: qc.acc_c0_in,
-                });
-                tb.slot_dot_rows.push(SlotDotRowData {
-                    chunk: chunk_idx,
-                    w: x_c1_nat[c],
-                    acc_in: qc.acc_c1_in,
-                });
-                if c + 1 == num_chunks {
-                    acc_c0_wires = [
-                        tb.new_wire(F128::new(qc.acc_c0_out[0][0], qc.acc_c0_out[0][1])),
-                        tb.new_wire(F128::new(qc.acc_c0_out[1][0], qc.acc_c0_out[1][1])),
-                    ];
-                    acc_c1_wires = [
-                        tb.new_wire(F128::new(qc.acc_c1_out[0][0], qc.acc_c1_out[0][1])),
-                        tb.new_wire(F128::new(qc.acc_c1_out[1][0], qc.acc_c1_out[1][1])),
-                    ];
-                }
+                bw_odd_w[r] = tb.pub_const(u128_to_f128(pre.bw_odd[r]));
             }
-        } else {
-            for (c, qc) in quad_chunks.into_iter().enumerate() {
-                let pre = cached.chunks[q_base + c].clone();
-                let mut wgt_crt_wires = [[zero_w; Fp64SlotDotTable::M_WORDS]; 4];
-                let mut wgt_mod29_wires = [zero_w; Fp64SlotDotTable::M_WORDS];
-                for m in 0..m_words {
-                    wgt_crt_wires[0][m] = tb.pub_const(u128_to_f128(pre.wgt_crt[0][m][0]));
-                    wgt_crt_wires[1][m] = tb.pub_const(u128_to_f128(pre.wgt_crt[0][m][1]));
-                    wgt_crt_wires[2][m] = tb.pub_const(u128_to_f128(pre.wgt_crt[1][m][0]));
-                    wgt_crt_wires[3][m] = tb.pub_const(u128_to_f128(pre.wgt_crt[1][m][1]));
-                    wgt_mod29_wires[m] = tb.pub_const(u128_to_f128(pre.wgt_mod29[m]));
+            let bw_pow2_w = tb.pub_const(F128::new(pre.bw_pow2, 0));
+
+            let dot_row = tb.ext2_slot_dot_rows.len();
+            tb.ext2_slot_dot_rows.push(Ext2SlotDotRowData {
+                mat_idx,
+                chunk_idx: (q_base + c) as u32,
+                x_chunk_idx: x_chunk_base + c as u32,
+                acc_in_odd: qc.acc_in_odd,
+                acc_in_pow2: qc.acc_in_pow2,
+            });
+
+            let xw = &x_wires[c];
+            for j in 0..m_words {
+                tb.bind_gate(
+                    xw.crt_odd[0][j],
+                    TableKind::Fp64Ext2SlotDot,
+                    dot_row,
+                    Fp64Ext2SlotDotTable::X0_CRT_ODD_START + j,
+                );
+                tb.bind_gate(
+                    xw.crt_odd[1][j],
+                    TableKind::Fp64Ext2SlotDot,
+                    dot_row,
+                    Fp64Ext2SlotDotTable::X1_CRT_ODD_START + j,
+                );
+            }
+            for g in 0..4 {
+                tb.bind_gate(
+                    xw.mod16[0][g],
+                    TableKind::Fp64Ext2SlotDot,
+                    dot_row,
+                    Fp64Ext2SlotDotTable::X0_MOD16_START + g,
+                );
+                tb.bind_gate(
+                    xw.mod16[1][g],
+                    TableKind::Fp64Ext2SlotDot,
+                    dot_row,
+                    Fp64Ext2SlotDotTable::X1_MOD16_START + g,
+                );
+            }
+            for half in 0..2 {
+                tb.bind_gate(
+                    xw.bx_odd[half],
+                    TableKind::Fp64Ext2SlotDot,
+                    dot_row,
+                    Fp64Ext2SlotDotTable::BX_ODD_START + half,
+                );
+                tb.bind_gate(
+                    xw.bx_pow2[half],
+                    TableKind::Fp64Ext2SlotDot,
+                    dot_row,
+                    Fp64Ext2SlotDotTable::BX_POW2_START + half,
+                );
+            }
+            for r in 0..4 {
+                for j in 0..m_words {
+                    tb.bind_gate(
+                        w_crt_w[r][j],
+                        TableKind::Fp64Ext2SlotDot,
+                        dot_row,
+                        Fp64Ext2SlotDotTable::W_CRT_ODD_START + r * m_words + j,
+                    );
                 }
-                let bias_crt_wires: [WireId; 4] =
-                    std::array::from_fn(|r| tb.pub_const(u128_to_f128(pre.bias_crt[r])));
-                let bias_mod29_wire = tb.pub_const(u128_to_f128(pre.bias_mod29));
+                for g in 0..4 {
+                    tb.bind_gate(
+                        w_mod16_w[r][g],
+                        TableKind::Fp64Ext2SlotDot,
+                        dot_row,
+                        Fp64Ext2SlotDotTable::W_MOD16_START + r * 4 + g,
+                    );
+                }
+                tb.bind_gate(
+                    bw_odd_w[r],
+                    TableKind::Fp64Ext2SlotDot,
+                    dot_row,
+                    Fp64Ext2SlotDotTable::BW_ODD_START + r,
+                );
+            }
+            tb.bind_gate(
+                bw_pow2_w,
+                TableKind::Fp64Ext2SlotDot,
+                dot_row,
+                Fp64Ext2SlotDotTable::BW_POW2_WORD,
+            );
+            for lane in 0..8 {
+                tb.bind_gate(
+                    acc_crt_odd_wires[lane],
+                    TableKind::Fp64Ext2SlotDot,
+                    dot_row,
+                    Fp64Ext2SlotDotTable::ACC_IN_ODD_START + lane,
+                );
+            }
+            tb.bind_gate(
+                acc_crt_pow2_wire,
+                TableKind::Fp64Ext2SlotDot,
+                dot_row,
+                Fp64Ext2SlotDotTable::ACC_IN_POW2_WORD,
+            );
 
-                let chunk_idx = tb.slot_dot_chunks.len() as u32;
-                tb.slot_dot_chunks.push(pre);
+            let mut next_odd_wires = [zero_w; 8];
+            for lane in 0..8 {
+                next_odd_wires[lane] = tb.new_wire(u128_to_f128(qc.acc_out_odd[lane]));
+                tb.bind_gate(
+                    next_odd_wires[lane],
+                    TableKind::Fp64Ext2SlotDot,
+                    dot_row,
+                    Fp64Ext2SlotDotTable::ACC_OUT_ODD_START + lane,
+                );
+            }
+            let next_pow2_wire = tb.new_wire(u128_to_f128(qc.acc_out_pow2));
+            tb.bind_gate(
+                next_pow2_wire,
+                TableKind::Fp64Ext2SlotDot,
+                dot_row,
+                Fp64Ext2SlotDotTable::ACC_OUT_POW2_WORD,
+            );
 
-                for coord in 0..2 {
-                    let (px, x_nat, acc_w, acc_in, next_acc) = if coord == 0 {
-                        (
-                            &x_c0_packed[c],
-                            &x_c0_nat[c],
-                            &mut acc_c0_wires,
-                            qc.acc_c0_in,
-                            qc.acc_c0_out,
-                        )
-                    } else {
-                        (
-                            &x_c1_packed[c],
-                            &x_c1_nat[c],
-                            &mut acc_c1_wires,
-                            qc.acc_c1_in,
-                            qc.acc_c1_out,
-                        )
-                    };
-                    let dot_row = tb.slot_dot_rows.len();
-                    tb.slot_dot_rows.push(SlotDotRowData {
-                        chunk: chunk_idx,
-                        w: *x_nat,
-                        acc_in,
-                    });
-                    for j in 0..Fp64SlotDotTable::PACKED_W_WORDS {
-                        tb.bind_gate(px[j], TableKind::Fp64SlotDot, dot_row, j);
-                    }
-                    for r in 0..4 {
-                        for m in 0..m_words {
-                            tb.bind_gate(
-                                wgt_crt_wires[r][m],
-                                TableKind::Fp64SlotDot,
-                                dot_row,
-                                Fp64SlotDotTable::WGT_CRT_START + r * m_words + m,
-                            );
+            if let Some(f) = qc.flush {
+                let red_row = tb.crt_reduce_rows.len();
+                tb.crt_reduce_rows.push(CrtReduceRowData {
+                    acc_prev: f.acc_prev,
+                    dot_u192: f.dot_u192,
+                    dot_crt_odd: f.dot_crt_odd,
+                    dot_crt_pow2: f.dot_crt_pow2,
+                });
+                for w in 0..4 {
+                    tb.bind_gate(
+                        acc_fp64_wires[w],
+                        TableKind::Fp64CrtReduce,
+                        red_row,
+                        Fp64CrtReduceTable::ACC_PREV_START + w,
+                    );
+                }
+                for lane in 0..8 {
+                    tb.bind_gate(
+                        next_odd_wires[lane],
+                        TableKind::Fp64CrtReduce,
+                        red_row,
+                        Fp64CrtReduceTable::DOT_CRT_ODD_START + lane,
+                    );
+                }
+                tb.bind_gate(
+                    next_pow2_wire,
+                    TableKind::Fp64CrtReduce,
+                    red_row,
+                    Fp64CrtReduceTable::DOT_CRT_POW2_WORD,
+                );
+                for w in 0..4 {
+                    acc_fp64_wires[w] =
+                        tb.new_wire(F128::new(f.acc_next[w * 2], f.acc_next[w * 2 + 1]));
+                    tb.bind_gate(
+                        acc_fp64_wires[w],
+                        TableKind::Fp64CrtReduce,
+                        red_row,
+                        Fp64CrtReduceTable::ACC_NEXT_START + w,
+                    );
+                }
+                acc_crt_odd_wires = [zero_w; 8];
+                acc_crt_pow2_wire = zero_w;
+            } else {
+                acc_crt_odd_wires = next_odd_wires;
+                acc_crt_pow2_wire = next_pow2_wire;
+            }
+        }
+
+        for slot in 0..4usize {
+            let ci = 4 * q + slot;
+            if ci < num_cols {
+                let (c0, c1) = unpack_pair64(tb, acc_fp64_wires[slot]);
+                out[ci] = CircuitExt2 { c0, c1 };
+                if tail_start < len {
+                    for (off, &cv) in cached.tail_cols[ci].iter().enumerate() {
+                        if cv != 0 {
+                            let cw = tb.pub_const(F128::new(cv, 0));
+                            let t = CircuitExt2::mul_scalar(tb, weights[tail_start + off], cw);
+                            out[ci] = CircuitExt2::add(tb, out[ci], t);
                         }
-                    }
-                    for m in 0..m_words {
-                        tb.bind_gate(
-                            wgt_mod29_wires[m],
-                            TableKind::Fp64SlotDot,
-                            dot_row,
-                            Fp64SlotDotTable::WGT_MOD29_START + m,
-                        );
-                    }
-                    tb.bind_gate(
-                        acc_w[0],
-                        TableKind::Fp64SlotDot,
-                        dot_row,
-                        Fp64SlotDotTable::ACC_IN_START,
-                    );
-                    tb.bind_gate(
-                        acc_w[1],
-                        TableKind::Fp64SlotDot,
-                        dot_row,
-                        Fp64SlotDotTable::ACC_IN_START + 1,
-                    );
-                    for r in 0..4 {
-                        tb.bind_gate(
-                            bias_crt_wires[r],
-                            TableKind::Fp64SlotDot,
-                            dot_row,
-                            Fp64SlotDotTable::BIAS_CRT_START + r,
-                        );
-                    }
-                    tb.bind_gate(
-                        bias_mod29_wire,
-                        TableKind::Fp64SlotDot,
-                        dot_row,
-                        Fp64SlotDotTable::BIAS_MOD29_WORD,
-                    );
-                    *acc_w = [
-                        tb.new_wire(F128::new(next_acc[0][0], next_acc[0][1])),
-                        tb.new_wire(F128::new(next_acc[1][0], next_acc[1][1])),
-                    ];
-                    tb.bind_gate(
-                        acc_w[0],
-                        TableKind::Fp64SlotDot,
-                        dot_row,
-                        Fp64SlotDotTable::ACC_OUT_START,
-                    );
-                    tb.bind_gate(
-                        acc_w[1],
-                        TableKind::Fp64SlotDot,
-                        dot_row,
-                        Fp64SlotDotTable::ACC_OUT_START + 1,
-                    );
-                }
-            }
-        }
-
-        if num_chunks > 0 {
-            let (c0_0, c0_1) = unpack_pair64(tb, acc_c0_wires[0]);
-            let (c0_2, c0_3) = unpack_pair64(tb, acc_c0_wires[1]);
-            let (c1_0, c1_1) = unpack_pair64(tb, acc_c1_wires[0]);
-            let (c1_2, c1_3) = unpack_pair64(tb, acc_c1_wires[1]);
-            let c0s = [c0_0, c0_1, c0_2, c0_3];
-            let c1s = [c1_0, c1_1, c1_2, c1_3];
-            for slot in 0..4 {
-                let ci = col_ids[slot];
-                if ci < num_cols {
-                    out[ci] = CircuitExt2 { c0: c0s[slot], c1: c1s[slot] };
-                }
-            }
-        }
-
-        if tail_start < len {
-            for slot in 0..4 {
-                let ci = col_ids[slot];
-                if ci >= num_cols {
-                    continue;
-                }
-                for (off, &cv) in cached.tail_cols[ci].iter().enumerate() {
-                    if cv != 0 {
-                        let cw = tb.pub_const(F128::new(cv, 0));
-                        let t = CircuitExt2::mul_scalar(tb, weights[tail_start + off], cw);
-                        out[ci] = CircuitExt2::add(tb, out[ci], t);
                     }
                 }
             }
@@ -1078,7 +1227,7 @@ fn dot_public_matrix_with_ext2_slot_dot_cached(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dot_public_setup_view_with_ext2_slot_dot(
     tb: &mut TraceBuilder<'_>,
-    wcrt: &WeightCrtTable,
+    _wcrt: &WeightCrtTable,
     weights: &[CircuitExt2],
     setup_seed: [u8; 32],
     setup_len: usize,
@@ -1092,7 +1241,7 @@ pub(crate) fn dot_public_setup_view_with_ext2_slot_dot(
     use std::sync::{Arc, Mutex, OnceLock};
 
     type ViewKey = ([u8; 32], usize, u8, usize, usize, usize);
-    static CACHE: OnceLock<Mutex<HashMap<ViewKey, Arc<CachedPublicSlotDotMatrix>>>> =
+    static CACHE: OnceLock<Mutex<HashMap<ViewKey, Arc<CachedPublicExt2SlotDotMatrix>>>> =
         OnceLock::new();
     let key: ViewKey = (setup_seed, setup_len, view_kind, p0, p1, p2);
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1104,7 +1253,7 @@ pub(crate) fn dot_public_setup_view_with_ext2_slot_dot(
         Some(c) => c,
         None => {
             let cols = build_cols();
-            let built = Arc::new(CachedPublicSlotDotMatrix::build(wcrt, &cols));
+            let built = Arc::new(build_cached_public_ext2_slot_dot_matrix(&cols));
             let mut guard = map.lock().unwrap();
             Arc::clone(guard.entry(key).or_insert(built))
         }
@@ -1114,7 +1263,7 @@ pub(crate) fn dot_public_setup_view_with_ext2_slot_dot(
 
 pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
     tb: &mut TraceBuilder<'_>,
-    wcrt: &WeightCrtTable,
+    _wcrt: &WeightCrtTable,
     weights: &[CircuitExt2],
     pub_cols: &[Vec<u64>],
 ) -> Vec<CircuitExt2> {
@@ -1142,7 +1291,7 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
     }
     let key: [u8; 32] = *hasher.finalize().as_bytes();
 
-    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Arc<CachedPublicSlotDotMatrix>>>> =
+    static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Arc<CachedPublicExt2SlotDotMatrix>>>> =
         OnceLock::new();
     let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cached = {
@@ -1152,7 +1301,7 @@ pub(crate) fn dot_public_matrix_with_ext2_slot_dot(
     let cached = match cached {
         Some(c) => c,
         None => {
-            let built = Arc::new(CachedPublicSlotDotMatrix::build(wcrt, pub_cols));
+            let built = Arc::new(build_cached_public_ext2_slot_dot_matrix(pub_cols));
             let mut guard = map.lock().unwrap();
             Arc::clone(guard.entry(key).or_insert(built))
         }

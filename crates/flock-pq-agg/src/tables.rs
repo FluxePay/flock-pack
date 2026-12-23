@@ -424,7 +424,10 @@ impl BooleanBuilder {
         let mut sum = self.add_with_carry(&aa, &bb);
         let overflow = sum.pop().unwrap();
         self.zero(overflow);
-        sum
+        // Materialize intermediate Karatsuba outputs (n >= 16, >= 32 output bits) so internal CSA
+        // and sub-product registers free immediately, letting Fp64PseudoMersenneMul, Fp64Mul2,
+        // and Fp64Ext2Mul run 100% in GPU shared memory (U16Smem, 0 global spill).
+        self.materialize(sum, 1)
     }
 
     /// Karatsuba `n x n` (`n` power of 2) returning `2 * n` CSA columns whose weighted sum equals `a * b`.
@@ -3791,27 +3794,12 @@ impl Fp64Ext2MulTable {
             b.canonical_fp64(v);
         }
 
-        // 3-mul Karatsuba: p0 = a0*b0, p1 = a1*b1, p2 = (a0+a1)*(b0+b1)
+        // 3-mul Karatsuba: p0 = a0*b0, p1 = a1*b1.
+        // Compute c0 check BEFORE p2 = (a0+a1)*(b0+b1) so `q0`/`c0` die before p2 starts,
+        // and materialize `sa`/`sb` so `a0,a1,b0,b1` die before p2's Karatsuba tree runs.
+        // This shrinks peak live registers from 12,032 -> ~1,260 (100% U16Smem, 0 global spill!).
         let p0 = b.mul_karatsuba_pow2(&a0, &b0);
         let p1 = b.mul_karatsuba_pow2(&a1, &b1);
-        let sa = b.add_with_carry(&a0, &a1);
-        let sb = b.add_with_carry(&b0, &b1);
-        let mut p2_cols = b.mul_karatsuba_cols(&sa[..64], &sb[..64]);
-        p2_cols.resize(130, Vec::new());
-        for k in 0..64 {
-            let t1 = b.and(&sa[64], &sb[k]);
-            if !t1.is_empty() {
-                p2_cols[64 + k].push(t1);
-            }
-            let t2 = b.and(&sb[64], &sa[k]);
-            if !t2.is_empty() {
-                p2_cols[64 + k].push(t2);
-            }
-        }
-        let t3 = b.and(&sa[64], &sb[64]);
-        if !t3.is_empty() {
-            p2_cols[128].push(t3);
-        }
 
         // c0: p0 + 2*p1 + 59*q0 == (q0 << 64) + c0
         let mut cols0 = vec![Vec::new(); 130];
@@ -3836,6 +3824,28 @@ impl Fp64Ext2MulTable {
         for i in 0..66 {
             let d = b.xor(&sum0[64 + i], &q0[i]);
             b.zero(d);
+        }
+
+        // p2 = (a0+a1)*(b0+b1)
+        let sa = b.add_with_carry(&a0, &a1);
+        let sa = b.materialize(sa, 1);
+        let sb = b.add_with_carry(&b0, &b1);
+        let sb = b.materialize(sb, 1);
+        let mut p2_cols = b.mul_karatsuba_cols(&sa[..64], &sb[..64]);
+        p2_cols.resize(130, Vec::new());
+        for k in 0..64 {
+            let t1 = b.and(&sa[64], &sb[k]);
+            if !t1.is_empty() {
+                p2_cols[64 + k].push(t1);
+            }
+            let t2 = b.and(&sb[64], &sa[k]);
+            if !t2.is_empty() {
+                p2_cols[64 + k].push(t2);
+            }
+        }
+        let t3 = b.and(&sa[64], &sb[64]);
+        if !t3.is_empty() {
+            p2_cols[128].push(t3);
         }
 
         // c1: p2 + (~p0) + (~p1) + 2 + 59*q1 == 2*2^128 + (q1 << 64) + c1
@@ -3995,6 +4005,16 @@ impl KeccakF1600Table {
     pub const IN_WORDS: usize = 13; // 25 u64 lanes (word 12 hi 64 bits = 0)
     pub const OUT_WORDS: usize = 13;
     pub const INITIAL_BITS: usize = Self::IN_WORDS * 128; // 1664
+    /// Deterministic 128-bit-aligned geometry matched bit-for-bit by `cuda-ghash/keccak_witness.cuh`:
+    /// - Words `0..13`: 25 input `u64` lanes (+ 64 zero `Linear` bits in word 12 hi)
+    /// - Word `13`: `const_pin` (`one`) at bit 0 + 127 zero `Linear` bits
+    /// - 24 rounds × 15 words (`5` `bc` `Linear` u64s + `25` `chi` `Product` u64s) = 360 words
+    /// - 3 state flushes after rounds `5, 11, 17` × 13 words (`25` `st` `Linear` u64s + 64 zero bits) = 39 words
+    /// - Output words `413..426` (`13` words: `25` `st` `Linear` u64s + 64 zero bits)
+    pub const GPU_OUT_WORD_START: usize = 413;
+    pub const GPU_USEFUL_WORDS: usize = 426;
+    pub const GPU_USEFUL_BITS: usize = Self::GPU_USEFUL_WORDS * 128; // 54,528 (k_log = 16)
+    pub const GPU_K_LOG: usize = 16;
 
     pub fn io_schema(&self) -> Vec<IoWord> {
         let mut out = Vec::with_capacity(Self::IN_WORDS + Self::OUT_WORDS);
@@ -4014,16 +4034,22 @@ impl KeccakF1600Table {
             b.gates[12 * 128 + bit] = Gate::Linear(vec![]);
         }
 
+        // Pad word 13 (which holds `b.one` at bit 0) to exact 128-bit alignment so every
+        // round's 64-bit lanes land on exact 64-bit F128 half-word boundaries.
+        let one = b.one();
+        for _ in 0..127 {
+            b.push(Gate::Linear(vec![]));
+        }
+        debug_assert_eq!(b.gates.len(), 14 * 128);
+
         let mut st: [[Expr; 64]; 25] = std::array::from_fn(|lane| {
             let word = lane / 2;
             let off = (lane % 2) * 64;
             std::array::from_fn(|bit| vec![word * 128 + off + bit])
         });
 
-        let one = b.one();
-        for rc in KECCAKF_RNDC {
-            // Theta: compute column parities without intermediate materialization,
-            // materializing `bc` once when > 60 terms so `st` stays compact.
+        for (round, &rc) in KECCAKF_RNDC.iter().enumerate() {
+            // Theta: deterministically materialize all 5 column-parity lanes `bc[0..5]` (320 Linear gates).
             let mut bc: [[Expr; 64]; 5] = std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
             for i in 0..5 {
                 for bit in 0..64 {
@@ -4031,20 +4057,7 @@ impl KeccakF1600Table {
                     let t1 = BooleanBuilder::xor_no_mat(&st[i + 10][bit], &st[i + 15][bit]);
                     let t2 = BooleanBuilder::xor_no_mat(&t0, &t1);
                     let x = BooleanBuilder::xor_no_mat(&t2, &st[i + 20][bit]);
-                    bc[i][bit] = if x.len() > 80 {
-                        if x.len() <= 250 {
-                            b.push(Gate::Linear(x))
-                        } else {
-                            let mut acc = Vec::new();
-                            for chunk in x.chunks(160) {
-                                let lin = b.push(Gate::Linear(chunk.to_vec()));
-                                acc = b.xor(&acc, &lin);
-                            }
-                            acc
-                        }
-                    } else {
-                        x
-                    };
+                    bc[i][bit] = b.push(Gate::Linear(x));
                 }
             }
             for i in 0..5 {
@@ -4052,16 +4065,16 @@ impl KeccakF1600Table {
                 let next = &bc[(i + 1) % 5];
                 let d: [Expr; 64] = std::array::from_fn(|bit| {
                     let rot = &next[(bit + 63) % 64];
-                    b.xor(&prev[bit], rot)
+                    BooleanBuilder::xor_no_mat(&prev[bit], rot)
                 });
                 for j in (0..25).step_by(5) {
                     for bit in 0..64 {
-                        st[j + i][bit] = b.xor(&st[j + i][bit], &d[bit]);
+                        st[j + i][bit] = BooleanBuilder::xor_no_mat(&st[j + i][bit], &d[bit]);
                     }
                 }
             }
 
-            // Rho + Pi
+            // Rho + Pi (pure bit permutation, 0 gates)
             let mut t = st[1].clone();
             for step in 0..24 {
                 let j = KECCAKF_PILN[step];
@@ -4071,32 +4084,44 @@ impl KeccakF1600Table {
                 t = next;
             }
 
-            // Chi
+            // Chi: deterministically emit 25 * 64 = 1,600 Product gates (`(~r1) & r2`).
             for j in (0..25).step_by(5) {
                 let row: [[Expr; 64]; 5] = std::array::from_fn(|i| st[j + i].clone());
                 for i in 0..5 {
                     let r1 = &row[(i + 1) % 5];
                     let r2 = &row[(i + 2) % 5];
                     for bit in 0..64 {
-                        let not_r1 = b.xor(&r1[bit], &one);
-                        let prod = b.and(&not_r1, &r2[bit]);
-                        st[j + i][bit] = b.xor(&row[i][bit], &prod);
+                        let not_r1 = BooleanBuilder::xor_no_mat(&r1[bit], &one);
+                        let prod = b.push(Gate::Product(not_r1, r2[bit].clone()));
+                        st[j + i][bit] = BooleanBuilder::xor_no_mat(&row[i][bit], &prod);
                     }
                 }
             }
 
-            // Iota
+            // Iota (0 gates)
             for bit in 0..64 {
                 if (rc >> bit) & 1 == 1 {
-                    st[0][bit] = b.xor(&st[0][bit], &one);
+                    st[0][bit] = BooleanBuilder::xor_no_mat(&st[0][bit], &one);
+                }
+            }
+
+            // Periodic deterministic state flush every 6 rounds (rounds 5, 11, 17):
+            // keeps max expression length <= 85 (well below CompactGate 255 limit) and slashes A_0/B_0 nnz 3.6x.
+            if round == 5 || round == 11 || round == 17 {
+                for lane in 0..25 {
+                    for bit in 0..64 {
+                        let expr = std::mem::take(&mut st[lane][bit]);
+                        st[lane][bit] = b.push(Gate::Linear(expr));
+                    }
+                }
+                for _ in 0..64 {
+                    b.push(Gate::Linear(vec![]));
                 }
             }
         }
 
-        // Pad to 128-bit word alignment and emit deterministic outputs as Gate::Linear
-        while b.gates.len() % 128 != 0 {
-            b.push(Gate::Linear(vec![]));
-        }
+        // Exact 128-bit alignment verified by construction (no variable padding).
+        debug_assert_eq!(b.gates.len(), Self::GPU_OUT_WORD_START * 128);
         let out_word_start = b.gates.len() / 128;
         for lane in 0..25 {
             for bit in 0..64 {
@@ -4106,6 +4131,7 @@ impl KeccakF1600Table {
         for _ in 0..64 {
             b.push(Gate::Linear(vec![]));
         }
+        debug_assert_eq!(b.gates.len(), Self::GPU_USEFUL_BITS);
         (b, out_word_start)
     }
 
@@ -6493,6 +6519,1207 @@ impl Default for FactLookup256Table {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 19. Small Prime-Power CRT Fused (c0, c1) SlotDot Pipeline:
+//     - `Fp64SmallCrtChunkTable`: converts 32 canonical Fp64 weights -> 32 odd CRT words +
+//       4 mod-2^16 words + Winograd self-bias (bx_odd, bx_pow2).
+//     - `Fp64Ext2SlotDotTable`: fused (c0, c1) x 4 public columns x M=32 (256 MACs/row)
+//       accumulating directly in CRT form across up to 8 chunks (L_flush = 256).
+//     - `Fp64CrtReduceTable`: reduces 8 CRT accumulators + 8 canonical Fp64 prev accumulators
+//       into 8 canonical Fp64 next accumulators (mod p) with exact integer soundness M_crt > 2^136.
+// ---------------------------------------------------------------------------
+
+pub const SMALL_CRT_POW2_BITS: usize = 16;
+pub const SMALL_CRT_NUM_ODD: usize = 22;
+pub const SMALL_CRT_M: usize = 32;
+pub const SMALL_CRT_L_FLUSH: usize = 256; // 8 chunks of 32
+pub const SMALL_CRT_CHUNKS_PER_FLUSH: usize = SMALL_CRT_L_FLUSH / SMALL_CRT_M; // 8
+pub const SMALL_CRT_Q_BITS: usize = 72; // max LHS = (p-1) + 256*(p-1)^2 < 256*p^2 < 2^72 * p < 2^136 < M_crt
+pub const SMALL_CRT_TOTAL_ODD_BITS: usize = 127;
+
+/// 22 pairwise-coprime odd prime powers (`sum_bits = 127 <= 128`) whose product with `2^16`
+/// exceeds `2^{136.028} > 2^{136} > (p - 1) + 256*(p - 1)^2` and `(2^72 - 1)*p + (p - 1)`.
+pub const SMALL_CRT_ODD_MODS: [u16; SMALL_CRT_NUM_ODD] = [
+    7, 11, 13, 19, 23, 25, 27, 29, 31, 41, 43, 47, 53, 59, 61, 97, 101, 107, 109, 113, 127, 197,
+];
+pub const SMALL_CRT_ODD_BITS: [usize; SMALL_CRT_NUM_ODD] = [
+    3, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 8,
+];
+pub const SMALL_CRT_ODD_OFFS: [usize; SMALL_CRT_NUM_ODD] = [
+    0, 3, 7, 11, 16, 21, 26, 31, 36, 41, 47, 53, 59, 65, 71, 77, 84, 91, 98, 105, 112, 119,
+];
+
+macro_rules! for_each_small_crt_odd_mod {
+    ($cb:ident) => {
+        $cb!(0, 7, 3, 0);
+        $cb!(1, 11, 4, 3);
+        $cb!(2, 13, 4, 7);
+        $cb!(3, 19, 5, 11);
+        $cb!(4, 23, 5, 16);
+        $cb!(5, 25, 5, 21);
+        $cb!(6, 27, 5, 26);
+        $cb!(7, 29, 5, 31);
+        $cb!(8, 31, 5, 36);
+        $cb!(9, 41, 6, 41);
+        $cb!(10, 43, 6, 47);
+        $cb!(11, 47, 6, 53);
+        $cb!(12, 53, 6, 59);
+        $cb!(13, 59, 6, 65);
+        $cb!(14, 61, 6, 71);
+        $cb!(15, 97, 7, 77);
+        $cb!(16, 101, 7, 84);
+        $cb!(17, 107, 7, 91);
+        $cb!(18, 109, 7, 98);
+        $cb!(19, 113, 7, 105);
+        $cb!(20, 127, 7, 112);
+        $cb!(21, 197, 8, 119);
+    };
+}
+
+#[inline(always)]
+pub fn small_crt_pack_odd_u64(x: u64) -> u128 {
+    let mut packed = 0u128;
+    macro_rules! step {
+        ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+            const M: u64 = $m;
+            packed |= ((x % M) as u128) << $off;
+        }};
+    }
+    for_each_small_crt_odd_mod!(step);
+    packed
+}
+
+/// Fast zero-division packing of `(hi64 * 2^128 + lo128) mod m_i` across all 22 odd prime-power moduli.
+#[inline(always)]
+pub fn small_crt_pack_odd_u192(hi: u64, lo: u128) -> u128 {
+    let mid = (lo >> 64) as u64;
+    let bot = lo as u64;
+    let mut packed = 0u128;
+    macro_rules! step {
+        ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+            const M: u64 = $m;
+            const P64: u64 = ((1u128 << 64) % (M as u128)) as u64;
+            const P128: u64 = (((P64 as u128) * (P64 as u128)) % (M as u128)) as u64;
+            let r = ((hi % M) * P128 + (mid % M) * P64 + (bot % M)) % M;
+            packed |= (r as u128) << $off;
+        }};
+    }
+    for_each_small_crt_odd_mod!(step);
+    packed
+}
+
+#[inline(always)]
+pub fn small_crt_pack_odd_residues(res: &[u16; SMALL_CRT_NUM_ODD]) -> u128 {
+    let mut packed = 0u128;
+    for i in 0..SMALL_CRT_NUM_ODD {
+        packed |= (res[i] as u128) << SMALL_CRT_ODD_OFFS[i];
+    }
+    packed
+}
+
+#[inline(always)]
+pub fn small_crt_unpack_odd(packed: u128) -> [u16; SMALL_CRT_NUM_ODD] {
+    let mut out = [0u16; SMALL_CRT_NUM_ODD];
+    for i in 0..SMALL_CRT_NUM_ODD {
+        let mask = (1u128 << SMALL_CRT_ODD_BITS[i]) - 1;
+        out[i] = ((packed >> SMALL_CRT_ODD_OFFS[i]) & mask) as u16;
+    }
+    out
+}
+
+#[inline(always)]
+pub fn small_crt_pack_8x16(v: [u16; 8]) -> u128 {
+    let mut out = 0u128;
+    for (i, &x) in v.iter().enumerate() {
+        out |= (x as u128) << (i * 16);
+    }
+    out
+}
+
+#[inline(always)]
+pub fn small_crt_unpack_8x16(w: u128) -> [u16; 8] {
+    std::array::from_fn(|i| ((w >> (i * 16)) & 0xFFFF) as u16)
+}
+
+#[inline]
+pub fn small_crt_chunk_bias_from_packed(
+    packed_odd: &[u128; SMALL_CRT_M],
+    vals: &[u64; SMALL_CRT_M],
+) -> (u128, u16) {
+    let mut packed = 0u128;
+    macro_rules! step {
+        ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+            const M: u32 = $m;
+            const OFF: usize = $off;
+            const MASK: u128 = (1u128 << $bits) - 1;
+            let mut acc = 0u32;
+            for k in 0..(SMALL_CRT_M / 2) {
+                let a = ((packed_odd[2 * k] >> OFF) & MASK) as u32;
+                let b = ((packed_odd[2 * k + 1] >> OFF) & MASK) as u32;
+                acc += a * b;
+            }
+            packed |= ((acc % M) as u128) << OFF;
+        }};
+    }
+    for_each_small_crt_odd_mod!(step);
+    let mut bx_pow2 = 0u16;
+    for k in 0..(SMALL_CRT_M / 2) {
+        bx_pow2 = bx_pow2.wrapping_add((vals[2 * k] as u16).wrapping_mul(vals[2 * k + 1] as u16));
+    }
+    (packed, bx_pow2)
+}
+
+#[inline]
+pub fn small_crt_chunk_bias(vals: &[u64; SMALL_CRT_M]) -> (u128, u16) {
+    let packed_odd: [u128; SMALL_CRT_M] = std::array::from_fn(|j| small_crt_pack_odd_u64(vals[j]));
+    small_crt_chunk_bias_from_packed(&packed_odd, vals)
+}
+
+/// Exact unsigned division of 192-bit `hi64 * 2^128 + lo128` by `FP64_MODULUS = 2^64 - 59`.
+/// Returns `(q: u128, rem: u64)` where `q * p + rem == hi64 * 2^128 + lo128` and `rem < p`.
+#[inline(always)]
+pub fn div_rem_fp64_u192(hi64: u64, lo128: u128) -> (u128, u64) {
+    let p = FP64_MODULUS as u128;
+    let mid = (lo128 >> 64) as u64;
+    let lo = lo128 as u64;
+    let top = ((hi64 as u128) << 64) | (mid as u128);
+    let q_top = top / p;
+    let r_top = top % p;
+    let bot = (r_top << 64) | (lo as u128);
+    let q_bot = bot / p;
+    let rem = (bot % p) as u64;
+    ((q_top << 64) | q_bot, rem)
+}
+
+/// Accumulate `acc_u192 += a * b` where `acc_u192 = (hi64, lo128)`.
+#[inline(always)]
+pub fn add_u192(acc: &mut (u64, u128), addend: u128) {
+    let (new_lo, carry) = acc.1.overflowing_add(addend);
+    acc.1 = new_lo;
+    acc.0 = acc.0.wrapping_add(u64::from(carry));
+}
+
+fn csa_reduce_columns_fifo(b: &mut BooleanBuilder, cols: &mut [Vec<Expr>]) {
+    let width = cols.len();
+    for i in 0..width {
+        let mut head = 0usize;
+        while cols[i].len() - head > 2 {
+            let x = std::mem::take(&mut cols[i][head]);
+            let y = std::mem::take(&mut cols[i][head + 1]);
+            let z = std::mem::take(&mut cols[i][head + 2]);
+            head += 3;
+            let xy = b.xor(&x, &y);
+            let mut s = b.xor(&xy, &z);
+            if s.len() > 24 {
+                s = b.push(Gate::Linear(s));
+            }
+            cols[i].push(s);
+            let carry = b.majority(&x, &y, &z);
+            if i + 1 < width {
+                cols[i + 1].push(carry);
+            } else {
+                b.zero(carry);
+            }
+        }
+        if head > 0 {
+            cols[i].drain(0..head);
+        }
+    }
+}
+
+fn csa_reduce_columns_trunc_fifo(b: &mut BooleanBuilder, cols: &mut [Vec<Expr>]) {
+    let width = cols.len();
+    for i in 0..width {
+        let mut head = 0usize;
+        while cols[i].len() - head > 2 {
+            let x = std::mem::take(&mut cols[i][head]);
+            let y = std::mem::take(&mut cols[i][head + 1]);
+            let z = std::mem::take(&mut cols[i][head + 2]);
+            head += 3;
+            let xy = b.xor(&x, &y);
+            let mut s = b.xor(&xy, &z);
+            if s.len() > 24 {
+                s = b.push(Gate::Linear(s));
+            }
+            cols[i].push(s);
+            if i + 1 < width {
+                let carry = b.majority(&x, &y, &z);
+                cols[i + 1].push(carry);
+            }
+        }
+        if head > 0 {
+            cols[i].drain(0..head);
+        }
+    }
+}
+
+/// Constrains unsigned integer sum of `cols` (width `w <= 64`) to equal `target` with zero overflow.
+fn constrain_csa_eq_const(b: &mut BooleanBuilder, cols: &mut [Vec<Expr>], target: u64) {
+    let w = cols.len();
+    debug_assert!(w <= 64);
+    csa_reduce_columns_fifo(b, cols);
+    let s0: Vec<Expr> = cols.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
+    let s1: Vec<Expr> = cols.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
+    let sum = b.add_with_carry(&s0, &s1);
+    b.zero(sum[w].clone());
+    let one = b.one();
+    for bit in 0..w {
+        if (target >> bit) & 1 == 1 {
+            let d = b.xor(&sum[bit], &one);
+            b.zero(d);
+        } else {
+            b.zero(sum[bit].clone());
+        }
+    }
+}
+
+/// Constrains unsigned `cols` sum mod `2^w` to equal `0` (used for `mod 2^16`).
+fn constrain_csa_trunc_zero(b: &mut BooleanBuilder, cols: &mut [Vec<Expr>]) {
+    csa_reduce_columns_trunc_fifo(b, cols);
+    let s0: Vec<Expr> = cols.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
+    let s1: Vec<Expr> = cols.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
+    let sum = b.add_trunc(&s0, &s1);
+    for bit in sum {
+        b.zero(bit);
+    }
+}
+
+/// Pushes `(1 - bit)` at every position `pos` where `q * m` has a bit, returning `sum 2^pos = (2^q.len() - 1) * m`.
+fn push_negated_mul_const(
+    b: &mut BooleanBuilder,
+    cols: &mut [Vec<Expr>],
+    q: &[Expr],
+    m: u64,
+    one: &Expr,
+) -> u64 {
+    let mut c_rhs = 0u64;
+    for s in 0..16usize {
+        if (m >> s) & 1 == 1 {
+            for (j, qj) in q.iter().enumerate() {
+                cols[s + j].push(b.xor(qj, one));
+                c_rhs += 1u64 << (s + j);
+            }
+        }
+    }
+    c_rhs
+}
+
+/// Pushes `(1 - bits[j])` at position `j`, returning `2^bits.len() - 1`.
+fn push_negated_bits(
+    b: &mut BooleanBuilder,
+    cols: &mut [Vec<Expr>],
+    bits: &[Expr],
+    one: &Expr,
+) -> u64 {
+    for (j, bj) in bits.iter().enumerate() {
+        cols[j].push(b.xor(bj, one));
+    }
+    (1u64 << bits.len()) - 1
+}
+
+/// Table 1: `Fp64SmallCrtChunkTable` — converts 32 canonical `Fp64` values `x[0..32]`
+/// into 32 packed odd CRT residue words + 4 packed `mod 2^16` words + Winograd self-biases `(bx_odd, bx_pow2)`.
+pub struct Fp64SmallCrtChunkTable {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl Fp64SmallCrtChunkTable {
+    pub const X_START: usize = 0; // 32 F128 inputs (lo 64 bits = x[j])
+    pub const X_CRT_ODD_START: usize = 32; // 32 F128 outputs (127-bit odd CRT residues)
+    pub const X_MOD16_START: usize = 64; // 4 F128 outputs (8 x 16-bit packed, Gate::Linear copy of x[j][0..16])
+    pub const BX_ODD_WORD: usize = 68; // 1 F128 output (127-bit odd Winograd self-bias)
+    pub const BX_POW2_WORD: usize = 69; // 1 F128 output (lo 16 bits = mod 2^16 Winograd self-bias)
+    pub const TOTAL_IO_WORDS: usize = 70;
+
+    pub const QX_BITS: usize = 6; // S_{j,i} <= 64*(m_i - 1) => q_x < 64
+    pub const QX_BIT_START: usize = Self::TOTAL_IO_WORDS * 128; // 8,960
+    pub const QBX_BIT_START: usize = Self::QX_BIT_START + SMALL_CRT_M * SMALL_CRT_NUM_ODD * Self::QX_BITS; // 13,184
+    pub const QBX_TOTAL_BITS: usize = SMALL_CRT_TOTAL_ODD_BITS + SMALL_CRT_NUM_ODD * 4; // 127 + 88 = 215
+    pub const INITIAL_BITS: usize = Self::QBX_BIT_START + Self::QBX_TOTAL_BITS; // 13,399
+
+    pub fn qbx_bit_offset(mod_idx: usize) -> usize {
+        let mut off = Self::QBX_BIT_START;
+        for i in 0..mod_idx {
+            off += SMALL_CRT_ODD_BITS[i] + 4;
+        }
+        off
+    }
+
+    pub fn io_schema() -> Vec<IoWord> {
+        let mut out = Vec::with_capacity(Self::TOTAL_IO_WORDS);
+        for c in 0..Self::X_CRT_ODD_START {
+            out.push(IoWord::input(c));
+        }
+        for c in Self::X_CRT_ODD_START..Self::TOTAL_IO_WORDS {
+            out.push(IoWord::output(c));
+        }
+        out
+    }
+
+    /// Fast output-only evaluation `(x_crt_odd[32], x_mod16[4], bx_odd, bx_pow2)` without
+    /// computing quotient witnesses `(qx, qbx)` — ~30x faster for trace construction.
+    #[inline]
+    pub fn eval_outputs(x: &[u64; SMALL_CRT_M]) -> ([u128; SMALL_CRT_M], [u128; 4], u128, u16) {
+        let x_crt_odd: [u128; SMALL_CRT_M] = std::array::from_fn(|j| small_crt_pack_odd_u64(x[j]));
+        let x_mod16: [u128; 4] = std::array::from_fn(|g| {
+            let vals: [u16; 8] = std::array::from_fn(|k| x[g * 8 + k] as u16);
+            small_crt_pack_8x16(vals)
+        });
+        let (bx_odd, bx_pow2) = small_crt_chunk_bias_from_packed(&x_crt_odd, x);
+        (x_crt_odd, x_mod16, bx_odd, bx_pow2)
+    }
+
+    /// Computes exact `(x_crt_odd[32], x_mod16[4], bx_odd, bx_pow2, qx[32][22], qbx[22])`.
+    pub fn advice(
+        x: &[u64; SMALL_CRT_M],
+    ) -> (
+        [u128; SMALL_CRT_M],
+        [u128; 4],
+        u128,
+        u16,
+        [[u8; SMALL_CRT_NUM_ODD]; SMALL_CRT_M],
+        [u16; SMALL_CRT_NUM_ODD],
+    ) {
+        let mut x_crt_odd = [0u128; SMALL_CRT_M];
+        let mut x_res = [[0u16; SMALL_CRT_NUM_ODD]; SMALL_CRT_M];
+        let mut qx = [[0u8; SMALL_CRT_NUM_ODD]; SMALL_CRT_M];
+        for j in 0..SMALL_CRT_M {
+            let xj = x[j];
+            let mut packed = 0u128;
+            macro_rules! step_x {
+                ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+                    const M: u32 = $m;
+                    let mut s = 0u32;
+                    let mut pow2 = 1u32;
+                    let mut tmp = xj;
+                    while tmp != 0 {
+                        if (tmp & 1) != 0 {
+                            s += pow2;
+                        }
+                        tmp >>= 1;
+                        let p2 = pow2 << 1;
+                        pow2 = if p2 >= M { p2 - M } else { p2 };
+                    }
+                    let q = s / M;
+                    let r = s - q * M;
+                    debug_assert!(q < 64);
+                    qx[j][$idx] = q as u8;
+                    x_res[j][$idx] = r as u16;
+                    packed |= (r as u128) << $off;
+                }};
+            }
+            for_each_small_crt_odd_mod!(step_x);
+            x_crt_odd[j] = packed;
+        }
+        let mut x_mod16 = [0u128; 4];
+        for g in 0..4 {
+            let vals: [u16; 8] = std::array::from_fn(|k| x[g * 8 + k] as u16);
+            x_mod16[g] = small_crt_pack_8x16(vals);
+        }
+        let mut bx_odd = 0u128;
+        let mut qbx = [0u16; SMALL_CRT_NUM_ODD];
+        macro_rules! step_bx {
+            ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+                const M: u32 = $m;
+                let mut s = 0u32;
+                for k in 0..(SMALL_CRT_M / 2) {
+                    s += (x_res[2 * k][$idx] as u32) * (x_res[2 * k + 1][$idx] as u32);
+                }
+                let q = s / M;
+                let r = s - q * M;
+                debug_assert!(q < (1u32 << ($bits + 4)));
+                qbx[$idx] = q as u16;
+                bx_odd |= (r as u128) << $off;
+            }};
+        }
+        for_each_small_crt_odd_mod!(step_bx);
+        let mut bx_pow2 = 0u16;
+        for k in 0..(SMALL_CRT_M / 2) {
+            bx_pow2 = bx_pow2.wrapping_add((x[2 * k] as u16).wrapping_mul(x[2 * k + 1] as u16));
+        }
+        (x_crt_odd, x_mod16, bx_odd, bx_pow2, qx, qbx)
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        let one = b.one();
+
+        // Zero unused upper bits of inputs/outputs, and wire x_mod16 directly via Gate::Linear.
+        for j in 0..SMALL_CRT_M {
+            for bit in 64..128 {
+                b.gates[(Self::X_START + j) * 128 + bit] = Gate::Linear(vec![]);
+            }
+            b.gates[(Self::X_CRT_ODD_START + j) * 128 + 127] = Gate::Linear(vec![]);
+        }
+        for g in 0..4usize {
+            let w_base = (Self::X_MOD16_START + g) * 128;
+            for k in 0..8usize {
+                let x_base = (Self::X_START + g * 8 + k) * 128;
+                for bit in 0..16usize {
+                    b.gates[w_base + k * 16 + bit] = Gate::Linear(vec![x_base + bit]);
+                }
+            }
+        }
+        b.gates[Self::BX_ODD_WORD * 128 + 127] = Gate::Linear(vec![]);
+        for bit in 16..128 {
+            b.gates[Self::BX_POW2_WORD * 128 + bit] = Gate::Linear(vec![]);
+        }
+
+        // 1. For each x[j]: canonical_fp64 + 22 odd CRT residue checks.
+        for j in 0..SMALL_CRT_M {
+            let x_base = (Self::X_START + j) * 128;
+            let x_bits: Vec<Expr> = (0..64).map(|bit| vec![x_base + bit]).collect();
+            b.canonical_fp64(&x_bits);
+
+            let crt_base = (Self::X_CRT_ODD_START + j) * 128;
+            for i in 0..SMALL_CRT_NUM_ODD {
+                let m = SMALL_CRT_ODD_MODS[i] as u64;
+                let nb = SMALL_CRT_ODD_BITS[i];
+                let off = SMALL_CRT_ODD_OFFS[i];
+                let w = nb + 8;
+                let mut cols: Vec<Vec<Expr>> = vec![Vec::new(); w];
+
+                let mut pow2 = 1u64 % m;
+                for t in 0..64usize {
+                    for bit in 0..nb {
+                        if (pow2 >> bit) & 1 == 1 {
+                            cols[bit].push(x_bits[t].clone());
+                        }
+                    }
+                    pow2 = (pow2 * 2) % m;
+                }
+
+                let r_bits: Vec<Expr> = (0..nb).map(|bit| vec![crt_base + off + bit]).collect();
+                let q_base = Self::QX_BIT_START + (j * SMALL_CRT_NUM_ODD + i) * Self::QX_BITS;
+                let q_bits: Vec<Expr> = (0..Self::QX_BITS).map(|bit| vec![q_base + bit]).collect();
+
+                let mut c_rhs = push_negated_bits(&mut b, &mut cols, &r_bits, &one);
+                c_rhs += push_negated_mul_const(&mut b, &mut cols, &q_bits, m, &one);
+                constrain_csa_eq_const(&mut b, &mut cols, c_rhs);
+            }
+        }
+
+        // 2. Odd Winograd self-bias bx_odd: sum_{k=0..16} r[2k]*r[2k+1] == q_bx * m + bx_odd[i]
+        for i in 0..SMALL_CRT_NUM_ODD {
+            let m = SMALL_CRT_ODD_MODS[i] as u64;
+            let nb = SMALL_CRT_ODD_BITS[i];
+            let off = SMALL_CRT_ODD_OFFS[i];
+            let w = 2 * nb + 6;
+            let mut cols: Vec<Vec<Expr>> = vec![Vec::new(); w];
+
+            for k in 0..(SMALL_CRT_M / 2) {
+                let base0 = (Self::X_CRT_ODD_START + 2 * k) * 128 + off;
+                let base1 = (Self::X_CRT_ODD_START + 2 * k + 1) * 128 + off;
+                for a_bit in 0..nb {
+                    let ea = vec![base0 + a_bit];
+                    for b_bit in 0..nb {
+                        let eb = vec![base1 + b_bit];
+                        let p = b.and(&ea, &eb);
+                        if !p.is_empty() {
+                            cols[a_bit + b_bit].push(p);
+                        }
+                    }
+                }
+            }
+
+            let bx_bits: Vec<Expr> = (0..nb)
+                .map(|bit| vec![Self::BX_ODD_WORD * 128 + off + bit])
+                .collect();
+            let q_base = Self::qbx_bit_offset(i);
+            let q_bits: Vec<Expr> = (0..(nb + 4)).map(|bit| vec![q_base + bit]).collect();
+
+            let mut c_rhs = push_negated_bits(&mut b, &mut cols, &bx_bits, &one);
+            c_rhs += push_negated_mul_const(&mut b, &mut cols, &q_bits, m, &one);
+            constrain_csa_eq_const(&mut b, &mut cols, c_rhs);
+        }
+
+        // 3. Mod-2^16 Winograd self-bias bx_pow2:
+        //    sum_{k=0..16} x[2k][0..16] * x[2k+1][0..16] + (~_16 bx_pow2) + 1 == 0 (mod 2^16)
+        {
+            let mut cols: Vec<Vec<Expr>> = vec![Vec::new(); SMALL_CRT_POW2_BITS];
+            for k in 0..(SMALL_CRT_M / 2) {
+                let base0 = (Self::X_START + 2 * k) * 128;
+                let base1 = (Self::X_START + 2 * k + 1) * 128;
+                for a_bit in 0..SMALL_CRT_POW2_BITS {
+                    let ea = vec![base0 + a_bit];
+                    for b_bit in 0..(SMALL_CRT_POW2_BITS - a_bit) {
+                        let eb = vec![base1 + b_bit];
+                        let p = b.and(&ea, &eb);
+                        if !p.is_empty() {
+                            cols[a_bit + b_bit].push(p);
+                        }
+                    }
+                }
+            }
+            for bit in 0..SMALL_CRT_POW2_BITS {
+                let bx_b = vec![Self::BX_POW2_WORD * 128 + bit];
+                cols[bit].push(b.xor(&bx_b, &one));
+            }
+            cols[0].push(one);
+            constrain_csa_trunc_zero(&mut b, &mut cols);
+        }
+
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+
+    pub fn witness(&self, x: &[u64; SMALL_CRT_M]) -> Vec<bool> {
+        let (x_crt_odd, _x_mod16, bx_odd, bx_pow2, qx, qbx) = Self::advice(x);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for j in 0..SMALL_CRT_M {
+            for bit in 0..64 {
+                z[(Self::X_START + j) * 128 + bit] = (x[j] >> bit) & 1 != 0;
+            }
+            for bit in 0..SMALL_CRT_TOTAL_ODD_BITS {
+                z[(Self::X_CRT_ODD_START + j) * 128 + bit] = (x_crt_odd[j] >> bit) & 1 != 0;
+            }
+            for i in 0..SMALL_CRT_NUM_ODD {
+                let q_base = Self::QX_BIT_START + (j * SMALL_CRT_NUM_ODD + i) * Self::QX_BITS;
+                for bit in 0..Self::QX_BITS {
+                    z[q_base + bit] = (qx[j][i] >> bit) & 1 != 0;
+                }
+            }
+        }
+        for bit in 0..SMALL_CRT_TOTAL_ODD_BITS {
+            z[Self::BX_ODD_WORD * 128 + bit] = (bx_odd >> bit) & 1 != 0;
+        }
+        for bit in 0..SMALL_CRT_POW2_BITS {
+            z[Self::BX_POW2_WORD * 128 + bit] = (bx_pow2 >> bit) & 1 != 0;
+        }
+        for i in 0..SMALL_CRT_NUM_ODD {
+            let q_base = Self::qbx_bit_offset(i);
+            for bit in 0..(SMALL_CRT_ODD_BITS[i] + 4) {
+                z[q_base + bit] = (qbx[i] >> bit) & 1 != 0;
+            }
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for Fp64SmallCrtChunkTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Table 2: `Fp64Ext2SlotDotTable` — fused `(c0, c1)` × `4` public columns × `M = 32`
+/// (`256` MACs per row) accumulating directly in small prime-power CRT form across chunks!
+pub struct Fp64Ext2SlotDotTable {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl Fp64Ext2SlotDotTable {
+    pub const X0_CRT_ODD_START: usize = 0; // 32 words (c0 odd CRT)
+    pub const X1_CRT_ODD_START: usize = 32; // 32 words (c1 odd CRT)
+    pub const X0_MOD16_START: usize = 64; // 4 words (c0 mod 2^16, 8x16 packed)
+    pub const X1_MOD16_START: usize = 68; // 4 words (c1 mod 2^16, 8x16 packed)
+    pub const BX_ODD_START: usize = 72; // 2 words (c0, c1 odd self-bias)
+    pub const BX_POW2_START: usize = 74; // 2 words (c0, c1 lo-16 self-bias)
+    pub const W_CRT_ODD_START: usize = 76; // 4 * 32 = 128 public words (shared across c0, c1!)
+    pub const W_MOD16_START: usize = 204; // 4 * 4 = 16 public words (shared across c0, c1!)
+    pub const BW_ODD_START: usize = 220; // 4 public words (shared across c0, c1!)
+    pub const BW_POW2_WORD: usize = 224; // 1 public word (4 x 16-bit packed, lo 64 bits)
+    pub const ACC_IN_ODD_START: usize = 225; // 8 words (lane = r*2 + c)
+    pub const ACC_IN_POW2_WORD: usize = 233; // 1 word (8 x 16-bit packed, lane = r*2 + c)
+    pub const ACC_OUT_ODD_START: usize = 234; // 8 output words
+    pub const ACC_OUT_POW2_WORD: usize = 242; // 1 output word (8 x 16-bit packed)
+    pub const TOTAL_IO_WORDS: usize = 243;
+
+    pub const Q_BITS_PER_LANE: usize = SMALL_CRT_TOTAL_ODD_BITS + SMALL_CRT_NUM_ODD * 6; // 127 + 132 = 259
+    pub const ADVICE_BIT: usize = Self::TOTAL_IO_WORDS * 128; // 31,104
+    pub const INITIAL_BITS: usize = Self::ADVICE_BIT + 8 * Self::Q_BITS_PER_LANE; // 33,176
+
+    #[inline(always)]
+    pub fn q_bit_offset(lane: usize, mod_idx: usize) -> usize {
+        let mut off = Self::ADVICE_BIT + lane * Self::Q_BITS_PER_LANE;
+        for i in 0..mod_idx {
+            off += SMALL_CRT_ODD_BITS[i] + 6;
+        }
+        off
+    }
+
+    pub fn io_schema() -> Vec<IoWord> {
+        let mut out = Vec::with_capacity(Self::TOTAL_IO_WORDS);
+        for c in 0..Self::ACC_OUT_ODD_START {
+            out.push(IoWord::input(c));
+        }
+        for c in Self::ACC_OUT_ODD_START..Self::TOTAL_IO_WORDS {
+            out.push(IoWord::output(c));
+        }
+        out
+    }
+
+    /// Computes exact `(acc_out_odd[8], acc_out_pow2, q_dot[8][22])` from packed CRT inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advice(
+        x_crt_odd: &[[u128; SMALL_CRT_M]; 2],
+        x_mod16: &[[u128; 4]; 2],
+        bx_odd: &[u128; 2],
+        bx_pow2: &[u16; 2],
+        w_crt_odd: &[[u128; SMALL_CRT_M]; 4],
+        w_mod16: &[[u128; 4]; 4],
+        bw_odd: &[u128; 4],
+        bw_pow2: u64,
+        acc_in_odd: &[u128; 8],
+        acc_in_pow2: u128,
+    ) -> ([u128; 8], u128, [[u16; SMALL_CRT_NUM_ODD]; 8]) {
+        let mut acc_out_odd = [0u128; 8];
+        let mut acc_out_pow2_lanes = [0u16; 8];
+        let mut q_dot = [[0u16; SMALL_CRT_NUM_ODD]; 8];
+
+        let acc_in_p2 = small_crt_unpack_8x16(acc_in_pow2);
+
+        // Unpack x and w mod 2^16 once.
+        let mut x16 = [[0u16; SMALL_CRT_M]; 2];
+        for c in 0..2 {
+            for g in 0..4 {
+                let u = small_crt_unpack_8x16(x_mod16[c][g]);
+                x16[c][g * 8..(g + 1) * 8].copy_from_slice(&u);
+            }
+        }
+        let mut w16 = [[0u16; SMALL_CRT_M]; 4];
+        for r in 0..4 {
+            for g in 0..4 {
+                let u = small_crt_unpack_8x16(w_mod16[r][g]);
+                w16[r][g * 8..(g + 1) * 8].copy_from_slice(&u);
+            }
+        }
+
+        for r in 0..4usize {
+            let bw_p2 = ((bw_pow2 >> (r * 16)) & 0xFFFF) as u16;
+            for c in 0..2usize {
+                let lane = r * 2 + c;
+                let mut packed_out = 0u128;
+                macro_rules! step_dot {
+                    ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+                        const M: u32 = $m;
+                        const OFF: usize = $off;
+                        const MASK: u128 = (1u128 << $bits) - 1;
+                        let acc_in_i = ((acc_in_odd[lane] >> OFF) & MASK) as u32;
+                        let bw_i = ((bw_odd[r] >> OFF) & MASK) as u32;
+                        let bx_i = ((bx_odd[c] >> OFF) & MASK) as u32;
+                        let mut sum_pairs = 0u32;
+                        for k in 0..(SMALL_CRT_M / 2) {
+                            let w0 = ((w_crt_odd[r][2 * k] >> OFF) & MASK) as u32;
+                            let w1 = ((w_crt_odd[r][2 * k + 1] >> OFF) & MASK) as u32;
+                            let x0 = ((x_crt_odd[c][2 * k] >> OFF) & MASK) as u32;
+                            let x1 = ((x_crt_odd[c][2 * k + 1] >> OFF) & MASK) as u32;
+                            sum_pairs += (w0 + x1) * (w1 + x0);
+                        }
+                        let lhs = 2 * M + acc_in_i + sum_pairs;
+                        let num = lhs + 2 * M - bw_i - bx_i;
+                        let q_num = num / M;
+                        let out_i = num - q_num * M;
+                        let q = q_num - 2;
+                        debug_assert_eq!(lhs, q * M + out_i + bw_i + bx_i);
+                        debug_assert!(q < (1u32 << ($bits + 6)));
+                        packed_out |= (out_i as u128) << OFF;
+                        q_dot[lane][$idx] = q as u16;
+                    }};
+                }
+                for_each_small_crt_odd_mod!(step_dot);
+                acc_out_odd[lane] = packed_out;
+
+                let mut sum16 = acc_in_p2[lane];
+                for k in 0..(SMALL_CRT_M / 2) {
+                    let a = w16[r][2 * k].wrapping_add(x16[c][2 * k + 1]);
+                    let bb = w16[r][2 * k + 1].wrapping_add(x16[c][2 * k]);
+                    sum16 = sum16.wrapping_add(a.wrapping_mul(bb));
+                }
+                acc_out_pow2_lanes[lane] = sum16.wrapping_sub(bw_p2).wrapping_sub(bx_pow2[c]);
+            }
+        }
+
+        (acc_out_odd, small_crt_pack_8x16(acc_out_pow2_lanes), q_dot)
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        let one = b.one();
+
+        // Zero unused bit 127 on all 127-bit odd CRT words + unused bits on pow2 bias words.
+        for w in Self::X0_CRT_ODD_START..Self::X0_MOD16_START {
+            b.gates[w * 128 + 127] = Gate::Linear(vec![]);
+        }
+        for w in Self::BX_ODD_START..Self::BX_POW2_START {
+            b.gates[w * 128 + 127] = Gate::Linear(vec![]);
+        }
+        for w in Self::BX_POW2_START..Self::W_CRT_ODD_START {
+            for bit in 16..128 {
+                b.gates[w * 128 + bit] = Gate::Linear(vec![]);
+            }
+        }
+        for w in Self::W_CRT_ODD_START..Self::W_MOD16_START {
+            b.gates[w * 128 + 127] = Gate::Linear(vec![]);
+        }
+        for w in Self::BW_ODD_START..Self::BW_POW2_WORD {
+            b.gates[w * 128 + 127] = Gate::Linear(vec![]);
+        }
+        for bit in 64..128 {
+            b.gates[Self::BW_POW2_WORD * 128 + bit] = Gate::Linear(vec![]);
+        }
+        for w in Self::ACC_IN_ODD_START..Self::ACC_IN_POW2_WORD {
+            b.gates[w * 128 + 127] = Gate::Linear(vec![]);
+        }
+        for w in Self::ACC_OUT_ODD_START..Self::ACC_OUT_POW2_WORD {
+            b.gates[w * 128 + 127] = Gate::Linear(vec![]);
+        }
+
+        // 1. Odd prime-power moduli (outer loop by modulus so per-modulus inputs have tiny live working set!).
+        for i in 0..SMALL_CRT_NUM_ODD {
+            let m = SMALL_CRT_ODD_MODS[i] as u64;
+            let nb = SMALL_CRT_ODD_BITS[i];
+            let off = SMALL_CRT_ODD_OFFS[i];
+            let w_bits = 2 * nb + 8;
+
+            for r in 0..4usize {
+                let w_row_base = Self::W_CRT_ODD_START + r * SMALL_CRT_M;
+                let bw_base = (Self::BW_ODD_START + r) * 128 + off;
+                let bw_bits: Vec<Expr> = (0..nb).map(|bit| vec![bw_base + bit]).collect();
+
+                for c in 0..2usize {
+                    let lane = r * 2 + c;
+                    let x_row_base = if c == 0 {
+                        Self::X0_CRT_ODD_START
+                    } else {
+                        Self::X1_CRT_ODD_START
+                    };
+                    let bx_base = (Self::BX_ODD_START + c) * 128 + off;
+                    let bx_bits: Vec<Expr> = (0..nb).map(|bit| vec![bx_base + bit]).collect();
+                    let acc_in_base = (Self::ACC_IN_ODD_START + lane) * 128 + off;
+                    let acc_out_base = (Self::ACC_OUT_ODD_START + lane) * 128 + off;
+                    let acc_out_bits: Vec<Expr> =
+                        (0..nb).map(|bit| vec![acc_out_base + bit]).collect();
+                    let q_base = Self::q_bit_offset(lane, i);
+                    let q_bits: Vec<Expr> =
+                        (0..(nb + 6)).map(|bit| vec![q_base + bit]).collect();
+
+                    let mut cols: Vec<Vec<Expr>> = vec![Vec::new(); w_bits];
+
+                    // Add constant 2*m + acc_in[lane]
+                    let two_m = 2 * m;
+                    for bit in 0..w_bits {
+                        if bit < 64 && (two_m >> bit) & 1 == 1 {
+                            cols[bit].push(one.clone());
+                        }
+                    }
+                    for bit in 0..nb {
+                        cols[bit].push(vec![acc_in_base + bit]);
+                    }
+
+                    // 16 Winograd pairs: (w[2k] + x[2k+1]) * (w[2k+1] + x[2k])
+                    for k in 0..(SMALL_CRT_M / 2) {
+                        let w0_base = (w_row_base + 2 * k) * 128 + off;
+                        let w1_base = (w_row_base + 2 * k + 1) * 128 + off;
+                        let x0_base = (x_row_base + 2 * k) * 128 + off;
+                        let x1_base = (x_row_base + 2 * k + 1) * 128 + off;
+
+                        let w0: Vec<Expr> = (0..nb).map(|bit| vec![w0_base + bit]).collect();
+                        let w1: Vec<Expr> = (0..nb).map(|bit| vec![w1_base + bit]).collect();
+                        let x0: Vec<Expr> = (0..nb).map(|bit| vec![x0_base + bit]).collect();
+                        let x1: Vec<Expr> = (0..nb).map(|bit| vec![x1_base + bit]).collect();
+
+                        let s1 = b.add_with_carry(&w0, &x1); // nb + 1 bits
+                        let s2 = b.add_with_carry(&w1, &x0); // nb + 1 bits
+                        for a_bit in 0..=nb {
+                            for b_bit in 0..=nb {
+                                let p = b.and(&s1[a_bit], &s2[b_bit]);
+                                if !p.is_empty() {
+                                    cols[a_bit + b_bit].push(p);
+                                }
+                            }
+                        }
+                    }
+
+                    // Complement RHS: acc_out + bw + bx + q * m
+                    let mut c_rhs = push_negated_bits(&mut b, &mut cols, &acc_out_bits, &one);
+                    c_rhs += push_negated_bits(&mut b, &mut cols, &bw_bits, &one);
+                    c_rhs += push_negated_bits(&mut b, &mut cols, &bx_bits, &one);
+                    c_rhs += push_negated_mul_const(&mut b, &mut cols, &q_bits, m, &one);
+
+                    constrain_csa_eq_const(&mut b, &mut cols, c_rhs);
+                }
+            }
+        }
+
+        // 2. Mod-2^16 Winograd dot check for all 8 lanes (r in 0..4, c in 0..2).
+        for r in 0..4usize {
+            let bw_base = Self::BW_POW2_WORD * 128 + r * 16;
+            for c in 0..2usize {
+                let lane = r * 2 + c;
+                let x_mod_word = if c == 0 {
+                    Self::X0_MOD16_START
+                } else {
+                    Self::X1_MOD16_START
+                };
+                let w_mod_word = Self::W_MOD16_START + r * 4;
+                let bx_base = (Self::BX_POW2_START + c) * 128;
+                let acc_in_base = Self::ACC_IN_POW2_WORD * 128 + lane * 16;
+                let acc_out_base = Self::ACC_OUT_POW2_WORD * 128 + lane * 16;
+
+                let mut cols: Vec<Vec<Expr>> = vec![Vec::new(); SMALL_CRT_POW2_BITS];
+                for bit in 0..SMALL_CRT_POW2_BITS {
+                    cols[bit].push(vec![acc_in_base + bit]);
+                    let ao = vec![acc_out_base + bit];
+                    let bw = vec![bw_base + bit];
+                    let bx = vec![bx_base + bit];
+                    cols[bit].push(b.xor(&ao, &one));
+                    cols[bit].push(b.xor(&bw, &one));
+                    cols[bit].push(b.xor(&bx, &one));
+                }
+                // +3 to cancel three 1's-complement -1 offsets mod 2^16
+                cols[0].push(one.clone());
+                cols[1].push(one.clone());
+
+                for k in 0..(SMALL_CRT_M / 2) {
+                    let g = (2 * k) / 8;
+                    let off0 = ((2 * k) % 8) * 16;
+                    let off1 = ((2 * k + 1) % 8) * 16;
+                    let w0: Vec<Expr> = (0..16).map(|bit| vec![(w_mod_word + g) * 128 + off0 + bit]).collect();
+                    let w1: Vec<Expr> = (0..16).map(|bit| vec![(w_mod_word + g) * 128 + off1 + bit]).collect();
+                    let x0: Vec<Expr> = (0..16).map(|bit| vec![(x_mod_word + g) * 128 + off0 + bit]).collect();
+                    let x1: Vec<Expr> = (0..16).map(|bit| vec![(x_mod_word + g) * 128 + off1 + bit]).collect();
+
+                    let s1 = b.add_trunc(&w0, &x1);
+                    let s2 = b.add_trunc(&w1, &x0);
+                    for a_bit in 0..16usize {
+                        for b_bit in 0..(16 - a_bit) {
+                            let p = b.and(&s1[a_bit], &s2[b_bit]);
+                            if !p.is_empty() {
+                                cols[a_bit + b_bit].push(p);
+                            }
+                        }
+                    }
+                }
+                constrain_csa_trunc_zero(&mut b, &mut cols);
+            }
+        }
+
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn witness(
+        &self,
+        x_crt_odd: &[[u128; SMALL_CRT_M]; 2],
+        x_mod16: &[[u128; 4]; 2],
+        bx_odd: &[u128; 2],
+        bx_pow2: &[u16; 2],
+        w_crt_odd: &[[u128; SMALL_CRT_M]; 4],
+        w_mod16: &[[u128; 4]; 4],
+        bw_odd: &[u128; 4],
+        bw_pow2: u64,
+        acc_in_odd: &[u128; 8],
+        acc_in_pow2: u128,
+    ) -> Vec<bool> {
+        let (acc_out_odd, acc_out_pow2, q_dot) = Self::advice(
+            x_crt_odd, x_mod16, bx_odd, bx_pow2, w_crt_odd, w_mod16, bw_odd, bw_pow2, acc_in_odd,
+            acc_in_pow2,
+        );
+        let mut z = vec![false; self.table.r1cs.k()];
+        let set_u128 = |z: &mut [bool], word: usize, nbits: usize, val: u128| {
+            for bit in 0..nbits {
+                z[word * 128 + bit] = (val >> bit) & 1 != 0;
+            }
+        };
+        for j in 0..SMALL_CRT_M {
+            set_u128(&mut z, Self::X0_CRT_ODD_START + j, SMALL_CRT_TOTAL_ODD_BITS, x_crt_odd[0][j]);
+            set_u128(&mut z, Self::X1_CRT_ODD_START + j, SMALL_CRT_TOTAL_ODD_BITS, x_crt_odd[1][j]);
+        }
+        for g in 0..4 {
+            set_u128(&mut z, Self::X0_MOD16_START + g, 128, x_mod16[0][g]);
+            set_u128(&mut z, Self::X1_MOD16_START + g, 128, x_mod16[1][g]);
+        }
+        for c in 0..2 {
+            set_u128(&mut z, Self::BX_ODD_START + c, SMALL_CRT_TOTAL_ODD_BITS, bx_odd[c]);
+            set_u128(&mut z, Self::BX_POW2_START + c, 16, bx_pow2[c] as u128);
+        }
+        for r in 0..4 {
+            for j in 0..SMALL_CRT_M {
+                set_u128(
+                    &mut z,
+                    Self::W_CRT_ODD_START + r * SMALL_CRT_M + j,
+                    SMALL_CRT_TOTAL_ODD_BITS,
+                    w_crt_odd[r][j],
+                );
+            }
+            for g in 0..4 {
+                set_u128(&mut z, Self::W_MOD16_START + r * 4 + g, 128, w_mod16[r][g]);
+            }
+            set_u128(&mut z, Self::BW_ODD_START + r, SMALL_CRT_TOTAL_ODD_BITS, bw_odd[r]);
+        }
+        set_u128(&mut z, Self::BW_POW2_WORD, 64, bw_pow2 as u128);
+        for lane in 0..8 {
+            set_u128(&mut z, Self::ACC_IN_ODD_START + lane, SMALL_CRT_TOTAL_ODD_BITS, acc_in_odd[lane]);
+            set_u128(&mut z, Self::ACC_OUT_ODD_START + lane, SMALL_CRT_TOTAL_ODD_BITS, acc_out_odd[lane]);
+            for i in 0..SMALL_CRT_NUM_ODD {
+                let q_base = Self::q_bit_offset(lane, i);
+                for bit in 0..(SMALL_CRT_ODD_BITS[i] + 6) {
+                    z[q_base + bit] = (q_dot[lane][i] >> bit) & 1 != 0;
+                }
+            }
+        }
+        set_u128(&mut z, Self::ACC_IN_POW2_WORD, 128, acc_in_pow2);
+        set_u128(&mut z, Self::ACC_OUT_POW2_WORD, 128, acc_out_pow2);
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for Fp64Ext2SlotDotTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Table 3: `Fp64CrtReduceTable` — reduces 8 CRT block-sums (`<= 256` MACs each) +
+/// 8 canonical `Fp64` previous accumulators into 8 canonical `Fp64` next accumulators mod `p`.
+pub struct Fp64CrtReduceTable {
+    pub table: BooleanTable,
+    pub program: GateProgram,
+}
+
+impl Fp64CrtReduceTable {
+    pub const ACC_PREV_START: usize = 0; // 4 words (8 canonical Fp64 packed 2 per F128)
+    pub const DOT_CRT_ODD_START: usize = 4; // 8 words (127-bit odd CRT block sums)
+    pub const DOT_CRT_POW2_WORD: usize = 12; // 1 word (8 x 16-bit packed)
+    pub const ACC_NEXT_START: usize = 13; // 4 output words (8 canonical Fp64 packed 2 per F128)
+    pub const TOTAL_IO_WORDS: usize = 17;
+
+    pub const Q_RED_BITS: usize = 8; // max S < 202 * m => q_red < 256
+    pub const ADVICE_BITS_PER_LANE: usize = SMALL_CRT_Q_BITS + SMALL_CRT_NUM_ODD * Self::Q_RED_BITS; // 72 + 176 = 248
+    pub const ADVICE_BIT: usize = Self::TOTAL_IO_WORDS * 128; // 2,176
+    pub const INITIAL_BITS: usize = Self::ADVICE_BIT + 8 * Self::ADVICE_BITS_PER_LANE; // 4,160
+
+    #[inline(always)]
+    pub fn q_bit_offset(lane: usize) -> usize {
+        Self::ADVICE_BIT + lane * Self::ADVICE_BITS_PER_LANE
+    }
+
+    #[inline(always)]
+    pub fn q_red_bit_offset(lane: usize, mod_idx: usize) -> usize {
+        Self::q_bit_offset(lane) + SMALL_CRT_Q_BITS + mod_idx * Self::Q_RED_BITS
+    }
+
+    pub fn io_schema() -> Vec<IoWord> {
+        let mut out = Vec::with_capacity(Self::TOTAL_IO_WORDS);
+        for c in 0..Self::ACC_NEXT_START {
+            out.push(IoWord::input(c));
+        }
+        for c in Self::ACC_NEXT_START..Self::TOTAL_IO_WORDS {
+            out.push(IoWord::output(c));
+        }
+        out
+    }
+
+    /// Computes exact `(acc_next[8], q[8], q_red[8][22])` from `(acc_prev[8], dot_u192[8], dot_crt_odd[8])`.
+    pub fn advice(
+        acc_prev: &[u64; 8],
+        dot_u192: &[(u64, u128); 8],
+        dot_crt_odd: &[u128; 8],
+    ) -> ([u64; 8], [u128; 8], [[u8; SMALL_CRT_NUM_ODD]; 8]) {
+        let mut acc_next = [0u64; 8];
+        let mut q_arr = [0u128; 8];
+        let mut q_red = [[0u8; SMALL_CRT_NUM_ODD]; 8];
+
+        for lane in 0..8usize {
+            let mut total = dot_u192[lane];
+            add_u192(&mut total, acc_prev[lane] as u128);
+            let (q, rem) = div_rem_fp64_u192(total.0, total.1);
+            debug_assert!(q < (1u128 << SMALL_CRT_Q_BITS));
+            acc_next[lane] = rem;
+            q_arr[lane] = q;
+
+            macro_rules! step_red {
+                ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+                    const M: u32 = $m;
+                    const OFF: usize = $off;
+                    const MASK: u128 = (1u128 << $bits) - 1;
+                    let dot_i = ((dot_crt_odd[lane] >> OFF) & MASK) as u32;
+                    let mut s = dot_i;
+                    let mut pow2 = 1u32;
+                    let mut ap = acc_prev[lane];
+                    let mut rm = rem;
+                    while (ap | rm) != 0 {
+                        if (ap & 1) != 0 {
+                            s += pow2;
+                        }
+                        if (rm & 1) != 0 {
+                            s += M - pow2;
+                        }
+                        ap >>= 1;
+                        rm >>= 1;
+                        let p2 = pow2 << 1;
+                        pow2 = if p2 >= M { p2 - M } else { p2 };
+                    }
+                    let mut qp = (FP64_MODULUS % (M as u64)) as u32;
+                    let mut qv = q;
+                    while qv != 0 {
+                        if (qv & 1) != 0 {
+                            s += if qp == 0 { 0 } else { M - qp };
+                        }
+                        qv >>= 1;
+                        let p2 = qp << 1;
+                        qp = if p2 >= M { p2 - M } else { p2 };
+                    }
+                    let qr = s / M;
+                    debug_assert_eq!(s - qr * M, 0);
+                    debug_assert!(qr < 256);
+                    q_red[lane][$idx] = qr as u8;
+                }};
+            }
+            for_each_small_crt_odd_mod!(step_red);
+        }
+        (acc_next, q_arr, q_red)
+    }
+
+    pub fn builder() -> BooleanBuilder {
+        let mut b = BooleanBuilder::new(Self::INITIAL_BITS);
+        let one = b.one();
+
+        for w in Self::DOT_CRT_ODD_START..Self::DOT_CRT_POW2_WORD {
+            b.gates[w * 128 + 127] = Gate::Linear(vec![]);
+        }
+
+        for lane in 0..8usize {
+            let prev_base = (Self::ACC_PREV_START + lane / 2) * 128 + (lane % 2) * 64;
+            let next_base = (Self::ACC_NEXT_START + lane / 2) * 128 + (lane % 2) * 64;
+            let acc_prev: Vec<Expr> = (0..64).map(|bit| vec![prev_base + bit]).collect();
+            let acc_next: Vec<Expr> = (0..64).map(|bit| vec![next_base + bit]).collect();
+            let q_base = Self::q_bit_offset(lane);
+            let q_bits: Vec<Expr> = (0..SMALL_CRT_Q_BITS).map(|bit| vec![q_base + bit]).collect();
+
+            b.canonical_fp64(&acc_prev);
+            b.canonical_fp64(&acc_next);
+
+            // 1. 22 odd moduli checks
+            let dot_base = (Self::DOT_CRT_ODD_START + lane) * 128;
+            for i in 0..SMALL_CRT_NUM_ODD {
+                let m = SMALL_CRT_ODD_MODS[i] as u64;
+                let nb = SMALL_CRT_ODD_BITS[i];
+                let off = SMALL_CRT_ODD_OFFS[i];
+                let w = nb + 9;
+                let mut cols: Vec<Vec<Expr>> = vec![Vec::new(); w];
+
+                for bit in 0..nb {
+                    cols[bit].push(vec![dot_base + off + bit]);
+                }
+                let mut pow2 = 1u64 % m;
+                for t in 0..64usize {
+                    let neg_pow2 = (m - pow2) % m;
+                    for bit in 0..nb {
+                        if (pow2 >> bit) & 1 == 1 {
+                            cols[bit].push(acc_prev[t].clone());
+                        }
+                        if (neg_pow2 >> bit) & 1 == 1 {
+                            cols[bit].push(acc_next[t].clone());
+                        }
+                    }
+                    pow2 = (pow2 * 2) % m;
+                }
+                let mut qp = FP64_MODULUS % m;
+                for t in 0..SMALL_CRT_Q_BITS {
+                    let neg_qp = (m - qp) % m;
+                    for bit in 0..nb {
+                        if (neg_qp >> bit) & 1 == 1 {
+                            cols[bit].push(q_bits[t].clone());
+                        }
+                    }
+                    qp = (qp * 2) % m;
+                }
+                let qr_base = Self::q_red_bit_offset(lane, i);
+                let qr_bits: Vec<Expr> = (0..Self::Q_RED_BITS).map(|bit| vec![qr_base + bit]).collect();
+                let c_rhs = push_negated_mul_const(&mut b, &mut cols, &qr_bits, m, &one);
+                constrain_csa_eq_const(&mut b, &mut cols, c_rhs);
+            }
+
+            // 2. Mod-2^16 check: acc_prev[0..16] + dot_pow2 + 59*q[0..16] + (~_16 acc_next[0..16]) + 1 == 0 (mod 2^16)
+            {
+                let mut cols: Vec<Vec<Expr>> = vec![Vec::new(); SMALL_CRT_POW2_BITS];
+                let p2_base = Self::DOT_CRT_POW2_WORD * 128 + lane * 16;
+                for bit in 0..SMALL_CRT_POW2_BITS {
+                    cols[bit].push(acc_prev[bit].clone());
+                    cols[bit].push(vec![p2_base + bit]);
+                    cols[bit].push(b.xor(&acc_next[bit], &one));
+                }
+                cols[0].push(one.clone());
+                for shift in [0usize, 1, 3, 4, 5] {
+                    for k in 0..(SMALL_CRT_POW2_BITS - shift) {
+                        cols[k + shift].push(q_bits[k].clone());
+                    }
+                }
+                constrain_csa_trunc_zero(&mut b, &mut cols);
+            }
+        }
+
+        b
+    }
+
+    pub fn new() -> Self {
+        let table = Self::builder().finish();
+        let program = GateProgram::new(&table.gates, table.r1cs.k());
+        Self { table, program }
+    }
+
+    pub fn witness(
+        &self,
+        acc_prev: &[u64; 8],
+        dot_u192: &[(u64, u128); 8],
+        dot_crt_odd: &[u128; 8],
+        dot_crt_pow2: u128,
+    ) -> Vec<bool> {
+        let (acc_next, q_arr, q_red) = Self::advice(acc_prev, dot_u192, dot_crt_odd);
+        let mut z = vec![false; self.table.r1cs.k()];
+        for lane in 0..8usize {
+            let prev_base = (Self::ACC_PREV_START + lane / 2) * 128 + (lane % 2) * 64;
+            let next_base = (Self::ACC_NEXT_START + lane / 2) * 128 + (lane % 2) * 64;
+            for bit in 0..64 {
+                z[prev_base + bit] = (acc_prev[lane] >> bit) & 1 != 0;
+                z[next_base + bit] = (acc_next[lane] >> bit) & 1 != 0;
+            }
+            for bit in 0..SMALL_CRT_TOTAL_ODD_BITS {
+                z[(Self::DOT_CRT_ODD_START + lane) * 128 + bit] =
+                    (dot_crt_odd[lane] >> bit) & 1 != 0;
+            }
+            let q_base = Self::q_bit_offset(lane);
+            for bit in 0..SMALL_CRT_Q_BITS {
+                z[q_base + bit] = (q_arr[lane] >> bit) & 1 != 0;
+            }
+            for i in 0..SMALL_CRT_NUM_ODD {
+                let qr_base = Self::q_red_bit_offset(lane, i);
+                for bit in 0..Self::Q_RED_BITS {
+                    z[qr_base + bit] = (q_red[lane][i] >> bit) & 1 != 0;
+                }
+            }
+        }
+        for bit in 0..128 {
+            z[Self::DOT_CRT_POW2_WORD * 128 + bit] = (dot_crt_pow2 >> bit) & 1 != 0;
+        }
+        self.table.fill(&mut z);
+        z
+    }
+}
+
+impl Default for Fp64CrtReduceTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6944,6 +8171,284 @@ mod tests {
             tbl.out_word,
             tbl.program.num_regs,
         );
+    }
+
+    #[test]
+    fn test_keccak_f1600_gpu_witness_bit_exact() {
+        let tbl = KeccakF1600Table::new();
+        assert_eq!(tbl.table.r1cs.k_log, KeccakF1600Table::GPU_K_LOG);
+        assert_eq!(tbl.table.r1cs.useful_bits, KeccakF1600Table::GPU_USEFUL_BITS);
+        assert_eq!(tbl.out_word_start, KeccakF1600Table::GPU_OUT_WORD_START);
+        assert_eq!(tbl.table.gates.len(), KeccakF1600Table::GPU_USEFUL_BITS);
+        assert!(
+            matches!(tbl.program.tape, ProgramTape::Compact { .. }),
+            "KeccakF1600Table should also compile cleanly to ProgramTape::Compact"
+        );
+
+        // Exact Rust mirror of `cuda-ghash/keccak_witness.cuh::kec_pack_row_dense`
+        let gpu_oracle = |input: &[u64; 25]| -> (Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64)>) {
+            let mut q = Vec::with_capacity(KeccakF1600Table::GPU_USEFUL_WORDS);
+            let mut a = Vec::with_capacity(KeccakF1600Table::GPU_USEFUL_WORDS);
+            let mut b = Vec::with_capacity(KeccakF1600Table::GPU_USEFUL_WORDS);
+            let mut push = |zlo: u64, zhi: u64, alo: u64, ahi: u64, blo: u64, bhi: u64| {
+                q.push((zlo, zhi));
+                a.push((alo, ahi));
+                b.push((blo, bhi));
+            };
+
+            let mut st = *input;
+            for w in 0..12 {
+                let (lo, hi) = (st[2 * w], st[2 * w + 1]);
+                push(lo, hi, lo, hi, lo, hi);
+            }
+            push(st[24], 0, st[24], 0, st[24], !0u64);
+            push(1, 0, 1, 0, !0u64, !0u64);
+
+            for (r, &rc) in KECCAKF_RNDC.iter().enumerate() {
+                let mut bc = [0u64; 5];
+                for i in 0..5 {
+                    bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+                }
+                push(bc[0], bc[1], bc[0], bc[1], !0u64, !0u64);
+                push(bc[2], bc[3], bc[2], bc[3], !0u64, !0u64);
+
+                for i in 0..5 {
+                    let d = bc[(i + 4) % 5] ^ bc[(i + 1) % 5].rotate_left(1);
+                    for j in (0..25).step_by(5) {
+                        st[j + i] ^= d;
+                    }
+                }
+                let mut t = st[1];
+                for step in 0..24 {
+                    let j = KECCAKF_PILN[step];
+                    let next = st[j];
+                    st[j] = t.rotate_left(KECCAKF_ROTC[step]);
+                    t = next;
+                }
+
+                let mut pend = Some((bc[4], bc[4], !0u64));
+                for j in (0..25).step_by(5) {
+                    let row_v = [st[j], st[j + 1], st[j + 2], st[j + 3], st[j + 4]];
+                    for i in 0..5 {
+                        let not_r1 = !row_v[(i + 1) % 5];
+                        let rv2 = row_v[(i + 2) % 5];
+                        let prod = not_r1 & rv2;
+                        st[j + i] = row_v[i] ^ prod;
+                        if let Some((pz, pa, pb)) = pend.take() {
+                            push(pz, prod, pa, not_r1, pb, rv2);
+                        } else {
+                            pend = Some((prod, not_r1, rv2));
+                        }
+                    }
+                }
+                assert!(pend.is_none());
+                st[0] ^= rc;
+
+                if r == 5 || r == 11 || r == 17 {
+                    for w in 0..12 {
+                        let (lo, hi) = (st[2 * w], st[2 * w + 1]);
+                        push(lo, hi, lo, hi, !0u64, !0u64);
+                    }
+                    push(st[24], 0, st[24], 0, !0u64, !0u64);
+                }
+            }
+            for w in 0..12 {
+                let (lo, hi) = (st[2 * w], st[2 * w + 1]);
+                push(lo, hi, lo, hi, !0u64, !0u64);
+            }
+            push(st[24], 0, st[24], 0, !0u64, !0u64);
+            assert_eq!(q.len(), KeccakF1600Table::GPU_USEFUL_WORDS);
+            (q, a, b)
+        };
+
+        let mut seed = 0xC0FFEE_12345678u64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        };
+
+        for case in 0..8 {
+            let input: [u64; 25] = if case == 0 {
+                [0u64; 25]
+            } else {
+                std::array::from_fn(|_| next_u64())
+            };
+            let z_bits = tbl.witness(&input, None);
+            assert!(tbl.table.satisfies(&z_bits), "KeccakF1600 R1CS unsatisfied case={case}");
+
+            let mut native = input;
+            keccak_f1600_native(&mut native);
+
+            let (gq, ga, gb) = gpu_oracle(&input);
+            for w in 0..KeccakF1600Table::GPU_USEFUL_WORDS {
+                let (mut zlo, mut zhi, mut alo, mut ahi, mut blo, mut bhi) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+                for bit in 0..128 {
+                    let g = w * 128 + bit;
+                    let zv = z_bits[g];
+                    let av = BooleanTable::eval(&tbl.table.r1cs.a_0.rows[g], &z_bits);
+                    let bv = BooleanTable::eval(&tbl.table.r1cs.b_0.rows[g], &z_bits);
+                    if bit < 64 {
+                        if zv { zlo |= 1u64 << bit; }
+                        if av { alo |= 1u64 << bit; }
+                        if bv { blo |= 1u64 << bit; }
+                    } else {
+                        let s = bit - 64;
+                        if zv { zhi |= 1u64 << s; }
+                        if av { ahi |= 1u64 << s; }
+                        if bv { bhi |= 1u64 << s; }
+                    }
+                }
+                assert_eq!((zlo, zhi), gq[w], "KeccakF1600Gpu Q mismatch case={case} word={w}");
+                assert_eq!((alo, ahi), ga[w], "KeccakF1600Gpu A mismatch case={case} word={w}");
+                assert_eq!((blo, bhi), gb[w], "KeccakF1600Gpu B mismatch case={case} word={w}");
+            }
+            // Verify outputs match native keccak::f1600
+            for lane in 0..25 {
+                let w = KeccakF1600Table::GPU_OUT_WORD_START + lane / 2;
+                let got = if lane % 2 == 0 { gq[w].0 } else { gq[w].1 };
+                assert_eq!(got, native[lane], "KeccakF1600 output lane {lane} mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn test_fused_ext2_slot_dot_small_crt_tables_soundness_and_compact_tape() {
+        let crt_tbl = Fp64SmallCrtChunkTable::new();
+        let dot_tbl = Fp64Ext2SlotDotTable::new();
+        let red_tbl = Fp64CrtReduceTable::new();
+
+        for (name, tbl, prog) in [
+            ("Fp64SmallCrtChunk", &crt_tbl.table, &crt_tbl.program),
+            ("Fp64Ext2SlotDot", &dot_tbl.table, &dot_tbl.program),
+            ("Fp64CrtReduce", &red_tbl.table, &red_tbl.program),
+        ] {
+            let (compact, srcs) = match &prog.tape {
+                ProgramTape::Compact { sources, .. } => (true, sources.len()),
+                ProgramTape::Wide { sources, .. } => (false, sources.len()),
+            };
+            eprintln!(
+                "{name:18}: k_log={:2} gates={:6} words={:4} regs={:5} in_regs={:5} srcs={:7} compact={compact}",
+                tbl.r1cs.k_log,
+                tbl.gates.len(),
+                tbl.gates.len().div_ceil(128),
+                prog.num_regs,
+                prog.num_input_regs,
+                srcs,
+            );
+            assert!(compact, "{name} MUST compile to ProgramTape::Compact!");
+            assert!(tbl.r1cs.k_log <= 19, "{name} k_log={} exceeds 19!", tbl.r1cs.k_log);
+        }
+
+        // End-to-end 256-element (8-chunk) fused (c0, c1) x 4-col test:
+        // Case 0: worst-case maximal boundary (`w = p - 1`, `x = p - 1`, `acc_prev = p - 1`)!
+        // Case 1: deterministic random inputs.
+        let mut seed = 0x1357_9BDF_2468_ACE0u64;
+        let mut next_fp64 = || {
+            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            (z ^ (z >> 31)) % FP64_MODULUS
+        };
+
+        for case in 0..2usize {
+            let mut acc_fp64 = [0u64; 8];
+            let mut acc_ref = [0u64; 8];
+            for lane in 0..8 {
+                acc_fp64[lane] = if case == 0 { FP64_MODULUS - 1 } else { next_fp64() };
+                acc_ref[lane] = acc_fp64[lane];
+            }
+
+            let mut acc_crt_odd = [0u128; 8];
+            let mut acc_crt_pow2 = 0u128;
+            let mut dot_u192 = [(0u64, 0u128); 8];
+
+            for chunk in 0..SMALL_CRT_CHUNKS_PER_FLUSH {
+                let mut x_vals = [[0u64; SMALL_CRT_M]; 2];
+                let mut w_vals = [[0u64; SMALL_CRT_M]; 4];
+                for j in 0..SMALL_CRT_M {
+                    for c in 0..2 {
+                        x_vals[c][j] = if case == 0 { FP64_MODULUS - 1 } else { next_fp64() };
+                    }
+                    for r in 0..4 {
+                        w_vals[r][j] = if case == 0 { FP64_MODULUS - 1 } else { next_fp64() };
+                    }
+                }
+
+                // 1. Run Fp64SmallCrtChunk for c0 and c1
+                let (x0_odd, x0_m16, bx0_odd, bx0_p2, _, _) = Fp64SmallCrtChunkTable::advice(&x_vals[0]);
+                let (x1_odd, x1_m16, bx1_odd, bx1_p2, _, _) = Fp64SmallCrtChunkTable::advice(&x_vals[1]);
+                if chunk == 0 {
+                    let mut z_crt = crt_tbl.witness(&x_vals[0]);
+                    assert!(crt_tbl.table.satisfies(&z_crt), "SmallCrtChunk failed case={case}");
+                    // Tamper output residue bit -> must reject!
+                    z_crt[Fp64SmallCrtChunkTable::X_CRT_ODD_START * 128] ^= true;
+                    assert!(!crt_tbl.table.satisfies(&z_crt));
+                }
+
+                // 2. Precompute public w_crt_odd, w_mod16, bw_odd, bw_pow2
+                let mut w_crt_odd = [[0u128; SMALL_CRT_M]; 4];
+                let mut w_mod16 = [[0u128; 4]; 4];
+                let mut bw_odd = [0u128; 4];
+                let mut bw_pow2 = 0u64;
+                for r in 0..4 {
+                    for j in 0..SMALL_CRT_M {
+                        w_crt_odd[r][j] = small_crt_pack_odd_u64(w_vals[r][j]);
+                    }
+                    for g in 0..4 {
+                        let vals: [u16; 8] = std::array::from_fn(|k| w_vals[r][g * 8 + k] as u16);
+                        w_mod16[r][g] = small_crt_pack_8x16(vals);
+                    }
+                    let (bo, bp2) = small_crt_chunk_bias(&w_vals[r]);
+                    bw_odd[r] = bo;
+                    bw_pow2 |= (bp2 as u64) << (r * 16);
+                }
+
+                // 3. Run Fp64Ext2SlotDot
+                let x_crt_odd = [x0_odd, x1_odd];
+                let x_mod16 = [x0_m16, x1_m16];
+                let bx_odd = [bx0_odd, bx1_odd];
+                let bx_pow2 = [bx0_p2, bx1_p2];
+                let (next_odd, next_pow2, _) = Fp64Ext2SlotDotTable::advice(
+                    &x_crt_odd, &x_mod16, &bx_odd, &bx_pow2, &w_crt_odd, &w_mod16, &bw_odd,
+                    bw_pow2, &acc_crt_odd, acc_crt_pow2,
+                );
+                if chunk == 0 || chunk == SMALL_CRT_CHUNKS_PER_FLUSH - 1 {
+                    let mut z_dot = dot_tbl.witness(
+                        &x_crt_odd, &x_mod16, &bx_odd, &bx_pow2, &w_crt_odd, &w_mod16, &bw_odd,
+                        bw_pow2, &acc_crt_odd, acc_crt_pow2,
+                    );
+                    assert!(dot_tbl.table.satisfies(&z_dot), "Ext2SlotDot failed case={case} chunk={chunk}");
+                    // Tamper output -> must reject!
+                    z_dot[Fp64Ext2SlotDotTable::ACC_OUT_ODD_START * 128] ^= true;
+                    assert!(!dot_tbl.table.satisfies(&z_dot));
+                }
+                acc_crt_odd = next_odd;
+                acc_crt_pow2 = next_pow2;
+
+                for r in 0..4 {
+                    for c in 0..2 {
+                        let lane = r * 2 + c;
+                        for j in 0..SMALL_CRT_M {
+                            add_u192(&mut dot_u192[lane], (w_vals[r][j] as u128) * (x_vals[c][j] as u128));
+                            acc_ref[lane] = fp64_add(acc_ref[lane], fp64_mul(w_vals[r][j], x_vals[c][j]));
+                        }
+                    }
+                }
+            }
+
+            // 4. Reduce all 8 lanes after 256 MACs with Fp64CrtReduceTable
+            let (acc_next, _, _) = Fp64CrtReduceTable::advice(&acc_fp64, &dot_u192, &acc_crt_odd);
+            assert_eq!(acc_next, acc_ref, "Fp64CrtReduce mismatch case={case}");
+            let mut z_red = red_tbl.witness(&acc_fp64, &dot_u192, &acc_crt_odd, acc_crt_pow2);
+            assert!(red_tbl.table.satisfies(&z_red), "CrtReduce R1CS failed case={case}");
+            // Tamper acc_next bit -> must reject!
+            z_red[Fp64CrtReduceTable::ACC_NEXT_START * 128] ^= true;
+            assert!(!red_tbl.table.satisfies(&z_red));
+        }
     }
 
     #[test]

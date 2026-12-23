@@ -410,9 +410,9 @@ impl Circuit {
         let n_cells = 1usize << cells.mu();
 
         // ---- Liveness + disjointness, canonicalizing as we go.
-        let mut owner = vec![u32::MAX; n_cells];
+        let mut seen_cell = vec![0u64; n_cells.div_ceil(64)];
         let mut classes: Vec<Vec<usize>> = Vec::with_capacity(wires.len());
-        for (ci, class) in wires.iter().enumerate() {
+        for class in wires.iter() {
             if class.is_empty() {
                 return Err(CircuitError::EmptyClass);
             }
@@ -430,23 +430,19 @@ impl Circuit {
                     return Err(CircuitError::DummyCell(cell));
                 }
                 let idx = cells.cell_index(cell);
-                if owner[idx] != u32::MAX {
+                let word = &mut seen_cell[idx >> 6];
+                let mask = 1u64 << (idx & 63);
+                if (*word & mask) != 0 {
                     return Err(CircuitError::RepeatedCell(cell));
                 }
-                owner[idx] = ci as u32;
+                *word |= mask;
                 idxs.push(idx);
             }
             idxs.sort_unstable();
             classes.push(idxs);
         }
+        drop(seen_cell);
         classes.sort_unstable_by_key(|c| c[0]);
-        // The canonical order moved the class indices; rebuild `owner` against
-        // it (the dataflow pass below reads it).
-        for (ci, class) in classes.iter().enumerate() {
-            for &idx in class {
-                owner[idx] = ci as u32;
-            }
-        }
 
         // ---- Producers per class. MULTIPLE producers are allowed: the
         // permutation argument forces every cell of a class equal, so a
@@ -528,14 +524,17 @@ impl Circuit {
                 sigma[idx] = class[(k + 1) % class.len()] as u32;
             }
         }
-        let mut hit = vec![false; n_cells];
+        let mut hit = vec![0u64; n_cells.div_ceil(64)];
         for &s in &sigma {
             let su = s as usize;
-            if hit[su] {
+            let word = &mut hit[su >> 6];
+            let mask = 1u64 << (su & 63);
+            if (*word & mask) != 0 {
                 return Err(CircuitError::NotAPermutation);
             }
-            hit[su] = true;
+            *word |= mask;
         }
+        drop(hit);
 
         let c = Self {
             cells,
@@ -685,14 +684,16 @@ impl Circuit {
         );
         let out = |x: usize| columns.get(x >> nu).is_some_and(Option::is_some);
         let n_cells = 1usize << self.cells.mu();
-        let mut sigma: Vec<u32> = (0..n_cells as u32).collect();
+        debug_assert_eq!(self.sigma.len(), n_cells);
+        for (i, s) in self.sigma.iter_mut().enumerate() {
+            *s = i as u32;
+        }
         for class in &self.wires {
             let kept: Vec<usize> = class.iter().copied().filter(|&x| !out(x)).collect();
             for (k, &x) in kept.iter().enumerate() {
-                sigma[x] = kept[(k + 1) % kept.len()] as u32;
+                self.sigma[x] = kept[(k + 1) % kept.len()] as u32;
             }
         }
-        self.sigma = sigma;
         self.public_columns = columns;
         self.digest_cache = OnceLock::new();
         self.digest();
