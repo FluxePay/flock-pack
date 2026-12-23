@@ -1,4 +1,4 @@
-//! General in-circuit `dovetail-keccak-gkr` + `BinaryBatch` verifier over `GF(2^128)`.
+//! General in-circuit `fluxe-keccak-gkr` + `BinaryBatch` verifier over `GF(2^128)`.
 //!
 //! Uses [`TableKind::F128TowerMul`] (general FMA `a * b + c` in `GF(2^128)`) and
 //! [`TableKind::Word64Xor`] (for `linear_transpose` and characteristic-2 additions).
@@ -11,7 +11,7 @@ use crate::circuit::{TraceBuilder, WireId};
 use crate::lift_circuit::eq_table_f128_circuit;
 use crate::sponge_circuit::KeccakSpongeCircuit;
 
-/// Keccak-f[1600] geometry constants (matching `dovetail-keccak-gkr`).
+/// Keccak-f[1600] geometry constants (matching `fluxe-keccak-gkr`).
 pub const KECCAK_BITS: usize = 1600;
 pub const KECCAK_LANES: usize = 25;
 pub const KECCAK_ROUNDS: usize = 24;
@@ -69,7 +69,7 @@ pub const KECCAK_PI: [usize; KECCAK_LANES] = {
     p
 };
 
-/// RMFE embedding & projection constants (exact match to `dovetail-keccak-gkr/src/verify.rs`).
+/// RMFE embedding & projection constants (exact match to `fluxe-keccak-gkr/src/verify.rs`).
 pub const RMFE_EMBED: [u32; KECCAK_PACK] = [
     0x40_c50b, 0x7f_79f2, 0x4b_4e0a, 0x72_740c, 0x53_57da, 0x1d_1c9e, 0x04_be6e, 0x78_5246,
     0x09_7cdc, 0x10_9e7e, 0x1f_1454, 0x21_3cfc, 0x4c_fcc8, 0x77_5770, 0x18_7386, 0x81_8a16,
@@ -101,7 +101,7 @@ pub const fn keccak_along(j: usize, k: usize) -> usize {
     64 * ((lane % 5 + k) % 5 + 5 * (lane / 5)) + z
 }
 
-/// Draw classes matching `dovetail-keccak-gkr::Draw`.
+/// Draw classes matching `fluxe-keccak-gkr::Draw`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GkrDraw {
     Plain,
@@ -191,7 +191,7 @@ impl F128TranscriptCircuit for AkitaSpongeGf128Circuit<'_, '_> {
     }
 }
 
-/// Chain parameters matching `dovetail-keccak-gkr::chain::ChainParams`.
+/// Chain parameters matching `fluxe-keccak-gkr::chain::ChainParams`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GkrChainParams {
     pub hash_blocks: usize,
@@ -528,7 +528,7 @@ fn plain_sumcheck_circuit<T: F128TranscriptCircuit>(
     (pt, value)
 }
 
-/// One backwards GKR layer verifier (exact circuit mirror of `dovetail-keccak-gkr/src/verify.rs`).
+/// One backwards GKR layer verifier (exact circuit mirror of `fluxe-keccak-gkr/src/verify.rs`).
 fn verify_layer_circuit<T: F128TranscriptCircuit>(
     tb: &mut TraceBuilder<'_>,
     tr: &mut T,
@@ -653,9 +653,9 @@ fn close_pending_circuit<T: F128TranscriptCircuit>(
     }
 }
 
-/// Full in-circuit 12-layer `dovetail-keccak-gkr` chain reduction verifier.
+/// Full in-circuit 12-layer `fluxe-keccak-gkr` chain reduction verifier.
 ///
-/// Mirrors `dovetail_keccak_gkr::chain::verify_chain` verbatim for any `GkrChainParams`.
+/// Mirrors `fluxe_keccak_gkr::chain::verify_chain` verbatim for any `GkrChainParams`.
 pub(crate) fn verify_keccak_gkr_chain_circuit<T: F128TranscriptCircuit>(
     tb: &mut TraceBuilder<'_>,
     tr: &mut T,
@@ -668,9 +668,9 @@ pub(crate) fn verify_keccak_gkr_chain_circuit<T: F128TranscriptCircuit>(
 
     let is_mldsa44 = params.hash_blocks == 7 && params.sampler_blocks == 1 && params.seed_lanes == 4;
     if is_mldsa44 {
-        tr.observe_label(tb, b"dovetail/keccak-gkr/chain/v1");
+        tr.observe_label(tb, b"fluxe-pq/keccak-gkr/chain/v1");
     } else {
-        tr.observe_label(tb, b"dovetail/keccak-gkr/wide-chain/v1");
+        tr.observe_label(tb, b"fluxe-pq/keccak-gkr/wide-chain/v1");
     }
     tr.observe_const(tb, F128::new(n_log as u64, 0));
     tr.observe_const(tb, F128::new(KECCAK_LAYERS as u64, 0));
@@ -819,7 +819,7 @@ pub(crate) fn verify_keccak_gkr_chain_circuit<T: F128TranscriptCircuit>(
     }
 }
 
-/// In-circuit `BinaryBatch` verifier (mirror of `dovetail-verifier/src/hash.rs`):
+/// In-circuit `BinaryBatch` verifier (mirror of `fluxe-batch-statement/src/keccak_batch.rs`):
 /// batches multiple binary multilinear claims `(pt_i, val_i)` sharing `shared` low coordinates
 /// into one single binary claim `(r_hash, v_h)` via degree-2 sumcheck in `GF(2^128)`.
 #[allow(dead_code)]
@@ -1020,7 +1020,7 @@ pub(crate) fn verify_keccak_batch_circuit(
     header[20..24].copy_from_slice(&(layout.total_vars as u32).to_le_bytes());
     ks.absorb_public_bytes(tb, &header);
 
-    // 2. Sample `instance` and run 12-layer `dovetail-keccak-gkr` verifier on `AkitaSpongeGf128Circuit`.
+    // 2. Sample `instance` and run 12-layer `fluxe-keccak-gkr` verifier on `AkitaSpongeGf128Circuit`.
     let chain_claims = {
         let mut ch = AkitaSpongeGf128Circuit::new(ks, gkr_messages);
         let instance = ch.sample_gf128_vec(tb, layout.n_log);
@@ -1441,8 +1441,8 @@ mod tests {
         assert_eq!(tb.xor_rows.len(), 3200, "expected exactly 3,200 Word64Xor rows");
     }
 
-    /// Native twin of `SimpleF128Transcript` implementing `dovetail_keccak_gkr::Challenger`
-    /// so we can generate a 100% REAL 12-layer `dovetail-keccak-gkr` proof and verify it
+    /// Native twin of `SimpleF128Transcript` implementing `fluxe_keccak_gkr::Challenger`
+    /// so we can generate a 100% REAL 12-layer `fluxe-keccak-gkr` proof and verify it
     /// end-to-end inside `verify_keccak_gkr_chain_circuit` + full Flock prove/verify!
     #[derive(Clone)]
     struct NativeSimpleChallenger {
@@ -1460,7 +1460,7 @@ mod tests {
         }
     }
 
-    impl dovetail_keccak_gkr::Challenger for NativeSimpleChallenger {
+    impl fluxe_keccak_gkr::Challenger for NativeSimpleChallenger {
         fn observe_label(&mut self, label: &[u8]) {
             let mut buf = [0u8; 16];
             let n = label.len().min(16);
@@ -1471,26 +1471,26 @@ mod tests {
             );
         }
 
-        fn observe(&mut self, x: dovetail_keccak_gkr::F) {
+        fn observe(&mut self, x: fluxe_keccak_gkr::F) {
             let [lo, hi] = x.limbs();
             self.absorb_f128(lo, hi);
         }
 
-        fn sample(&mut self) -> dovetail_keccak_gkr::F {
-            let out = dovetail_keccak_gkr::F::new(self.state[0], self.state[1]);
+        fn sample(&mut self) -> fluxe_keccak_gkr::F {
+            let out = fluxe_keccak_gkr::F::new(self.state[0], self.state[1]);
             crate::tables::keccak_f1600_native(&mut self.state);
             out
         }
 
-        fn sample_at(&mut self, _draw: dovetail_keccak_gkr::Draw) -> dovetail_keccak_gkr::F {
+        fn sample_at(&mut self, _draw: fluxe_keccak_gkr::Draw) -> fluxe_keccak_gkr::F {
             self.sample()
         }
     }
 
     #[test]
     fn test_real_12layer_keccak_gkr_chain_flock_prove_verify_and_fault_injection() {
-        use dovetail_keccak_gkr::chain::{ChainShape, ChainWitness, prove_chain, verify_chain};
-        use dovetail_keccak_gkr::{Challenger as _, F as DGF};
+        use fluxe_keccak_gkr::chain::{ChainShape, ChainWitness, prove_chain, verify_chain};
+        use fluxe_keccak_gkr::{Challenger as _, F as DGF};
 
         let n_log = 6usize; // 64 records (minimum valid ChainShape)
         let n = 1usize << n_log;
@@ -1620,7 +1620,7 @@ mod tests {
 
     #[test]
     fn test_fluxe_v2_keccak_batch_akita_sponge_circuit_e2e_and_fault_injection() {
-        use dovetail_keccak_gkr::chain::{ChainParams, ChainShape, ChainWitness, RATE_LANES};
+        use fluxe_keccak_gkr::chain::{ChainParams, ChainShape, ChainWitness, RATE_LANES};
         use fluxe_batch_statement::keccak_batch::{
             KeccakHashLayout, build_shake256_chain_inputs, prove_keccak_gkr_and_batch,
             verify_keccak_gkr_and_batch,
@@ -1664,7 +1664,7 @@ mod tests {
         assert_eq!(p_res.point_lsb, v_res.point_lsb);
         assert_eq!(p_res.value, v_res.value);
 
-        let to_f128 = |x: dovetail_keccak_gkr::F| -> F128 {
+        let to_f128 = |x: fluxe_keccak_gkr::F| -> F128 {
             let b = x.to_le_bytes();
             F128::new(
                 u64::from_le_bytes(b[0..8].try_into().unwrap()),

@@ -16,13 +16,16 @@ use fluxe_batch_statement::ccs_prove::{
 use fluxe_batch_statement::config::{FluxeBaseField, FluxeExtField};
 use fluxe_batch_statement::field::eq_eval_table;
 use fluxe_batch_statement::v2_layout::{
-    V_OFF_BETA1_HI, V_OFF_BETA1_LO, V_OFF_CONST_REG2, V_OFF_DELTA1_HI, V_OFF_DELTA1_LO,
-    V_OFF_DIGESTS, V_OFF_ETA, V_OFF_ETA_SQ, V_OFF_Q1_REG2, V_OFF_Q2_A1, V_OFF_Q2_P,
-    V_OFF_R2COL_PT, V_OFF_RCOL_PT, V_OFF_RX_PT,
+    V3_OFF_BETA1_HI, V3_OFF_BETA1_LO, V3_OFF_CONST_REG2, V3_OFF_DELTA1_HI, V3_OFF_DELTA1_LO,
+    V3_OFF_DIGESTS, V3_OFF_ETA, V3_OFF_ETA_SQ, V3_OFF_Q1_REG2, V3_OFF_Q2_A1, V3_OFF_Q2_P,
+    V3_OFF_R2COL_PT, V3_OFF_RCOL_PT, V3_OFF_RX_PT, V_OFF_BETA1_HI, V_OFF_BETA1_LO,
+    V_OFF_CONST_REG2, V_OFF_DELTA1_HI, V_OFF_DELTA1_LO, V_OFF_DIGESTS, V_OFF_ETA, V_OFF_ETA_SQ,
+    V_OFF_Q1_REG2, V_OFF_Q2_A1, V_OFF_Q2_P, V_OFF_R2COL_PT, V_OFF_RCOL_PT, V_OFF_RX_PT,
 };
 use jolt_field::{Ring, Zero};
 use pq_fold::v2::{FoldParamsV2, M1_RINGS, RANK_V2, S64_DIM};
-use pq_ring::RING_DIM_256;
+use pq_fold::v3::FoldParamsV3;
+use pq_ring::{RING_DIM_256, Rq256};
 use pq_spend_circuit::{
     CircuitParams, HASH_BITS, HASH_FP_ELEMS, MERKLE_DEPTH, NOTE_TOTAL_BITS, PRF_INPUT_BITS, layout,
 };
@@ -829,7 +832,7 @@ fn karatsuba_poly_mul_circuit(
 fn eval_a1_pub_point_circuit(
     tb: &mut TraceBuilder<'_>,
     wcrt: &WeightCrtTable,
-    fold_params: &FoldParamsV2,
+    a1: &[Rq256],
     r_row_lsb: &[CircuitExt2],
     eq2_ring: &[CircuitExt2],
     eq2_coeff: &[CircuitExt2],
@@ -843,7 +846,7 @@ fn eval_a1_pub_point_circuit(
     // 1. Compute `a_comb[r, j] = sum_{c=0}^{127} eq2_ring[c] * A1[r, c, j]` (`512` public columns of len `128`)
     let mut cols = Vec::with_capacity(RANK_V2 * RING_DIM_256);
     for r in 0..RANK_V2 {
-        let a_row = &fold_params.a1[r * M1_RINGS..(r + 1) * M1_RINGS];
+        let a_row = &a1[r * M1_RINGS..(r + 1) * M1_RINGS];
         for j in 0..RING_DIM_256 {
             cols.push((0..M1_RINGS).map(|c| a_row[c].coeffs[j].to_u64()).collect());
         }
@@ -898,6 +901,60 @@ fn compute_s64_kernel_coeffs_circuit(
     })
 }
 
+#[derive(Clone, Copy)]
+struct CcsOffsets {
+    digests: usize,
+    rx_pt: usize,
+    rcol_pt: usize,
+    r2col_pt: usize,
+    eta: usize,
+    eta_sq: usize,
+    const_reg2: usize,
+    q1_reg2: usize,
+    q2_a1: usize,
+    q2_p: usize,
+    beta1_hi: usize,
+    beta1_lo: usize,
+    delta1_hi: usize,
+    delta1_lo: usize,
+}
+
+impl CcsOffsets {
+    const V2: Self = Self {
+        digests: V_OFF_DIGESTS,
+        rx_pt: V_OFF_RX_PT,
+        rcol_pt: V_OFF_RCOL_PT,
+        r2col_pt: V_OFF_R2COL_PT,
+        eta: V_OFF_ETA,
+        eta_sq: V_OFF_ETA_SQ,
+        const_reg2: V_OFF_CONST_REG2,
+        q1_reg2: V_OFF_Q1_REG2,
+        q2_a1: V_OFF_Q2_A1,
+        q2_p: V_OFF_Q2_P,
+        beta1_hi: V_OFF_BETA1_HI,
+        beta1_lo: V_OFF_BETA1_LO,
+        delta1_hi: V_OFF_DELTA1_HI,
+        delta1_lo: V_OFF_DELTA1_LO,
+    };
+
+    const V3: Self = Self {
+        digests: V3_OFF_DIGESTS,
+        rx_pt: V3_OFF_RX_PT,
+        rcol_pt: V3_OFF_RCOL_PT,
+        r2col_pt: V3_OFF_R2COL_PT,
+        eta: V3_OFF_ETA,
+        eta_sq: V3_OFF_ETA_SQ,
+        const_reg2: V3_OFF_CONST_REG2,
+        q1_reg2: V3_OFF_Q1_REG2,
+        q2_a1: V3_OFF_Q2_A1,
+        q2_p: V3_OFF_Q2_P,
+        beta1_hi: V3_OFF_BETA1_HI,
+        beta1_lo: V3_OFF_BETA1_LO,
+        delta1_hi: V3_OFF_DELTA1_HI,
+        delta1_lo: V3_OFF_DELTA1_LO,
+    };
+}
+
 /// Complete in-circuit verifier matching `fluxe_batch_statement::ccs_prove::verify_ccs_and_q2_evals`
 /// bit-for-bit!
 #[allow(clippy::too_many_arguments)]
@@ -911,6 +968,57 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
     pubs_opt: Option<&[PublicInputs]>,
     log_n: usize,
 ) -> CcsCircuitOutput {
+    verify_ccs_and_q2_evals_circuit_inner(
+        tb,
+        ks,
+        wcrt,
+        proof_bytes,
+        circuit_params,
+        &fold_params.a1,
+        pubs_opt,
+        log_n,
+        CcsOffsets::V2,
+    )
+}
+
+/// Complete in-circuit Wave-3 verifier matching
+/// `fluxe_batch_statement::ccs_prove::verify_ccs_and_q2_evals_v3` bit-for-bit!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_ccs_and_q2_evals_v3_circuit(
+    tb: &mut TraceBuilder<'_>,
+    ks: &mut KeccakSpongeCircuit,
+    wcrt: &WeightCrtTable,
+    proof_bytes: &[u8],
+    circuit_params: &CircuitParams,
+    fold_params: &FoldParamsV3,
+    pubs_opt: Option<&[PublicInputs]>,
+    log_n: usize,
+) -> CcsCircuitOutput {
+    verify_ccs_and_q2_evals_circuit_inner(
+        tb,
+        ks,
+        wcrt,
+        proof_bytes,
+        circuit_params,
+        &fold_params.a1,
+        pubs_opt,
+        log_n,
+        CcsOffsets::V3,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_ccs_and_q2_evals_circuit_inner(
+    tb: &mut TraceBuilder<'_>,
+    ks: &mut KeccakSpongeCircuit,
+    wcrt: &WeightCrtTable,
+    proof_bytes: &[u8],
+    circuit_params: &CircuitParams,
+    a1: &[Rq256],
+    pubs_opt: Option<&[PublicInputs]>,
+    log_n: usize,
+    off: CcsOffsets,
+) -> CcsCircuitOutput {
     let one_c = CircuitExt2::one(tb);
     let neg_one_c = CircuitExt2::from_const(tb, Fp64Ext2::from_base(FP64_MODULUS - 1));
     let zero_c = CircuitExt2::zero(tb);
@@ -923,10 +1031,10 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
     let [c_const_reg2, c_q1_reg2, c_q2_a1, c_q2_p] =
         [top_msg[0], top_msg[1], top_msg[2], top_msg[3]];
     for &(cell, val) in &[
-        (V_OFF_CONST_REG2, c_const_reg2),
-        (V_OFF_Q1_REG2, c_q1_reg2),
-        (V_OFF_Q2_A1, c_q2_a1),
-        (V_OFF_Q2_P, c_q2_p),
+        (off.const_reg2, c_const_reg2),
+        (off.q1_reg2, c_q1_reg2),
+        (off.q2_a1, c_q2_a1),
+        (off.q2_p, c_q2_p),
     ] {
         let mut entries = Vec::with_capacity(2);
         push_v_ext2_entry(tb, &mut entries, cell, one_c);
@@ -995,7 +1103,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
 
     let fee_binding = {
         let mut vl_eta2 = Vec::with_capacity(2);
-        push_v_ext2_entry(tb, &mut vl_eta2, V_OFF_ETA_SQ, neg_one_c);
+        push_v_ext2_entry(tb, &mut vl_eta2, off.eta_sq, neg_one_c);
         v_claims.push(SparseVClaim {
             slot_pt: r_i_reg2.clone(),
             entries: vl_eta2,
@@ -1006,8 +1114,8 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
         let km1 = CircuitExt2::mul(tb, kappa, m1_pt);
         let km2 = CircuitExt2::mul(tb, kappa, m2_pt);
         let km0 = CircuitExt2::mul(tb, kappa, m0_pt);
-        push_v_ext2_entry(tb, &mut vl_bq1, V_OFF_ETA, km1);
-        push_v_ext2_entry(tb, &mut vl_bq1, V_OFF_ETA_SQ, km2);
+        push_v_ext2_entry(tb, &mut vl_bq1, off.eta, km1);
+        push_v_ext2_entry(tb, &mut vl_bq1, off.eta_sq, km2);
         v_claims.push(SparseVClaim {
             slot_pt: r_i_reg2.clone(),
             entries: vl_bq1,
@@ -1059,7 +1167,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
         let pub_fee_c = alloc_public_ext2(tb, pub_fee_val);
 
         let vl_dig: Vec<(usize, CircuitExt2)> = (0..70usize)
-            .map(|k| (V_OFF_DIGESTS + k, eq_x_pub_reg2[digest_cell_to_reg2_row(k)]))
+            .map(|k| (off.digests + k, eq_x_pub_reg2[digest_cell_to_reg2_row(k)]))
             .collect();
         v_claims.push(SparseVClaim {
             slot_pt: r_i_reg2.clone(),
@@ -1077,11 +1185,11 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
     // Product tree 1: `eq_reg2` (16 leaves)
     let mut reg2_leaves = Vec::with_capacity(16);
     for k in 0..3usize {
-        reg2_leaves.push(LeafSpecCircuit::eq_fixed(tb, V_OFF_RX_PT + 2 * k, one_c));
+        reg2_leaves.push(LeafSpecCircuit::eq_fixed(tb, off.rx_pt + 2 * k, one_c));
     }
     reg2_leaves.push(LeafSpecCircuit::QuadPair {
-        v_cell_a: V_OFF_RX_PT + 2 * 3,
-        v_cell_b: V_OFF_RX_PT + 2 * 4,
+        v_cell_a: off.rx_pt + 2 * 3,
+        v_cell_b: off.rx_pt + 2 * 4,
         c_ab: neg_one_c,
         c_a: r_hi_bit,
         c_b: CircuitExt2::sub(tb, one_c, r_hi_bit),
@@ -1090,7 +1198,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
     for k in 0..12usize {
         reg2_leaves.push(LeafSpecCircuit::eq_fixed(
             tb,
-            V_OFF_RX_PT + 2 * (5 + k),
+            off.rx_pt + 2 * (5 + k),
             r_lo_12_msb[k],
         ));
     }
@@ -1107,7 +1215,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
 
     // Product tree 2: `eq_rcol` (17 leaves)
     let rcol_leaves: Vec<LeafSpecCircuit> = (0..17usize)
-        .map(|k| LeafSpecCircuit::eq_fixed(tb, V_OFF_RCOL_PT + 2 * k, r_c_pub_msb[k]))
+        .map(|k| LeafSpecCircuit::eq_fixed(tb, off.rcol_pt + 2 * k, r_c_pub_msb[k]))
         .collect();
     verify_product_tree_circuit(
         tb,
@@ -1129,7 +1237,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
     let a_pub_pt = eval_a1_pub_point_circuit(
         tb,
         wcrt,
-        fold_params,
+        a1,
         &r_row_lsb,
         &eq_c2_ring,
         &eq_c2_coeff,
@@ -1162,8 +1270,8 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
             for j in 0..8usize {
                 let wh = CircuitExt2::mul(tb, eq_ch_f[ch], eq_hi3[j]);
                 let wl = CircuitExt2::mul(tb, eq_ch_f[ch], eq_lo3[j]);
-                push_v_ext2_entry(tb, &mut vl_bh, V_OFF_BETA1_HI + (ch * 8 + j) * 2, wh);
-                push_v_ext2_entry(tb, &mut vl_bl, V_OFF_BETA1_LO + (ch * 8 + j) * 2, wl);
+                push_v_ext2_entry(tb, &mut vl_bh, off.beta1_hi + (ch * 8 + j) * 2, wh);
+                push_v_ext2_entry(tb, &mut vl_bl, off.beta1_lo + (ch * 8 + j) * 2, wl);
             }
         }
         v_claims.push(SparseVClaim {
@@ -1178,7 +1286,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
         });
     }
     let r2_leaves: Vec<LeafSpecCircuit> = (0..15usize)
-        .map(|k| LeafSpecCircuit::eq_fixed(tb, V_OFF_R2COL_PT + 2 * k, r_c2_pub_msb[k]))
+        .map(|k| LeafSpecCircuit::eq_fixed(tb, off.r2col_pt + 2 * k, r_c2_pub_msb[k]))
         .collect();
     verify_product_tree_circuit(
         tb,
@@ -1214,7 +1322,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
         let mut vl_dhi = Vec::with_capacity(16);
         let mut vl_dlo = Vec::with_capacity(16);
         for dh in 0..8usize {
-            push_v_ext2_entry(tb, &mut vl_dhi, V_OFF_DELTA1_HI + dh * 2, eq_dh_f[dh]);
+            push_v_ext2_entry(tb, &mut vl_dhi, off.delta1_hi + dh * 2, eq_dh_f[dh]);
         }
         for dl in 0..8usize {
             let mut acc = zero_c;
@@ -1222,7 +1330,7 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
                 let t = CircuitExt2::mul(tb, eq_dh_f[dh], c_d[dh * 8 + dl]);
                 acc = CircuitExt2::add(tb, acc, t);
             }
-            push_v_ext2_entry(tb, &mut vl_dlo, V_OFF_DELTA1_LO + dl * 2, acc);
+            push_v_ext2_entry(tb, &mut vl_dlo, off.delta1_lo + dl * 2, acc);
         }
         v_claims.push(SparseVClaim {
             slot_pt: r_i_p.to_vec(),
@@ -1242,28 +1350,28 @@ pub(crate) fn verify_ccs_and_q2_evals_circuit(
     for k in 0..7usize {
         p21_leaves.push(LeafSpecCircuit::eq_pair(
             tb,
-            V_OFF_RCOL_PT + 2 * (2 + k),
-            V_OFF_R2COL_PT + 2 * k,
+            off.rcol_pt + 2 * (2 + k),
+            off.r2col_pt + 2 * k,
         ));
     }
     for k in 13..15usize {
         p21_leaves.push(LeafSpecCircuit::eq_pair(
             tb,
-            V_OFF_RCOL_PT + 2 * (2 + k),
-            V_OFF_R2COL_PT + 2 * k,
+            off.rcol_pt + 2 * (2 + k),
+            off.r2col_pt + 2 * k,
         ));
     }
     for k in 0..6usize {
         p21_leaves.push(LeafSpecCircuit::eq_fixed(
             tb,
-            V_OFF_RCOL_PT + 2 * (2 + 7 + k),
+            off.rcol_pt + 2 * (2 + 7 + k),
             r_tg_msb[k],
         ));
     }
     for k in 0..6usize {
         p21_leaves.push(LeafSpecCircuit::eq_fixed(
             tb,
-            V_OFF_R2COL_PT + 2 * (7 + k),
+            off.r2col_pt + 2 * (7 + k),
             r_tw_msb[k],
         ));
     }

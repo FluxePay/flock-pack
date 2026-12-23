@@ -5611,7 +5611,7 @@ impl Default for SparseToDense64Table {
 // ============================================================================
 // 13. F128TowerMulTable: General GF(2^128) FMA `out = a * b + c`
 //     Field: GF(2^128) = F_2[x] / (x^128 + x^7 + x^2 + x + 1) (matching both
-//     `flock_field::F128` and `dovetail-keccak-gkr::F`; lo = x^0..63, hi = x^64..127).
+//     `flock_field::F128` and `fluxe-keccak-gkr::F`; lo = x^0..63, hi = x^64..127).
 //     Uses 7-level recursive Karatsuba over F_2[x] (3^7 = 2,187 AND gates) +
 //     linear reduction mod (x^128 + x^7 + x^2 + x + 1).
 //     Reusable for Keccak-GKR, 3-chunk lift parity folding, and future Ligerito IVC.
@@ -5788,7 +5788,7 @@ impl Default for F128TowerMulTable {
 }
 
 // ============================================================================
-// 14. F128LiftEvalTable: Packed-wire Dovetail binary-to-prime polynomial lift
+// 14. F128LiftEvalTable: Packed-wire 3-chunk binary-to-prime polynomial lift
 //     Computes `out = sum_{b=0}^{127} bit_b(e) * xi^b (mod p)` in F_{p^2}
 //     directly on a single packed F128 wire `e` (canonical polynomial basis X^b)
 //     without ever unpacking bits into separate F128 wires.
@@ -6025,7 +6025,7 @@ impl Default for LiftCoeffCheck32Table {
 // ============================================================================
 // 16. FastBoolTernary64Table: 64-address x 4-channel signed ternary dot product
 //     mod p = 2^64 - 59 directly on 4 F128 selector words (one 64-byte BLAKE3
-//     XOF output block of `dovetail-bit-test` `Sampler::Blake3`).
+//     XOF output block of `fluxe-bit-test` `Sampler::Blake3`).
 //
 //     Byte j in 0..64 holds 4 two-bit pairs (p_c, n_c) for channel c in 0..4,
 //     encoding s_{c,j} = p_c - n_c in {-1, 0, +1}.
@@ -6601,7 +6601,7 @@ mod tests {
         for k in (0..11).rev() {
             acc = F128TowerMulTable::eval_native(acc, x32, chunks[k]);
         }
-        // Independent Dovetail parity_image reference
+        // Independent parity_image reference
         let mut words = [0u64; 6];
         for (term, &coeff) in c382.iter().enumerate() {
             words[term / 64] |= (coeff & 1) << (term % 64);

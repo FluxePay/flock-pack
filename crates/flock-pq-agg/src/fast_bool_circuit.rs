@@ -1,5 +1,5 @@
 //! In-circuit `FastBool` degree-2 Booleanity + linear batch verifier (`Sampler::Blake3`, `160` outputs)
-//! matching `fluxe_batch_statement::fast_bool::verify_fast_bool` and `dovetail-bit-test` bit-for-bit.
+//! matching `fluxe_batch_statement::fast_bool::verify_fast_bool` and `fluxe-bit-test` bit-for-bit.
 //!
 //! Uses:
 //! - [`TableKind::Blake3`] (native `Blake3Gpu` on CUDA!) for the `Sampler::Blake3` projection XOF stream
@@ -7,7 +7,7 @@
 //!   signed ternary contractions over `Fp64`
 //! - Exact wraparound-free running squared-norm cap enforcement (`sum_{k=0}^{39} w_{40*g+k}^2 <= cap`).
 
-use dovetail_bit_test::engine::{GROUPS, OUTPUTS, Parameters, SAMPLER};
+use fluxe_bit_test::engine::{GROUPS, OUTPUTS, Parameters, SAMPLER};
 use flock_field::F128;
 use flock_prover::r1cs_hashes::blake3 as hash;
 
@@ -61,10 +61,10 @@ fn blake3_iv_wires(tb: &mut TraceBuilder<'_>) -> [WireId; 2] {
     [iv_0, iv_1]
 }
 
-/// Prepares the BLAKE3 root chaining value and final 22-byte message block for one `dovetail-bit-test`
+/// Prepares the BLAKE3 root chaining value and final 22-byte message block for one `fluxe-bit-test`
 /// `Sampler::Blake3` core domain (`150` bytes total = 2 full blocks + 22-byte root block).
 ///
-/// Matches `dovetail_bit_test::packed_projection::core_domain` + `ExpansionKey::Blake3` bit-for-bit.
+/// Matches `fluxe_bit_test::packed_projection::core_domain` + `ExpansionKey::Blake3` bit-for-bit.
 fn prepare_blake3_core_xof(
     tb: &mut TraceBuilder<'_>,
     params: &Parameters,
@@ -73,7 +73,7 @@ fn prepare_blake3_core_xof(
     input: usize,
 ) -> ([WireId; 2], [WireId; 4], u32) {
     let iv = blake3_iv_wires(tb);
-    let prefix = b"dovetail/bit-test/packed/core/v1";
+    let prefix = b"fluxe-pq/bit-test/packed/core/v1";
     debug_assert_eq!(prefix.len(), 32);
 
     // Block 0 (bytes 0..64): prefix (32 B) || seed (32 B)
@@ -184,7 +184,7 @@ pub(crate) fn unpack_4_channel_ext2s(
 }
 
 /// Evaluates `w(point_msb) = (T^T lambda)~(point_msb)` in-circuit directly from `(params, seed_f128)`
-/// matching `dovetail_bit_test::engine::projection_weight_seeded` (`Sampler::Blake3`) bit-for-bit!
+/// matching `fluxe_bit_test::engine::projection_weight_seeded` (`Sampler::Blake3`) bit-for-bit!
 pub(crate) fn projection_weight_blake3_circuit(
     tb: &mut TraceBuilder<'_>,
     params: &Parameters,
@@ -457,8 +457,8 @@ where
     };
     let params = Parameters::new(log_n).expect("valid FastBool Parameters");
     assert!(
-        params.cap < (1u128 << 60),
-        "FastBool cap must fit in < 2^60 for wraparound-free Fp64 running sum checks"
+        params.cap < (1u128 << 61),
+        "FastBool cap must fit in < 2^61 so running sum checks stay < 2^62 < p"
     );
     let cap_u64 = params.cap as u64;
 
@@ -527,8 +527,8 @@ where
     }
     debug_assert_eq!(outputs_fp.len(), OUTPUTS);
 
-    // Per-group exact squared-norm cap check: because every `w_sq <= cap < 2^60`, checking
-    // `running_sum <= cap` at every addition step guarantees zero mod-p wraparound!
+    // Per-group exact squared-norm cap check: because every `w_sq <= cap < 2^61`, checking
+    // `running_sum <= cap` at every addition step guarantees `g_sum + w_sq < 2^62 < p` (zero wraparound)!
     let group_width = OUTPUTS / GROUPS; // 40
     for g in 0..GROUPS {
         let mut g_sum = zero_w;

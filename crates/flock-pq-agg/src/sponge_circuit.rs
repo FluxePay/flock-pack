@@ -927,7 +927,7 @@ impl KeccakSpongeCircuit {
         s
     }
 
-    /// Batch-invariant Wave-2 session initializer matching `PROTOCOL_CONTRACT_V2.md` §5.1:
+    /// Batch-invariant Wave-2 V2 session initializer matching `PROTOCOL_CONTRACT_V2.md` §5.1:
     /// `session_v2 = b"FLUXE-PQ-STAGEA-V2" (18 B) || N (8 B LE) || D_pub (32 B)` (`58 B`).
     /// Binds `d_pub` (`[F128; 2]` public input wires) directly into the sponge without
     /// batch-specific `pub_const`s, handling the exact 2-byte shift (`66 = 64 + 2`).
@@ -937,6 +937,28 @@ impl KeccakSpongeCircuit {
         d_pub: [WireId; 2],
     ) -> Self {
         const DOMAIN_STAGEA_V2: &[u8; 18] = b"FLUXE-PQ-STAGEA-V2";
+        Self::new_standalone_verifier_with_domain_session(tb, DOMAIN_STAGEA_V2, n, d_pub)
+    }
+
+    /// Batch-invariant Wave-2 V3 session initializer:
+    /// `session_v3 = b"FLUXE-PQ-STAGEA-V3" (18 B) || N (8 B LE) || D_pub (32 B)` (`58 B`).
+    /// Binds `d_pub` (`[F128; 2]` public input wires) directly into the sponge without
+    /// batch-specific `pub_const`s, handling the exact 2-byte shift (`66 = 64 + 2`).
+    pub(crate) fn new_standalone_verifier_with_v3_session(
+        tb: &mut TraceBuilder<'_>,
+        n: usize,
+        d_pub: [WireId; 2],
+    ) -> Self {
+        const DOMAIN_STAGEA_V3: &[u8; 18] = b"FLUXE-PQ-STAGEA-V3";
+        Self::new_standalone_verifier_with_domain_session(tb, DOMAIN_STAGEA_V3, n, d_pub)
+    }
+
+    fn new_standalone_verifier_with_domain_session(
+        tb: &mut TraceBuilder<'_>,
+        domain: &[u8; 18],
+        n: usize,
+        d_pub: [WireId; 2],
+    ) -> Self {
         let zero_w = tb.pub_const(F128::ZERO);
         let mut s = Self {
             pairs: [zero_w; 13],
@@ -949,13 +971,13 @@ impl KeccakSpongeCircuit {
         let session_id =
             spongefish::derive_session_id::<jolt_transcript::Shake128>(&STANDALONE_SESSION_TAG);
         let n_bytes = (n as u64).to_le_bytes();
-        let session_len = DOMAIN_STAGEA_V2.len() + 8 + 32; // 58 bytes
+        let session_len = domain.len() + 8 + 32; // 58 bytes
 
         // Bytes 0..64 (8 u64 words): session_id (32) || session_len (8) || dom (18) || n[0..6] (6)
         let mut prefix64 = [0u8; 64];
         prefix64[0..32].copy_from_slice(session_id.as_bytes());
         prefix64[32..40].copy_from_slice(&(session_len as u64).to_le_bytes());
-        prefix64[40..58].copy_from_slice(DOMAIN_STAGEA_V2);
+        prefix64[40..58].copy_from_slice(domain);
         prefix64[58..64].copy_from_slice(&n_bytes[0..6]);
         s.absorb_public_bytes(tb, &prefix64);
 
@@ -2065,5 +2087,63 @@ mod tests {
         crate::backend::debug_check_wiring_values(&tables, &prepared);
         let (bundle, _) = prove_cpu(&tables, &prepared);
         verify_cpu(&tables, &prepared, &bundle).expect("sponge circuit proof must verify!");
+    }
+
+    #[test]
+    fn test_v2_and_v3_session_initializers_match_standalone() {
+        use akita_transcript::{ext_challenge, new_prover_channel, ProtocolSiteId};
+        use fluxe_batch_statement::config::FluxeExtField as JE;
+
+        let tables = PqTables::new();
+        let mut tb = TraceBuilder::new(&tables.weight_crt);
+        let n = 65536usize;
+        let d_pub_bytes: [u8; 32] = std::array::from_fn(|i| 0xF0u8 ^ (i as u8).wrapping_mul(19));
+        let d_pub_wires = [
+            tb.pub_input(F128::new(
+                u64::from_le_bytes(d_pub_bytes[0..8].try_into().unwrap()),
+                u64::from_le_bytes(d_pub_bytes[8..16].try_into().unwrap()),
+            )),
+            tb.pub_input(F128::new(
+                u64::from_le_bytes(d_pub_bytes[16..24].try_into().unwrap()),
+                u64::from_le_bytes(d_pub_bytes[24..32].try_into().unwrap()),
+            )),
+        ];
+
+        for (dom, is_v3) in [(*b"FLUXE-PQ-STAGEA-V2", false), (*b"FLUXE-PQ-STAGEA-V3", true)] {
+            let mut session = Vec::with_capacity(58);
+            session.extend_from_slice(&dom);
+            session.extend_from_slice(&(n as u64).to_le_bytes());
+            session.extend_from_slice(&d_pub_bytes);
+
+            let mut pch = new_prover_channel(&session);
+            let exp_c: JE = ext_challenge(&mut pch, ProtocolSiteId::default()).unwrap();
+
+            let mut ks_ref = KeccakSpongeCircuit::new_standalone_verifier(&mut tb, &session);
+            let c_ref = ks_ref.challenge_ext2(&mut tb, 1)[0];
+            let mut ks_dyn = if is_v3 {
+                KeccakSpongeCircuit::new_standalone_verifier_with_v3_session(
+                    &mut tb,
+                    n,
+                    d_pub_wires,
+                )
+            } else {
+                KeccakSpongeCircuit::new_standalone_verifier_with_v2_session(
+                    &mut tb,
+                    n,
+                    d_pub_wires,
+                )
+            };
+            let c_dyn = ks_dyn.challenge_ext2(&mut tb, 1)[0];
+            CircuitExt2::assert_eq(&mut tb, c_ref, c_dyn);
+            let exp_w = CircuitExt2::from_public(
+                &mut tb,
+                Fp64Ext2::new(exp_c.c0().to_canonical_u64(), exp_c.c1().to_canonical_u64()),
+            );
+            CircuitExt2::assert_eq(&mut tb, c_dyn, exp_w);
+        }
+
+        let trace = tb.finish(1, vec![]);
+        let prepared = PreparedStageB::compile(&tables, trace);
+        crate::backend::debug_check_wiring_values(&tables, &prepared);
     }
 }

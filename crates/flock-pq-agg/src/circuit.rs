@@ -19,13 +19,17 @@ use crate::coupling::{
 };
 use crate::akita_verifier_circuit::{verify_akita_groups_proof_circuit, verify_akita_proof_circuit};
 use crate::sponge_circuit::{CircuitExt2, KeccakSpongeCircuit, pq_to_ext2};
-use crate::stage_a_v2_verifier::verify_stage_a_v2_statement_circuit;
+use crate::stage_a_v2_verifier::{verify_stage_a_v2_statement_circuit, verify_stage_a_v3_statement_circuit};
 use crate::stage_a_verifier::verify_stage_a_sumchecks_circuit;
 use akita_types::AkitaVerifierSetup;
 use fluxe_batch_statement::config::FluxeBaseField;
-use fluxe_batch_statement::v2_layout::{PROTOCOL_VERSION_V2, V2PublicMatrices};
+use fluxe_batch_statement::v2_layout::{
+    PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V3, V2PublicMatrices, V3PublicMatrices,
+};
 use fluxe_batch_statement::witness::BatchPublicMatrices;
-use fluxe_stage_a_prover::v2::{StageAProofV2, StageAPublicInputsV2};
+use fluxe_stage_a_prover::v2::{
+    StageAProofV2, StageAProofV3, StageAPublicInputsV2, StageAPublicInputsV3,
+};
 use fluxe_stage_a_prover::{StageAProof, StageAPublicInputs};
 use crate::tables::{
     F128LiftEvalTable, F128TowerMulTable, FactLookup256Table, FastBoolTernary64Table,
@@ -1606,7 +1610,7 @@ impl<'a> TraceBuilder<'a> {
         idx
     }
 
-    /// Packed-wire Dovetail lift: `out = sum_{b=0}^{127} bit_b(e) * xi_pow_wires[b] (mod p)` in F_{p^2}.
+    /// Packed-wire 3-chunk binary-to-prime lift: `out = sum_{b=0}^{127} bit_b(e) * xi_pow_wires[b] (mod p)` in F_{p^2}.
     pub(crate) fn emit_f128_lift_eval(
         &mut self,
         e: WireId,
@@ -2752,7 +2756,7 @@ fn build_stage_b_trace_inner(
 ///
 /// Removes the v1 65,536-row per-client FS/Ternary/SlotPack/SlotDot/TailDot/Ext2Fold loop
 /// completely from Stage B: all per-client Fiat-Shamir hashing, `Poseidon2-GKR`, `FoldProof` v2,
-/// Pretzel `UseHint` / `L2` / `Fold255` / parity, `A_ring` `h_U`, `FastBool` (`Sampler::Blake3`),
+/// Transport `UseHint` / `L2` / `Fold255` / parity, `A_ring` `h_U`, `FastBool` (`Sampler::Blake3`),
 /// and 2-group `(G, V)` Akita PCS openings are verified directly inside `flock-pack`!
 pub struct StageBStatementV2<'a> {
     /// Wave-2 client public params (`circuit`, `fold`, `seed_32b`).
@@ -2807,8 +2811,8 @@ pub fn build_stage_b_v2_shape_trace(
     };
     use akita_serialization::{AkitaSerialize, Compress};
     use akita_types::{Commitment, CommittedGroup, RingVec};
-    use dovetail_keccak_gkr::F as Gf128;
-    use dovetail_keccak_gkr::chain::{ChainParams, ChainShape};
+    use fluxe_keccak_gkr::F as Gf128;
+    use fluxe_keccak_gkr::chain::{ChainParams, ChainShape};
     use fluxe_batch_statement::config::{
         FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
     };
@@ -2916,6 +2920,43 @@ pub fn build_stage_b_v2_shape_trace(
     build_stage_b_v2_trace(&st, BuildMode::VerifierShape)
 }
 
+pub(crate) fn validate_stage_b_v2_metadata(
+    st: &StageBStatementV2<'_>,
+) -> Result<(usize, usize), String> {
+    let pa = st.stage_a_pub;
+    if pa.protocol_version != PROTOCOL_VERSION_V2 {
+        return Err(format!(
+            "StageBStatementV2 requires protocol_version == {PROTOCOL_VERSION_V2}, got {}",
+            pa.protocol_version
+        ));
+    }
+    let (expected_nv_g, expected_nv_v) =
+        fluxe_batch_statement::v2_layout::batch_nv_gv(pa.n_slots).map_err(|e| {
+            format!("invalid Stage-A v2 n_slots {}: {e}", pa.n_slots)
+        })?;
+    if pa.nv_g != expected_nv_g || pa.nv_v != expected_nv_v {
+        return Err(format!(
+            "Stage-A v2 geometry mismatch: (nv_g, nv_v)=({}, {}) != expected ({expected_nv_g}, {expected_nv_v}) for n_slots={}",
+            pa.nv_g, pa.nv_v, pa.n_slots
+        ));
+    }
+    if st.pubs.len() != pa.n_slots {
+        return Err(format!(
+            "StageBStatementV2 pubs.len() {} != n_slots {}",
+            st.pubs.len(),
+            pa.n_slots
+        ));
+    }
+    Ok((expected_nv_g, expected_nv_v))
+}
+
+pub(crate) fn try_build_stage_b_v2_verifier_trace(
+    st: &StageBStatementV2<'_>,
+) -> Result<PqTrace, String> {
+    validate_stage_b_v2_metadata(st)?;
+    Ok(build_stage_b_v2_verifier_trace(st))
+}
+
 fn build_stage_b_v2_trace_inner(
     wcrt: &WeightCrtTable,
     st: &StageBStatementV2<'_>,
@@ -2923,18 +2964,35 @@ fn build_stage_b_v2_trace_inner(
     record_wiring: bool,
 ) -> PqTrace {
     let pa = st.stage_a_pub;
-    assert_eq!(
-        pa.protocol_version, PROTOCOL_VERSION_V2,
-        "StageBStatementV2 requires protocol_version == 2"
-    );
     let n = pa.n_slots;
+    let (expected_nv_g, expected_nv_v) =
+        fluxe_batch_statement::v2_layout::batch_nv_gv(n).unwrap_or_else(|e| {
+            panic!("invalid Stage-A v2 n_slots {n}: {e}");
+        });
     assert_eq!(st.pubs.len(), n, "StageBStatementV2 pubs.len() != n_slots");
+    if mode != BuildMode::Lenient {
+        validate_stage_b_v2_metadata(st).unwrap_or_else(|msg| panic!("{msg}"));
+    }
 
     let mut tb = if record_wiring {
         TraceBuilder::new_with_mode(wcrt, mode)
     } else {
         TraceBuilder::new_witness_only(wcrt, mode)
     };
+    if mode == BuildMode::Lenient {
+        tb.soft_assert(pa.protocol_version == PROTOCOL_VERSION_V2, || {
+            format!(
+                "StageBStatementV2 requires protocol_version == {PROTOCOL_VERSION_V2}, got {}",
+                pa.protocol_version
+            )
+        });
+        tb.soft_assert(pa.nv_g == expected_nv_g && pa.nv_v == expected_nv_v, || {
+            format!(
+                "Stage-A v2 geometry mismatch: (nv_g, nv_v)=({}, {}) != expected ({expected_nv_g}, {expected_nv_v}) for n_slots={n}",
+                pa.nv_g, pa.nv_v
+            )
+        });
+    }
 
     // 1. Dynamic batch-invariant public inputs (exact order matched by `extract_public_values_v2`):
     //    (a) `d_pub` (2 F128s)
@@ -3028,6 +3086,343 @@ fn build_stage_b_v2_trace_inner(
     });
 
     tb.profile("Stage-A v2 2-group (G, V) Akita PCS tail");
+    let mut trace = tb.finish(n, Vec::new());
+    trace.v2_pub_bindings = Some(out.p0_pub_bindings);
+    trace
+}
+
+// ============================================================================
+// Wave-3 (`V3`) Generalized Stage-B Pipeline (`t=24, K2=4, m_s=32, nv_G=18+logN`)
+// ============================================================================
+
+/// Wave-3 Stage-B statement (`K1=4, K2=4, m_s=32`, `Poseidon2-V3` `t=24`, `nv_G=18+log2(N)`).
+pub struct StageBStatementV3<'a> {
+    /// Wave-3 client public params (`circuit`, `fold`, `seed_32b`).
+    pub pp: &'a pq_lnps_zk::v3::ClientPublicParamsV3,
+    /// Wave-3 public matrices (`A_1`, `A_0`, `delta`, `A_ring`, `matrix_seed`).
+    pub matrices: &'a V3PublicMatrices,
+    /// Pinned B3 3-slot Akita verifier setup (`fluxe_fp64_n65536.aks`).
+    pub verifier_setup: &'a AkitaVerifierSetup<FluxeBaseField>,
+    /// Stage-A V3 public inputs (`n_slots`, `nv_g`, `nv_v`, `matrix_seed`, `d_pub`, `commit_{g,v}`, `public_check`, `digests_check`).
+    pub stage_a_pub: &'a StageAPublicInputsV3,
+    /// Stage-A V3 proof (`gkr_messages`, `binary_batch_rounds`, `v_h`, `selection_bytes`, `embedded_transcript`).
+    pub stage_a_proof: &'a StageAProofV3,
+    /// Batch public inputs `pub_0..pub_{N-1}` (verified natively by the outer Stage-B verifier via
+    /// `D_pub` + `VPublicBinding` + `StageBPublicBindingsV2` + `digests_check` at 0 extra dense words).
+    pub pubs: &'a [pq_wire::PublicInputs],
+    /// Batch public Ajtai digests `digests_0..digests_{N-1}` verified natively via
+    /// `digests_check.verify_native(pubs, digests)`.
+    pub digests: &'a [pq_spend_circuit::SpendPublicDigests],
+}
+
+/// Builds a full Wave-3 Stage-B trace (including copy-constraint wiring) for one-time
+/// batch-invariant [`crate::backend::StageBCompiledShape`] compilation.
+pub fn build_stage_b_v3_trace(st: &StageBStatementV3<'_>, mode: BuildMode) -> PqTrace {
+    let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
+    build_stage_b_v3_trace_inner(wcrt, st, mode, true)
+}
+
+/// Fast per-batch witness-only Wave-3 Stage-B trace builder (skips union-find wiring construction,
+/// producing bit-identical table rows and `public_values` to [`build_stage_b_v3_trace`]).
+pub fn build_stage_b_v3_witness_only(st: &StageBStatementV3<'_>, mode: BuildMode) -> PqTrace {
+    let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
+    build_stage_b_v3_trace_inner(wcrt, st, mode, false)
+}
+
+/// Verifier-side Wave-3 Stage-B circuit + public-value rebuild from the public statement.
+pub fn build_stage_b_v3_verifier_trace(st: &StageBStatementV3<'_>) -> PqTrace {
+    build_stage_b_v3_trace(st, BuildMode::VerifierShape)
+}
+
+/// Builds the exact batch-invariant Wave-3 Stage-B circuit shape trace directly from the pinned
+/// B3 catalog row `(nv_G, nv_V)` + `verifier_setup` + `matrices` without needing a live Stage-A proof.
+pub fn build_stage_b_v3_shape_trace(
+    pp: &pq_lnps_zk::v3::ClientPublicParamsV3,
+    matrices: &V3PublicMatrices,
+    verifier_setup: &AkitaVerifierSetup<FluxeBaseField>,
+    n_slots: usize,
+) -> PqTrace {
+    use akita_config::TrustedScheduleCatalog;
+    use akita_params::{
+        ChunkedWitnessCfg, OpeningScheduleSelection, schedule_row_digest,
+    };
+    use akita_serialization::{AkitaSerialize, Compress};
+    use akita_types::{Commitment, CommittedGroup, RingVec};
+    use fluxe_keccak_gkr::F as Gf128;
+    use fluxe_keccak_gkr::chain::{ChainParams, ChainShape};
+    use fluxe_batch_statement::config::{
+        FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
+    };
+    use fluxe_batch_statement::v2_layout::batch_nv_gv_v3;
+    use fluxe_batch_statement::v2_statement::{
+        StageAV3DigestsCheck, StageAV3PublicCheck, StageAV3StatementProof,
+    };
+    use jolt_field::Zero;
+
+    let (nv_g, nv_v) = batch_nv_gv_v3(n_slots).expect("supported Wave-3 batch size");
+    let log_n = n_slots.ilog2() as usize;
+
+    let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+        PINNED_SCHEDULE_ARTIFACT_BYTES,
+        ChunkedWitnessCfg::default_non_chunked(),
+    )
+    .expect("pinned B3 schedule catalog");
+    let row = catalog
+        .catalog()
+        .rows()
+        .find(|r| {
+            r.profiles().precommitteds.len() == 1
+                && r.profiles().precommitteds[0].group.num_vars() == nv_g
+                && r.profiles().final_group.group.num_vars() == nv_v
+        })
+        .unwrap_or_else(|| {
+            panic!("catalog missing Wave-3 2-group (nv_G={nv_g}, nv_V={nv_v}) schedule row")
+        });
+
+    let g_prof = row.profiles().precommitteds[0];
+    let v_prof = row.profiles().final_group;
+    let make_zero_commit = |prof: akita_params::GroupCommitPhaseParams| -> Vec<u8> {
+        let n_coeffs = prof
+            .outer_compression_plan()
+            .expect("outer_compression_plan")
+            .terminal_coefficients();
+        let cg = CommittedGroup::new(
+            prof,
+            Commitment::new(RingVec::from_coeffs(vec![FluxeBaseField::zero(); n_coeffs])),
+        )
+        .expect("zero CommittedGroup");
+        let mut out = Vec::new();
+        cg.serialize_with_mode(&mut out, Compress::Yes)
+            .expect("serialize CommittedGroup");
+        out
+    };
+    let commit_g_bytes = make_zero_commit(g_prof);
+    let commit_v_bytes = make_zero_commit(v_prof);
+
+    let selection = OpeningScheduleSelection {
+        row_digest: schedule_row_digest(row.profiles(), row.schedule())
+            .expect("schedule_row_digest"),
+    };
+    let mut selection_bytes = Vec::new();
+    selection
+        .serialize_with_mode(&mut selection_bytes, Compress::Yes)
+        .expect("serialize OpeningScheduleSelection");
+
+    let gkr_shape = ChainShape::with_params(log_n, ChainParams::FLUXE_V2).expect("ChainShape");
+    let statement_proof = StageAV3StatementProof {
+        gkr_messages: vec![Gf128::ZERO; gkr_shape.proof_len()],
+        binary_batch_rounds: vec![[Gf128::ZERO; 2]; 14 + log_n],
+        v_h: Gf128::ZERO,
+    };
+    let stage_a_pub = StageAPublicInputsV3 {
+        protocol_version: PROTOCOL_VERSION_V3,
+        n_slots,
+        nv_g,
+        nv_v,
+        matrix_seed: matrices.matrix_seed,
+        d_pub: [0u8; 32],
+        commit_g_bytes,
+        commit_v_bytes,
+        public_check: StageAV3PublicCheck {
+            r_bot: vec![Gf128::ZERO; log_n],
+            w_bot_pub: vec![Gf128::ZERO; 15 * 64],
+            v_pub_bot: Gf128::ZERO,
+            r_b1: vec![Gf128::ZERO; log_n],
+            w_b1_pub: vec![Gf128::ZERO; 6 * 64],
+            v_pub_b1: Gf128::ZERO,
+        },
+        digests_check: StageAV3DigestsCheck {
+            r_dig_slot: vec![FluxeExtField::zero(); log_n],
+            r_dig_idx: vec![FluxeExtField::zero(); 7],
+            v_dig_claim: FluxeExtField::zero(),
+        },
+    };
+    let stage_a_proof = StageAProofV3 {
+        selection_bytes,
+        statement_proof,
+        embedded_transcript: vec![0u8; 8 * 1024 * 1024],
+        statement_proof_bytes: 0,
+        pcs_proof_bytes: 0,
+    };
+    let pubs = vec![pq_wire::DUMMY_NOOP_PUB; n_slots];
+    let st = StageBStatementV3 {
+        pp,
+        matrices,
+        verifier_setup,
+        stage_a_pub: &stage_a_pub,
+        stage_a_proof: &stage_a_proof,
+        pubs: &pubs,
+        digests: &[],
+    };
+    build_stage_b_v3_trace(&st, BuildMode::VerifierShape)
+}
+
+pub(crate) fn validate_stage_b_v3_metadata(
+    st: &StageBStatementV3<'_>,
+) -> Result<(usize, usize), String> {
+    let pa = st.stage_a_pub;
+    if pa.protocol_version != PROTOCOL_VERSION_V3 {
+        return Err(format!(
+            "StageBStatementV3 requires protocol_version == {PROTOCOL_VERSION_V3}, got {}",
+            pa.protocol_version
+        ));
+    }
+    let (expected_nv_g, expected_nv_v) =
+        fluxe_batch_statement::v2_layout::batch_nv_gv_v3(pa.n_slots).map_err(|e| {
+            format!("invalid Stage-A V3 n_slots {}: {e}", pa.n_slots)
+        })?;
+    if pa.nv_g != expected_nv_g || pa.nv_v != expected_nv_v {
+        return Err(format!(
+            "Stage-A V3 geometry mismatch: (nv_g, nv_v)=({}, {}) != expected ({expected_nv_g}, {expected_nv_v}) for n_slots={}",
+            pa.nv_g, pa.nv_v, pa.n_slots
+        ));
+    }
+    if st.pubs.len() != pa.n_slots {
+        return Err(format!(
+            "StageBStatementV3 pubs.len() {} != n_slots {}",
+            st.pubs.len(),
+            pa.n_slots
+        ));
+    }
+    Ok((expected_nv_g, expected_nv_v))
+}
+
+pub(crate) fn try_build_stage_b_v3_verifier_trace(
+    st: &StageBStatementV3<'_>,
+) -> Result<PqTrace, String> {
+    validate_stage_b_v3_metadata(st)?;
+    Ok(build_stage_b_v3_verifier_trace(st))
+}
+
+fn build_stage_b_v3_trace_inner(
+    wcrt: &WeightCrtTable,
+    st: &StageBStatementV3<'_>,
+    mode: BuildMode,
+    record_wiring: bool,
+) -> PqTrace {
+    let pa = st.stage_a_pub;
+    let n = pa.n_slots;
+    let (expected_nv_g, expected_nv_v) =
+        fluxe_batch_statement::v2_layout::batch_nv_gv_v3(n).unwrap_or_else(|e| {
+            panic!("invalid Stage-A V3 n_slots {n}: {e}");
+        });
+    assert_eq!(st.pubs.len(), n, "StageBStatementV3 pubs.len() != n_slots");
+    if mode != BuildMode::Lenient {
+        validate_stage_b_v3_metadata(st).unwrap_or_else(|msg| panic!("{msg}"));
+    }
+
+    let mut tb = if record_wiring {
+        TraceBuilder::new_with_mode(wcrt, mode)
+    } else {
+        TraceBuilder::new_witness_only(wcrt, mode)
+    };
+    if mode == BuildMode::Lenient {
+        tb.soft_assert(pa.protocol_version == PROTOCOL_VERSION_V3, || {
+            format!(
+                "StageBStatementV3 requires protocol_version == {PROTOCOL_VERSION_V3}, got {}",
+                pa.protocol_version
+            )
+        });
+        tb.soft_assert(pa.nv_g == expected_nv_g && pa.nv_v == expected_nv_v, || {
+            format!(
+                "Stage-A V3 geometry mismatch: (nv_g, nv_v)=({}, {}) != expected ({expected_nv_g}, {expected_nv_v}) for n_slots={n}",
+                pa.nv_g, pa.nv_v
+            )
+        });
+    }
+
+    // 1. Dynamic batch-invariant public inputs (exact order matched by `extract_public_values_v3`):
+    //    (a) `d_pub` (2 F128s)
+    let d_pub_w = [
+        tb.pub_input(F128::new(
+            u64::from_le_bytes(pa.d_pub[0..8].try_into().unwrap()),
+            u64::from_le_bytes(pa.d_pub[8..16].try_into().unwrap()),
+        )),
+        tb.pub_input(F128::new(
+            u64::from_le_bytes(pa.d_pub[16..24].try_into().unwrap()),
+            u64::from_le_bytes(pa.d_pub[24..32].try_into().unwrap()),
+        )),
+    ];
+    //    (b) `matrix_seed` (4 u64s)
+    let seed_wires: [WireId; 4] = std::array::from_fn(|i| {
+        tb.pub_input(F128::new(
+            u64::from_le_bytes(st.matrices.matrix_seed[i * 8..(i + 1) * 8].try_into().unwrap()),
+            0,
+        ))
+    });
+    //    (c) `commit_g_bytes` & `commit_v_bytes` (packed u64 words)
+    let pack_pub_words = |tb: &mut TraceBuilder<'_>, raw: &[u8]| -> Vec<WireId> {
+        raw.chunks(8)
+            .map(|c| {
+                let mut b = [0u8; 8];
+                b[..c.len()].copy_from_slice(c);
+                tb.pub_input(F128::new(u64::from_le_bytes(b), 0))
+            })
+            .collect()
+    };
+    let commit_g_words = pack_pub_words(&mut tb, &pa.commit_g_bytes);
+    let commit_v_words = pack_pub_words(&mut tb, &pa.commit_v_bytes);
+
+    // 2. Complete Stage-A V3 Statement Verifier (`A1 + A2 + A3 + A4` + `SC_V`):
+    let mut ks = KeccakSpongeCircuit::new_standalone_verifier_with_v3_session(&mut tb, n, d_pub_w);
+    let proof = st.stage_a_proof;
+    let out = verify_stage_a_v3_statement_circuit(
+        &mut tb,
+        wcrt,
+        &mut ks,
+        st.pp,
+        st.matrices,
+        n,
+        d_pub_w,
+        &seed_wires,
+        &commit_g_words,
+        pa.commit_g_bytes.len(),
+        &commit_v_words,
+        pa.commit_v_bytes.len(),
+        &proof.embedded_transcript,
+        &proof.statement_proof,
+        st.pubs,
+    );
+    tb.profile("Stage-A V3 statement (Keccak-GKR + Lift + 8-wave P2-V3(t=24) + CCS + FoldAlg + SC_A1..PAR + FastBool + SC_V)");
+    let cursor = ks.proof_cursor;
+    tb.soft_assert(cursor == proof.statement_proof_bytes, || {
+        format!(
+            "Stage-A V3 statement transcript length {cursor} != {}",
+            proof.statement_proof_bytes
+        )
+    });
+
+    // 3. Joint 2-Group `(G, V)` Akita PCS Verifier (B3 3-slot setup offload):
+    let setup_seed_bytes = st.verifier_setup.expanded().descriptor().setup_seed.seed;
+    let setup_seed_wires: [WireId; 4] = std::array::from_fn(|i| {
+        tb.pub_const(F128::new(
+            u64::from_le_bytes(setup_seed_bytes[i * 8..(i + 1) * 8].try_into().unwrap()),
+            0,
+        ))
+    });
+    let root_groups = [
+        (&pa.commit_g_bytes[..], out.g_point_lsb.as_slice(), out.g_negated_eval),
+        (&pa.commit_v_bytes[..], out.v_point_lsb.as_slice(), out.v_eval),
+    ];
+    verify_akita_groups_proof_circuit(
+        &mut tb,
+        &mut ks,
+        wcrt,
+        &setup_seed_wires,
+        st.verifier_setup,
+        &proof.selection_bytes,
+        &proof.embedded_transcript,
+        &root_groups,
+    );
+    let cursor = ks.proof_cursor;
+    tb.soft_assert(cursor == proof.embedded_transcript.len(), || {
+        format!(
+            "Stage-A V3 transcript has {} trailing unread bytes",
+            proof.embedded_transcript.len().saturating_sub(cursor)
+        )
+    });
+
+    tb.profile("Stage-A V3 2-group (G, V) Akita PCS tail");
     let mut trace = tb.finish(n, Vec::new());
     trace.v2_pub_bindings = Some(out.p0_pub_bindings);
     trace

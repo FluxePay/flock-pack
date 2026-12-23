@@ -1,4 +1,4 @@
-//! In-circuit Dovetail 3-Chunk `F128 -> F_{p^2}` Binary-to-Prime Polynomial Lift verifier.
+//! In-circuit 3-Chunk `F128 -> F_{p^2}` Binary-to-Prime Polynomial Lift verifier.
 //!
 //! Operates directly on packed `F128` wires in canonical polynomial basis $X^0, \dots, X^{127}$
 //! via [`F128LiftEvalTable`] (never unpacking cube bits into separate `F128` wires), enforces
