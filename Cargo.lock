@@ -106,7 +106,6 @@ dependencies = [
  "cc",
  "fluxe-batch-statement",
  "fluxe-bit-test",
- "fluxe-keccak-gkr",
  "jolt-field",
  "jolt-poly",
  "libc",
@@ -1003,7 +1002,6 @@ dependencies = [
  "flock-transcript",
  "fluxe-batch-statement",
  "fluxe-bit-test",
- "fluxe-keccak-gkr",
  "fluxe-stage-a-prover",
  "jolt-field",
  "jolt-transcript",
@@ -1069,7 +1067,6 @@ dependencies = [
  "akita-verifier",
  "blake3",
  "fluxe-bit-test",
- "fluxe-keccak-gkr",
  "jolt-field",
  "jolt-poly",
  "jolt-transcript",
@@ -1097,14 +1094,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fluxe-keccak-gkr"
-version = "1.0.0"
-dependencies = [
- "rayon",
- "tracing",
-]
-
-[[package]]
 name = "fluxe-stage-a-prover"
 version = "0.1.0"
 dependencies = [
@@ -1125,7 +1114,6 @@ dependencies = [
  "akita-verifier",
  "blake3",
  "fluxe-batch-statement",
- "fluxe-keccak-gkr",
  "jolt-field",
  "jolt-poly",
  "jolt-transcript",

@@ -328,33 +328,34 @@ mod gpu_e2e {
         // 1. Cross-batch mismatch
         assert!(verify_with_shape(&fx.tables, &fx.shape, &st2, &fx.b1_proof).is_err());
 
-        // 2. Forged lift coeff c'_0
-        let mut bad_lift = fx.b1.bundle.proof.clone();
-        bad_lift.embedded_transcript[0] ^= 1;
-        let tr_lift = build_stage_b_witness_only(
-            &StageBStatement { stage_a_proof: &bad_lift, ..st1 },
+        // 2. Forged 3-wave Poseidon2-GKR byte
+        let mut bad_p2 = fx.b1.bundle.proof.clone();
+        bad_p2.embedded_transcript[0] ^= 1;
+        let tr_p2 = build_stage_b_witness_only(
+            &StageBStatement { stage_a_proof: &bad_p2, ..st1 },
             BuildMode::Lenient,
         );
-        assert!(tr_lift.violations > 0);
-        let (b_lift, _) = {
+        assert!(tr_p2.violations > 0);
+        let (b_p2, _) = {
             let mut sess = fx.session.lock().unwrap_or_else(|e| e.into_inner());
-            sess.prove_trace(&fx.tables, &tr_lift).expect("lenient GPU prove")
+            sess.prove_trace(&fx.tables, &tr_p2).expect("lenient GPU prove")
         };
-        assert!(verify_with_shape(&fx.tables, &fx.shape, &st1, &b_lift).is_err());
+        assert!(verify_with_shape(&fx.tables, &fx.shape, &st1, &b_p2).is_err());
 
-        // 3. Forged Keccak-GKR round
-        let mut bad_gkr = fx.b1.bundle.proof.clone();
-        bad_gkr.statement_proof.gkr_messages[10] += fluxe_keccak_gkr::F::ONE;
-        let tr_gkr = build_stage_b_witness_only(
-            &StageBStatement { stage_a_proof: &bad_gkr, ..st1 },
+        // 3. Forged mid-statement (CCS / FoldAlgebra / FastBool / SC_V) byte
+        let mut bad_stmt = fx.b1.bundle.proof.clone();
+        let mid_pos = bad_stmt.statement_proof_bytes / 2;
+        bad_stmt.embedded_transcript[mid_pos] ^= 1;
+        let tr_stmt = build_stage_b_witness_only(
+            &StageBStatement { stage_a_proof: &bad_stmt, ..st1 },
             BuildMode::Lenient,
         );
-        assert!(tr_gkr.violations > 0);
-        let (b_gkr, _) = {
+        assert!(tr_stmt.violations > 0);
+        let (b_stmt, _) = {
             let mut sess = fx.session.lock().unwrap_or_else(|e| e.into_inner());
-            sess.prove_trace(&fx.tables, &tr_gkr).expect("lenient GPU prove")
+            sess.prove_trace(&fx.tables, &tr_stmt).expect("lenient GPU prove")
         };
-        assert!(verify_with_shape(&fx.tables, &fx.shape, &st1, &b_gkr).is_err());
+        assert!(verify_with_shape(&fx.tables, &fx.shape, &st1, &b_stmt).is_err());
 
         // 4. Forged Stage-A PCS proof byte
         let mut bad_pcs = fx.b1.bundle.proof.clone();

@@ -1,47 +1,43 @@
-//! Complete Stage-B In-Circuit Verifier for the canonical Stage-A batch statement (`A1 + A2 + A3 + A4`).
+//! Complete Stage-B In-Circuit Verifier for the canonical Stage-A batch statement.
 //!
 //! Mirrors `fluxe_batch_statement::statement::verify_batch_statement` bit-for-bit on
-//! `KeccakSpongeCircuit` + `F128TowerMul` + `F128LiftEval` + `LiftCoeffCheck32` +
-//! `FastBoolTernary64` + `Blake3` + `Fp64SlotDot`:
+//! `KeccakSpongeCircuit` + `FastBoolTernary64` + `Blake3` + `Fp64Ext2SlotDot`:
 //! 0. Binds `session`, `matrix_seed`, `commit_g_bytes`, `commit_v_bytes` (batch-invariant!).
-//! 1. **A2**: 12-layer `fluxe-keccak-gkr` (`ChainParams::FLUXE`, 4-perm, 8 pieces)
-//!    + native Stage-B verifier `v_public` public-input binding (0 extra dense words!)
-//!    + factored `S_H` `BinaryBatch` sumcheck (`eq_bit ⊗ eq_word`)
-//!    + 3-chunk `F128 -> F_{p^2}` parity lift (`LiftCoeffCheck32` + `F128LiftEval`, never unpacking bits!).
-//! 2. **A1**: 8-wave `Poseidon2-GKR` (`t = 24, rate = 20, cap = 4, R_F = 8, R_P = 22, x^5`)
-//!    + `SpendCcs` + `q2_eval` + `ProdTree` + native `digests` MLE check.
-//! 3. **A1**: Complete algebraic verification with ZERO unverified oracle values:
-//!    - `SC_A1`: Degree-3 batched slot sumcheck (22 split claims: `UseHint`, coupled transport,
-//!      `FoldProof`, `A_ring` `h_U`, `L2` norm, `slot_valid`, `Fold255` uniqueness).
-//!    - `fold_algebra`: Factored `tilde_h` evaluation check.
-//!    - `SC_GZ`: Coupled transport inner-product sumcheck (`5` deg-2 `col` + `log_n` deg-3 `slot`).
-//!    - `SC_L2`: Euclidean norm sumcheck (`14` deg-2 `(lane, ring)` + `log_n` deg-3 `slot`).
-//!    - `SC_PAR`: Transport parity sumcheck `z_0 == c_i (mod 2)` (`8 + log_n` deg-3 rounds).
-//! 4. **A4**: `FastBool` (`Sampler::Blake3`, `160` outputs, `balanced160`) on `G` + filler zero
-//!    indicator `P_F` + masked 3-chunk lift + tensor-factored bindings for ALL `G` batches
-//!    (`a1` incl. `A_ring` 256-block `Fp64SlotDot`, `gz`, `l2`, `par`, `sponge`)!
+//! 1. **Poseidon2-GKR**: 3-wave non-chained `Poseidon2-Q64` (`t = 24, rate = 20, cap = 4`,
+//!    Wave 2 seq `128`, Wave 1 L1 `128`, Wave 0 L0 `512`) + native Stage-B `SpongePubWordBinding`.
+//! 2. **SpendCcs + q2_eval + Batched ProdTree**: unified 4->1 width-32 Product-Tree GKR
+//!    + native `CcsFeeBinding` + native `digests` MLE check.
+//! 3. **Algebraic Verification**:
+//!    - `SC_A1`: Degree-3 batched slot sumcheck (`21` split claims: `UseHint` with `U_quant` in `V`,
+//!      coupled transport, `FoldProof`, `L2` norm `B2_SQ = 25e12`, `slot_valid`, `C_255`,
+//!      canonical `seed_c < p`, and `gamma_xor` Fold255 XOR zero-check).
+//!    - `fold_algebra`: `SC_FOLD_S64` (`rho_bits` in `G`), unified `SC_ALGEBRA_ZERO`,
+//!      `SC_TRIPLE_DOTS`, `SC_H_LANE`.
+//!    - `SC_GZ`: Coupled transport inner-product sumcheck (`4` deg-2 `col` for `Z_S_RINGS = 16`
+//!      + `log_n` deg-3 `slot`).
+//!    - `SC_L2`: Euclidean norm sumcheck (`L2_LOCAL_VARS = 13` deg-2 `(lane, ring)` + `log_n` deg-3 `slot`).
+//! 4. **FastBool**: `FastBool` (`Sampler::Blake3`, `160` outputs, `theta = 1/32` compact radices)
+//!    on `G` (`512` slices, `G_LOCAL_VARS = 17`) + filler zero indicator `P_F` + tensor-factored
+//!    bindings for ALL `G` batches (`a1`, `gz`, `l2`, `sponge`, `fold_algebra`)!
 //! 5. **`SC_V`**: `nv_v`-round degree-2 linear-batch sumcheck binding ALL `V` batches
 //!    via tensor-factored `eq_v_lo[0..256] ⊗ eq_v_hi[0..64]` to ONE Akita opening!
 //!
 //! Returns `(g_point_lsb, g_negated_eval, v_point_lsb, v_eval)` ready for
-//! `verify_akita_groups_proof_circuit`, plus `VPublicBinding` and `StageBPublicBindings`
-//! for the native Stage-B verifier!
+//! `verify_akita_groups_proof_circuit`, plus `StageBPublicBindings` for the native Stage-B verifier!
 
 use flock_field::F128;
 use fluxe_batch_statement::fold_sponge::FoldSpongeSchedule;
 use fluxe_batch_statement::layout::{
-    A_RING_BASE_LEN, B2_SQ, G_LANES, G_LANE_VARS, G_LOCAL_VARS, G_SLICES, H_U_CHUNKS, H_U_ROWS,
-    LANE_C255_SLACK_END, LANE_C255_SLACK_START, LANE_FOLD255_FLIP, LANE_SLOT_VALID, MODULE_RANK,
-    PublicMatrices, QUANT_HALF_STEP, QUANT_STEP_GAMMA, RANGE_C255_SLACK, RANGE_L2_SLACK, RANGE_R_E,
-    RANGE_U0_I, RANGE_Z_0, RANGE_Z_S, RING_DEGREE, SLICE_C_START, SLICE_FILLER_START,
-    SLICE_H_FOLD_START, SLICE_H_U_START, SLICE_KECCAK_CUTS_START, SLICE_R_E_START, SLICE_SH_END,
-    SLICE_SLACK_FLAGS, SLICE_U0_I_START, SLICE_U_I_START, SLICE_Z_0_START, SLICE_Z_S_START,
-    V_CELLS_PER_SLOT, V_LOCAL_VARS, V_OFF_DIGESTS, V_OFF_EQ2_RING, V_OFF_H_FOLD, V_OFF_P_S,
-    V_OFF_P_Y, V_OFF_Q_TRANSPORT, V_OFF_Q_USEHINT, V_OFF_U_DERIVED, V_OFF_V_FINAL, Z_S_RINGS,
-    batch_nv_gv,
+    B2_SQ, G_LANES, G_LANE_VARS, G_LOCAL_VARS, G_SLICES, LANE_C255_SLACK_START, LANE_FOLD255_FLIP,
+    LANE_SEED_C_CANON_BITS, LANE_SEED_C_CANON_END, LANE_SEED_C_CANON_START, LANE_SLOT_VALID,
+    MODULE_RANK, PublicMatrices, QUANT_HALF_STEP, QUANT_STEP_GAMMA, RANGE_C255_SLACK,
+    RANGE_L2_SLACK, RANGE_Q_0, RANGE_R_E, RANGE_SEED_C_CANON, RANGE_U0_I, RANGE_Z_S, RING_DEGREE,
+    SEED_C_CANON_SUM_MAX, SLICE_C_START, SLICE_FILLER_START, SLICE_Q_0_START, SLICE_R_E_START,
+    SLICE_RHO_BITS_START, SLICE_SEED_C, SLICE_SLACK_FLAGS, SLICE_U0_I_START, SLICE_Z_S_START,
+    SUBRING_DEGREE, V_CELLS_PER_SLOT, V_LOCAL_VARS, V_OFF_DIGESTS, V_OFF_EQ2_RING, V_OFF_P_S,
+    V_OFF_P_Y, V_OFF_Q_TRANSPORT, V_OFF_Q_USEHINT, V_OFF_U_DERIVED, V_OFF_U_QUANT, V_OFF_V_FINAL,
+    Z_S_RINGS, batch_nv_gv,
 };
-use fluxe_batch_statement::lift::{COEFF_EXT2_LEN, LiftShape};
-use fluxe_batch_statement::statement::{BatchPublicCheck, BatchStatementProof};
 use pq_lnps_zk::ClientPublicParams;
 use pq_wire::PublicInputs;
 
@@ -50,18 +46,10 @@ use crate::ccs_prove_circuit::{
 };
 use crate::circuit::{BuildMode, TraceBuilder, WireId};
 use crate::fast_bool_circuit::{FastBoolCircuitOutput, verify_fast_bool_circuit};
-use crate::fold_algebra_circuit::verify_fold_algebra_circuit;
+use crate::fold_algebra_circuit::{K_TOTAL_RHOS, verify_fold_algebra_circuit};
 use crate::fold_sponge_circuit::{
-    SparseVClaim, SpongeGClaim, SpongePubWordBinding, bind_ext2_as_public,
+    SparseVClaim, SpongeGClaim, SpongePubWordBinding, SpongeVClaim, bind_ext2_as_public,
     verify_fold_sponge_gkr_circuit,
-};
-use crate::keccak_gkr_circuit::{
-    AkitaSpongeGf128Circuit, GkrChainParams, GkrTable, KECCAK_LANES, KECCAK_RATE_LANES,
-    eq_eval_f128_circuit, verify_keccak_gkr_chain_circuit,
-};
-use crate::lift_circuit::{
-    LIFT_COEFFICIENTS, check_lift_coefficients_and_parity_circuit, eq_table_f128_circuit,
-    eval_3chunk_lift_weight_masked_circuit, eval_lift_poly_circuit,
 };
 use crate::sponge_circuit::{
     CircuitExt2, KeccakSpongeCircuit, build_eq_table_circuit,
@@ -69,7 +57,7 @@ use crate::sponge_circuit::{
 };
 use crate::tables::{FP64_MODULUS, Fp64Ext2, WeightCrtTable};
 
-/// Bundled native Stage-B public bindings (`FoldSponge` `PubWord` waves + `SpendCcs` `fee`)
+/// Bundled native Stage-B public bindings (`FoldSponge` `PubWord` wave + `SpendCcs` `fee`)
 /// carried alongside [`crate::backend::StageBProofBundle`] and verified natively against `pubs`
 /// in `< 2 ms` with zero extra Stage-B dense words.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,116 +75,8 @@ impl StageBPublicBindings {
     }
 }
 
-const SH_LOCAL_VARS: usize = 14; // 8 lane vars + 6 slice vars (`0..64`, slices `0..53` active)
-const L2_RING_VARS: usize = 6;
-const L2_LOCAL_VARS: usize = G_LANE_VARS + L2_RING_VARS; // 14
-
-/// Public-input binding record emitted by [`verify_stage_a_statement_circuit`] so the outer
-/// Stage-B verifier can verify `v_public` directly against `pub_0..pub_{N-1}` in `< 5 ms`
-/// with **0 extra dense words** inside Stage B.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VPublicBinding {
-    /// Record point `r_b1` (`log_n` `F128`s) for `boundaries[0]` (`Block(1)` lanes `0..6` = `pub[120..168]`).
-    pub r_b1: Vec<F128>,
-    /// Bit weights `w_b1_pub[0..384]` (`6 * 64` `F128`s) for `pub[120..168]`.
-    pub w_b1_pub: Vec<F128>,
-    /// Claimed `v_pub_b1 = sum_{r=0}^{N-1} eq(r_b1, r) * sum_{b=0}^{383} pub_r[120..168][b] * w_b1_pub[b]`.
-    pub v_pub_b1: F128,
-    /// Record point `r_bot` (`log_n` `F128`s) for `bottoms` (`Block(0)` lanes `2..17` = `pub[0..120]`).
-    pub r_bot: Vec<F128>,
-    /// Bit weights `w_bot_pub[0..960]` (`15 * 64` `F128`s) for `pub[0..120]`.
-    pub w_bot_pub: Vec<F128>,
-    /// Claimed `v_pub_bot = sum_{r=0}^{N-1} eq(r_bot, r) * sum_{b=0}^{959} pub_r[0..120][b] * w_bot_pub[b]`.
-    pub v_pub_bot: F128,
-}
-
-impl VPublicBinding {
-    /// Convert from `fluxe-batch-statement`'s `BatchPublicCheck` wire payload.
-    pub fn from_stage_a_public_check(pc: &BatchPublicCheck) -> Self {
-        Self {
-            r_b1: pc.r_b1.iter().map(|&x| gf128_to_f128(x)).collect(),
-            w_b1_pub: pc.w_b1_pub.iter().map(|&x| gf128_to_f128(x)).collect(),
-            v_pub_b1: gf128_to_f128(pc.v_pub_b1),
-            r_bot: pc.r_bot.iter().map(|&x| gf128_to_f128(x)).collect(),
-            w_bot_pub: pc.w_bot_pub.iter().map(|&x| gf128_to_f128(x)).collect(),
-            v_pub_bot: gf128_to_f128(pc.v_pub_bot),
-        }
-    }
-
-    /// Native `O(N)` Stage-B verifier check against public inputs `pubs` (`< 5 ms` at `N = 65,536`).
-    pub fn verify_against_pubs(&self, pubs: &[PublicInputs]) -> bool {
-        let n = pubs.len();
-        let log_n = n.ilog2() as usize;
-        if self.r_b1.len() != log_n
-            || self.r_bot.len() != log_n
-            || self.w_b1_pub.len() != 6 * 64
-            || self.w_bot_pub.len() != 15 * 64
-        {
-            return false;
-        }
-        let eq_f128 = |pt: &[F128]| -> Vec<F128> {
-            let mut t = vec![F128::ZERO; 1usize << pt.len()];
-            t[0] = F128::ONE;
-            for (v, &c) in pt.iter().enumerate() {
-                let (lo, hi) = t.split_at_mut(1usize << v);
-                for (l, h) in lo.iter_mut().zip(hi) {
-                    *h = *l * c;
-                    *l = *l + *h;
-                }
-            }
-            t
-        };
-
-        // Check Block(1) (`pub[120..168]`)
-        let eq_b1 = eq_f128(&self.r_b1);
-        let mut acc_b1 = F128::ZERO;
-        for (rec, pub_i) in pubs.iter().enumerate() {
-            let pb = pub_i.to_bytes();
-            let er = eq_b1[rec];
-            let mut local = F128::ZERO;
-            for l in 0..6usize {
-                let mut word = u64::from_le_bytes(pb[120 + l * 8..128 + l * 8].try_into().unwrap());
-                while word != 0 {
-                    let b = word.trailing_zeros() as usize;
-                    local = local + self.w_b1_pub[l * 64 + b];
-                    word &= word - 1;
-                }
-            }
-            acc_b1 = acc_b1 + er * local;
-        }
-        if acc_b1 != self.v_pub_b1 {
-            return false;
-        }
-
-        // Check Block(0) (`pub[0..120]`)
-        let eq_bot = eq_f128(&self.r_bot);
-        let mut acc_bot = F128::ZERO;
-        for (rec, pub_i) in pubs.iter().enumerate() {
-            let pb = pub_i.to_bytes();
-            let er = eq_bot[rec];
-            let mut local = F128::ZERO;
-            for l in 0..15usize {
-                let mut word = u64::from_le_bytes(pb[l * 8..(l + 1) * 8].try_into().unwrap());
-                while word != 0 {
-                    let b = word.trailing_zeros() as usize;
-                    local = local + self.w_bot_pub[l * 64 + b];
-                    word &= word - 1;
-                }
-            }
-            acc_bot = acc_bot + er * local;
-        }
-        acc_bot == self.v_pub_bot
-    }
-}
-
-#[inline]
-fn gf128_to_f128(x: fluxe_keccak_gkr::F) -> F128 {
-    let b = x.to_le_bytes();
-    F128::new(
-        u64::from_le_bytes(b[0..8].try_into().unwrap()),
-        u64::from_le_bytes(b[8..16].try_into().unwrap()),
-    )
-}
+const L2_RING_VARS: usize = 5; // 16 z_s + 2 r_e = 18 <= 32
+const L2_LOCAL_VARS: usize = G_LANE_VARS + L2_RING_VARS; // 13
 
 /// Evaluates a degree-2 univariate polynomial given its 3 evaluations on `{0, 1, 2}` at `r`.
 /// Matches `fluxe_batch_statement::statement::eval_deg2_from_grid` bit-for-bit.
@@ -295,14 +175,15 @@ pub(crate) struct StageACircuitOutput {
     pub v_point_lsb: Vec<CircuitExt2>,
     pub v_eval: CircuitExt2,
     pub fast_bool: FastBoolCircuitOutput,
-    pub v_public_binding: VPublicBinding,
     pub pub_bindings: StageBPublicBindings,
 }
 
 struct A1LinearMapsCircuit {
     gu_pows: [CircuitExt2; RING_DEGREE],
     gp_pows: [CircuitExt2; RING_DEGREE],
+    gx_pows: [CircuitExt2; RING_DEGREE],
     gp_sum: CircuitExt2,
+    gx_sum: CircuitExt2,
     gu_mod: CircuitExt2,
     gp_mod: CircuitExt2,
     a0_at_gu: [[CircuitExt2; Z_S_RINGS]; MODULE_RANK],
@@ -314,29 +195,37 @@ struct A1LinearMapsCircuit {
 }
 
 impl A1LinearMapsCircuit {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tb: &mut TraceBuilder<'_>,
         wcrt: &WeightCrtTable,
         matrices: &PublicMatrices,
         gamma_u: CircuitExt2,
         gamma_p: CircuitExt2,
+        gamma_xor: CircuitExt2,
         eta_lin: CircuitExt2,
     ) -> Self {
         let one_c = CircuitExt2::one(tb);
         let zero_c = CircuitExt2::zero(tb);
         let mut gu_pows = [zero_c; RING_DEGREE];
         let mut gp_pows = [zero_c; RING_DEGREE];
+        let mut gx_pows = [zero_c; RING_DEGREE];
         let mut gu_p = one_c;
         let mut gp_p = one_c;
+        let mut gx_p = one_c;
         let mut gu_sum = zero_c;
         let mut gp_sum = zero_c;
+        let mut gx_sum = zero_c;
         for k in 0..RING_DEGREE {
             gu_pows[k] = gu_p;
             gp_pows[k] = gp_p;
+            gx_pows[k] = gx_p;
             gu_sum = CircuitExt2::add(tb, gu_sum, gu_p);
             gp_sum = CircuitExt2::add(tb, gp_sum, gp_p);
+            gx_sum = CircuitExt2::add(tb, gx_sum, gx_p);
             gu_p = CircuitExt2::mul(tb, gu_p, gamma_u);
             gp_p = CircuitExt2::mul(tb, gp_p, gamma_p);
+            gx_p = CircuitExt2::mul(tb, gx_p, gamma_xor);
         }
         let gu_mod = CircuitExt2::add(tb, gu_p, one_c);
         let gp_mod = CircuitExt2::add(tb, gp_p, one_c);
@@ -379,16 +268,36 @@ impl A1LinearMapsCircuit {
         }
 
         let off_u0 = tb.pub_const(F128::new(RANGE_U0_I.neg_bound as u64, 0));
-        let off_z0 = tb.pub_const(F128::new(RANGE_Z_0.neg_bound as u64, 0));
+        let off_z0 = tb.pub_const(F128::new((2 * RANGE_Q_0.neg_bound) as u64, 0)); // 32
         let const_u0_at_gu = CircuitExt2::mul_scalar(tb, gu_sum, off_u0);
         let const_z0_at_gu = CircuitExt2::mul_scalar(tb, gu_sum, off_z0);
         let const_z0_at_gp = CircuitExt2::mul_scalar(tb, gp_sum, off_z0);
-        let const_lin_defect = CircuitExt2::sub(tb, zero_c, eta_lin);
+
+        // Constant defects for linear checks:
+        // - eta^1: -1 (slot_valid == 1)
+        // - eta^2: -256 (C_255 check)
+        // - eta^{3+w} (w in 0..4): -3716 (seed_c_limbs[w] < p canonical check)
+        let eta2 = CircuitExt2::mul(tb, eta_lin, eta_lin);
+        let c256_w = tb.pub_const(F128::new(256, 0));
+        let t_256 = CircuitExt2::mul_scalar(tb, eta2, c256_w);
+        let mut defect_pos = CircuitExt2::add(tb, eta_lin, t_256);
+        let mut p_eta = CircuitExt2::mul(tb, eta2, eta_lin);
+        let mut sum_p_eta = p_eta;
+        for _ in 1..4usize {
+            p_eta = CircuitExt2::mul(tb, p_eta, eta_lin);
+            sum_p_eta = CircuitExt2::add(tb, sum_p_eta, p_eta);
+        }
+        let canon_max_w = tb.pub_const(F128::new(SEED_C_CANON_SUM_MAX, 0));
+        let t_canon = CircuitExt2::mul_scalar(tb, sum_p_eta, canon_max_w);
+        defect_pos = CircuitExt2::add(tb, defect_pos, t_canon);
+        let const_lin_defect = CircuitExt2::sub(tb, zero_c, defect_pos);
 
         Self {
             gu_pows,
             gp_pows,
+            gx_pows,
             gp_sum,
+            gx_sum,
             gu_mod,
             gp_mod,
             a0_at_gu,
@@ -461,7 +370,7 @@ fn absorb_session_public_bytes(
 }
 
 /// Complete Stage-B in-circuit verifier for the canonical Stage-A batch statement
-/// (`verify_batch_statement`, `t=24`, `K2=4`, `m_s=32`).
+/// (`verify_batch_statement`, `t = 24`, `K2 = 8`, `m_s = 16`, `nv_G = 17 + log2(N)`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_stage_a_statement_circuit(
     tb: &mut TraceBuilder<'_>,
@@ -477,7 +386,6 @@ pub(crate) fn verify_stage_a_statement_circuit(
     commit_v_words: &[WireId],
     commit_v_len: usize,
     proof_bytes: &[u8],
-    stmt_proof: &BatchStatementProof,
     pubs: &[PublicInputs],
 ) -> StageACircuitOutput {
     let (nv_g, nv_v) = batch_nv_gv(n_slots).expect("supported batch size");
@@ -491,309 +399,13 @@ pub(crate) fn verify_stage_a_statement_circuit(
     ks.absorb_padded_u64_wires(tb, commit_g_words, commit_g_len);
     ks.absorb_padded_u64_wires(tb, commit_v_words, commit_v_len);
 
-    // 1. A2: 12-layer `fluxe-keccak-gkr` (`ChainParams::FLUXE`) + S_H BinaryBatch + 3-Chunk Lift
-    let gkr_f128: Vec<F128> = stmt_proof.gkr_messages.iter().map(|&x| gf128_to_f128(x)).collect();
-    let chain_claims = {
-        let mut ch = AkitaSpongeGf128Circuit::new(ks, &gkr_f128);
-        let instance = ch.sample_gf128_vec(tb, log_n);
-        let claims =
-            verify_keccak_gkr_chain_circuit(tb, &mut ch, GkrChainParams::FLUXE, log_n, &instance);
-        assert_eq!(ch.cursor, gkr_f128.len(), "unread Keccak-GKR messages");
-        claims
-    };
-
-    let zero_f = tb.pub_const(F128::ZERO);
-
-    let eval_pub_slice_native =
-        |tb: &TraceBuilder<'_>, pt_wires: &[WireId], w_wires: &[WireId], byte_off: usize, lanes: usize| -> F128 {
-            if tb.mode == BuildMode::VerifierShape {
-                return F128::ZERO;
-            }
-            let pt: Vec<F128> = pt_wires.iter().map(|&w| tb.wires[w.0 as usize].val).collect();
-            let ws: Vec<F128> = w_wires.iter().map(|&w| tb.wires[w.0 as usize].val).collect();
-            let mut eq = vec![F128::ZERO; 1usize << pt.len()];
-            eq[0] = F128::ONE;
-            for (v, &c) in pt.iter().enumerate() {
-                let (lo, hi) = eq.split_at_mut(1usize << v);
-                for (l, h) in lo.iter_mut().zip(hi) {
-                    *h = *l * c;
-                    *l = *l + *h;
-                }
-            }
-            use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
-            pubs.par_iter()
-                .enumerate()
-                .map(|(rec, pub_i)| {
-                    let pb = pub_i.to_bytes();
-                    let er = eq[rec];
-                    let mut loc = F128::ZERO;
-                    for l in 0..lanes {
-                        let mut word = u64::from_le_bytes(
-                            pb[byte_off + l * 8..byte_off + (l + 1) * 8]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        while word != 0 {
-                            let b = word.trailing_zeros() as usize;
-                            loc = loc + ws[l * 64 + b];
-                            word &= word - 1;
-                        }
-                    }
-                    er * loc
-                })
-                .reduce(|| F128::ZERO, |a, b| a + b)
-        };
-
-    let mut r_b1_pub = Vec::new();
-    let mut w_b1_pub = Vec::new();
-    let mut v_pub_b1_val = F128::ZERO;
-    let mut r_bot_pub = Vec::new();
-    let mut w_bot_pub = Vec::new();
-    let mut v_pub_bot_val = F128::ZERO;
-
-    let mut claim_targets = Vec::with_capacity(2 + chain_claims.boundaries.len());
-    claim_targets.push(chain_claims.tops.value);
-
-    for sc in chain_claims
-        .boundaries
-        .iter()
-        .chain(std::iter::once(&chain_claims.bottoms))
-    {
-        let mut pub_contrib = zero_f;
-        for &(table, scale) in &sc.parts {
-            match table {
-                GkrTable::Block(0) => {
-                    let dom_lanes = [
-                        u64::from_le_bytes(*b"FLUXE-PQ"),
-                        u64::from_le_bytes(*b"-FS-V3\0\0"),
-                    ];
-                    let mut dom_w = zero_f;
-                    for l in 0..2usize {
-                        let mut word = dom_lanes[l];
-                        while word != 0 {
-                            let b = word.trailing_zeros() as usize;
-                            dom_w = tb.emit_f128_add(dom_w, sc.weights[l * 64 + b]);
-                            word &= word - 1;
-                        }
-                    }
-                    pub_contrib = tb.emit_f128_fma(scale, dom_w, pub_contrib);
-
-                    let scaled_ws: Vec<WireId> = sc.weights[2 * 64..17 * 64]
-                        .iter()
-                        .map(|&ww| tb.emit_f128_mul(scale, ww))
-                        .collect();
-                    let v_pub_val =
-                        eval_pub_slice_native(tb, &sc.record, &scaled_ws, 0, 15);
-                    r_bot_pub = sc.record.iter().map(|&w| tb.wires[w.0 as usize].val).collect();
-                    w_bot_pub = scaled_ws
-                        .iter()
-                        .map(|&w| tb.wires[w.0 as usize].val)
-                        .collect();
-                    v_pub_bot_val = v_pub_val;
-                    for &rw in &sc.record {
-                        let p = tb.pub_input(tb.wires[rw.0 as usize].val);
-                        tb.assert_eq_wires(rw, p);
-                    }
-                    for &sw in &scaled_ws {
-                        let p = tb.pub_input(tb.wires[sw.0 as usize].val);
-                        tb.assert_eq_wires(sw, p);
-                    }
-                    let vp_w = tb.pub_input(v_pub_val);
-                    pub_contrib = tb.emit_f128_add(pub_contrib, vp_w);
-                }
-                GkrTable::Block(1) => {
-                    let scaled_ws: Vec<WireId> = sc.weights[0..6 * 64]
-                        .iter()
-                        .map(|&ww| tb.emit_f128_mul(scale, ww))
-                        .collect();
-                    let v_pub_val =
-                        eval_pub_slice_native(tb, &sc.record, &scaled_ws, 120, 6);
-                    r_b1_pub = sc.record.iter().map(|&w| tb.wires[w.0 as usize].val).collect();
-                    w_b1_pub = scaled_ws
-                        .iter()
-                        .map(|&w| tb.wires[w.0 as usize].val)
-                        .collect();
-                    v_pub_b1_val = v_pub_val;
-                    for &rw in &sc.record {
-                        let p = tb.pub_input(tb.wires[rw.0 as usize].val);
-                        tb.assert_eq_wires(rw, p);
-                    }
-                    for &sw in &scaled_ws {
-                        let p = tb.pub_input(tb.wires[sw.0 as usize].val);
-                        tb.assert_eq_wires(sw, p);
-                    }
-                    let vp_w = tb.pub_input(v_pub_val);
-                    pub_contrib = tb.emit_f128_add(pub_contrib, vp_w);
-                }
-                GkrTable::Block(3) => {
-                    let mut pad_w = zero_f;
-                    for b in 0..5usize {
-                        pad_w = tb.emit_f128_add(pad_w, sc.weights[4 * 64 + b]);
-                    }
-                    pad_w = tb.emit_f128_add(pad_w, sc.weights[16 * 64 + 63]);
-                    pub_contrib = tb.emit_f128_fma(scale, pad_w, pub_contrib);
-                }
-                _ => {}
-            }
-        }
-        let target = tb.emit_f128_add(sc.value, pub_contrib);
-        claim_targets.push(target);
-    }
-
-    let sh_total_vars = SH_LOCAL_VARS + log_n;
-    assert_eq!(stmt_proof.binary_batch_rounds.len(), sh_total_vars);
-
-    let (r_h_lsb, v_h) = {
-        let mut ch = AkitaSpongeGf128Circuit::new(ks, &[]);
-        let alphas = ch.sample_gf128_vec(tb, claim_targets.len());
-        let mut running = zero_f;
-        for (&t, &a) in claim_targets.iter().zip(&alphas) {
-            running = tb.emit_f128_fma(a, t, running);
-        }
-        let mut pt = Vec::with_capacity(sh_total_vars);
-        for &[c0_g, c2_g] in &stmt_proof.binary_batch_rounds {
-            let c0 = tb.new_wire(gf128_to_f128(c0_g));
-            ch.observe_wire(tb, c0);
-            let c2 = tb.new_wire(gf128_to_f128(c2_g));
-            ch.observe_wire(tb, c2);
-            let r = ch.sample_gf128(tb);
-            let c1 = tb.emit_f128_add(running, c2);
-            let inner = tb.emit_f128_fma(r, c2, c1);
-            running = tb.emit_f128_fma(r, inner, c0);
-            pt.push(r);
-        }
-        let vh_w = tb.new_wire(gf128_to_f128(stmt_proof.v_h));
-        ch.observe_wire(tb, vh_w);
-
-        let (r_local, r_rec) = pt.split_at(SH_LOCAL_VARS);
-        let eq_bit = eq_table_f128_circuit(tb, &r_local[..6]);
-        let eq_word = eq_table_f128_circuit(tb, &r_local[6..]);
-
-        let mut total_w = zero_f;
-        {
-            let eq_rec = eq_eval_f128_circuit(tb, &chain_claims.tops.instance, r_rec);
-            let eq_piece = eq_table_f128_circuit(tb, &chain_claims.tops.piece);
-            let eq_lane = eq_table_f128_circuit(tb, &chain_claims.tops.lane);
-            let mut word_dot = zero_f;
-            for b in 0..64usize {
-                let xb = tb.pub_const(F128::new(1u64 << b, 0));
-                word_dot = tb.emit_f128_fma(eq_bit[b], xb, word_dot);
-            }
-            let mut top_sum = zero_f;
-            for c in 0..7usize {
-                let mut lane_acc = zero_f;
-                for l in 0..KECCAK_LANES {
-                    let w_idx = SLICE_KECCAK_CUTS_START * 4 + c * KECCAK_LANES + l;
-                    lane_acc = tb.emit_f128_fma(eq_lane[l], eq_word[w_idx], lane_acc);
-                }
-                top_sum = tb.emit_f128_fma(eq_piece[c], lane_acc, top_sum);
-            }
-            {
-                let mut lane_acc = zero_f;
-                for l in 0..4usize {
-                    let w_idx = SLICE_C_START * 4 + l;
-                    lane_acc = tb.emit_f128_fma(eq_lane[l], eq_word[w_idx], lane_acc);
-                }
-                top_sum = tb.emit_f128_fma(eq_piece[7], lane_acc, top_sum);
-            }
-            let local_dot = tb.emit_f128_mul(word_dot, top_sum);
-            let alpha_rec = tb.emit_f128_mul(alphas[0], eq_rec);
-            total_w = tb.emit_f128_fma(alpha_rec, local_dot, total_w);
-        }
-
-        for (idx, sc) in chain_claims
-            .boundaries
-            .iter()
-            .chain(std::iter::once(&chain_claims.bottoms))
-            .enumerate()
-        {
-            let eq_rec = eq_eval_f128_circuit(tb, &sc.record, r_rec);
-            let max_lanes = sc
-                .parts
-                .iter()
-                .map(|&(t, _)| match t {
-                    GkrTable::Block(0) => 0,
-                    GkrTable::Block(1) | GkrTable::Block(2) => KECCAK_RATE_LANES,
-                    GkrTable::Block(3) => 4,
-                    GkrTable::Cut(_) => KECCAK_LANES,
-                    _ => 0,
-                })
-                .max()
-                .unwrap_or(0);
-            let mut lane_dots = Vec::with_capacity(max_lanes);
-            for l in 0..max_lanes {
-                let mut acc = zero_f;
-                for b in 0..64usize {
-                    acc = tb.emit_f128_fma(sc.weights[l * 64 + b], eq_bit[b], acc);
-                }
-                lane_dots.push(acc);
-            }
-            let mut local_dot = zero_f;
-            for &(table, scale) in &sc.parts {
-                let mut part_acc = zero_f;
-                match table {
-                    GkrTable::Block(0) => {}
-                    GkrTable::Block(1) => {
-                        for l in 6..KECCAK_RATE_LANES {
-                            let w_idx = SLICE_H_U_START * 4 + (l - 6);
-                            part_acc = tb.emit_f128_fma(lane_dots[l], eq_word[w_idx], part_acc);
-                        }
-                    }
-                    GkrTable::Block(2) => {
-                        for l in 0..KECCAK_RATE_LANES {
-                            let w_idx = SLICE_H_U_START * 4 + 11 + l;
-                            part_acc = tb.emit_f128_fma(lane_dots[l], eq_word[w_idx], part_acc);
-                        }
-                    }
-                    GkrTable::Block(3) => {
-                        let mut b3 = zero_f;
-                        for l in 0..4usize {
-                            let w_idx = SLICE_H_FOLD_START * 4 + l;
-                            b3 = tb.emit_f128_fma(lane_dots[l], eq_word[w_idx], b3);
-                        }
-                        part_acc = tb.emit_f128_add(part_acc, b3);
-                    }
-                    GkrTable::Cut(c) => {
-                        for l in 0..KECCAK_LANES {
-                            let w_idx = SLICE_KECCAK_CUTS_START * 4 + c * KECCAK_LANES + l;
-                            part_acc = tb.emit_f128_fma(lane_dots[l], eq_word[w_idx], part_acc);
-                        }
-                    }
-                    _ => unreachable!("ChainParams::FLUXE has sampler_blocks == 0"),
-                }
-                local_dot = tb.emit_f128_fma(scale, part_acc, local_dot);
-            }
-            let alpha_rec = tb.emit_f128_mul(alphas[1 + idx], eq_rec);
-            total_w = tb.emit_f128_fma(alpha_rec, local_dot, total_w);
-        }
-
-        let lhs = tb.emit_f128_mul(total_w, vh_w);
-        tb.assert_eq_wires(lhs, running);
-        (pt, vh_w)
-    };
-
-    let lift_shape = LiftShape::for_fluxe_batch(n_slots).expect("lift shape");
-    ks.absorb_public_bytes(tb, &lift_shape.encode_bytes());
-    let coeff_pairs = ks.receive_ext2_group(tb, proof_bytes, COEFF_EXT2_LEN);
-    let c_prime_wires: [WireId; LIFT_COEFFICIENTS] = std::array::from_fn(|j| {
-        if j % 2 == 0 {
-            coeff_pairs[j / 2].c0
-        } else {
-            coeff_pairs[j / 2].c1
-        }
-    });
-    check_lift_coefficients_and_parity_circuit(tb, &c_prime_wires, v_h);
-    let lift_xi = ks.challenge_ext2(tb, 1)[0];
-    let lift_target_ext2 = eval_lift_poly_circuit(tb, &c_prime_wires, lift_xi);
-    tb.profile("1. A2 Keccak-GKR + S_H + Lift");
-
-    // 2. A1.1: 8-wave Poseidon2-GKR (`t = 24, rate = 20`)
+    // 1. 3-wave non-chained Poseidon2-Q64 GKR (`t = 24, rate = 20, cap = 4`)
     let sponge_sched = FoldSpongeSchedule::build(&pp.circuit.seed_32b, &pp.fold.seed_32b);
     let sponge_out =
         verify_fold_sponge_gkr_circuit(tb, ks, proof_bytes, &sponge_sched, pubs_opt, log_n);
-    tb.profile("2a. FoldSponge GKR");
+    tb.profile("1. FoldSponge 3-wave GKR");
 
-    // 2b. A1.2: SpendCcs + q2_eval + ProdTree
+    // 2. SpendCcs + q2_eval + Unified 4->1 Batched Product-Tree GKR
     let ccs_out = verify_ccs_and_q2_evals_circuit(
         tb,
         ks,
@@ -804,9 +416,9 @@ pub(crate) fn verify_stage_a_statement_circuit(
         pubs_opt,
         log_n,
     );
-    tb.profile("2b. SpendCcs + q2_eval");
+    tb.profile("2. SpendCcs + q2_eval + Batched ProdTree");
 
-    // 2c. A1.5: Native `digests` MLE Check
+    // 2c. Native `digests` MLE Check
     let r_dig_slot = ks.challenge_ext2(tb, log_n);
     let r_dig_idx = ks.challenge_ext2(tb, 7);
     let eq_dig_idx = build_eq_table_circuit(tb, &r_dig_idx);
@@ -819,7 +431,7 @@ pub(crate) fn verify_stage_a_statement_circuit(
     }
     let _ = bind_ext2_as_public(tb, v_dig_claim);
 
-    // 3. A1.3: `SC_A1`
+    // 3. `SC_A1`
     let zero_c = CircuitExt2::zero(tb);
     let one_c = CircuitExt2::one(tb);
     let two_c = CircuitExt2::from_const(tb, Fp64Ext2::from_base(2));
@@ -827,10 +439,11 @@ pub(crate) fn verify_stage_a_statement_circuit(
     let tau_a1 = ks.challenge_ext2(tb, log_n);
     let gamma_u = ks.challenge_ext2(tb, 1)[0];
     let gamma_p = ks.challenge_ext2(tb, 1)[0];
+    let gamma_xor = ks.challenge_ext2(tb, 1)[0];
     let rho_a1 = ks.challenge_ext2(tb, 1)[0];
     let eta_lin = ks.challenge_ext2(tb, 1)[0];
 
-    let maps = A1LinearMapsCircuit::new(tb, wcrt, matrices, gamma_u, gamma_p, eta_lin);
+    let maps = A1LinearMapsCircuit::new(tb, wcrt, matrices, gamma_u, gamma_p, gamma_xor, eta_lin);
 
     let mut running_a1 = zero_c;
     let mut r_slot_a1 = Vec::with_capacity(log_n);
@@ -842,71 +455,60 @@ pub(crate) fn verify_stage_a_statement_circuit(
         r_slot_a1.push(ch);
     }
 
-    let a1_term = ks.receive_ext2_group(tb, proof_bytes, 22);
+    let a1_term = ks.receive_ext2_group(tb, proof_bytes, 21);
     let rho2 = CircuitExt2::mul(tb, rho_a1, rho_a1);
     let rho3 = CircuitExt2::mul(tb, rho2, rho_a1);
     let rho4 = CircuitExt2::mul(tb, rho3, rho_a1);
     let rho5 = CircuitExt2::mul(tb, rho4, rho_a1);
-    let ext_256 = CircuitExt2::from_const(tb, Fp64Ext2::from_base(256));
     let ext_b2_sq = CircuitExt2::from_const(tb, Fp64Ext2::from_base(B2_SQ));
 
     let z0_gu = CircuitExt2::sub(tb, a1_term[4], maps.const_z0_at_gu);
     let z0_gp = CircuitExt2::sub(tb, a1_term[5], maps.const_z0_at_gp);
     let uh0 = {
         let s0 = CircuitExt2::add(tb, a1_term[0], maps.const_uh_lin[0]);
-        let q0 = CircuitExt2::mul(tb, maps.gu_mod, a1_term[12]);
-        let lhs0 = CircuitExt2::sub(tb, s0, q0);
+        let lhs0 = CircuitExt2::sub(tb, s0, a1_term[11]);
         let u0 = CircuitExt2::sub(tb, a1_term[2], maps.const_u0_at_gu);
-        let u_diff = CircuitExt2::sub(tb, a1_term[14], u0);
+        let u_diff = CircuitExt2::sub(tb, a1_term[13], u0);
         let rhs0 = CircuitExt2::mul(tb, u_diff, z0_gu);
         CircuitExt2::sub(tb, lhs0, rhs0)
     };
     let uh1 = {
         let s1 = CircuitExt2::add(tb, a1_term[1], maps.const_uh_lin[1]);
-        let q1 = CircuitExt2::mul(tb, maps.gu_mod, a1_term[13]);
-        let lhs1 = CircuitExt2::sub(tb, s1, q1);
+        let lhs1 = CircuitExt2::sub(tb, s1, a1_term[12]);
         let u1 = CircuitExt2::sub(tb, a1_term[3], maps.const_u0_at_gu);
-        let u_diff = CircuitExt2::sub(tb, a1_term[15], u1);
+        let u_diff = CircuitExt2::sub(tb, a1_term[14], u1);
         let rhs1 = CircuitExt2::mul(tb, u_diff, z0_gu);
         CircuitExt2::sub(tb, lhs1, rhs1)
     };
     let pz = {
-        let h_gz = CircuitExt2::mul(tb, a1_term[19], a1_term[21]);
-        let d = CircuitExt2::sub(tb, h_gz, a1_term[16]);
-        let p = CircuitExt2::mul(tb, a1_term[17], z0_gp);
+        let h_gz = CircuitExt2::mul(tb, a1_term[18], a1_term[20]);
+        let d = CircuitExt2::sub(tb, h_gz, a1_term[15]);
+        let p = CircuitExt2::mul(tb, a1_term[16], z0_gp);
         CircuitExt2::sub(tb, d, p)
     };
     let lin = {
-        let s = CircuitExt2::add(tb, a1_term[6], a1_term[18]);
+        let s = CircuitExt2::add(tb, a1_term[6], a1_term[17]);
         CircuitExt2::add(tb, s, maps.const_lin_defect)
     };
     let l2 = {
-        let s = CircuitExt2::add(tb, a1_term[20], a1_term[11]);
+        let s = CircuitExt2::add(tb, a1_term[19], a1_term[10]);
         CircuitExt2::sub(tb, s, ext_b2_sq)
     };
-    let fold255_eq = {
-        let f256 = CircuitExt2::mul(tb, ext_256, a1_term[9]);
-        let s_f256 = CircuitExt2::add(tb, a1_term[7], f256);
-        let p79 = CircuitExt2::mul(tb, a1_term[9], a1_term[7]);
-        let two_p79 = CircuitExt2::mul(tb, two_c, p79);
-        let c_sum = CircuitExt2::sub(tb, s_f256, two_p79);
-
-        let s_89 = CircuitExt2::add(tb, a1_term[8], a1_term[9]);
-        let p89 = CircuitExt2::mul(tb, a1_term[9], a1_term[8]);
-        let two_p89 = CircuitExt2::mul(tb, two_c, p89);
-        let c_255 = CircuitExt2::sub(tb, s_89, two_p89);
-
-        let two_csum = CircuitExt2::mul(tb, two_c, c_sum);
-        let s1 = CircuitExt2::add(tb, two_csum, c_255);
-        let s2 = CircuitExt2::add(tb, s1, a1_term[10]);
-        CircuitExt2::sub(tb, s2, ext_256)
+    let fold255_xor = {
+        // a1_term[7] - a1_term[8] - a1_term[9] * maps.gx_sum + 2 * a1_term[9] * a1_term[8]
+        let diff78 = CircuitExt2::sub(tb, a1_term[7], a1_term[8]);
+        let fgx = CircuitExt2::mul(tb, a1_term[9], maps.gx_sum);
+        let d1 = CircuitExt2::sub(tb, diff78, fgx);
+        let fs = CircuitExt2::mul(tb, a1_term[9], a1_term[8]);
+        let two_fs = CircuitExt2::add(tb, fs, fs);
+        CircuitExt2::add(tb, d1, two_fs)
     };
     let f_tot = {
         let r1 = CircuitExt2::mul(tb, rho_a1, uh1);
         let r2 = CircuitExt2::mul(tb, rho2, pz);
         let r3 = CircuitExt2::mul(tb, rho3, lin);
         let r4 = CircuitExt2::mul(tb, rho4, l2);
-        let r5 = CircuitExt2::mul(tb, rho5, fold255_eq);
+        let r5 = CircuitExt2::mul(tb, rho5, fold255_xor);
         let s01 = CircuitExt2::add(tb, uh0, r1);
         let s23 = CircuitExt2::add(tb, r2, r3);
         let s45 = CircuitExt2::add(tb, r4, r5);
@@ -918,21 +520,22 @@ pub(crate) fn verify_stage_a_statement_circuit(
     CircuitExt2::assert_eq(tb, lhs_a1, running_a1);
 
     // 3a. `fold_algebra`
-    let fold_alg_v_claims = verify_fold_algebra_circuit(
+    let fold_alg_out = verify_fold_algebra_circuit(
         tb,
         ks,
         proof_bytes,
         log_n,
         &r_slot_a1,
         gamma_p,
-        a1_term[19],
+        a1_term[18],
     );
 
-    // 3b. `SC_GZ` (`5` deg-2 `col` rounds + `log_n` deg-3 `slot` rounds)
+    // 3b. `SC_GZ` (`4` deg-2 `col` rounds for `Z_S_RINGS = 16` + `log_n` deg-3 `slot` rounds)
     let (r_col_gz, r_slot_gz, gz_g_claim, gz_zs_claim) = {
-        let mut running = a1_term[21];
-        let mut r_col = Vec::with_capacity(5);
-        for _round in 0..5usize {
+        let col_rounds = Z_S_RINGS.ilog2() as usize;
+        let mut running = a1_term[20];
+        let mut r_col = Vec::with_capacity(col_rounds);
+        for _round in 0..col_rounds {
             let msg = ks.receive_ext2_group(tb, proof_bytes, 2);
             let e1 = CircuitExt2::sub(tb, running, msg[0]);
             let ch = ks.challenge_ext2(tb, 1)[0];
@@ -944,9 +547,9 @@ pub(crate) fn verify_stage_a_statement_circuit(
         (r_col, r_slot, g_fin, z_fin)
     };
 
-    // 3c. `SC_L2` (`L2_LOCAL_VARS = 14` deg-2 rounds + `log_n` deg-3 rounds)
+    // 3c. `SC_L2` (`L2_LOCAL_VARS = 13` deg-2 rounds + `log_n` deg-3 rounds)
     let (r_lane_l2, r_ring_l2, r_slot_l2, l2_val_claim) = {
-        let mut running = a1_term[20];
+        let mut running = a1_term[19];
         let mut r_local = Vec::with_capacity(L2_LOCAL_VARS);
         for _round in 0..L2_LOCAL_VARS {
             let msg = ks.receive_ext2_group(tb, proof_bytes, 2);
@@ -965,45 +568,10 @@ pub(crate) fn verify_stage_a_statement_circuit(
             v_fin,
         )
     };
+    tb.profile("3. SC_A1 + FoldAlg + SC_GZ + SC_L2");
 
-    // 3d. `SC_PAR`
-    let tau_par = ks.challenge_ext2(tb, G_LANE_VARS + log_n);
-    let (r_lane_par, r_slot_par, par_term) = {
-        let vars = G_LANE_VARS + log_n;
-        let mut running = zero_c;
-        let mut r_pt = Vec::with_capacity(vars);
-        for _round in 0..vars {
-            let msg = ks.receive_ext2_group(tb, proof_bytes, 3);
-            let e1 = CircuitExt2::sub(tb, running, msg[0]);
-            let ch = ks.challenge_ext2(tb, 1)[0];
-            running = eval_deg3_from_grid_circuit(tb, &[msg[0], e1, msg[1], msg[2]], ch);
-            r_pt.push(ch);
-        }
-        let term = ks.receive_ext2_group(tb, proof_bytes, 4);
-        let xor_bit = |tb: &mut TraceBuilder<'_>, a: CircuitExt2, b: CircuitExt2| -> CircuitExt2 {
-            let s = CircuitExt2::add(tb, a, b);
-            let ab = CircuitExt2::mul(tb, a, b);
-            let two_ab = CircuitExt2::mul(tb, two_c, ab);
-            CircuitExt2::sub(tb, s, two_ab)
-        };
-        let x01 = xor_bit(tb, term[0], term[1]);
-        let x23 = xor_bit(tb, term[2], term[3]);
-        let s = CircuitExt2::add(tb, x01, x23);
-        let f = CircuitExt2::sub(tb, s, one_c);
-        let eq_p = eval_eq_circuit(tb, &tau_par, &r_pt);
-        let lhs = CircuitExt2::mul(tb, eq_p, f);
-        CircuitExt2::assert_eq(tb, lhs, running);
-        (
-            r_pt[0..G_LANE_VARS].to_vec(),
-            r_pt[G_LANE_VARS..vars].to_vec(),
-            [term[0], term[1], term[2], term[3]],
-        )
-    };
-    tb.profile("3. SC_A1 + SC_GZ + SC_L2 + SC_PAR");
-
-    // 4. A4: `FastBool` on `G` (`1,024` slices, `G_LOCAL_VARS = 18`)
+    // 4. `FastBool` on `G` (`512` slices, `G_LOCAL_VARS = 17`)
     let beta_fill = ks.challenge_ext2(tb, 1)[0];
-    let alpha_lift = ks.challenge_ext2(tb, 1)[0];
     let gamma_g_bind = ks.challenge_ext2(tb, 1)[0];
 
     let mut gp = one_c;
@@ -1011,27 +579,24 @@ pub(crate) fn verify_stage_a_statement_circuit(
         gp = CircuitExt2::mul(tb, gp, gamma_g_bind);
         gp
     };
-    let g_a1_scales: [CircuitExt2; 12] = std::array::from_fn(|_| next_gg(tb));
+    let g_a1_scales: [CircuitExt2; 11] = std::array::from_fn(|_| next_gg(tb));
     let g_gz_scale = next_gg(tb);
     let g_l2_scale = next_gg(tb);
-    let g_par_scales: [CircuitExt2; 4] = std::array::from_fn(|_| next_gg(tb));
     let g_sponge_scales: Vec<CircuitExt2> = (0..sponge_out.g_claims.len())
+        .map(|_| next_gg(tb))
+        .collect();
+    let g_fold_alg_scales: Vec<CircuitExt2> = (0..fold_alg_out.g_claims.len())
         .map(|_| next_gg(tb))
         .collect();
 
     let eq_col_gz = build_eq_table_circuit(tb, &r_col_gz);
     let eq_ring_l2 = build_eq_table_circuit(tb, &r_ring_l2);
     let eq_lane_l2 = build_eq_table_circuit(tb, &r_lane_l2);
-    let eq_lane_par = build_eq_table_circuit(tb, &r_lane_par);
 
     let gz_zs_raw_target = {
-        let mut sum_col = zero_c;
-        for col in 0..Z_S_RINGS {
-            sum_col = CircuitExt2::add(tb, sum_col, eq_col_gz[col]);
-        }
+        // `eq_col_gz` covers all 16 entries `0..Z_S_RINGS`, so `sum_{col=0..16} eq_col_gz[col] == 1` identically!
         let off_zs = tb.pub_const(F128::new(RANGE_Z_S.neg_bound as u64, 0));
-        let t0 = CircuitExt2::mul_scalar(tb, sum_col, off_zs);
-        let off = CircuitExt2::mul(tb, t0, maps.gp_sum);
+        let off = CircuitExt2::mul_scalar(tb, maps.gp_sum, off_zs);
         CircuitExt2::add(tb, gz_zs_claim, off)
     };
     let l2_raw_target = {
@@ -1051,8 +616,8 @@ pub(crate) fn verify_stage_a_statement_circuit(
         CircuitExt2::add(tb, l2_val_claim, off)
     };
 
-    let mut target_lin_g = CircuitExt2::mul(tb, alpha_lift, lift_target_ext2);
-    for k in 0..12usize {
+    let mut target_lin_g = zero_c;
+    for k in 0..11usize {
         let t = CircuitExt2::mul(tb, g_a1_scales[k], a1_term[k]);
         target_lin_g = CircuitExt2::add(tb, target_lin_g, t);
     }
@@ -1060,23 +625,23 @@ pub(crate) fn verify_stage_a_statement_circuit(
     let t_l2 = CircuitExt2::mul(tb, g_l2_scale, l2_raw_target);
     target_lin_g = CircuitExt2::add(tb, target_lin_g, t_gz);
     target_lin_g = CircuitExt2::add(tb, target_lin_g, t_l2);
-    for k in 0..4usize {
-        let t = CircuitExt2::mul(tb, g_par_scales[k], par_term[k]);
-        target_lin_g = CircuitExt2::add(tb, target_lin_g, t);
-    }
     for (gc, &sc) in sponge_out.g_claims.iter().zip(&g_sponge_scales) {
         let tgt = match gc {
-            SpongeGClaim::HFold { target, .. } | SpongeGClaim::U1Derived { target, .. } => *target,
+            SpongeGClaim::SeqSqueeze { target, .. } | SpongeGClaim::U1Derived { target, .. } => {
+                *target
+            }
         };
         let t = CircuitExt2::mul(tb, sc, tgt);
         target_lin_g = CircuitExt2::add(tb, target_lin_g, t);
     }
+    for (fc, &sc) in fold_alg_out.g_claims.iter().zip(&g_fold_alg_scales) {
+        let t = CircuitExt2::mul(tb, sc, fc.target);
+        target_lin_g = CircuitExt2::add(tb, target_lin_g, t);
+    }
 
-    let mut eta_pows = Vec::with_capacity(34);
-    let mut ep = one_c;
-    for _ in 0..34usize {
-        eta_pows.push(ep);
-        ep = CircuitExt2::mul(tb, ep, eta_lin);
+    let mut eta_pows = [one_c; 7];
+    for i in 1..7usize {
+        eta_pows[i] = CircuitExt2::mul(tb, eta_pows[i - 1], eta_lin);
     }
     let inv256_w = tb.pub_const(F128::new(fp64_pow_nat(256, FP64_MODULUS - 2), 0));
 
@@ -1088,7 +653,6 @@ pub(crate) fn verify_stage_a_statement_circuit(
         None,
         target_lin_g,
         |tb, r_g_lsb| {
-            let widths = lift_shape.widths();
             let r_local = &r_g_lsb[0..G_LOCAL_VARS];
             let r_slot = &r_g_lsb[G_LOCAL_VARS..nv_g];
             let r_lane = &r_local[0..G_LANE_VARS];
@@ -1099,57 +663,33 @@ pub(crate) fn verify_stage_a_statement_circuit(
 
             // 1. Filler indicator `P_F(r_local)`
             let fill_term = {
-                let mut sum_192_256 = zero_c;
-                for &e in &eq_lane[192..G_LANES] {
-                    sum_192_256 = CircuitExt2::add(tb, sum_192_256, e);
+                let mut sum_sf_fill = zero_c;
+                for &e in &eq_lane[LANE_SEED_C_CANON_END..G_LANES] {
+                    sum_sf_fill = CircuitExt2::add(tb, sum_sf_fill, e);
                 }
-                let mut sum_57_256 = zero_c;
-                for &e in &eq_lane[LANE_C255_SLACK_END..G_LANES] {
-                    sum_57_256 = CircuitExt2::add(tb, sum_57_256, e);
-                }
-                let t52 = CircuitExt2::mul(tb, eq_slice[52], sum_192_256);
-                let t_sf = CircuitExt2::mul(tb, eq_slice[SLICE_SLACK_FLAGS], sum_57_256);
-                let s1 = CircuitExt2::add(tb, t52, t_sf);
+                let t_sf = CircuitExt2::mul(tb, eq_slice[SLICE_SLACK_FLAGS], sum_sf_fill);
                 let mut s_fill = zero_c;
                 for &e in &eq_slice[SLICE_FILLER_START..G_SLICES] {
                     s_fill = CircuitExt2::add(tb, s_fill, e);
                 }
-                let fill_ind = CircuitExt2::add(tb, s1, s_fill);
+                let fill_ind = CircuitExt2::add(tb, t_sf, s_fill);
                 CircuitExt2::mul(tb, beta_fill, fill_ind)
             };
 
-            // 2. Masked 3-chunk lift extension
-            let lift_term = {
-                let mut sh_point_lsb = Vec::with_capacity(SH_LOCAL_VARS + log_n);
-                sh_point_lsb.extend_from_slice(&r_local[0..SH_LOCAL_VARS]);
-                sh_point_lsb.extend_from_slice(r_slot);
-                let upper_slice = &r_local[SH_LOCAL_VARS..G_LOCAL_VARS];
-                let lift_ext = eval_3chunk_lift_weight_masked_circuit(
-                    tb,
-                    widths,
-                    &r_h_lsb,
-                    lift_xi,
-                    &sh_point_lsb,
-                    upper_slice,
-                    |idx| (idx & 63) < SLICE_SH_END,
-                );
-                CircuitExt2::mul(tb, alpha_lift, lift_ext)
-            };
-
-            // 3. Shared lane inner products
+            // 2. Shared lane inner products
             let mut lane_dot_gu = zero_c;
             let mut lane_dot_gp = zero_c;
+            let mut lane_dot_gx = zero_c;
             let mut lane_dot_l2 = zero_c;
-            let mut lane_dot_par = zero_c;
             for l in 0..RING_DEGREE {
                 let t_gu = CircuitExt2::mul(tb, maps.gu_pows[l], eq_lane[l]);
                 lane_dot_gu = CircuitExt2::add(tb, lane_dot_gu, t_gu);
                 let t_gp = CircuitExt2::mul(tb, maps.gp_pows[l], eq_lane[l]);
                 lane_dot_gp = CircuitExt2::add(tb, lane_dot_gp, t_gp);
+                let t_gx = CircuitExt2::mul(tb, maps.gx_pows[l], eq_lane[l]);
+                lane_dot_gx = CircuitExt2::add(tb, lane_dot_gx, t_gx);
                 let t_l2 = CircuitExt2::mul(tb, eq_lane_l2[l], eq_lane[l]);
                 lane_dot_l2 = CircuitExt2::add(tb, lane_dot_l2, t_l2);
-                let t_par = CircuitExt2::mul(tb, eq_lane_par[l], eq_lane[l]);
-                lane_dot_par = CircuitExt2::add(tb, lane_dot_par, t_par);
             }
             let lane_dot_word_pow2: [CircuitExt2; 4] = std::array::from_fn(|w| {
                 let mut acc = zero_c;
@@ -1201,7 +741,7 @@ pub(crate) fn verify_stage_a_statement_circuit(
                 acc
             });
 
-            // 3b. `a1` batch (12 `G`-linear claims)
+            // 3a. `a1` batch (`11` `G`-linear claims)
             let loc_a1 = {
                 let mut gu_slice_acc = zero_c;
                 for col in 0..Z_S_RINGS {
@@ -1215,114 +755,95 @@ pub(crate) fn verify_stage_a_statement_circuit(
                     let t = CircuitExt2::mul(tb, g_a1_scales[row], re_slice_sum[row]);
                     gu_slice_acc = CircuitExt2::add(tb, gu_slice_acc, t);
                 }
-                let step_gamma_w = tb.pub_const(F128::new(QUANT_STEP_GAMMA, 0));
-                for row in 0..MODULE_RANK {
-                    let mut u_sum = zero_c;
-                    for plane in 0..45 {
-                        let wp = tb.pub_const(F128::new(1u64 << plane, 0));
-                        let t = CircuitExt2::mul_scalar(
-                            tb,
-                            eq_slice[SLICE_U_I_START + row * 45 + plane],
-                            wp,
-                        );
-                        u_sum = CircuitExt2::add(tb, u_sum, t);
-                    }
-                    let u_scaled = CircuitExt2::mul_scalar(tb, u_sum, step_gamma_w);
-                    let t = CircuitExt2::mul(tb, g_a1_scales[row], u_scaled);
-                    gu_slice_acc = CircuitExt2::sub(tb, gu_slice_acc, t);
-                }
                 for row in 0..MODULE_RANK {
                     let t = CircuitExt2::mul(tb, g_a1_scales[2 + row], u0_slice_sum[row]);
                     gu_slice_acc = CircuitExt2::add(tb, gu_slice_acc, t);
                 }
-                let mut z0_sum = zero_c;
-                for plane in 0..6 {
-                    let wp = tb.pub_const(F128::new(RANGE_Z_0.unsigned.bit_weight(plane), 0));
+                // `raw_z0 = 2 * raw_q0 + c_i`
+                let mut q0_sum = zero_c;
+                for plane in 0..5usize {
+                    let wp = tb.pub_const(F128::new(2 * RANGE_Q_0.unsigned.bit_weight(plane), 0));
                     let t =
-                        CircuitExt2::mul_scalar(tb, eq_slice[SLICE_Z_0_START + plane], wp);
-                    z0_sum = CircuitExt2::add(tb, z0_sum, t);
+                        CircuitExt2::mul_scalar(tb, eq_slice[SLICE_Q_0_START + plane], wp);
+                    q0_sum = CircuitExt2::add(tb, q0_sum, t);
                 }
-                let t_z0_gu = CircuitExt2::mul(tb, g_a1_scales[4], z0_sum);
+                let z0_slice_sum = CircuitExt2::add(tb, q0_sum, eq_slice[SLICE_C_START]);
+                let t_z0_gu = CircuitExt2::mul(tb, g_a1_scales[4], z0_slice_sum);
                 gu_slice_acc = CircuitExt2::add(tb, gu_slice_acc, t_z0_gu);
 
                 let term_gu = CircuitExt2::mul(tb, gu_slice_acc, lane_dot_gu);
-                let t_z0_gp_s = CircuitExt2::mul(tb, g_a1_scales[5], z0_sum);
+                let t_z0_gp_s = CircuitExt2::mul(tb, g_a1_scales[5], z0_slice_sum);
                 let term_gp = CircuitExt2::mul(tb, t_z0_gp_s, lane_dot_gp);
                 let mut acc = CircuitExt2::add(tb, term_gu, term_gp);
 
                 let g6 = g_a1_scales[6];
-                {
-                    let sv_e = CircuitExt2::mul(
-                        tb,
-                        eq_slice[SLICE_SLACK_FLAGS],
-                        eq_lane[LANE_SLOT_VALID],
-                    );
-                    let w1 = CircuitExt2::mul(tb, g6, eta_pows[1]);
-                    let t_sv = CircuitExt2::mul(tb, w1, sv_e);
-                    acc = CircuitExt2::add(tb, acc, t_sv);
-                }
-                let mut c_aring = [zero_c; 256];
-                for r in 0..H_U_ROWS {
-                    let w_r = CircuitExt2::mul(tb, g6, eta_pows[2 + r]);
-                    let slice_idx = SLICE_H_U_START + (r / 4);
-                    let word_idx = r % 4;
-                    let hu_e =
-                        CircuitExt2::mul(tb, eq_slice[slice_idx], lane_dot_word_pow2[word_idx]);
-                    let t_hu = CircuitExt2::mul(tb, w_r, hu_e);
-                    acc = CircuitExt2::add(tb, acc, t_hu);
+                let w_sv = CircuitExt2::mul(tb, g6, eta_pows[1]);
+                let w_c255 = CircuitExt2::mul(tb, g6, eta_pows[2]);
 
-                    for s in 0..H_U_CHUNKS {
-                        let b_idx = ((r * H_U_CHUNKS + s) * RING_DEGREE / RING_DEGREE)
-                            & ((A_RING_BASE_LEN / RING_DEGREE) - 1);
-                        let t_c = CircuitExt2::mul(tb, w_r, eq_slice[SLICE_U_I_START + s]);
-                        c_aring[b_idx] = CircuitExt2::add(tb, c_aring[b_idx], t_c);
-                    }
-                }
-                let aring_pub_cols: Vec<Vec<u64>> = (0..256usize)
-                    .map(|b| {
-                        matrices.a_ring_base[b * RING_DEGREE..(b + 1) * RING_DEGREE]
-                            .iter()
-                            .map(|c| c.to_canonical_u64())
-                            .collect()
-                    })
-                    .collect();
-                let d_aring =
-                    dot_public_matrix_with_ext2_slot_dot(tb, wcrt, &eq_lane, &aring_pub_cols);
-                let mut aring_total = zero_c;
-                for b in 0..256usize {
-                    let t = CircuitExt2::mul(tb, c_aring[b], d_aring[b]);
-                    aring_total = CircuitExt2::add(tb, aring_total, t);
-                }
-                acc = CircuitExt2::sub(tb, acc, aring_total);
-
+                // `SLICE_C_START` contributions: C_255 (`2 * sum_l eq_lane[l] + eq_lane[255] = 2 + eq_lane[255]`)
+                // and `c_at_gx` (`g_a1_scales[7] * lane_dot_gx`)
                 {
-                    let mut hf_acc = zero_c;
-                    for l in 0..4usize {
-                        let w_l = CircuitExt2::mul(tb, g6, eta_pows[30 + l]);
-                        let t = CircuitExt2::mul(tb, w_l, lane_dot_word_pow2[l]);
-                        hf_acc = CircuitExt2::add(tb, hf_acc, t);
-                    }
-                    let t_hf = CircuitExt2::mul(tb, eq_slice[SLICE_H_FOLD_START], hf_acc);
-                    acc = CircuitExt2::add(tb, acc, t_hf);
+                    let c255_lane = CircuitExt2::add(tb, two_c, eq_lane[255]);
+                    let t_c255 = CircuitExt2::mul(tb, w_c255, c255_lane);
+                    let t_cgx = CircuitExt2::mul(tb, g_a1_scales[7], lane_dot_gx);
+                    let s_c = CircuitExt2::add(tb, t_c255, t_cgx);
+                    let term_c = CircuitExt2::mul(tb, eq_slice[SLICE_C_START], s_c);
+                    acc = CircuitExt2::add(tb, acc, term_c);
                 }
 
-                {
-                    let t255 = CircuitExt2::mul(tb, g_a1_scales[8], eq_lane[255]);
-                    let s78 = CircuitExt2::add(tb, g_a1_scales[7], t255);
-                    let t_c = CircuitExt2::mul(tb, eq_slice[SLICE_C_START], s78);
-                    acc = CircuitExt2::add(tb, acc, t_c);
-                }
+                // `SLICE_SEED_C` contributions: canonical `seed_c < p` (`eta^{3+w}`) + `seed_at_gx` (`g_a1_scales[8]`)
+                // and `SLICE_SLACK_FLAGS` contributions (`slot_valid`, `c255_slack`, `seed_c_canon_slack`, `flip`, `l2_slack`)
+                let mut seed_lane_acc = CircuitExt2::mul(tb, g_a1_scales[8], lane_dot_gx);
+                let mut sf_lane_acc = CircuitExt2::mul(tb, w_sv, eq_lane[LANE_SLOT_VALID]);
 
+                // `c255_slack` on `SLICE_SLACK_FLAGS`
                 {
-                    let t_flip = CircuitExt2::mul(tb, g_a1_scales[9], eq_lane[LANE_FOLD255_FLIP]);
-                    let mut c255_lane = zero_c;
-                    for b in 0..9usize {
+                    let mut c255_sl = zero_c;
+                    for b in 0..RANGE_C255_SLACK.num_bits() {
                         let wp = tb.pub_const(F128::new(RANGE_C255_SLACK.bit_weight(b), 0));
                         let t =
                             CircuitExt2::mul_scalar(tb, eq_lane[LANE_C255_SLACK_START + b], wp);
-                        c255_lane = CircuitExt2::add(tb, c255_lane, t);
+                        c255_sl = CircuitExt2::add(tb, c255_sl, t);
                     }
-                    let t_c255 = CircuitExt2::mul(tb, g_a1_scales[10], c255_lane);
+                    let t_c255_sl = CircuitExt2::mul(tb, w_c255, c255_sl);
+                    sf_lane_acc = CircuitExt2::add(tb, sf_lane_acc, t_c255_sl);
+                }
+
+                // `seed_c` canonical checks (`w in 0..4`)
+                let c64_w = tb.pub_const(F128::new(64, 0));
+                for w in 0..4usize {
+                    let w_can = CircuitExt2::mul(tb, g6, eta_pows[3 + w]);
+                    let limb_base = w * 64;
+                    let mut lo_dot = zero_c;
+                    for b in 0..6usize {
+                        let wp = tb.pub_const(F128::new(1u64 << b, 0));
+                        let t = CircuitExt2::mul_scalar(tb, eq_lane[limb_base + b], wp);
+                        lo_dot = CircuitExt2::add(tb, lo_dot, t);
+                    }
+                    let mut hi_sum = zero_c;
+                    for b in 6..64usize {
+                        hi_sum = CircuitExt2::add(tb, hi_sum, eq_lane[limb_base + b]);
+                    }
+                    let hi_dot = CircuitExt2::mul_scalar(tb, hi_sum, c64_w);
+                    let limb_dot = CircuitExt2::add(tb, lo_dot, hi_dot);
+                    let t_limb = CircuitExt2::mul(tb, w_can, limb_dot);
+                    seed_lane_acc = CircuitExt2::add(tb, seed_lane_acc, t_limb);
+
+                    let slack_base = LANE_SEED_C_CANON_START + w * LANE_SEED_C_CANON_BITS;
+                    let mut sl_dot = zero_c;
+                    for b in 0..RANGE_SEED_C_CANON.num_bits() {
+                        let wp = tb.pub_const(F128::new(RANGE_SEED_C_CANON.bit_weight(b), 0));
+                        let t = CircuitExt2::mul_scalar(tb, eq_lane[slack_base + b], wp);
+                        sl_dot = CircuitExt2::add(tb, sl_dot, t);
+                    }
+                    let t_sl = CircuitExt2::mul(tb, w_can, sl_dot);
+                    sf_lane_acc = CircuitExt2::add(tb, sf_lane_acc, t_sl);
+                }
+
+                // `flip` and `l2_slack` on `SLICE_SLACK_FLAGS`
+                {
+                    let t_flip = CircuitExt2::mul(tb, g_a1_scales[9], eq_lane[LANE_FOLD255_FLIP]);
+                    sf_lane_acc = CircuitExt2::add(tb, sf_lane_acc, t_flip);
 
                     let mut l2_lane = zero_c;
                     for b in 0..45usize {
@@ -1330,18 +851,17 @@ pub(crate) fn verify_stage_a_statement_circuit(
                         let t = CircuitExt2::mul_scalar(tb, eq_lane[b], wp);
                         l2_lane = CircuitExt2::add(tb, l2_lane, t);
                     }
-                    let t_l2 = CircuitExt2::mul(tb, g_a1_scales[11], l2_lane);
-
-                    let s910 = CircuitExt2::add(tb, t_flip, t_c255);
-                    let s91011 = CircuitExt2::add(tb, s910, t_l2);
-                    let t_sf = CircuitExt2::mul(tb, eq_slice[SLICE_SLACK_FLAGS], s91011);
-                    acc = CircuitExt2::add(tb, acc, t_sf);
+                    let t_l2 = CircuitExt2::mul(tb, g_a1_scales[10], l2_lane);
+                    sf_lane_acc = CircuitExt2::add(tb, sf_lane_acc, t_l2);
                 }
 
-                acc
+                let term_seed = CircuitExt2::mul(tb, eq_slice[SLICE_SEED_C], seed_lane_acc);
+                let term_sf = CircuitExt2::mul(tb, eq_slice[SLICE_SLACK_FLAGS], sf_lane_acc);
+                let s_tail = CircuitExt2::add(tb, term_seed, term_sf);
+                CircuitExt2::add(tb, acc, s_tail)
             };
 
-            // 3c. `gz` batch
+            // 3b. `gz` batch (`Z_S_RINGS = 16`)
             let loc_gz = {
                 let mut acc = zero_c;
                 for col in 0..Z_S_RINGS {
@@ -1352,7 +872,7 @@ pub(crate) fn verify_stage_a_statement_circuit(
                 CircuitExt2::mul(tb, g_gz_scale, t1)
             };
 
-            // 3d. `l2` batch (`32 + 2 = 34` rings)
+            // 3c. `l2` batch (`16 + 2 = 18` rings)
             let loc_l2 = {
                 let mut acc = zero_c;
                 for col in 0..Z_S_RINGS {
@@ -1368,50 +888,52 @@ pub(crate) fn verify_stage_a_statement_circuit(
                 CircuitExt2::mul(tb, g_l2_scale, t1)
             };
 
-            // 3e. `par` batch
-            let loc_par = {
-                let t0 = CircuitExt2::mul(tb, g_par_scales[0], eq_slice[SLICE_Z_0_START]);
-                let t1 = CircuitExt2::mul(tb, g_par_scales[1], eq_slice[SLICE_Z_0_START + 5]);
-                let t2 = CircuitExt2::mul(tb, g_par_scales[2], eq_slice[SLICE_C_START]);
-                let s01 = CircuitExt2::add(tb, t0, t1);
-                let s012 = CircuitExt2::add(tb, s01, t2);
-                let main_p = CircuitExt2::mul(tb, s012, lane_dot_par);
-                let flip_e = CircuitExt2::mul(
-                    tb,
-                    eq_slice[SLICE_SLACK_FLAGS],
-                    eq_lane[LANE_FOLD255_FLIP],
-                );
-                let flip_t = CircuitExt2::mul(tb, g_par_scales[3], flip_e);
-                CircuitExt2::add(tb, main_p, flip_t)
-            };
-
             let eq_sa1 = eval_eq_circuit(tb, &r_slot_a1, r_slot);
             let eq_sgz = eval_eq_circuit(tb, &r_slot_gz, r_slot);
             let eq_sl2 = eval_eq_circuit(tb, &r_slot_l2, r_slot);
-            let eq_spar = eval_eq_circuit(tb, &r_slot_par, r_slot);
 
             let ba1 = CircuitExt2::mul(tb, eq_sa1, loc_a1);
             let bgz = CircuitExt2::mul(tb, eq_sgz, loc_gz);
             let bl2 = CircuitExt2::mul(tb, eq_sl2, loc_l2);
-            let bpar = CircuitExt2::mul(tb, eq_spar, loc_par);
 
             let s_b1 = CircuitExt2::add(tb, ba1, bgz);
-            let s_b2 = CircuitExt2::add(tb, bl2, bpar);
-            let mut bind_term = CircuitExt2::add(tb, s_b1, s_b2);
+            let mut bind_term = CircuitExt2::add(tb, s_b1, bl2);
 
+            // 3d. `FoldSponge` `G` claims (`SeqSqueeze` + `U1Derived`)
             for (gc, &sc) in sponge_out.g_claims.iter().zip(&g_sponge_scales) {
                 let (sp, loc_g) = match gc {
-                    SpongeGClaim::HFold {
+                    SpongeGClaim::SeqSqueeze {
                         slot_pt,
-                        word_weights,
+                        rho_limb_weights,
+                        seed_c_limb_weights,
                         ..
                     } => {
                         let mut acc = zero_c;
-                        for l in 0..4usize {
-                            let t = CircuitExt2::mul(tb, word_weights[l], lane_dot_word_pow2[l]);
-                            acc = CircuitExt2::add(tb, acc, t);
+                        for ds in 0..9usize {
+                            let mut sl_dot = zero_c;
+                            for w in 0..4usize {
+                                let t = CircuitExt2::mul(
+                                    tb,
+                                    rho_limb_weights[ds * 4 + w],
+                                    lane_dot_word_pow2[w],
+                                );
+                                sl_dot = CircuitExt2::add(tb, sl_dot, t);
+                            }
+                            let ts =
+                                CircuitExt2::mul(tb, eq_slice[SLICE_RHO_BITS_START + ds], sl_dot);
+                            acc = CircuitExt2::add(tb, acc, ts);
                         }
-                        (slot_pt, CircuitExt2::mul(tb, eq_slice[SLICE_H_FOLD_START], acc))
+                        let mut seed_dot = zero_c;
+                        for w in 0..4usize {
+                            let t = CircuitExt2::mul(
+                                tb,
+                                seed_c_limb_weights[w],
+                                lane_dot_word_pow2[w],
+                            );
+                            seed_dot = CircuitExt2::add(tb, seed_dot, t);
+                        }
+                        let t_seed = CircuitExt2::mul(tb, eq_slice[SLICE_SEED_C], seed_dot);
+                        (slot_pt, CircuitExt2::add(tb, acc, t_seed))
                     }
                     SpongeGClaim::U1Derived {
                         slot_pt, entries, ..
@@ -1436,8 +958,51 @@ pub(crate) fn verify_stage_a_statement_circuit(
                 bind_term = CircuitExt2::add(tb, bind_term, term);
             }
 
-            let fl = CircuitExt2::add(tb, fill_term, lift_term);
-            CircuitExt2::add(tb, fl, bind_term)
+            // 3e. `FoldAlgebra` `G` claims (`SC_FOLD_S64` `rho_bits` in `SLICE_RHO_BITS_START..+9`)
+            for (fc, &sc) in fold_alg_out.g_claims.iter().zip(&g_fold_alg_scales) {
+                let mut slice_dots = [zero_c; 9];
+                for k in 0..K_TOTAL_RHOS {
+                    let ek = fc.eq_k[k];
+                    for j in 0..SUBRING_DEGREE {
+                        let w = CircuitExt2::mul(tb, ek, fc.eq_j[j]);
+                        let pos = k * 192 + 3 * j;
+                        let ds0 = pos >> 8;
+                        let l0 = pos & 255;
+                        if l0 <= 253 {
+                            let e01 = CircuitExt2::add(tb, eq_lane[l0], eq_lane[l0 + 1]);
+                            let two_e2 = CircuitExt2::add(tb, eq_lane[l0 + 2], eq_lane[l0 + 2]);
+                            let e_trip = CircuitExt2::add(tb, e01, two_e2);
+                            let t = CircuitExt2::mul(tb, w, e_trip);
+                            slice_dots[ds0] = CircuitExt2::add(tb, slice_dots[ds0], t);
+                        } else {
+                            let two_w = CircuitExt2::add(tb, w, w);
+                            let weights_3 = [w, w, two_w];
+                            for (b, &wb) in weights_3.iter().enumerate() {
+                                let p = pos + b;
+                                let ds = p >> 8;
+                                let ln = p & 255;
+                                let t = CircuitExt2::mul(tb, wb, eq_lane[ln]);
+                                slice_dots[ds] = CircuitExt2::add(tb, slice_dots[ds], t);
+                            }
+                        }
+                    }
+                }
+                let mut loc_g = zero_c;
+                for ds in 0..9usize {
+                    let t = CircuitExt2::mul(
+                        tb,
+                        eq_slice[SLICE_RHO_BITS_START + ds],
+                        slice_dots[ds],
+                    );
+                    loc_g = CircuitExt2::add(tb, loc_g, t);
+                }
+                let eq_sp = eval_eq_circuit(tb, &fc.slot_pt, r_slot);
+                let sc_eq = CircuitExt2::mul(tb, sc, eq_sp);
+                let term = CircuitExt2::mul(tb, sc_eq, loc_g);
+                bind_term = CircuitExt2::add(tb, bind_term, term);
+            }
+
+            CircuitExt2::add(tb, fill_term, bind_term)
         },
     );
     tb.profile("4. FastBool + G bindings");
@@ -1454,59 +1019,20 @@ pub(crate) fn verify_stage_a_statement_circuit(
     let v_gz_scale = next_gv(tb);
     let v_dig_scale = next_gv(tb);
 
-    let mut all_v_claims: Vec<(CircuitExt2, SparseVClaim)> = Vec::with_capacity(
-        3 + sponge_out.v_claims.len() + ccs_out.v_claims.len() + fold_alg_v_claims.len(),
-    );
-
-    // 5.0: `a1` V claim
-    {
-        let mut entries = Vec::with_capacity(2_600);
-        for row in 0..MODULE_RANK {
-            let base = V_OFF_Q_USEHINT + row * RING_DEGREE;
-            for k in 0..RING_DEGREE {
-                entries.push((base + k, CircuitExt2::mul(tb, v_a1_scales[row], maps.gu_pows[k])));
-            }
-        }
-        for row in 0..MODULE_RANK {
-            let base = V_OFF_U_DERIVED + row * RING_DEGREE;
-            for k in 0..RING_DEGREE {
-                entries.push((
-                    base + k,
-                    CircuitExt2::mul(tb, v_a1_scales[2 + row], maps.gu_pows[k]),
-                ));
-            }
-        }
-        let s4_mod = CircuitExt2::mul(tb, v_a1_scales[4], maps.gp_mod);
-        for k in 0..RING_DEGREE {
-            let wy = CircuitExt2::mul(tb, v_a1_scales[4], maps.gp_pows[k]);
-            let wq = CircuitExt2::mul(tb, s4_mod, maps.gp_pows[k]);
-            let ws = CircuitExt2::mul(tb, v_a1_scales[5], maps.gp_pows[k]);
-            push_v_ext2_entry(tb, &mut entries, V_OFF_P_Y + 2 * k, wy);
-            push_v_ext2_entry(tb, &mut entries, V_OFF_Q_TRANSPORT + 2 * k, wq);
-            push_v_ext2_entry(tb, &mut entries, V_OFF_P_S + 2 * k, ws);
-        }
-        let gv6 = v_a1_scales[6];
-        let neg_gv6 = CircuitExt2::sub(tb, zero_c, gv6);
-        push_v_ext2_entry(tb, &mut entries, V_OFF_P_S, gv6);
-        push_v_ext2_entry(tb, &mut entries, V_OFF_V_FINAL, neg_gv6);
-        for l in 0..4usize {
-            let w_l = CircuitExt2::mul(tb, neg_gv6, eta_pows[30 + l]);
-            entries.push((V_OFF_H_FOLD + l, w_l));
-        }
-        let mut t_a1 = zero_c;
+    // 5.0: `a1` V claim target (evaluated in closed form via `eq_v_hi ⊗ eq_v_lo` below,
+    // saving ~5,900 `Fp64Ext2Mul` rows vs expanding all 3,072 cells!)
+    let t_a1 = {
+        let mut acc = zero_c;
         for k in 0..7usize {
-            let t = CircuitExt2::mul(tb, v_a1_scales[k], a1_term[12 + k]);
-            t_a1 = CircuitExt2::add(tb, t_a1, t);
+            let t = CircuitExt2::mul(tb, v_a1_scales[k], a1_term[11 + k]);
+            acc = CircuitExt2::add(tb, acc, t);
         }
-        all_v_claims.push((
-            one_c,
-            SparseVClaim {
-                slot_pt: r_slot_a1.clone(),
-                entries,
-                target: t_a1,
-            },
-        ));
-    }
+        acc
+    };
+
+    let mut all_v_claims: Vec<(CircuitExt2, SpongeVClaim)> = Vec::with_capacity(
+        2 + sponge_out.v_claims.len() + ccs_out.v_claims.len() + fold_alg_out.v_claims.len(),
+    );
 
     // 5.1: `gz` V claim (`V_OFF_EQ2_RING + 2 * col`)
     {
@@ -1516,11 +1042,11 @@ pub(crate) fn verify_stage_a_statement_circuit(
         }
         all_v_claims.push((
             v_gz_scale,
-            SparseVClaim {
+            SpongeVClaim::Sparse(SparseVClaim {
                 slot_pt: r_slot_gz,
                 entries,
                 target: gz_g_claim,
-            },
+            }),
         ));
     }
 
@@ -1530,27 +1056,34 @@ pub(crate) fn verify_stage_a_statement_circuit(
             (0..70usize).map(|k| (V_OFF_DIGESTS + k, eq_dig_idx[k])).collect();
         all_v_claims.push((
             v_dig_scale,
-            SparseVClaim {
+            SpongeVClaim::Sparse(SparseVClaim {
                 slot_pt: r_dig_slot,
                 entries,
                 target: v_dig_claim,
-            },
+            }),
         ));
     }
 
-    for claim in sponge_out
-        .v_claims
-        .into_iter()
-        .chain(ccs_out.v_claims.into_iter())
-        .chain(fold_alg_v_claims.into_iter())
-    {
+    for claim in sponge_out.v_claims {
         let sc = next_gv(tb);
         all_v_claims.push((sc, claim));
     }
+    for claim in ccs_out
+        .v_claims
+        .into_iter()
+        .chain(fold_alg_out.v_claims.into_iter())
+    {
+        let sc = next_gv(tb);
+        all_v_claims.push((sc, SpongeVClaim::Sparse(claim)));
+    }
 
-    let mut target_v = zero_c;
+    let mut target_v = t_a1;
     for (sc, cl) in &all_v_claims {
-        let t = CircuitExt2::mul(tb, *sc, cl.target);
+        let cl_target = match cl {
+            SpongeVClaim::Sparse(s) => s.target,
+            SpongeVClaim::Factored { target, .. } => *target,
+        };
+        let t = CircuitExt2::mul(tb, *sc, cl_target);
         target_v = CircuitExt2::add(tb, target_v, t);
     }
 
@@ -1570,22 +1103,162 @@ pub(crate) fn verify_stage_a_statement_circuit(
     let eq_v_hi = build_eq_table_circuit(tb, &v_local_pt[8..V_LOCAL_VARS]);
     let mut eq_v_cache: Vec<Option<CircuitExt2>> = vec![None; V_CELLS_PER_SLOT];
 
-    let mut w_v_at_pt = zero_c;
-    for (sc, cl) in &all_v_claims {
-        let mut dot = zero_c;
-        for &(cell, w) in &cl.entries {
-            let eq_c = match eq_v_cache[cell] {
-                Some(v) => v,
-                None => {
-                    let v = CircuitExt2::mul(tb, eq_v_hi[cell >> 8], eq_v_lo[cell & 255]);
-                    eq_v_cache[cell] = Some(v);
-                    v
-                }
-            };
-            let t = CircuitExt2::mul(tb, w, eq_c);
-            dot = CircuitExt2::add(tb, dot, t);
+    let get_eq_v = |tb: &mut TraceBuilder<'_>,
+                    cache: &mut [Option<CircuitExt2>],
+                    cell: usize|
+     -> CircuitExt2 {
+        match cache[cell] {
+            Some(v) => v,
+            None => {
+                let v = CircuitExt2::mul(tb, eq_v_hi[cell >> 8], eq_v_lo[cell & 255]);
+                cache[cell] = Some(v);
+                v
+            }
         }
-        let eq_s = eval_eq_circuit(tb, &cl.slot_pt, v_slot_pt);
+    };
+
+    // 5.0 closed-form `a1` `W_V(v_point)` contribution:
+    // Every `U_DERIVED`, `U_QUANT`, `Q_USEHINT`, `P_S`, `P_Y`, `Q_TRANSPORT` starts at `54 mod 256`!
+    let mut w_v_at_pt = {
+        const A1_MOD256: usize = 54;
+        debug_assert_eq!(V_OFF_U_DERIVED & 255, A1_MOD256);
+        debug_assert_eq!(V_OFF_U_QUANT & 255, A1_MOD256);
+        debug_assert_eq!(V_OFF_Q_USEHINT & 255, A1_MOD256);
+        debug_assert_eq!(V_OFF_P_S & 255, A1_MOD256);
+        debug_assert_eq!(V_OFF_P_Y & 255, A1_MOD256);
+        debug_assert_eq!(V_OFF_Q_TRANSPORT & 255, A1_MOD256);
+
+        let mut dot_gu_0 = zero_c;
+        for k in 0..(256 - A1_MOD256) {
+            let t = CircuitExt2::mul(tb, maps.gu_pows[k], eq_v_lo[A1_MOD256 + k]);
+            dot_gu_0 = CircuitExt2::add(tb, dot_gu_0, t);
+        }
+        let mut dot_gu_1 = zero_c;
+        for k in (256 - A1_MOD256)..RING_DEGREE {
+            let t = CircuitExt2::mul(tb, maps.gu_pows[k], eq_v_lo[k - (256 - A1_MOD256)]);
+            dot_gu_1 = CircuitExt2::add(tb, dot_gu_1, t);
+        }
+        let eval_gu_block = |tb: &mut TraceBuilder<'_>, base: usize| -> CircuitExt2 {
+            let hi = base >> 8;
+            let p0 = CircuitExt2::mul(tb, eq_v_hi[hi], dot_gu_0);
+            let p1 = CircuitExt2::mul(tb, eq_v_hi[hi + 1], dot_gu_1);
+            CircuitExt2::add(tb, p0, p1)
+        };
+
+        let mul_i_ext = |tb: &mut TraceBuilder<'_>, a: CircuitExt2| -> CircuitExt2 {
+            let two_c1 = tb.emit_add_sub(a.c1, a.c1, false);
+            CircuitExt2 {
+                c0: two_c1,
+                c1: a.c0,
+            }
+        };
+        let mut dot_gp_0 = zero_c;
+        let mut dot_gp_1 = zero_c;
+        let mut dot_gp_2 = zero_c;
+        for k in 0..RING_DEGREE {
+            let off = A1_MOD256 + 2 * k;
+            let lo = off & 255;
+            let e_i = mul_i_ext(tb, eq_v_lo[lo + 1]);
+            let e_pair = CircuitExt2::add(tb, eq_v_lo[lo], e_i);
+            let t = CircuitExt2::mul(tb, maps.gp_pows[k], e_pair);
+            match off >> 8 {
+                0 => dot_gp_0 = CircuitExt2::add(tb, dot_gp_0, t),
+                1 => dot_gp_1 = CircuitExt2::add(tb, dot_gp_1, t),
+                _ => dot_gp_2 = CircuitExt2::add(tb, dot_gp_2, t),
+            }
+        }
+        let eval_gp_block = |tb: &mut TraceBuilder<'_>, base: usize| -> CircuitExt2 {
+            let hi = base >> 8;
+            let p0 = CircuitExt2::mul(tb, eq_v_hi[hi], dot_gp_0);
+            let p1 = CircuitExt2::mul(tb, eq_v_hi[hi + 1], dot_gp_1);
+            let p2 = CircuitExt2::mul(tb, eq_v_hi[hi + 2], dot_gp_2);
+            let s01 = CircuitExt2::add(tb, p0, p1);
+            CircuitExt2::add(tb, s01, p2)
+        };
+
+        let step_gamma_w = tb.pub_const(F128::new(QUANT_STEP_GAMMA, 0));
+        let mut dot_a1 = zero_c;
+        for row in 0..MODULE_RANK {
+            let sc_q = CircuitExt2::mul(tb, v_a1_scales[row], maps.gu_mod);
+            let sc_u = CircuitExt2::mul_scalar(tb, v_a1_scales[row], step_gamma_w);
+            let b_q = eval_gu_block(tb, V_OFF_Q_USEHINT + row * RING_DEGREE);
+            let tq = CircuitExt2::mul(tb, sc_q, b_q);
+            let b_u = eval_gu_block(tb, V_OFF_U_QUANT + row * RING_DEGREE);
+            let tu = CircuitExt2::mul(tb, sc_u, b_u);
+            let b_d = eval_gu_block(tb, V_OFF_U_DERIVED + row * RING_DEGREE);
+            let td = CircuitExt2::mul(tb, v_a1_scales[2 + row], b_d);
+            let s0 = CircuitExt2::add(tb, tq, tu);
+            let s1 = CircuitExt2::add(tb, s0, td);
+            dot_a1 = CircuitExt2::add(tb, dot_a1, s1);
+        }
+        let s4_mod = CircuitExt2::mul(tb, v_a1_scales[4], maps.gp_mod);
+        let b_py = eval_gp_block(tb, V_OFF_P_Y);
+        let t_py = CircuitExt2::mul(tb, v_a1_scales[4], b_py);
+        let b_qt = eval_gp_block(tb, V_OFF_Q_TRANSPORT);
+        let t_qt = CircuitExt2::mul(tb, s4_mod, b_qt);
+        let b_ps = eval_gp_block(tb, V_OFF_P_S);
+        let t_ps = CircuitExt2::mul(tb, v_a1_scales[5], b_ps);
+        let s_p0 = CircuitExt2::add(tb, t_py, t_qt);
+        let s_p1 = CircuitExt2::add(tb, s_p0, t_ps);
+        dot_a1 = CircuitExt2::add(tb, dot_a1, s_p1);
+
+        let ps0_e = {
+            let e0 = get_eq_v(tb, &mut eq_v_cache, V_OFF_P_S);
+            let e1_raw = get_eq_v(tb, &mut eq_v_cache, V_OFF_P_S + 1);
+            let e1 = mul_i_ext(tb, e1_raw);
+            CircuitExt2::add(tb, e0, e1)
+        };
+        let vf_e = {
+            let e0 = get_eq_v(tb, &mut eq_v_cache, V_OFF_V_FINAL);
+            let e1_raw = get_eq_v(tb, &mut eq_v_cache, V_OFF_V_FINAL + 1);
+            let e1 = mul_i_ext(tb, e1_raw);
+            CircuitExt2::add(tb, e0, e1)
+        };
+        let diff_v6 = CircuitExt2::sub(tb, ps0_e, vf_e);
+        let t_v6 = CircuitExt2::mul(tb, v_a1_scales[6], diff_v6);
+        dot_a1 = CircuitExt2::add(tb, dot_a1, t_v6);
+
+        let eq_s = eval_eq_circuit(tb, &r_slot_a1, v_slot_pt);
+        CircuitExt2::mul(tb, eq_s, dot_a1)
+    };
+
+    for (sc, cl) in &all_v_claims {
+        let (slot_pt, dot) = match cl {
+            SpongeVClaim::Sparse(s) => {
+                let mut dot = zero_c;
+                for &(cell, w) in &s.entries {
+                    let eq_c = get_eq_v(tb, &mut eq_v_cache, cell);
+                    let t = CircuitExt2::mul(tb, w, eq_c);
+                    dot = CircuitExt2::add(tb, dot, t);
+                }
+                (&s.slot_pt, dot)
+            }
+            SpongeVClaim::Factored {
+                slot_pt,
+                lane_groups,
+                extra,
+                ..
+            } => {
+                let mut dot = zero_c;
+                for (lw, pairs) in lane_groups {
+                    let mut lane_dot = zero_c;
+                    for &(cell, ep) in pairs {
+                        let eq_c = get_eq_v(tb, &mut eq_v_cache, cell);
+                        let t = CircuitExt2::mul(tb, ep, eq_c);
+                        lane_dot = CircuitExt2::add(tb, lane_dot, t);
+                    }
+                    let lt = CircuitExt2::mul(tb, *lw, lane_dot);
+                    dot = CircuitExt2::add(tb, dot, lt);
+                }
+                for &(cell, w) in extra {
+                    let eq_c = get_eq_v(tb, &mut eq_v_cache, cell);
+                    let t = CircuitExt2::mul(tb, w, eq_c);
+                    dot = CircuitExt2::add(tb, dot, t);
+                }
+                (slot_pt, dot)
+            }
+        };
+        let eq_s = eval_eq_circuit(tb, slot_pt, v_slot_pt);
         let sc_eq_s = CircuitExt2::mul(tb, *sc, eq_s);
         let term = CircuitExt2::mul(tb, sc_eq_s, dot);
         w_v_at_pt = CircuitExt2::add(tb, w_v_at_pt, term);
@@ -1593,14 +1266,6 @@ pub(crate) fn verify_stage_a_statement_circuit(
     let lhs_v = CircuitExt2::mul(tb, w_v_at_pt, v_eval);
     CircuitExt2::assert_eq(tb, lhs_v, running_v);
 
-    let v_public_binding = VPublicBinding {
-        r_b1: r_b1_pub,
-        w_b1_pub,
-        v_pub_b1: v_pub_b1_val,
-        r_bot: r_bot_pub,
-        w_bot_pub,
-        v_pub_bot: v_pub_bot_val,
-    };
     let pub_bindings = StageBPublicBindings {
         sponge_pub_bindings: sponge_out.pub_bindings,
         ccs_fee_binding: ccs_out.fee_binding,
@@ -1612,7 +1277,6 @@ pub(crate) fn verify_stage_a_statement_circuit(
         v_point_lsb,
         v_eval,
         fast_bool,
-        v_public_binding,
         pub_bindings,
     }
 }
@@ -1690,7 +1354,7 @@ mod tests {
             .expect("native digests check");
         assert_eq!(p_open, v_open);
 
-        let build = |bytes: &[u8], sp: &BatchStatementProof, mode: BuildMode| {
+        let build = |bytes: &[u8], mode: BuildMode| {
             let mut tb = TraceBuilder::new_with_mode(&wcrt, mode);
             let d_pub_w = [
                 tb.pub_input(F128::new(
@@ -1737,7 +1401,6 @@ mod tests {
                 &cv_w,
                 commit_v.len(),
                 bytes,
-                sp,
                 &pubs,
             );
             ks.check_eof(bytes);
@@ -1747,30 +1410,24 @@ mod tests {
             let exp_v = CircuitExt2::from_public(&mut tb, jolt_to_ext2(v_open.v_eval));
             CircuitExt2::assert_eq(&mut tb, out.v_eval, exp_v);
             assert!(
-                out.v_public_binding.verify_against_pubs(&pubs),
-                "VPublicBinding must verify against pubs!"
-            );
-            assert!(
                 out.pub_bindings.verify_against_pubs(&pubs),
                 "StageBPublicBindings (sponge PubWords + CCS fee) must verify against pubs!"
             );
             tb.finish(n, Vec::new())
         };
 
-        let honest = build(&proof_bytes, &stmt_proof, BuildMode::Honest);
+        let honest = build(&proof_bytes, BuildMode::Honest);
         assert_eq!(honest.violations, 0);
         let prepared = PreparedStageB::compile(&tables, honest);
         eprintln!(
-            "[Stage-A COMPLETE Statement Circuit N=64 (Keccak-GKR + Lift + P2-GKR(t=24) + SC_A1/GZ/L2(r=34)/PAR + FastBool + SC_V)] \
-             dense_words={} ({:.2}M) dense_m={} f128_muls={} lift_evals={} blake3={} ternary64={} slot_dot={} keccaks={}",
+            "[Stage-A COMPLETE Statement Circuit N=64 (3-wave P2-GKR + Batched ProdTree + SC_A1/FoldAlg/GZ/L2 + FastBool + SC_V)] \
+             dense_words={} ({:.2}M) dense_m={} blake3={} ternary64={} ext2_mul={} keccaks={}",
             prepared.geometry.dense_words,
             prepared.geometry.dense_words as f64 / 1e6,
             prepared.geometry.dense_m,
-            prepared.trace.f128_tower_mul_rows.len(),
-            prepared.trace.f128_lift_eval_rows.len(),
             prepared.trace.blake3_rows.len(),
             prepared.trace.fast_bool_ternary64_rows.len(),
-            prepared.trace.slot_dot_rows.len(),
+            prepared.trace.ext2_mul_rows.len(),
             prepared.trace.keccak_rows.len(),
         );
         debug_check_wiring_values(&tables, &prepared);
@@ -1778,23 +1435,23 @@ mod tests {
         verify_cpu(&tables, &prepared, &bundle)
             .expect("honest Stage-A Statement Flock proof must verify");
 
-        // Fault injection 1: forged Keccak-GKR round -> MUST REJECT!
-        let mut bad_sp = stmt_proof.clone();
-        bad_sp.gkr_messages[10] += fluxe_keccak_gkr::F::ONE;
-        let bad_gkr = build(&proof_bytes, &bad_sp, BuildMode::Lenient);
-        assert!(bad_gkr.violations > 0, "forged Keccak-GKR must violate circuit");
-        let bad_gkr_prep = PreparedStageB::compile(&tables, bad_gkr);
-        let (bad_gkr_bundle, _) = prove_cpu(&tables, &bad_gkr_prep);
+        // Fault injection 1: forged 3-wave Poseidon2-GKR byte -> MUST REJECT!
+        let mut bad_p2_bytes = proof_bytes.clone();
+        bad_p2_bytes[64] ^= 1;
+        let bad_p2 = build(&bad_p2_bytes, BuildMode::Lenient);
+        assert!(bad_p2.violations > 0, "forged Poseidon2-GKR must violate circuit");
+        let bad_p2_prep = PreparedStageB::compile(&tables, bad_p2);
+        let (bad_p2_bundle, _) = prove_cpu(&tables, &bad_p2_prep);
         assert!(
-            verify_cpu(&tables, &prepared, &bad_gkr_bundle).is_err(),
-            "forged Keccak-GKR proof was accepted!"
+            verify_cpu(&tables, &prepared, &bad_p2_bundle).is_err(),
+            "forged Poseidon2-GKR proof was accepted!"
         );
 
         // Fault injection 2: forged SC_V final v_eval -> MUST REJECT!
         let mut bad_v_bytes = proof_bytes.clone();
         let last = bad_v_bytes.len() - 16;
         bad_v_bytes[last] ^= 1;
-        let bad_v = build(&bad_v_bytes, &stmt_proof, BuildMode::Lenient);
+        let bad_v = build(&bad_v_bytes, BuildMode::Lenient);
         assert!(bad_v.violations > 0, "forged SC_V v_eval must violate circuit");
         let bad_v_prep = PreparedStageB::compile(&tables, bad_v);
         let (bad_v_bundle, _) = prove_cpu(&tables, &bad_v_prep);
@@ -1815,20 +1472,17 @@ mod tests {
         use fluxe_batch_statement::config::{
             FluxeBaseField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
         };
-        use fluxe_keccak_gkr::F as Gf128;
-        use fluxe_keccak_gkr::chain::{ChainParams, ChainShape};
         use fluxe_stage_a_prover::StageAProver;
         use jolt_field::Zero;
 
         let n_slots = 65_536usize;
         let (nv_g, nv_v) = batch_nv_gv(n_slots).expect("batch_nv_gv(65536)");
-        assert_eq!((nv_g, nv_v), (34, 30));
-        let log_n = n_slots.ilog2() as usize;
+        assert_eq!((nv_g, nv_v), (33, 30));
 
         let tables = PqTables::new();
         let wcrt = WeightCrtTable::new();
         let prover = StageAProver::from_pinned_catalog(nv_g)
-            .expect("StageAProver::from_pinned_catalog(34)");
+            .expect("StageAProver::from_pinned_catalog(33)");
         let pp = ClientPublicParams::from_seed([0x77u8; 32]);
         let matrices = PublicMatrices::from_client_pp(&pp);
 
@@ -1836,7 +1490,7 @@ mod tests {
             PINNED_SCHEDULE_ARTIFACT_BYTES,
             ChunkedWitnessCfg::default_non_chunked(),
         )
-        .expect("pinned B3 catalog");
+        .expect("pinned catalog");
         let row = catalog
             .catalog()
             .rows()
@@ -1845,7 +1499,7 @@ mod tests {
                     && r.profiles().precommitteds[0].group.num_vars() == nv_g
                     && r.profiles().final_group.group.num_vars() == nv_v
             })
-            .expect("catalog must contain (34, 30) row");
+            .expect("catalog must contain (33, 30) row");
 
         let make_zero_commit = |prof: akita_params::GroupCommitPhaseParams| -> Vec<u8> {
             let n_coeffs = prof
@@ -1874,12 +1528,6 @@ mod tests {
             .serialize_with_mode(&mut selection_bytes, Compress::Yes)
             .expect("serialize OpeningScheduleSelection");
 
-        let gkr_shape = ChainShape::with_params(log_n, ChainParams::FLUXE).expect("ChainShape");
-        let stmt_proof = BatchStatementProof {
-            gkr_messages: vec![Gf128::ZERO; gkr_shape.proof_len()],
-            binary_batch_rounds: vec![[Gf128::ZERO; 2]; 14 + log_n],
-            v_h: Gf128::ZERO,
-        };
         let embedded_transcript = vec![0u8; 8 * 1024 * 1024];
         let d_pub = [0u8; 32];
         let session = build_session(n_slots, &d_pub);
@@ -1923,7 +1571,6 @@ mod tests {
             &cv_w,
             commit_v_bytes.len(),
             &embedded_transcript,
-            &stmt_proof,
             &pubs,
         );
 
@@ -1962,12 +1609,12 @@ mod tests {
 
         let g = &prepared.geometry;
         eprintln!(
-            "[N={n_slots} GEOMETRY] dense_words={} ({:.2}M) dense_m={} committed_words={} (<= 2^29={}) copy_cells={} ops={}",
+            "[N={n_slots} GEOMETRY] dense_words={} ({:.2}M) dense_m={} committed_words={} (<= 2^28={}) copy_cells={} ops={}",
             g.dense_words,
             g.dense_words as f64 / 1e6,
             g.dense_m,
             g.committed_words,
-            1usize << 29,
+            1usize << 28,
             g.copy_cells,
             g.operations,
         );
@@ -1984,12 +1631,13 @@ mod tests {
                 );
             }
         }
-        assert!(g.dense_m <= 36, "dense_m={} > 36 (dense_words={})", g.dense_m, g.dense_words);
         assert!(
-            g.committed_words <= (1usize << 29),
-            "committed_words={} > 2^29",
-            g.committed_words
+            g.dense_words < (1usize << 28),
+            "dense_words={} >= 2^28 ({})",
+            g.dense_words,
+            1usize << 28
         );
+        assert!(g.dense_m <= 35, "dense_m={} > 35 (dense_words={})", g.dense_m, g.dense_words);
 
         let json = g.to_json_pretty();
         let out_path =

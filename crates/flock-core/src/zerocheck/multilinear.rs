@@ -4471,6 +4471,7 @@ pub fn uni_skip_round23_msgs_sparse_streaming<S: crate::zerocheck::AbTileStream>
             debug_assert_eq!(b_tile.len(), tile_words * 16);
             let g_tile_start = word_start / 2;
             let g_live_end = (word_start + live_words).div_ceil(2);
+            #[allow(unused_variables)]
             let pe = word_start + live_words;
             let mut g = g_tile_start;
             while g < g_live_end {

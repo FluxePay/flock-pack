@@ -265,45 +265,93 @@ impl LeafSpecCircuit {
     }
 }
 
-fn verify_product_tree_circuit(
+fn verify_batched_product_trees_circuit(
     tb: &mut TraceBuilder<'_>,
     ks: &mut KeccakSpongeCircuit,
     proof_bytes: &[u8],
     log_n: usize,
-    leaves: &[LeafSpecCircuit],
-    r_slot_lsb: &[CircuitExt2],
-    mut claim: CircuitExt2,
+    trees: [(&[LeafSpecCircuit], &[CircuitExt2], CircuitExt2); 4],
     v_claims: &mut Vec<SparseVClaim>,
 ) {
-    let pad_l = leaves.len().next_power_of_two();
-    let log_l = pad_l.ilog2() as usize;
-    let mut pad_leaves = leaves.to_vec();
-    pad_leaves.resize(pad_l, LeafSpecCircuit::ConstOne);
+    const LOG_T: usize = 2;
+    const NUM_T: usize = 4;
+    const LOG_L: usize = 5;
+    const PAD_L: usize = 1 << LOG_L; // 32
+
+    let pad_leaves: [[LeafSpecCircuit; PAD_L]; NUM_T] = std::array::from_fn(|t| {
+        let src = trees[t].0;
+        assert!(src.len() <= PAD_L, "tree {t} len {} > {PAD_L}", src.len());
+        std::array::from_fn(|k| {
+            if k < src.len() {
+                src[k]
+            } else {
+                LeafSpecCircuit::ConstOne
+            }
+        })
+    });
+
+    let one_c = CircuitExt2::one(tb);
+    let zero_c = CircuitExt2::zero(tb);
+
+    let gamma_pt = ks.challenge_ext2(tb, 1)[0];
+    let mut g_pows = [one_c; NUM_T];
+    for t in 1..NUM_T {
+        g_pows[t] = CircuitExt2::mul(tb, g_pows[t - 1], gamma_pt);
+    }
+
+    let mut claim = zero_c;
+    for t in 0..NUM_T {
+        let term = CircuitExt2::mul(tb, g_pows[t], trees[t].2);
+        claim = CircuitExt2::add(tb, claim, term);
+    }
 
     let mut cur_idx_pt: Vec<CircuitExt2> = Vec::new();
-    let mut cur_slot_pt: Vec<CircuitExt2> = r_slot_lsb.to_vec();
+    let mut cur_t_pt: Vec<CircuitExt2> = Vec::new();
+    let mut cur_slot_pt: Vec<CircuitExt2> = Vec::new();
 
-    for lvl in (1..=log_l).rev() {
-        let cur_vars = log_l - lvl;
+    for lvl in (1..=LOG_L).rev() {
+        let cur_vars = LOG_L - lvl;
         let (pt_lsb, left_val, right_val) = verify_deg3_prod_sc_circuit(
             tb,
             ks,
             proof_bytes,
-            cur_vars + log_n,
+            cur_vars + LOG_T + log_n,
             claim,
             |tb, pt| {
-                let (idx_p, slot_p) = pt.split_at(cur_vars);
-                let ei = eval_eq_circuit(tb, &cur_idx_pt, idx_p);
-                let es = eval_eq_circuit(tb, &cur_slot_pt, slot_p);
-                CircuitExt2::mul(tb, ei, es)
+                if lvl == LOG_L {
+                    let (t_p, slot_p) = pt.split_at(LOG_T);
+                    let eq_t = build_eq_table_circuit(tb, t_p);
+                    // trees[0].1 and trees[1].1 share `r_i_reg2`
+                    let es0 = eval_eq_circuit(tb, trees[0].1, slot_p);
+                    let es2 = eval_eq_circuit(tb, trees[2].1, slot_p);
+                    let es3 = eval_eq_circuit(tb, trees[3].1, slot_p);
+                    let es_arr = [es0, es0, es2, es3];
+                    let mut acc = zero_c;
+                    for t in 0..NUM_T {
+                        let eg = CircuitExt2::mul(tb, eq_t[t], g_pows[t]);
+                        let term = CircuitExt2::mul(tb, eg, es_arr[t]);
+                        acc = CircuitExt2::add(tb, acc, term);
+                    }
+                    acc
+                } else {
+                    let (idx_p, rest) = pt.split_at(cur_vars);
+                    let (t_p, slot_p) = rest.split_at(LOG_T);
+                    let ei = eval_eq_circuit(tb, &cur_idx_pt, idx_p);
+                    let et = eval_eq_circuit(tb, &cur_t_pt, t_p);
+                    let es = eval_eq_circuit(tb, &cur_slot_pt, slot_p);
+                    let eit = CircuitExt2::mul(tb, ei, et);
+                    CircuitExt2::mul(tb, eit, es)
+                }
             },
         );
-        let (next_idx_hi, next_slot) = pt_lsb.split_at(cur_vars);
+        let (next_idx_hi, rest) = pt_lsb.split_at(cur_vars);
+        let (next_t, next_slot) = rest.split_at(LOG_T);
         let alpha = ks.challenge_ext2(tb, 1)[0];
         let mut next_idx = Vec::with_capacity(cur_vars + 1);
         next_idx.push(alpha);
         next_idx.extend_from_slice(next_idx_hi);
         cur_idx_pt = next_idx;
+        cur_t_pt = next_t.to_vec();
         cur_slot_pt = next_slot.to_vec();
         let diff = CircuitExt2::sub(tb, right_val, left_val);
         let scaled = CircuitExt2::mul(tb, alpha, diff);
@@ -311,40 +359,44 @@ fn verify_product_tree_circuit(
     }
 
     let eq_leaf = build_eq_table_circuit(tb, &cur_idx_pt);
+    let eq_t = build_eq_table_circuit(tb, &cur_t_pt);
     let mut has_quad = false;
     let mut lin_entries: Vec<(usize, CircuitExt2)> = Vec::new();
-    let mut const_part = CircuitExt2::zero(tb);
-    for (k, leaf) in pad_leaves.iter().enumerate() {
-        let wk = eq_leaf[k];
-        match *leaf {
-            LeafSpecCircuit::ConstOne => {
-                const_part = CircuitExt2::add(tb, const_part, wk);
-            }
-            LeafSpecCircuit::Linear {
-                v_cell,
-                coeff,
-                offset,
-            } => {
-                let wc = CircuitExt2::mul(tb, wk, coeff);
-                push_v_ext2_entry(tb, &mut lin_entries, v_cell, wc);
-                let wo = CircuitExt2::mul(tb, wk, offset);
-                const_part = CircuitExt2::add(tb, const_part, wo);
-            }
-            LeafSpecCircuit::QuadPair {
-                v_cell_a,
-                v_cell_b,
-                c_a,
-                c_b,
-                c_0,
-                ..
-            } => {
-                has_quad = true;
-                let wa = CircuitExt2::mul(tb, wk, c_a);
-                let wb = CircuitExt2::mul(tb, wk, c_b);
-                push_v_ext2_entry(tb, &mut lin_entries, v_cell_a, wa);
-                push_v_ext2_entry(tb, &mut lin_entries, v_cell_b, wb);
-                let w0 = CircuitExt2::mul(tb, wk, c_0);
-                const_part = CircuitExt2::add(tb, const_part, w0);
+    let mut const_part = zero_c;
+    for t in 0..NUM_T {
+        let wt = eq_t[t];
+        for (k, leaf) in pad_leaves[t].iter().enumerate() {
+            let wtk = CircuitExt2::mul(tb, wt, eq_leaf[k]);
+            match *leaf {
+                LeafSpecCircuit::ConstOne => {
+                    const_part = CircuitExt2::add(tb, const_part, wtk);
+                }
+                LeafSpecCircuit::Linear {
+                    v_cell,
+                    coeff,
+                    offset,
+                } => {
+                    let wc = CircuitExt2::mul(tb, wtk, coeff);
+                    push_v_ext2_entry(tb, &mut lin_entries, v_cell, wc);
+                    let wo = CircuitExt2::mul(tb, wtk, offset);
+                    const_part = CircuitExt2::add(tb, const_part, wo);
+                }
+                LeafSpecCircuit::QuadPair {
+                    v_cell_a,
+                    v_cell_b,
+                    c_a,
+                    c_b,
+                    c_0,
+                    ..
+                } => {
+                    has_quad = true;
+                    let wa = CircuitExt2::mul(tb, wtk, c_a);
+                    let wb = CircuitExt2::mul(tb, wtk, c_b);
+                    push_v_ext2_entry(tb, &mut lin_entries, v_cell_a, wa);
+                    push_v_ext2_entry(tb, &mut lin_entries, v_cell_b, wb);
+                    let w0 = CircuitExt2::mul(tb, wtk, c_0);
+                    const_part = CircuitExt2::add(tb, const_part, w0);
+                }
             }
         }
     }
@@ -370,45 +422,54 @@ fn verify_product_tree_circuit(
             tb,
             ks,
             proof_bytes,
-            log_l + log_n,
+            LOG_L + LOG_T + log_n,
             quad_claim,
             |tb, pt| {
-                let (k_p, s_p) = pt.split_at(log_l);
+                let (k_p, rest) = pt.split_at(LOG_L);
+                let (t_p, s_p) = rest.split_at(LOG_T);
                 let eq_k = build_eq_table_circuit(tb, k_p);
-                let mut k_dot = CircuitExt2::zero(tb);
-                for (k, leaf) in pad_leaves.iter().enumerate() {
-                    if let LeafSpecCircuit::QuadPair { c_ab, .. } = *leaf {
-                        let p0 = CircuitExt2::mul(tb, eq_k[k], eq_leaf[k]);
-                        let p1 = CircuitExt2::mul(tb, p0, c_ab);
-                        k_dot = CircuitExt2::add(tb, k_dot, p1);
+                let eq_tp = build_eq_table_circuit(tb, t_p);
+                let mut tk_dot = zero_c;
+                for t in 0..NUM_T {
+                    let wt = CircuitExt2::mul(tb, eq_tp[t], eq_t[t]);
+                    for (k, leaf) in pad_leaves[t].iter().enumerate() {
+                        if let LeafSpecCircuit::QuadPair { c_ab, .. } = *leaf {
+                            let pk = CircuitExt2::mul(tb, eq_k[k], eq_leaf[k]);
+                            let p0 = CircuitExt2::mul(tb, wt, pk);
+                            let p1 = CircuitExt2::mul(tb, p0, c_ab);
+                            tk_dot = CircuitExt2::add(tb, tk_dot, p1);
+                        }
                     }
                 }
                 let es = eval_eq_circuit(tb, &cur_slot_pt, s_p);
-                CircuitExt2::mul(tb, es, k_dot)
+                CircuitExt2::mul(tb, es, tk_dot)
             },
         );
-        let (qk_pt, q_slot_pt) = q_pt_lsb.split_at(log_l);
+        let (qk_pt, q_rest) = q_pt_lsb.split_at(LOG_L);
+        let (qt_pt, q_slot_pt) = q_rest.split_at(LOG_T);
         let eq_qk = build_eq_table_circuit(tb, qk_pt);
-        let mut va_entries = Vec::new();
-        let mut vb_entries = Vec::new();
-        for (k, leaf) in pad_leaves.iter().enumerate() {
-            if let LeafSpecCircuit::QuadPair {
-                v_cell_a, v_cell_b, ..
-            } = *leaf
-            {
-                push_v_ext2_entry(tb, &mut va_entries, v_cell_a, eq_qk[k]);
-                push_v_ext2_entry(tb, &mut vb_entries, v_cell_b, eq_qk[k]);
+        let eq_qt = build_eq_table_circuit(tb, qt_pt);
+        let gamma_ab = ks.challenge_ext2(tb, 1)[0];
+        let mut vab_entries = Vec::new();
+        for t in 0..NUM_T {
+            for (k, leaf) in pad_leaves[t].iter().enumerate() {
+                if let LeafSpecCircuit::QuadPair {
+                    v_cell_a, v_cell_b, ..
+                } = *leaf
+                {
+                    let w = CircuitExt2::mul(tb, eq_qt[t], eq_qk[k]);
+                    let gw = CircuitExt2::mul(tb, gamma_ab, w);
+                    push_v_ext2_entry(tb, &mut vab_entries, v_cell_a, w);
+                    push_v_ext2_entry(tb, &mut vab_entries, v_cell_b, gw);
+                }
             }
         }
+        let gb = CircuitExt2::mul(tb, gamma_ab, b_val);
+        let ab_target = CircuitExt2::add(tb, a_val, gb);
         v_claims.push(SparseVClaim {
             slot_pt: q_slot_pt.to_vec(),
-            entries: va_entries,
-            target: a_val,
-        });
-        v_claims.push(SparseVClaim {
-            slot_pt: q_slot_pt.to_vec(),
-            entries: vb_entries,
-            target: b_val,
+            entries: vab_entries,
+            target: ab_target,
         });
     }
 }
@@ -426,11 +487,33 @@ fn eval_spend_ccs_reg2_point_circuit(
     assert_eq!(r_c_pub_lsb.len(), 17);
     let zero_c = CircuitExt2::zero(tb);
     let eq_lo = build_eq_table_circuit(tb, &r_c_pub_lsb[0..6]); // 64
-    let eq_hi = build_eq_table_circuit(tb, &r_c_pub_lsb[6..17]); // 2,048
+    // Factor `eq_hi[0..2048] = eq_top[0..128] ⊗ eq_bot[0..16]` (`142` muls instead of `2,047`!)
+    // so Merkle accumulation factors by `eq_top` (`<= 3,584` muls) + `eq_bot` (`<= 3,360` muls)
+    // instead of `26,880` muls!
+    let eq_bot = build_eq_table_circuit(tb, &r_c_pub_lsb[6..10]); // 16
+    let eq_top = build_eq_table_circuit(tb, &r_c_pub_lsb[10..17]); // 128
+    let mut eq_hi_cache: Vec<Option<CircuitExt2>> = vec![None; 2048];
+    let get_eq_hi = |tb: &mut TraceBuilder<'_>,
+                     cache: &mut [Option<CircuitExt2>],
+                     hi: usize|
+     -> CircuitExt2 {
+        match cache[hi] {
+            Some(v) => v,
+            None => {
+                let v = CircuitExt2::mul(tb, eq_top[hi >> 4], eq_bot[hi & 15]);
+                cache[hi] = Some(v);
+                v
+            }
+        }
+    };
 
     // Helper: `eq_rcol[idx] = eq_hi[idx >> 6] * eq_lo[idx & 63]`
-    let eq_col = |tb: &mut TraceBuilder<'_>, idx: usize| -> CircuitExt2 {
-        CircuitExt2::mul(tb, eq_hi[idx >> 6], eq_lo[idx & 63])
+    let eq_col = |tb: &mut TraceBuilder<'_>,
+                  cache: &mut [Option<CircuitExt2>],
+                  idx: usize|
+     -> CircuitExt2 {
+        let eh = get_eq_hi(tb, cache, idx >> 6);
+        CircuitExt2::mul(tb, eh, eq_lo[idx & 63])
     };
 
     // Helper: `sum_{b=0}^{63} 2^b * eq_rcol[off + b]` for arbitrary `off` (splits across at most 2 `eq_hi` buckets!).
@@ -454,25 +537,36 @@ fn eval_spend_ccs_reg2_point_circuit(
     let (p2_h0, _) = precomp_pow2_shift(tb, 0);
     let (p2_h13, p2_t13) = precomp_pow2_shift(tb, 13);
     let (p2_h45, p2_t45) = precomp_pow2_shift(tb, 45);
-    let dot_pow2_64_at = |tb: &mut TraceBuilder<'_>, off: usize| -> CircuitExt2 {
+    let dot_pow2_64_at = |tb: &mut TraceBuilder<'_>,
+                          cache: &mut [Option<CircuitExt2>],
+                          off: usize|
+     -> CircuitExt2 {
         let s = off & 63;
         let hi = off >> 6;
         match s {
-            0 => CircuitExt2::mul(tb, eq_hi[hi], p2_h0),
+            0 => {
+                let eh = get_eq_hi(tb, cache, hi);
+                CircuitExt2::mul(tb, eh, p2_h0)
+            }
             13 => {
-                let a = CircuitExt2::mul(tb, eq_hi[hi], p2_h13);
-                let b = CircuitExt2::mul(tb, eq_hi[hi + 1], p2_t13);
+                let eh0 = get_eq_hi(tb, cache, hi);
+                let eh1 = get_eq_hi(tb, cache, hi + 1);
+                let a = CircuitExt2::mul(tb, eh0, p2_h13);
+                let b = CircuitExt2::mul(tb, eh1, p2_t13);
                 CircuitExt2::add(tb, a, b)
             }
             45 => {
-                let a = CircuitExt2::mul(tb, eq_hi[hi], p2_h45);
-                let b = CircuitExt2::mul(tb, eq_hi[hi + 1], p2_t45);
+                let eh0 = get_eq_hi(tb, cache, hi);
+                let eh1 = get_eq_hi(tb, cache, hi + 1);
+                let a = CircuitExt2::mul(tb, eh0, p2_h45);
+                let b = CircuitExt2::mul(tb, eh1, p2_t45);
                 CircuitExt2::add(tb, a, b)
             }
             _ => {
                 let mut acc = zero_c;
                 for b in 0..64 {
-                    let e = CircuitExt2::mul(tb, eq_hi[(off + b) >> 6], eq_lo[(off + b) & 63]);
+                    let eh = get_eq_hi(tb, cache, (off + b) >> 6);
+                    let e = CircuitExt2::mul(tb, eh, eq_lo[(off + b) & 63]);
                     let pw = tb.pub_const(F128::new(1u64 << b, 0));
                     let t = CircuitExt2::mul_scalar(tb, e, pw);
                     acc = CircuitExt2::add(tb, acc, t);
@@ -483,7 +577,10 @@ fn eval_spend_ccs_reg2_point_circuit(
     };
 
     // Helper: `dot_pow2_4` at `off` (`off % 4 == 0`, so never crosses a 64-element boundary!)
-    let dot_pow2_4_at = |tb: &mut TraceBuilder<'_>, off: usize| -> CircuitExt2 {
+    let dot_pow2_4_at = |tb: &mut TraceBuilder<'_>,
+                         cache: &mut [Option<CircuitExt2>],
+                         off: usize|
+     -> CircuitExt2 {
         debug_assert!((off & 63) <= 60);
         let s = off & 63;
         let t3 = CircuitExt2::add(tb, eq_lo[s + 3], eq_lo[s + 3]);
@@ -492,7 +589,8 @@ fn eval_spend_ccs_reg2_point_circuit(
         let t1 = CircuitExt2::add(tb, t2_2, eq_lo[s + 1]);
         let t1_2 = CircuitExt2::add(tb, t1, t1);
         let lo_sum = CircuitExt2::add(tb, t1_2, eq_lo[s]);
-        CircuitExt2::mul(tb, eq_hi[off >> 6], lo_sum)
+        let eh = get_eq_hi(tb, cache, off >> 6);
+        CircuitExt2::mul(tb, eh, lo_sum)
     };
 
     let mut a0 = zero_c;
@@ -528,11 +626,12 @@ fn eval_spend_ccs_reg2_point_circuit(
             for r in 0..HASH_FP_ELEMS {
                 let mut dot = zero_c;
                 for w in 0..14usize {
-                    let t = CircuitExt2::mul(tb, eq_hi[note_hi + w], t_note[r * 14 + w]);
+                    let eh = get_eq_hi(tb, &mut eq_hi_cache, note_hi + w);
+                    let t = CircuitExt2::mul(tb, eh, t_note[r * 14 + w]);
                     dot = CircuitExt2::add(tb, dot, t);
                 }
                 let val = if let Some(cm_off) = cm_off_opt {
-                    let cm_v = dot_pow2_64_at(tb, cm_off + r * 64);
+                    let cm_v = dot_pow2_64_at(tb, &mut eq_hi_cache, cm_off + r * 64);
                     CircuitExt2::sub(tb, dot, cm_v)
                 } else {
                     dot
@@ -571,8 +670,10 @@ fn eval_spend_ccs_reg2_point_circuit(
             for r in 0..HASH_FP_ELEMS {
                 let mut dot = zero_c;
                 for w in 0..4usize {
-                    let t0 = CircuitExt2::mul(tb, eq_hi[nk_hi + w], t_prf[r * 8 + w]);
-                    let t1 = CircuitExt2::mul(tb, eq_hi[rho_hi + w], t_prf[r * 8 + 4 + w]);
+                    let eh_nk = get_eq_hi(tb, &mut eq_hi_cache, nk_hi + w);
+                    let eh_rh = get_eq_hi(tb, &mut eq_hi_cache, rho_hi + w);
+                    let t0 = CircuitExt2::mul(tb, eh_nk, t_prf[r * 8 + w]);
+                    let t1 = CircuitExt2::mul(tb, eh_rh, t_prf[r * 8 + 4 + w]);
                     let s = CircuitExt2::add(tb, t0, t1);
                     dot = CircuitExt2::add(tb, dot, s);
                 }
@@ -618,9 +719,17 @@ fn eval_spend_ccs_reg2_point_circuit(
             t_lr[((si * 2 + is_r) * HASH_FP_ELEMS + r) * 15 + w]
         };
 
-        // Accumulate `S_cur[si][r][w]` and `S_sib[si][r][w]` over all `64` `(path, level)` pairs!
-        let mut sum_cur = [[[zero_c; 15]; HASH_FP_ELEMS]; 2];
-        let mut sum_sib = [[[zero_c; 15]; HASH_FP_ELEMS]; 2];
+        // Accumulate `acc_cur_0/1[si][s][r]` and `acc_sib_0/1[si][s][r]` using `eq_top` first
+        // (`<= 3,584` Ext2Muls), then contract active `(si, s)` with `eq_bot[(s + w) & 15]`
+        // (`<= 3,360` Ext2Muls) instead of `26,880` Ext2Muls!
+        let mut acc_cur_0 = [[[zero_c; HASH_FP_ELEMS]; 16]; 2];
+        let mut acc_cur_1 = [[[zero_c; HASH_FP_ELEMS]; 16]; 2];
+        let mut acc_sib_0 = [[[zero_c; HASH_FP_ELEMS]; 16]; 2];
+        let mut acc_sib_1 = [[[zero_c; HASH_FP_ELEMS]; 16]; 2];
+        let mut has_cur_0 = [[false; 16]; 2];
+        let mut has_cur_1 = [[false; 16]; 2];
+        let mut has_sib_0 = [[false; 16]; 2];
+        let mut has_sib_1 = [[false; 16]; 2];
         let mut row = 84usize;
         for path in 0..2usize {
             for level in 0..MERKLE_DEPTH {
@@ -634,25 +743,100 @@ fn eval_spend_ccs_reg2_point_circuit(
                 debug_assert_eq!(sib_off & 63, SHIFTS[sib_si]);
                 let cur_hi = cur_off >> 6;
                 let sib_hi = sib_off >> 6;
-                let d_val = eq_col(tb, dir_off);
+                let c_top = cur_hi >> 4;
+                let c_s = cur_hi & 15;
+                let s_top = sib_hi >> 4;
+                let s_s = sib_hi & 15;
+                let d_val = eq_col(tb, &mut eq_hi_cache, dir_off);
 
                 let mut rx_dir_sum = zero_c;
                 for r in 0..HASH_FP_ELEMS {
                     let e = eq_rx_reg2[row];
                     rx_dir_sum = CircuitExt2::add(tb, rx_dir_sum, e);
-                    let next_v = dot_pow2_64_at(tb, next_off + r * 64);
+                    let next_v = dot_pow2_64_at(tb, &mut eq_hi_cache, next_off + r * 64);
                     let t_next = CircuitExt2::mul(tb, e, next_v);
                     a2 = CircuitExt2::add(tb, a2, t_next);
-                    for w in 0..15usize {
-                        let tc = CircuitExt2::mul(tb, e, eq_hi[cur_hi + w]);
-                        sum_cur[cur_si][r][w] = CircuitExt2::add(tb, sum_cur[cur_si][r][w], tc);
-                        let ts = CircuitExt2::mul(tb, e, eq_hi[sib_hi + w]);
-                        sum_sib[sib_si][r][w] = CircuitExt2::add(tb, sum_sib[sib_si][r][w], ts);
+
+                    let tc0 = CircuitExt2::mul(tb, e, eq_top[c_top]);
+                    acc_cur_0[cur_si][c_s][r] = if has_cur_0[cur_si][c_s] {
+                        CircuitExt2::add(tb, acc_cur_0[cur_si][c_s][r], tc0)
+                    } else {
+                        tc0
+                    };
+                    if c_s >= 2 {
+                        let tc1 = CircuitExt2::mul(tb, e, eq_top[c_top + 1]);
+                        acc_cur_1[cur_si][c_s][r] = if has_cur_1[cur_si][c_s] {
+                            CircuitExt2::add(tb, acc_cur_1[cur_si][c_s][r], tc1)
+                        } else {
+                            tc1
+                        };
+                    }
+                    let ts0 = CircuitExt2::mul(tb, e, eq_top[s_top]);
+                    acc_sib_0[sib_si][s_s][r] = if has_sib_0[sib_si][s_s] {
+                        CircuitExt2::add(tb, acc_sib_0[sib_si][s_s][r], ts0)
+                    } else {
+                        ts0
+                    };
+                    if s_s >= 2 {
+                        let ts1 = CircuitExt2::mul(tb, e, eq_top[s_top + 1]);
+                        acc_sib_1[sib_si][s_s][r] = if has_sib_1[sib_si][s_s] {
+                            CircuitExt2::add(tb, acc_sib_1[sib_si][s_s][r], ts1)
+                        } else {
+                            ts1
+                        };
                     }
                     row += 1;
                 }
+                has_cur_0[cur_si][c_s] = true;
+                if c_s >= 2 {
+                    has_cur_1[cur_si][c_s] = true;
+                }
+                has_sib_0[sib_si][s_s] = true;
+                if s_s >= 2 {
+                    has_sib_1[sib_si][s_s] = true;
+                }
                 let t_dir = CircuitExt2::mul(tb, rx_dir_sum, d_val);
                 a0 = CircuitExt2::add(tb, a0, t_dir);
+            }
+        }
+        let mut sum_cur = [[[zero_c; 15]; HASH_FP_ELEMS]; 2];
+        let mut sum_sib = [[[zero_c; 15]; HASH_FP_ELEMS]; 2];
+        for si in 0..2usize {
+            for s in 0..16usize {
+                if has_cur_0[si][s] {
+                    for w in 0..15usize {
+                        if s + w < 16 {
+                            let eb = eq_bot[s + w];
+                            for r in 0..HASH_FP_ELEMS {
+                                let t = CircuitExt2::mul(tb, eb, acc_cur_0[si][s][r]);
+                                sum_cur[si][r][w] = CircuitExt2::add(tb, sum_cur[si][r][w], t);
+                            }
+                        } else if has_cur_1[si][s] {
+                            let eb = eq_bot[s + w - 16];
+                            for r in 0..HASH_FP_ELEMS {
+                                let t = CircuitExt2::mul(tb, eb, acc_cur_1[si][s][r]);
+                                sum_cur[si][r][w] = CircuitExt2::add(tb, sum_cur[si][r][w], t);
+                            }
+                        }
+                    }
+                }
+                if has_sib_0[si][s] {
+                    for w in 0..15usize {
+                        if s + w < 16 {
+                            let eb = eq_bot[s + w];
+                            for r in 0..HASH_FP_ELEMS {
+                                let t = CircuitExt2::mul(tb, eb, acc_sib_0[si][s][r]);
+                                sum_sib[si][r][w] = CircuitExt2::add(tb, sum_sib[si][r][w], t);
+                            }
+                        } else if has_sib_1[si][s] {
+                            let eb = eq_bot[s + w - 16];
+                            for r in 0..HASH_FP_ELEMS {
+                                let t = CircuitExt2::mul(tb, eb, acc_sib_1[si][s][r]);
+                                sum_sib[si][r][w] = CircuitExt2::add(tb, sum_sib[si][r][w], t);
+                            }
+                        }
+                    }
+                }
             }
         }
         // Final contraction of `sum_cur` and `sum_sib` against `T_L`, `T_R` (`1,680` Ext2Muls!):
@@ -682,7 +866,7 @@ fn eval_spend_ccs_reg2_point_circuit(
     // 5. Merkle root bit-packing (`14` rows: `980..994`)
     let mut row = 980usize;
     for r in 0..HASH_FP_ELEMS {
-        let v = dot_pow2_64_at(tb, layout::OFF_ROOT + r * 64);
+        let v = dot_pow2_64_at(tb, &mut eq_hi_cache, layout::OFF_ROOT + r * 64);
         let t = CircuitExt2::mul(tb, eq_rx_reg2[row], v);
         a2 = CircuitExt2::add(tb, a2, t);
         row += 1;
@@ -696,7 +880,8 @@ fn eval_spend_ccs_reg2_point_circuit(
             dot_fee = CircuitExt2::add(tb, dot_fee, t);
             row += 1;
         }
-        let t_fee = CircuitExt2::mul(tb, eq_hi[layout::OFF_FEE >> 6], dot_fee);
+        let eh_fee = get_eq_hi(tb, &mut eq_hi_cache, layout::OFF_FEE >> 6);
+        let t_fee = CircuitExt2::mul(tb, eh_fee, dot_fee);
         a2 = CircuitExt2::add(tb, a2, t_fee);
     }
 
@@ -706,18 +891,18 @@ fn eval_spend_ccs_reg2_point_circuit(
     let thirty_two_w = tb.pub_const(F128::new(32, 0));
     for k in 0..16usize {
         let mut lhs = {
-            let n0 = dot_pow2_4_at(tb, layout::OFF_IN_NOTE0 + k * 4);
-            let n1 = dot_pow2_4_at(tb, layout::OFF_IN_NOTE1 + k * 4);
-            let sl = dot_pow2_4_at(tb, layout::OFF_SUM_LIMB + k * 4);
+            let n0 = dot_pow2_4_at(tb, &mut eq_hi_cache, layout::OFF_IN_NOTE0 + k * 4);
+            let n1 = dot_pow2_4_at(tb, &mut eq_hi_cache, layout::OFF_IN_NOTE1 + k * 4);
+            let sl = dot_pow2_4_at(tb, &mut eq_hi_cache, layout::OFF_SUM_LIMB + k * 4);
             let s = CircuitExt2::add(tb, n0, n1);
             CircuitExt2::sub(tb, s, sl)
         };
         if k > 0 {
-            let ci = eq_col(tb, layout::OFF_CARRY_IN + (k - 1));
+            let ci = eq_col(tb, &mut eq_hi_cache, layout::OFF_CARRY_IN + (k - 1));
             lhs = CircuitExt2::add(tb, lhs, ci);
         }
         if k < 15 {
-            let ci = eq_col(tb, layout::OFF_CARRY_IN + k);
+            let ci = eq_col(tb, &mut eq_hi_cache, layout::OFF_CARRY_IN + k);
             let s16 = CircuitExt2::mul_scalar(tb, ci, sixteen_w);
             lhs = CircuitExt2::sub(tb, lhs, s16);
         }
@@ -726,8 +911,8 @@ fn eval_spend_ccs_reg2_point_circuit(
         row += 1;
 
         if k < 15 {
-            let c0 = eq_col(tb, layout::OFF_CARRY_OUT + 2 * k);
-            let c1 = eq_col(tb, layout::OFF_CARRY_OUT + 2 * k + 1);
+            let c0 = eq_col(tb, &mut eq_hi_cache, layout::OFF_CARRY_OUT + 2 * k);
+            let c1 = eq_col(tb, &mut eq_hi_cache, layout::OFF_CARRY_OUT + 2 * k + 1);
             let t0 = CircuitExt2::mul(tb, eq_rx_reg2[row], c0);
             let t1 = CircuitExt2::mul(tb, eq_rx_reg2[row], c1);
             a0 = CircuitExt2::add(tb, a0, t0);
@@ -736,24 +921,24 @@ fn eval_spend_ccs_reg2_point_circuit(
         }
 
         let mut rhs = {
-            let o0 = dot_pow2_4_at(tb, layout::OFF_OUT_NOTE0 + k * 4);
-            let o1 = dot_pow2_4_at(tb, layout::OFF_OUT_NOTE1 + k * 4);
-            let fe = dot_pow2_4_at(tb, layout::OFF_FEE + k * 4);
-            let sl = dot_pow2_4_at(tb, layout::OFF_SUM_LIMB + k * 4);
+            let o0 = dot_pow2_4_at(tb, &mut eq_hi_cache, layout::OFF_OUT_NOTE0 + k * 4);
+            let o1 = dot_pow2_4_at(tb, &mut eq_hi_cache, layout::OFF_OUT_NOTE1 + k * 4);
+            let fe = dot_pow2_4_at(tb, &mut eq_hi_cache, layout::OFF_FEE + k * 4);
+            let sl = dot_pow2_4_at(tb, &mut eq_hi_cache, layout::OFF_SUM_LIMB + k * 4);
             let s0 = CircuitExt2::add(tb, o0, o1);
             let s1 = CircuitExt2::add(tb, s0, fe);
             CircuitExt2::sub(tb, s1, sl)
         };
         if k > 0 {
-            let co0 = eq_col(tb, layout::OFF_CARRY_OUT + 2 * (k - 1));
-            let co1 = eq_col(tb, layout::OFF_CARRY_OUT + 2 * (k - 1) + 1);
+            let co0 = eq_col(tb, &mut eq_hi_cache, layout::OFF_CARRY_OUT + 2 * (k - 1));
+            let co1 = eq_col(tb, &mut eq_hi_cache, layout::OFF_CARRY_OUT + 2 * (k - 1) + 1);
             let t2 = CircuitExt2::mul_scalar(tb, co1, two_w);
             let s = CircuitExt2::add(tb, co0, t2);
             rhs = CircuitExt2::add(tb, rhs, s);
         }
         if k < 15 {
-            let co0 = eq_col(tb, layout::OFF_CARRY_OUT + 2 * k);
-            let co1 = eq_col(tb, layout::OFF_CARRY_OUT + 2 * k + 1);
+            let co0 = eq_col(tb, &mut eq_hi_cache, layout::OFF_CARRY_OUT + 2 * k);
+            let co1 = eq_col(tb, &mut eq_hi_cache, layout::OFF_CARRY_OUT + 2 * k + 1);
             let t16 = CircuitExt2::mul_scalar(tb, co0, sixteen_w);
             let t32 = CircuitExt2::mul_scalar(tb, co1, thirty_two_w);
             let s = CircuitExt2::add(tb, t16, t32);
@@ -766,13 +951,15 @@ fn eval_spend_ccs_reg2_point_circuit(
 
     // 8. Asset-id equality (`192` rows: `1105..1297`, all `0 mod 64`!)
     let hi_in0 = (layout::OFF_IN_NOTE0 + 64) >> 6;
+    let eh_in0 = get_eq_hi(tb, &mut eq_hi_cache, hi_in0);
     for other_off in [
         layout::OFF_IN_NOTE1 + 64,
         layout::OFF_OUT_NOTE0 + 64,
         layout::OFF_OUT_NOTE1 + 64,
     ] {
         debug_assert_eq!(other_off & 63, 0);
-        let hi_diff = CircuitExt2::sub(tb, eq_hi[hi_in0], eq_hi[other_off >> 6]);
+        let eh_other = get_eq_hi(tb, &mut eq_hi_cache, other_off >> 6);
+        let hi_diff = CircuitExt2::sub(tb, eh_in0, eh_other);
         let mut dot = zero_c;
         for b in 0..64usize {
             let t = CircuitExt2::mul(tb, eq_rx_reg2[row], eq_lo[b]);
@@ -786,25 +973,162 @@ fn eval_spend_ccs_reg2_point_circuit(
     (a0, a1, a2)
 }
 
-/// Recursive Karatsuba polynomial multiplication over `CircuitExt2` (cutoff `n <= 16`).
+/// Recursive Toom-4 (`n >= 64`) + Karatsuba (`n <= 16` down to `n == 1`) polynomial multiplication
+/// over `CircuitExt2`: cuts `n = 256` from `20,736` Ext2Muls (`3.32M` words) to `3,969` Ext2Muls +
+/// `3,784` Mul2s (`1.23M` words)!
 fn karatsuba_poly_mul_circuit(
     tb: &mut TraceBuilder<'_>,
     a: &[CircuitExt2],
     b: &[CircuitExt2],
 ) -> Vec<CircuitExt2> {
+    use crate::sponge_circuit::fp64_pow_nat;
     let n = a.len();
     debug_assert_eq!(b.len(), n);
-    let zero_c = CircuitExt2::zero(tb);
-    let mut out = vec![zero_c; 2 * n - 1];
-    if n <= 16 {
-        for i in 0..n {
-            for j in 0..n {
-                let p = CircuitExt2::mul(tb, a[i], b[j]);
-                out[i + j] = CircuitExt2::add(tb, out[i + j], p);
+    if n == 1 {
+        return vec![CircuitExt2::mul(tb, a[0], b[0])];
+    }
+    if n >= 64 && n % 4 == 0 {
+        let m = n / 4;
+        let (a0, a1, a2, a3) = (&a[0..m], &a[m..2 * m], &a[2 * m..3 * m], &a[3 * m..4 * m]);
+        let (b0, b1, b2, b3) = (&b[0..m], &b[m..2 * m], &b[2 * m..3 * m], &b[3 * m..4 * m]);
+
+        let eval_pts = |tb: &mut TraceBuilder<'_>,
+                        c0: &[CircuitExt2],
+                        c1: &[CircuitExt2],
+                        c2: &[CircuitExt2],
+                        c3: &[CircuitExt2]|
+         -> [Vec<CircuitExt2>; 5] {
+            let mut p1 = Vec::with_capacity(m);
+            let mut pm1 = Vec::with_capacity(m);
+            let mut p2 = Vec::with_capacity(m);
+            let mut pm2 = Vec::with_capacity(m);
+            let mut p3 = Vec::with_capacity(m);
+            for i in 0..m {
+                let p02 = CircuitExt2::add(tb, c0[i], c2[i]);
+                let p13 = CircuitExt2::add(tb, c1[i], c3[i]);
+                p1.push(CircuitExt2::add(tb, p02, p13));
+                pm1.push(CircuitExt2::sub(tb, p02, p13));
+
+                let c2_2 = CircuitExt2::add(tb, c2[i], c2[i]);
+                let c2_4 = CircuitExt2::add(tb, c2_2, c2_2);
+                let q02 = CircuitExt2::add(tb, c0[i], c2_4);
+                let c1_2 = CircuitExt2::add(tb, c1[i], c1[i]);
+                let c3_2 = CircuitExt2::add(tb, c3[i], c3[i]);
+                let c3_4 = CircuitExt2::add(tb, c3_2, c3_2);
+                let c3_8 = CircuitExt2::add(tb, c3_4, c3_4);
+                let q13 = CircuitExt2::add(tb, c1_2, c3_8);
+                p2.push(CircuitExt2::add(tb, q02, q13));
+                pm2.push(CircuitExt2::sub(tb, q02, q13));
+
+                // Horner at x = 3: `((3*c3 + c2)*3 + c1)*3 + c0`
+                let h3 = CircuitExt2::add(tb, c3_2, c3[i]);
+                let h2 = CircuitExt2::add(tb, h3, c2[i]);
+                let h2_2 = CircuitExt2::add(tb, h2, h2);
+                let h2_3 = CircuitExt2::add(tb, h2_2, h2);
+                let h1 = CircuitExt2::add(tb, h2_3, c1[i]);
+                let h1_2 = CircuitExt2::add(tb, h1, h1);
+                let h1_3 = CircuitExt2::add(tb, h1_2, h1);
+                p3.push(CircuitExt2::add(tb, h1_3, c0[i]));
+            }
+            [p1, pm1, p2, pm2, p3]
+        };
+
+        let [ap1, apm1, ap2, apm2, ap3] = eval_pts(tb, a0, a1, a2, a3);
+        let [bp1, bpm1, bp2, bpm2, bp3] = eval_pts(tb, b0, b1, b2, b3);
+
+        let y0 = karatsuba_poly_mul_circuit(tb, a0, b0);
+        let y_inf = karatsuba_poly_mul_circuit(tb, a3, b3);
+        let y1 = karatsuba_poly_mul_circuit(tb, &ap1, &bp1);
+        let ym1 = karatsuba_poly_mul_circuit(tb, &apm1, &bpm1);
+        let y2 = karatsuba_poly_mul_circuit(tb, &ap2, &bp2);
+        let ym2 = karatsuba_poly_mul_circuit(tb, &apm2, &bpm2);
+        let y3 = karatsuba_poly_mul_circuit(tb, &ap3, &bp3);
+
+        static TOOM4_INVS: std::sync::OnceLock<[u64; 6]> = std::sync::OnceLock::new();
+        let &[inv2, inv4, inv12, inv3, inv5, inv8] = TOOM4_INVS.get_or_init(|| {
+            [
+                fp64_pow_nat(2, FP64_MODULUS - 2),
+                fp64_pow_nat(4, FP64_MODULUS - 2),
+                fp64_pow_nat(12, FP64_MODULUS - 2),
+                fp64_pow_nat(3, FP64_MODULUS - 2),
+                fp64_pow_nat(5, FP64_MODULUS - 2),
+                fp64_pow_nat(8, FP64_MODULUS - 2),
+            ]
+        });
+        let inv2_w = tb.pub_const(F128::new(inv2, 0));
+        let inv4_w = tb.pub_const(F128::new(inv4, 0));
+        let inv12_w = tb.pub_const(F128::new(inv12, 0));
+        let inv3_w = tb.pub_const(F128::new(inv3, 0));
+        let inv5_w = tb.pub_const(F128::new(inv5, 0));
+        let inv8_w = tb.pub_const(F128::new(inv8, 0));
+        let c64_w = tb.pub_const(F128::new(64, 0));
+        let c81_w = tb.pub_const(F128::new(81, 0));
+        let c729_w = tb.pub_const(F128::new(729, 0));
+
+        let zero_c = CircuitExt2::zero(tb);
+        let mut out = vec![zero_c; 2 * n - 1];
+        let sub_len = 2 * m - 1;
+        for i in 0..sub_len {
+            let r0 = y0[i];
+            let r6 = y_inf[i];
+            let s1 = CircuitExt2::add(tb, y1[i], ym1[i]);
+            let d1 = CircuitExt2::sub(tb, y1[i], ym1[i]);
+            let s1_h = CircuitExt2::mul_scalar(tb, s1, inv2_w);
+            let t1 = CircuitExt2::mul_scalar(tb, d1, inv2_w); // r1 + r3 + r5
+            let r0_p_r6 = CircuitExt2::add(tb, r0, r6);
+            let e1 = CircuitExt2::sub(tb, s1_h, r0_p_r6); // r2 + r4
+
+            let s2 = CircuitExt2::add(tb, y2[i], ym2[i]);
+            let d2 = CircuitExt2::sub(tb, y2[i], ym2[i]);
+            let s2_h = CircuitExt2::mul_scalar(tb, s2, inv2_w);
+            let t2 = CircuitExt2::mul_scalar(tb, d2, inv4_w); // r1 + 4*r3 + 16*r5
+            let r6_64 = CircuitExt2::mul_scalar(tb, r6, c64_w);
+            let r0_64r6 = CircuitExt2::add(tb, r0, r6_64);
+            let e2 = CircuitExt2::sub(tb, s2_h, r0_64r6); // 4*r2 + 16*r4
+
+            let e1_2 = CircuitExt2::add(tb, e1, e1);
+            let e1_4 = CircuitExt2::add(tb, e1_2, e1_2);
+            let diff_e = CircuitExt2::sub(tb, e2, e1_4);
+            let r4 = CircuitExt2::mul_scalar(tb, diff_e, inv12_w);
+            let r2 = CircuitExt2::sub(tb, e1, r4);
+
+            // `o3 = y3 - (r0 + 9*r2 + 81*r4 + 729*r6)`
+            let r2_2 = CircuitExt2::add(tb, r2, r2);
+            let r2_4 = CircuitExt2::add(tb, r2_2, r2_2);
+            let r2_8 = CircuitExt2::add(tb, r2_4, r2_4);
+            let r2_9 = CircuitExt2::add(tb, r2_8, r2);
+            let r4_81 = CircuitExt2::mul_scalar(tb, r4, c81_w);
+            let r6_729 = CircuitExt2::mul_scalar(tb, r6, c729_w);
+            let ev_a = CircuitExt2::add(tb, r0, r2_9);
+            let ev_b = CircuitExt2::add(tb, r4_81, r6_729);
+            let ev3 = CircuitExt2::add(tb, ev_a, ev_b);
+            let o3 = CircuitExt2::sub(tb, y3[i], ev3);
+            let t3 = CircuitExt2::mul_scalar(tb, o3, inv3_w); // r1 + 9*r3 + 81*r5
+
+            let d21 = CircuitExt2::sub(tb, t2, t1);
+            let u1 = CircuitExt2::mul_scalar(tb, d21, inv3_w); // r3 + 5*r5
+            let d32 = CircuitExt2::sub(tb, t3, t2);
+            let u2 = CircuitExt2::mul_scalar(tb, d32, inv5_w); // r3 + 13*r5
+            let du = CircuitExt2::sub(tb, u2, u1);
+            let r5 = CircuitExt2::mul_scalar(tb, du, inv8_w);
+            let r5_2 = CircuitExt2::add(tb, r5, r5);
+            let r5_4 = CircuitExt2::add(tb, r5_2, r5_2);
+            let r5_5 = CircuitExt2::add(tb, r5_4, r5);
+            let r3 = CircuitExt2::sub(tb, u1, r5_5);
+            let r3_p_r5 = CircuitExt2::add(tb, r3, r5);
+            let r1 = CircuitExt2::sub(tb, t1, r3_p_r5);
+
+            let coeffs = [r0, r1, r2, r3, r4, r5, r6];
+            for (k, &ck) in coeffs.iter().enumerate() {
+                let dst = k * m + i;
+                out[dst] = CircuitExt2::add(tb, out[dst], ck);
             }
         }
         return out;
     }
+
+    let zero_c = CircuitExt2::zero(tb);
+    let mut out = vec![zero_c; 2 * n - 1];
     let m = n / 2;
     let (a0, a1) = a.split_at(m);
     let (b0, b1) = b.split_at(m);
@@ -1153,7 +1477,7 @@ fn verify_ccs_and_q2_evals_circuit_inner(
         }
     };
 
-    // Product tree 1: `eq_reg2` (16 leaves)
+    // Product tree 1 leaves: `eq_reg2` (16 leaves)
     let mut reg2_leaves = Vec::with_capacity(16);
     for k in 0..3usize {
         reg2_leaves.push(LeafSpecCircuit::eq_fixed(tb, off.rx_pt + 2 * k, one_c));
@@ -1173,31 +1497,11 @@ fn verify_ccs_and_q2_evals_circuit_inner(
             r_lo_12_msb[k],
         ));
     }
-    verify_product_tree_circuit(
-        tb,
-        ks,
-        proof_bytes,
-        log_n,
-        &reg2_leaves,
-        &r_i_reg2,
-        eq_reg2_val,
-        &mut v_claims,
-    );
 
-    // Product tree 2: `eq_rcol` (17 leaves)
+    // Product tree 2 leaves: `eq_rcol` (17 leaves)
     let rcol_leaves: Vec<LeafSpecCircuit> = (0..17usize)
         .map(|k| LeafSpecCircuit::eq_fixed(tb, off.rcol_pt + 2 * k, r_c_pub_msb[k]))
         .collect();
-    verify_product_tree_circuit(
-        tb,
-        ks,
-        proof_bytes,
-        log_n,
-        &rcol_leaves,
-        &r_i_reg2,
-        eq_rcol_val,
-        &mut v_claims,
-    );
 
     // ==================== PART B: `q2_a1` ====================
     let (r_row_lsb, claim_a1) = verify_deg2_dot_sc_circuit(tb, ks, proof_bytes, 9, c_q2_a1);
@@ -1259,16 +1563,6 @@ fn verify_ccs_and_q2_evals_circuit_inner(
     let r2_leaves: Vec<LeafSpecCircuit> = (0..15usize)
         .map(|k| LeafSpecCircuit::eq_fixed(tb, off.r2col_pt + 2 * k, r_c2_pub_msb[k]))
         .collect();
-    verify_product_tree_circuit(
-        tb,
-        ks,
-        proof_bytes,
-        log_n,
-        &r2_leaves,
-        r_i_a1,
-        eq_r2_val,
-        &mut v_claims,
-    );
 
     // ==================== PART C: `q2_p` ====================
     let (r_tw_lsb, claim_tw) = verify_deg2_dot_sc_circuit(tb, ks, proof_bytes, 6, c_q2_p);
@@ -1346,14 +1640,18 @@ fn verify_ccs_and_q2_evals_circuit_inner(
             r_tw_msb[k],
         ));
     }
-    verify_product_tree_circuit(
+    // ==================== PART D: Unified 4->1 Batched Product-Tree GKR ====================
+    verify_batched_product_trees_circuit(
         tb,
         ks,
         proof_bytes,
         log_n,
-        &p21_leaves,
-        r_i_p,
-        p21_val,
+        [
+            (&reg2_leaves, &r_i_reg2, eq_reg2_val),
+            (&rcol_leaves, &r_i_reg2, eq_rcol_val),
+            (&r2_leaves, r_i_a1, eq_r2_val),
+            (&p21_leaves, r_i_p, p21_val),
+        ],
         &mut v_claims,
     );
 

@@ -732,10 +732,53 @@ fn decode_candidate_to_dense(
         pos_wires.push(pw);
     }
 
-    // 2. If b > 0, check pm2 complement indices with 100% batch-invariant `lt` checks
+    // 2. If b > 0, check pm2 complement indices via a `sk_bits`-level binary mux bracket lookup
+    //    on `Q[k] = P[k] + 256 * P[k+1]` (where `P = [0, pos[0]+1, ..., pos[a-1]+1, d+1]`),
+    //    proving `P[sk] <= p` and `p + 2 <= P[sk+1]` (exact `pos[sk-1] < p < pos[sk]`,
+    //    `~18` `Mul2`s per `pm2` index instead of `31` `Mul2`s + `31` `WordCheck`s!).
     let mut pm2_colex = zero_w;
     if b > 0 {
         let dm_a1_w = tb.pub_const(F128::new((d - a - 1) as u64, 0));
+        let d_w = tb.pub_const(F128::new(d as u64, 0));
+        let dp1_w = tb.pub_const(F128::new((d + 1) as u64, 0));
+        let two_w = tb.pub_const(F128::new(2, 0));
+        let pow256_w = tb.pub_const(F128::new(256, 0));
+        let a_w = tb.pub_const(F128::new(a as u64, 0));
+
+        // Build `P[0..=a+1]` and `Q[k] = P[k] + 256 * P[k + 1]` padded to `tree_len = (a+1).next_power_of_two()`.
+        let mut p_pad = Vec::with_capacity(a + 2);
+        p_pad.push(zero_w);
+        for &pw_a in &pos_wires[..a] {
+            p_pad.push(tb.emit_add_sub(pw_a, one_w, false));
+        }
+        p_pad.push(dp1_w);
+
+        let mut p_pad_sh = Vec::with_capacity(a + 2);
+        p_pad_sh.push(zero_w);
+        let mut idx_sh = 1usize;
+        while idx_sh + 1 < p_pad.len() {
+            let (s0, s1) = tb.emit_mul_pair(p_pad[idx_sh], pow256_w, p_pad[idx_sh + 1], pow256_w);
+            p_pad_sh.push(s0);
+            p_pad_sh.push(s1);
+            idx_sh += 2;
+        }
+        if idx_sh < p_pad.len() {
+            p_pad_sh.push(tb.emit_mul(p_pad[idx_sh], pow256_w));
+        }
+
+        let tree_len = (a + 1).next_power_of_two();
+        let sk_bits = tree_len.ilog2() as usize;
+        let mut q_tbl = Vec::with_capacity(tree_len);
+        for k in 0..=a {
+            q_tbl.push(tb.emit_add_sub(p_pad[k], p_pad_sh[k + 1], false));
+        }
+        let q_last = *q_tbl.last().unwrap();
+        q_tbl.resize(tree_len, q_last);
+        // Precompute level-0 diffs `q_tbl[2*j + 1] - q_tbl[2*j]` ONCE across all `b` lookups!
+        let q_diff0: Vec<WireId> = (0..(tree_len / 2))
+            .map(|j| tb.emit_add_sub(q_tbl[2 * j + 1], q_tbl[2 * j], true))
+            .collect();
+
         let mut u_wires = Vec::with_capacity(b);
         for i in 0..b {
             let p = positions[a + i] as usize;
@@ -751,23 +794,109 @@ fn decode_candidate_to_dense(
                 let du_m1 = tb.emit_add_sub(du, one_w, true);
                 tb.emit_word_check(du_m1, dm_a1_w, 4);
             }
-            // Batch-invariant skipped check: for every r in 0..a, witness lt[r] = 1[pos[r] < p],
-            // prove |p - pos[r]| - 1 in [0, d-1] with sign (2*lt[r] - 1), and sum(lt) == p - u.
             let sk_w = tb.emit_add_sub(pw, uw, true);
-            let mut lt_sum = zero_w;
-            for r in 0..a {
-                let lt_bit = u64::from((positions[r] as usize) < p);
-                let lt_w = tb.new_wire(F128::new(lt_bit, 0));
-                let (one_m_lt, raw_diff) = tb.emit_add_sub_pair(one_w, lt_w, true, pw, pos_wires[r], true);
-                let (two_lt, lt_sum_next) = tb.emit_add_sub_pair(lt_w, lt_w, false, lt_sum, lt_w, false);
-                let sgn = tb.emit_add_sub(two_lt, one_w, true);
-                let (chk_b, signed_diff) = tb.emit_mul_pair(lt_w, one_m_lt, sgn, raw_diff);
-                tb.assert_eq_wires(chk_b, zero_w);
-                let diff_m1 = tb.emit_add_sub(signed_diff, one_w, true);
-                tb.emit_word_check(diff_m1, d_m1_w, 4);
-                lt_sum = lt_sum_next;
+            if a + 1 < tree_len {
+                tb.emit_word_check(sk_w, a_w, 4);
             }
-            tb.assert_eq_wires(lt_sum, sk_w);
+
+            // Decompose `sk = p - u` into `sk_bits` boolean wires & check exact binary reconstruction.
+            let mut bits = Vec::with_capacity(sk_bits);
+            let mut one_m_bits = Vec::with_capacity(sk_bits);
+            for bit in 0..sk_bits {
+                let bv = ((skipped >> bit) & 1) as u64;
+                let bw = tb.new_wire(F128::new(bv, 0));
+                bits.push(bw);
+                one_m_bits.push(tb.emit_add_sub(one_w, bw, true));
+            }
+            let mut bi = 0usize;
+            while bi + 1 < sk_bits {
+                let (c0, c1) = tb.emit_mul_pair(bits[bi], one_m_bits[bi], bits[bi + 1], one_m_bits[bi + 1]);
+                tb.assert_eq_wires(c0, zero_w);
+                tb.assert_eq_wires(c1, zero_w);
+                bi += 2;
+            }
+            let odd_bit_pair = if bi < sk_bits {
+                Some((bits[bi], one_m_bits[bi]))
+            } else {
+                None
+            };
+            let mut sk_recon = bits[sk_bits - 1];
+            for bit in (0..(sk_bits - 1)).rev() {
+                let doubled = tb.emit_add_sub(sk_recon, sk_recon, false);
+                sk_recon = tb.emit_add_sub(doubled, bits[bit], false);
+            }
+            tb.assert_eq_wires(sk_recon, sk_w);
+
+            // Binary mux tree over `q_tbl[0..tree_len]` using `bits[0..sk_bits]` (2-way paired `Mul2`!).
+            let mut cur: Vec<WireId> = Vec::with_capacity(tree_len / 2);
+            let b0 = bits[0];
+            let mut j = 0usize;
+            while j + 1 < tree_len / 2 {
+                let (m0, m1) = tb.emit_mul_pair(b0, q_diff0[j], b0, q_diff0[j + 1]);
+                let (v0, v1) = tb.emit_add_sub_pair(q_tbl[2 * j], m0, false, q_tbl[2 * j + 2], m1, false);
+                cur.push(v0);
+                cur.push(v1);
+                j += 2;
+            }
+            if j < tree_len / 2 {
+                let m0 = tb.emit_mul(b0, q_diff0[j]);
+                cur.push(tb.emit_add_sub(q_tbl[2 * j], m0, false));
+            }
+            for &b_bit in &bits[1..(sk_bits - 1)] {
+                let half = cur.len() / 2;
+                let mut next = Vec::with_capacity(half);
+                let mut k = 0usize;
+                while k + 1 < half {
+                    let (d0, d1) = tb.emit_add_sub_pair(
+                        cur[2 * k + 1],
+                        cur[2 * k],
+                        true,
+                        cur[2 * k + 3],
+                        cur[2 * k + 2],
+                        true,
+                    );
+                    let (m0, m1) = tb.emit_mul_pair(b_bit, d0, b_bit, d1);
+                    let (v0, v1) =
+                        tb.emit_add_sub_pair(cur[2 * k], m0, false, cur[2 * k + 2], m1, false);
+                    next.push(v0);
+                    next.push(v1);
+                    k += 2;
+                }
+                if k < half {
+                    let d0 = tb.emit_add_sub(cur[2 * k + 1], cur[2 * k], true);
+                    let m0 = tb.emit_mul(b_bit, d0);
+                    next.push(tb.emit_add_sub(cur[2 * k], m0, false));
+                }
+                cur = next;
+            }
+            debug_assert_eq!(cur.len(), 2);
+            let last_diff = tb.emit_add_sub(cur[1], cur[0], true);
+            let last_b = bits[sk_bits - 1];
+
+            // Witness `(left_w, right_w) = (P[sk], P[sk+1])` and pair the final mux mul with
+            // either `right_w * 256` or the odd booleanity check!
+            let left_val = tb.wires[p_pad[skipped].0 as usize].val.lo;
+            let right_val = tb.wires[p_pad[skipped + 1].0 as usize].val.lo;
+            let left_w = tb.new_wire(F128::new(left_val, 0));
+            let right_w = tb.new_wire(F128::new(right_val, 0));
+            tb.emit_word_check(left_w, d_w, 4);
+            tb.emit_word_check(right_w, dp1_w, 4);
+
+            let (last_m, right_sh) = tb.emit_mul_pair(last_b, last_diff, right_w, pow256_w);
+            if let Some((ob, onb)) = odd_bit_pair {
+                let oc = tb.emit_mul(ob, onb);
+                tb.assert_eq_wires(oc, zero_w);
+            }
+            let (q_sel, q_recon) =
+                tb.emit_add_sub_pair(cur[0], last_m, false, left_w, right_sh, false);
+            tb.assert_eq_wires(q_sel, q_recon);
+
+            // Bracket inequalities: `left_w <= p` (`p - left_w in [0, d]`) and
+            // `p + 2 <= right_w` (`right_w - p - 2 in [0, d]`)!
+            let (l_gap, r_raw) = tb.emit_add_sub_pair(pw, left_w, true, right_w, pw, true);
+            let r_gap = tb.emit_add_sub(r_raw, two_w, true);
+            tb.emit_word_check(l_gap, d_w, 4);
+            tb.emit_word_check(r_gap, d_w, 4);
 
             let c_term = binomial_poly_circuit(tb, uw, i + 1);
             pm2_colex = tb.emit_add_sub(pm2_colex, c_term, false);
@@ -891,16 +1020,22 @@ fn op_norm_is_accepted_circuit(
         }
     };
 
-    // Complex multiply (a + i*b) * (cw + i*sw) = (a*cw - b*sw) + i*(a*sw + b*cw)
+    // Karatsuba complex multiply `(a + i*b) * (cw + i*sw)` using 3 muls (`1` Mul2 + `1` PMMul) instead of 4 (`2` Mul2s)!
     let cmul_const = |tb: &mut TraceBuilder<'_>,
                       ar: WireId,
                       ai: WireId,
-                      cw: WireId,
-                      sw: WireId|
+                      c_i64: i64,
+                      s_i64: i64|
      -> (WireId, WireId) {
+        let cw = tb.pub_const(F128::new(fp_signed(c_i64), 0));
+        let sw = tb.pub_const(F128::new(fp_signed(s_i64), 0));
+        let cs_w = tb.pub_const(F128::new(fp_signed(c_i64 + s_i64), 0));
         let (ac, bs) = tb.emit_mul_pair(ar, cw, ai, sw);
-        let (as_, bc) = tb.emit_mul_pair(ar, sw, ai, cw);
-        tb.emit_add_sub_pair(ac, bs, true, as_, bc, false)
+        let a_sum = tb.emit_add_sub(ar, ai, false);
+        let prod_sum = tb.emit_mul(a_sum, cs_w);
+        let (re, ac_p_bs) = tb.emit_add_sub_pair(ac, bs, true, ac, bs, false);
+        let im = tb.emit_add_sub(prod_sum, ac_p_bs, true);
+        (re, im)
     };
 
     // Stage 1: B[par][s0][r] = sum_{m=0}^{M-1} (c[2(4m+r)+par] + i*c[...+d/2]) * round(2^Q1 * exp(i*pi*(4*s0+1)*8*m/d))
@@ -918,9 +1053,9 @@ fn op_norm_is_accepted_circuit(
                 for m in 1..m_cnt {
                     let idx = 2 * (4 * m + r) + par;
                     let ang = ((4 * s0 + 1) * (8 * m)) as f64 * pi_over_d;
-                    let cw = tb.pub_const(F128::new(fp_signed((ang.cos() * sc1).round() as i64), 0));
-                    let sw = tb.pub_const(F128::new(fp_signed((ang.sin() * sc1).round() as i64), 0));
-                    let (tr, ti) = cmul_const(tb, dense[idx], dense[idx + half_d], cw, sw);
+                    let c_i64 = (ang.cos() * sc1).round() as i64;
+                    let s_i64 = (ang.sin() * sc1).round() as i64;
+                    let (tr, ti) = cmul_const(tb, dense[idx], dense[idx + half_d], c_i64, s_i64);
                     if m % 2 == 0 {
                         let (nr, ni) = tb.emit_add_sub_pair(ev_r, tr, false, ev_i, ti, false);
                         ev_r = nr;
@@ -954,9 +1089,9 @@ fn op_norm_is_accepted_circuit(
         t0[0] = tb.emit_mul_pair(b_tbl[0][s0][0].0, sc2_w, b_tbl[0][s0][0].1, sc2_w);
         for r in 1..4 {
             let ang = ((4 * s0 + 1) * (2 * r)) as f64 * pi_over_d;
-            let cw = tb.pub_const(F128::new(fp_signed((ang.cos() * sc2).round() as i64), 0));
-            let sw = tb.pub_const(F128::new(fp_signed((ang.sin() * sc2).round() as i64), 0));
-            t0[r] = cmul_const(tb, b_tbl[0][s0][r].0, b_tbl[0][s0][r].1, cw, sw);
+            let c_i64 = (ang.cos() * sc2).round() as i64;
+            let s_i64 = (ang.sin() * sc2).round() as i64;
+            t0[r] = cmul_const(tb, b_tbl[0][s0][r].0, b_tbl[0][s0][r].1, c_i64, s_i64);
         }
 
         // T1_e (for s1 in {0, 2}) and T1_o (shifted by +pi/4, for s1 in {1, 3})
@@ -965,13 +1100,13 @@ fn op_norm_is_accepted_circuit(
         for r in 0..4 {
             let (br, bi) = b_tbl[1][s0][r];
             let ang_e = ((4 * s0 + 1) * (2 * r + 1)) as f64 * pi_over_d;
-            let cwe = tb.pub_const(F128::new(fp_signed((ang_e.cos() * sc2).round() as i64), 0));
-            let swe = tb.pub_const(F128::new(fp_signed((ang_e.sin() * sc2).round() as i64), 0));
-            t1_e[r] = cmul_const(tb, br, bi, cwe, swe);
+            let ce = (ang_e.cos() * sc2).round() as i64;
+            let se = (ang_e.sin() * sc2).round() as i64;
+            t1_e[r] = cmul_const(tb, br, bi, ce, se);
             let ang_o = ang_e + std::f64::consts::FRAC_PI_4;
-            let cwo = tb.pub_const(F128::new(fp_signed((ang_o.cos() * sc2).round() as i64), 0));
-            let swo = tb.pub_const(F128::new(fp_signed((ang_o.sin() * sc2).round() as i64), 0));
-            t1_o[r] = cmul_const(tb, br, bi, cwo, swo);
+            let co = (ang_o.cos() * sc2).round() as i64;
+            let so = (ang_o.sin() * sc2).round() as i64;
+            t1_o[r] = cmul_const(tb, br, bi, co, so);
         }
 
         // Exact 4-point DFT on t0 -> ev[0..4]
@@ -2425,28 +2560,66 @@ fn verify_terminal_suffix_circuit(
             &sz_pows[..64],
         );
 
+    // Batch ALL 64-coeff polynomial evaluations (`e_blocks`, `e_last`, `reduced_z`, `z_rings`,
+    // `t_sent_rings`, `t_last_rings`) against the shared `sz_pows[..64]` into ONE
+    // `dot_many_x_shared_weights_with_slot_dot` call (sharing `WeightCrt`, `Pack4x29`, and bias!).
+    let mut all_rings_64: Vec<&[WireId]> = Vec::with_capacity(
+        e_blocks.len() + 2 + z_rings.len() + sent_chals.len() * n_a + n_a,
+    );
+    let idx_e_start = all_rings_64.len();
+    for eb in &e_blocks {
+        all_rings_64.push(eb);
+    }
+    let idx_e_last = all_rings_64.len();
+    all_rings_64.push(&e_last_wires);
+    let idx_red_z = all_rings_64.len();
+    all_rings_64.push(&reduced_z);
+    let idx_z_start = all_rings_64.len();
+    for zr in &z_rings {
+        all_rings_64.push(zr);
+    }
+    let idx_t_sent_start = all_rings_64.len();
+    for row in 0..n_a {
+        for b_idx in 0..sent_chals.len() {
+            all_rings_64.push(t_sent_rings[b_idx * n_a + row]);
+        }
+    }
+    let idx_t_last_start = all_rings_64.len();
+    for row in 0..n_a {
+        all_rings_64.push(&t_last_rings[row]);
+    }
+    let zeros_64 = vec![ctx.zero(); 64];
+    let all_evals_64: Vec<CircuitExt2> =
+        crate::sponge_circuit::dot_many_x_shared_weights_with_slot_dot(
+            ctx.tb,
+            ctx.wcrt,
+            &all_rings_64,
+            &sz_pows[..64],
+            &zeros_64,
+        )
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect();
+
     // Verify `sum_b c_b(sz_alpha) * e_b(sz_alpha) == reduced_z(sz_alpha) + Q_e(sz_alpha) * (sz_alpha^{64} + 1)`.
     let mut e_lhs_eval = ctx.zero();
-    for (b_idx, eb) in e_blocks.iter().enumerate() {
-        let ev = poly_eval_wires_ext2(ctx, eb, &sz_pows[..64]);
+    for b_idx in 0..e_blocks.len() {
+        let ev = all_evals_64[idx_e_start + b_idx];
         let term = ctx.mul(chal_evals[b_idx], ev);
         e_lhs_eval = ctx.add(e_lhs_eval, term);
     }
     {
-        let ev_last = poly_eval_wires_ext2(ctx, &e_last_wires, &sz_pows[..64]);
+        let ev_last = all_evals_64[idx_e_last];
         let term = ctx.mul(*chal_evals.last().unwrap(), ev_last);
         e_lhs_eval = ctx.add(e_lhs_eval, term);
     }
-    let red_z_eval = poly_eval_wires_ext2(ctx, &reduced_z, &sz_pows[..64]);
+    let red_z_eval = all_evals_64[idx_red_z];
     let qe_eval = poly_eval_wires_ext2(ctx, &q_e_wires, &sz_pows[..63]);
     let qe_mod = ctx.mul(qe_eval, sz_mod_eval);
     let e_rhs_eval = ctx.add(red_z_eval, qe_mod);
     ctx.assert_eq(e_lhs_eval, e_rhs_eval);
 
-    let z_evals: Vec<CircuitExt2> = z_rings
-        .iter()
-        .map(|zr| poly_eval_wires_ext2(ctx, zr, &sz_pows[..64]))
-        .collect();
+    let z_evals: Vec<CircuitExt2> = all_evals_64[idx_z_start..idx_z_start + z_rings.len()].to_vec();
 
     let dots = if let Some(setup_arc) = ctx.setup.get_native_arc() {
         let setup_seed = ctx.setup.setup_seed();
@@ -2507,13 +2680,12 @@ fn verify_terminal_suffix_circuit(
         }
         let mut t_eval = ctx.zero();
         for b_idx in 0..sent_chals.len() {
-            let tb_ring = t_sent_rings[b_idx * n_a + row];
-            let tv = poly_eval_wires_ext2(ctx, tb_ring, &sz_pows[..64]);
+            let tv = all_evals_64[idx_t_sent_start + row * sent_chals.len() + b_idx];
             let term = ctx.mul(chal_evals[b_idx], tv);
             t_eval = ctx.add(t_eval, term);
         }
         {
-            let tv_last = poly_eval_wires_ext2(ctx, &t_last_rings[row], &sz_pows[..64]);
+            let tv_last = all_evals_64[idx_t_last_start + row];
             let term = ctx.mul(*chal_evals.last().unwrap(), tv_last);
             t_eval = ctx.add(t_eval, term);
         }

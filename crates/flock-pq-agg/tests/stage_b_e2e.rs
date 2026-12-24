@@ -334,6 +334,87 @@ fn test_stage_b_real_stage_a_prove_and_verify_cpu_n64() {
     verify_with_shape(&fx.tables, &cat_shape, &st, &fx.b1_proof)
         .expect("catalog-compiled shape must verify honest Stage-B proof!");
 
+    // Verify Half-1 / Half-2 threaded overlap witness build (exact `std::thread::scope` +
+    // `StageAStatementHookData` + `spawn_scoped` pattern used by `--gpu` `e2e_pipeline`)
+    // produces bit-identical counts, public values, and public bindings to `build_stage_b_witness_only`!
+    {
+        let pp_ref = st.pp;
+        let matrices_ref = st.matrices;
+        let pubs_ref = st.pubs;
+        let hook_payload = fluxe_stage_a_prover::StageAStatementHookData {
+            statement_transcript:
+                &st.stage_a_proof.embedded_transcript[..st.stage_a_proof.statement_proof_bytes],
+            statement_proof_bytes: st.stage_a_proof.statement_proof_bytes,
+            openings: &fx.b1.bundle.openings,
+            commit_g_bytes: &st.stage_a_pub.commit_g_bytes,
+            commit_v_bytes: &st.stage_a_pub.commit_v_bytes,
+            d_pub: st.stage_a_pub.d_pub,
+            session: fluxe_batch_statement::layout::build_session(
+                st.stage_a_pub.n_slots,
+                &st.stage_a_pub.d_pub,
+            ),
+            n_slots: st.stage_a_pub.n_slots,
+            nv_g: st.stage_a_pub.nv_g,
+            nv_v: st.stage_a_pub.nv_v,
+        };
+        let invoke_hook = |f: Box<dyn FnOnce(&fluxe_stage_a_prover::StageAStatementHookData<'_>) + '_>| {
+            f(&hook_payload);
+        };
+        let (part1, _t_p1) = std::thread::scope(|scope| {
+            let mut part1_handle: Option<
+                std::thread::ScopedJoinHandle<'_, (flock_pq_agg::circuit::StageBWitnessPart1, f64)>,
+            > = None;
+            invoke_hook(Box::new(|hook_data| {
+                let stmt_tx = hook_data.statement_transcript.to_vec();
+                let stmt_bytes = hook_data.statement_proof_bytes;
+                let stage_a_pub_hook = fluxe_stage_a_prover::StageAPublicInputs {
+                    protocol_version: fluxe_batch_statement::layout::PROTOCOL_VERSION,
+                    n_slots: hook_data.n_slots,
+                    nv_g: hook_data.nv_g,
+                    nv_v: hook_data.nv_v,
+                    matrix_seed: matrices_ref.matrix_seed,
+                    d_pub: hook_data.d_pub,
+                    commit_g_bytes: hook_data.commit_g_bytes.to_vec(),
+                    commit_v_bytes: hook_data.commit_v_bytes.to_vec(),
+                    digests_check: hook_data.openings.digests_check.clone(),
+                };
+                let h = std::thread::Builder::new()
+                    .name("stage_b_part1_test".into())
+                    .stack_size(32 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let t_p1 = Instant::now();
+                        let p1 = flock_pq_agg::circuit::build_stage_b_witness_part1_stmt(
+                            pp_ref,
+                            matrices_ref,
+                            &stage_a_pub_hook,
+                            &stmt_tx,
+                            stmt_bytes,
+                            pubs_ref,
+                            BuildMode::Honest,
+                        );
+                        (p1, t_p1.elapsed().as_secs_f64())
+                    })
+                    .expect("spawn stage_b_part1_test thread");
+                part1_handle = Some(h);
+            }));
+            part1_handle
+                .expect("Stage-A on_statement_ready hook must fire")
+                .join()
+                .expect("stage_b_part1_test panicked")
+        });
+        let split_tr = flock_pq_agg::circuit::build_stage_b_witness_part2_pcs(
+            part1,
+            st.verifier_setup,
+            st.stage_a_pub,
+            &st.stage_a_proof.selection_bytes,
+            &st.stage_a_proof.embedded_transcript,
+        );
+        assert_eq!(split_tr.violations, 0, "split witness trace must have 0 violations");
+        assert_eq!(split_tr.counts_for(&fx.tables), fx.shape.counts, "split row counts differ");
+        assert_eq!(split_tr.public_values, fx.b1_proof.public_values, "split public_values differ");
+        assert_eq!(split_tr.pub_bindings, fx.b1_proof.pub_bindings, "split pub_bindings differ");
+    }
+
     println!(
         "[N=64] prove={:.1}ms (pack {:.1}ms) verify: rebuild={rebuild_ms:.1}ms flock={:.1}ms shape={:.1}ms",
         fx.b1_prove_timing.prove_ns as f64 / 1e6,
@@ -455,40 +536,41 @@ fn test_stage_b_fault_injection_all_attacks_rejected() {
         assert!(build_stage_b_witness_only(&st_ver, BuildMode::Lenient).violations > 0);
     }
 
-    // 3. Forged lift coeff `c'_0` -> REJECT
-    let mut forged_lift_proof = fx.b1.bundle.proof.clone();
-    forged_lift_proof.embedded_transcript[0] ^= 1;
-    let st_forged_lift = StageBStatement {
-        stage_a_proof: &forged_lift_proof,
+    // 3. Forged 3-wave Poseidon2-GKR byte -> REJECT
+    let mut forged_p2_proof = fx.b1.bundle.proof.clone();
+    forged_p2_proof.embedded_transcript[0] ^= 1;
+    let st_forged_p2 = StageBStatement {
+        stage_a_proof: &forged_p2_proof,
         ..st1
     };
-    let tr_lift = build_stage_b_witness_only(&st_forged_lift, BuildMode::Lenient);
-    assert!(tr_lift.violations > 0, "forged lift coeff must violate circuit");
-    let (b_lift, _) = {
+    let tr_p2 = build_stage_b_witness_only(&st_forged_p2, BuildMode::Lenient);
+    assert!(tr_p2.violations > 0, "forged Poseidon2-GKR byte must violate circuit");
+    let (b_p2, _) = {
         let _guard = fx.prove_lock.lock().unwrap_or_else(|e| e.into_inner());
-        prove_cpu_with_shape(&fx.tables, &fx.shape, &tr_lift)
+        prove_cpu_with_shape(&fx.tables, &fx.shape, &tr_p2)
     };
     assert!(
-        verify_with_shape(&fx.tables, &fx.shape, &st1, &b_lift).is_err(),
-        "forged lift coeff proof accepted!"
+        verify_with_shape(&fx.tables, &fx.shape, &st1, &b_p2).is_err(),
+        "forged Poseidon2-GKR proof accepted!"
     );
 
-    // 4. Forged Keccak-GKR round -> REJECT
-    let mut forged_gkr_proof = fx.b1.bundle.proof.clone();
-    forged_gkr_proof.statement_proof.gkr_messages[10] += fluxe_keccak_gkr::F::ONE;
-    let st_forged_gkr = StageBStatement {
-        stage_a_proof: &forged_gkr_proof,
+    // 4. Forged mid-statement (CCS / FoldAlgebra / FastBool / SC_V) byte -> REJECT
+    let mut forged_stmt_proof = fx.b1.bundle.proof.clone();
+    let mid_pos = forged_stmt_proof.statement_proof_bytes / 2;
+    forged_stmt_proof.embedded_transcript[mid_pos] ^= 1;
+    let st_forged_stmt = StageBStatement {
+        stage_a_proof: &forged_stmt_proof,
         ..st1
     };
-    let tr_gkr = build_stage_b_witness_only(&st_forged_gkr, BuildMode::Lenient);
-    assert!(tr_gkr.violations > 0, "forged Keccak-GKR must violate circuit");
-    let (b_gkr, _) = {
+    let tr_stmt = build_stage_b_witness_only(&st_forged_stmt, BuildMode::Lenient);
+    assert!(tr_stmt.violations > 0, "forged statement byte must violate circuit");
+    let (b_stmt, _) = {
         let _guard = fx.prove_lock.lock().unwrap_or_else(|e| e.into_inner());
-        prove_cpu_with_shape(&fx.tables, &fx.shape, &tr_gkr)
+        prove_cpu_with_shape(&fx.tables, &fx.shape, &tr_stmt)
     };
     assert!(
-        verify_with_shape(&fx.tables, &fx.shape, &st1, &b_gkr).is_err(),
-        "forged Keccak-GKR proof accepted!"
+        verify_with_shape(&fx.tables, &fx.shape, &st1, &b_stmt).is_err(),
+        "forged statement proof accepted!"
     );
 
     // 5. Forged Stage-A Akita PCS byte -> REJECT

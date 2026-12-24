@@ -81,67 +81,86 @@ fn apply_internal_mds_transpose_circuit(
 }
 
 /// Evaluates a degree-6 univariate polynomial given its 7 evaluations on `{0, 1, 2, 3, 4, 5, 6}`
-/// at `r` using prefix/suffix Lagrange interpolation (`22` Ext2Muls instead of `49`, matching
-/// `poseidon2::eval_deg6_from_grid` bit-for-bit).
+/// at `r` using Newton forward differences + Horner's rule (`6` Ext2Muls + `3` Mul2s instead of
+/// `22` Ext2Muls + `7` Mul2s, matching `poseidon2::eval_deg6_from_grid` bit-for-bit).
 fn eval_deg6_from_grid_circuit(
     tb: &mut TraceBuilder<'_>,
     evals: &[CircuitExt2; 7],
     r: CircuitExt2,
 ) -> CircuitExt2 {
     use crate::sponge_circuit::fp64_pow_nat;
-    const DENOMS: [i64; 7] = [720, -120, 48, -36, 48, -120, 720];
+    use flock_field::F128;
 
-    let one = CircuitExt2::one(tb);
-    let r_minus: [CircuitExt2; 7] = std::array::from_fn(|j| {
-        if j == 0 {
-            r
-        } else {
-            let jc = CircuitExt2::from_const(tb, Fp64Ext2::new(j as u64, 0));
-            CircuitExt2::sub(tb, r, jc)
+    // Forward differences `d_k[0] = Delta^k f(0)` (`21` Ext2 subs, `0` muls).
+    let d0 = evals[0];
+    let mut d = *evals;
+    let mut diff0 = [d0; 7];
+    for k in 1..7usize {
+        for i in 0..(7 - k) {
+            d[i] = CircuitExt2::sub(tb, d[i + 1], d[i]);
         }
-    });
-
-    // Prefix products `pref[k] = prod_{j < k} (r - j)` (`5` Ext2Muls)
-    let mut pref = [one; 7];
-    pref[1] = r_minus[0];
-    for k in 2..7usize {
-        pref[k] = CircuitExt2::mul(tb, pref[k - 1], r_minus[k - 1]);
-    }
-    // Suffix products `suf[k] = prod_{j > k} (r - j)` (`5` Ext2Muls)
-    let mut suf = [one; 7];
-    suf[5] = r_minus[6];
-    for k in (0..5usize).rev() {
-        suf[k] = CircuitExt2::mul(tb, suf[k + 1], r_minus[k + 1]);
+        diff0[k] = d[0];
     }
 
-    static INV_DENOMS: std::sync::OnceLock<[u64; 7]> = std::sync::OnceLock::new();
-    let inv_denoms = INV_DENOMS.get_or_init(|| {
-        std::array::from_fn(|k| {
-            let d = DENOMS[k];
-            let d_u64 = if d >= 0 {
-                d as u64
-            } else {
-                FP64_MODULUS - ((-d) as u64)
-            };
-            fp64_pow_nat(d_u64, FP64_MODULUS - 2)
-        })
-    });
+    static INV_720: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let inv_720 = *INV_720.get_or_init(|| fp64_pow_nat(720, FP64_MODULUS - 2));
 
-    let mut res = CircuitExt2::zero(tb);
-    for k in 0..7usize {
-        let num = if k == 0 {
-            suf[0]
-        } else if k == 6 {
-            pref[6]
-        } else {
-            CircuitExt2::mul(tb, pref[k], suf[k])
-        };
-        let inv_d_c = CircuitExt2::from_const(tb, Fp64Ext2::new(inv_denoms[k], 0));
-        let scaled = CircuitExt2::mul(tb, num, inv_d_c);
-        let term = CircuitExt2::mul(tb, evals[k], scaled);
-        res = CircuitExt2::add(tb, res, term);
-    }
-    res
+    let c1 = CircuitExt2::one(tb);
+    let c2 = CircuitExt2::from_const(tb, Fp64Ext2::new(2, 0));
+    let c3 = CircuitExt2::from_const(tb, Fp64Ext2::new(3, 0));
+    let c4 = CircuitExt2::from_const(tb, Fp64Ext2::new(4, 0));
+    let c5 = CircuitExt2::from_const(tb, Fp64Ext2::new(5, 0));
+
+    // Scale `diff0[2..=6]` by `720 / k!` = `[360, 120, 30, 6, 1]` and multiply by `inv(720)` ONCE!
+    // `6 * diff0[5]` (`3` adds) and `30 * diff0[4]` (`6` adds) avoid `Fp64Mul2` completely.
+    let s5 = {
+        let x2 = CircuitExt2::add(tb, diff0[5], diff0[5]);
+        let x3 = CircuitExt2::add(tb, x2, diff0[5]);
+        CircuitExt2::add(tb, x3, x3)
+    };
+    let s4 = {
+        let x2 = CircuitExt2::add(tb, diff0[4], diff0[4]);
+        let x4 = CircuitExt2::add(tb, x2, x2);
+        let x8 = CircuitExt2::add(tb, x4, x4);
+        let x16 = CircuitExt2::add(tb, x8, x8);
+        let x32 = CircuitExt2::add(tb, x16, x16);
+        CircuitExt2::sub(tb, x32, x2)
+    };
+    let c120_w = tb.pub_const(F128::new(120, 0));
+    let c360_w = tb.pub_const(F128::new(360, 0));
+    let inv720_w = tb.pub_const(F128::new(inv_720, 0));
+    let s3 = CircuitExt2::mul_scalar(tb, diff0[3], c120_w);
+    let s2 = CircuitExt2::mul_scalar(tb, diff0[2], c360_w);
+
+    let r_m5 = CircuitExt2::sub(tb, r, c5);
+    let r_m4 = CircuitExt2::sub(tb, r, c4);
+    let r_m3 = CircuitExt2::sub(tb, r, c3);
+    let r_m2 = CircuitExt2::sub(tb, r, c2);
+    let r_m1 = CircuitExt2::sub(tb, r, c1);
+
+    let g5 = {
+        let p = CircuitExt2::mul(tb, r_m5, diff0[6]);
+        CircuitExt2::add(tb, p, s5)
+    };
+    let g4 = {
+        let p = CircuitExt2::mul(tb, r_m4, g5);
+        CircuitExt2::add(tb, p, s4)
+    };
+    let g3 = {
+        let p = CircuitExt2::mul(tb, r_m3, g4);
+        CircuitExt2::add(tb, p, s3)
+    };
+    let g2 = {
+        let p = CircuitExt2::mul(tb, r_m2, g3);
+        CircuitExt2::add(tb, p, s2)
+    };
+    let u2 = CircuitExt2::mul_scalar(tb, g2, inv720_w);
+    let u1 = {
+        let p = CircuitExt2::mul(tb, r_m1, u2);
+        CircuitExt2::add(tb, p, diff0[1])
+    };
+    let p0 = CircuitExt2::mul(tb, r, u1);
+    CircuitExt2::add(tb, p0, diff0[0])
 }
 
 /// Complete in-circuit generalized 30-layer `Poseidon2-GKR` (`t = 24, rate = 20, cap = 4`)

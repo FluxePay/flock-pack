@@ -1834,10 +1834,8 @@ impl Fp64PseudoMersenneMulTable {
         let ac = fp64_canonical(a);
         let bc = fp64_canonical(b);
         let prod = (ac as u128) * (bc as u128);
-        let p = FP64_MODULUS as u128;
-        let q = (prod / p) as u64;
-        let c = (prod % p) as u64;
-        (q, c)
+        let (q, c) = div_rem_fp64(prod);
+        (q as u64, c)
     }
 
     pub fn witness(&self, a: u64, b: u64, c_override: Option<u64>, q_override: Option<u64>) -> Vec<bool> {
@@ -2445,6 +2443,80 @@ impl Fp64SlotDotTable {
         out
     }
 
+    fn csa_reduce_mersenne_fifo(b: &mut BooleanBuilder, cols: &mut [Vec<Expr>]) {
+        let d = cols.len();
+        loop {
+            let mut changed = false;
+            for i in 0..d {
+                let mut head = 0usize;
+                while cols[i].len() - head > 2 {
+                    let u = std::mem::take(&mut cols[i][head]);
+                    let v = std::mem::take(&mut cols[i][head + 1]);
+                    let w = std::mem::take(&mut cols[i][head + 2]);
+                    head += 3;
+                    let uv = b.xor(&u, &v);
+                    let mut s = b.xor(&uv, &w);
+                    if s.len() > 24 {
+                        s = b.push(Gate::Linear(s));
+                    }
+                    cols[i].push(s);
+                    let carry = b.majority(&u, &v, &w);
+                    cols[(i + 1) % d].push(carry);
+                    changed = true;
+                }
+                if head > 0 {
+                    cols[i].drain(0..head);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn csa_reduce_fermat_fifo(
+        b: &mut BooleanBuilder,
+        cols: &mut [Vec<Expr>],
+        fixed: &mut u64,
+        d: usize,
+        one: &Expr,
+    ) {
+        let m_val = (1u64 << d) + 1;
+        loop {
+            let mut changed = false;
+            for i in 0..d {
+                let mut head = 0usize;
+                while cols[i].len() - head > 2 {
+                    let u = std::mem::take(&mut cols[i][head]);
+                    let v = std::mem::take(&mut cols[i][head + 1]);
+                    let w = std::mem::take(&mut cols[i][head + 2]);
+                    head += 3;
+                    let uv = b.xor(&u, &v);
+                    let mut s = b.xor(&uv, &w);
+                    if s.len() > 24 {
+                        s = b.push(Gate::Linear(s));
+                    }
+                    cols[i].push(s);
+                    let carry = b.majority(&u, &v, &w);
+                    if i + 1 < d {
+                        cols[i + 1].push(carry);
+                    } else {
+                        // 2^d * carry == -carry = (1 - carry) - 1 mod (2^d + 1)
+                        cols[0].push(b.xor(&carry, one));
+                        *fixed = (*fixed + m_val - 1) % m_val;
+                    }
+                    changed = true;
+                }
+                if head > 0 {
+                    cols[i].drain(0..head);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     fn mul_mersenne_cyclic_csa2(
         b: &mut BooleanBuilder,
         x: &[Expr],
@@ -2460,24 +2532,7 @@ impl Fp64SlotDotTable {
                 }
             }
         }
-        loop {
-            let mut changed = false;
-            for i in 0..d {
-                while cols[i].len() > 2 {
-                    let u = cols[i].pop().unwrap();
-                    let v = cols[i].pop().unwrap();
-                    let w = cols[i].pop().unwrap();
-                    let uv = b.xor(&u, &v);
-                    cols[i].push(b.xor(&uv, &w));
-                    let carry = b.majority(&u, &v, &w);
-                    cols[(i + 1) % d].push(carry);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        Self::csa_reduce_mersenne_fifo(b, &mut cols);
         let aa: Vec<Expr> = cols.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
         let bb: Vec<Expr> = cols.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
         (aa, bb)
@@ -2527,30 +2582,7 @@ impl Fp64SlotDotTable {
                 }
             }
         }
-        loop {
-            let mut changed = false;
-            for i in 0..d {
-                while cols[i].len() > 2 {
-                    let u = cols[i].pop().unwrap();
-                    let v = cols[i].pop().unwrap();
-                    let w = cols[i].pop().unwrap();
-                    let uv = b.xor(&u, &v);
-                    cols[i].push(b.xor(&uv, &w));
-                    let carry = b.majority(&u, &v, &w);
-                    if i + 1 < d {
-                        cols[i + 1].push(carry);
-                    } else {
-                        // 2^d * carry == -carry = (1 - carry) - 1 mod (2^d + 1)
-                        cols[0].push(b.xor(&carry, &one));
-                        fixed = (fixed + m_val - 1) % m_val;
-                    }
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        Self::csa_reduce_fermat_fifo(b, &mut cols, &mut fixed, d, &one);
         let aa: Vec<Expr> = cols.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
         let bb: Vec<Expr> = cols.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
         (aa, bb, fixed)
@@ -2649,6 +2681,7 @@ impl Fp64SlotDotTable {
                         }
                     }
                     cols[r][0].push(one.clone());
+                    csa_reduce_columns_trunc_fifo(&mut b, &mut cols[r]);
                 }
             }
             // Subtract q_r * p + bias_r + acc_out_r mod 2^D0
@@ -2675,7 +2708,7 @@ impl Fp64SlotDotTable {
                         cols[r][bit].push(one.clone());
                     }
                 }
-                b.csa_reduce_columns_trunc(&mut cols[r]);
+                csa_reduce_columns_trunc_fifo(&mut b, &mut cols[r]);
                 let aa: Vec<Expr> = cols[r].iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
                 let bb: Vec<Expr> = cols[r].iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
                 let s = b.add_trunc(&aa, &bb);
@@ -2685,7 +2718,7 @@ impl Fp64SlotDotTable {
             }
         }
 
-        // Mersenne channels: [3, 5, 7, 11, 13, 17, 19]
+        // Mersenne channels: [5, 7, 9, 11, 13, 17]
         let p_big = BigUint::from(FP64_MODULUS);
         let mut bit_off = 0usize;
         for d in Self::CRT_MERSENNE_D {
@@ -2751,6 +2784,7 @@ impl Fp64SlotDotTable {
                             fixed[r] = (fixed[r] + m_val - (1u64 << bit)) % m_val;
                         }
                     }
+                    Self::csa_reduce_mersenne_fifo(&mut b, &mut cols[r]);
                 }
             }
             for r in 0..4 {
@@ -2770,24 +2804,7 @@ impl Fp64SlotDotTable {
                         cols[r][bit].push(one.clone());
                     }
                 }
-                loop {
-                    let mut changed = false;
-                    for i in 0..d {
-                        while cols[r][i].len() > 2 {
-                            let u = cols[r][i].pop().unwrap();
-                            let v = cols[r][i].pop().unwrap();
-                            let w = cols[r][i].pop().unwrap();
-                            let uv = b.xor(&u, &v);
-                            cols[r][i].push(b.xor(&uv, &w));
-                            let carry = b.majority(&u, &v, &w);
-                            cols[r][(i + 1) % d].push(carry);
-                            changed = true;
-                        }
-                    }
-                    if !changed {
-                        break;
-                    }
-                }
+                Self::csa_reduce_mersenne_fifo(&mut b, &mut cols[r]);
                 let aa: Vec<Expr> = cols[r].iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
                 let bb: Vec<Expr> = cols[r].iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
                 let s = b.add_with_carry(&aa, &bb);
@@ -2807,7 +2824,7 @@ impl Fp64SlotDotTable {
             bit_off += d;
         }
 
-        // Fermat channels: [2, 4, 8, 16]
+        // Fermat channels: [5, 6, 7, 8, 9, 11, 12]
         for df in Self::CRT_FERMAT_D {
             let m_val = (1u64 << df) + 1;
             let p_m: u64 = (&p_big % BigUint::from(m_val)).try_into().unwrap();
@@ -2829,22 +2846,38 @@ impl Fp64SlotDotTable {
             let q_f: [Vec<Expr>; 4] =
                 std::array::from_fn(|r| Self::fold_mod_fermat(&mut b, &quotients[r], df));
 
-            let mut cols: [Vec<Vec<Expr>>; 4] = std::array::from_fn(|_| vec![Vec::new(); df + 1]);
+            let mut cols: [Vec<Vec<Expr>>; 4] = std::array::from_fn(|_| vec![Vec::new(); df]);
             let mut fixed = [0u64; 4];
+            let push_pos_f = |b: &mut BooleanBuilder, cols: &mut [Vec<Expr>], fixed: &mut u64, x: &[Expr]| {
+                for (bit, e) in x.iter().enumerate() {
+                    if e.is_empty() {
+                        continue;
+                    }
+                    if bit < df {
+                        cols[bit].push(e.clone());
+                    } else {
+                        // 2^df * e == -e = (1 - e) - 1 mod (2^df + 1)
+                        cols[0].push(b.xor(e, &one));
+                        *fixed = (*fixed + m_val - 1) % m_val;
+                    }
+                }
+            };
             let push_neg_f = |b: &mut BooleanBuilder, cols: &mut [Vec<Expr>], fixed: &mut u64, x: &[Expr]| {
                 for (bit, e) in x.iter().enumerate() {
-                    if !e.is_empty() {
+                    if e.is_empty() {
+                        continue;
+                    }
+                    if bit < df {
                         cols[bit].push(b.xor(e, &one));
                         *fixed = (*fixed + m_val - ((1u64 << bit) % m_val)) % m_val;
+                    } else {
+                        // -(2^df * e) == +e mod (2^df + 1)
+                        cols[0].push(e.clone());
                     }
                 }
             };
             for r in 0..4 {
-                for bit in 0..=df {
-                    if !acc_in_f[r][bit].is_empty() {
-                        cols[r][bit].push(acc_in_f[r][bit].clone());
-                    }
-                }
+                push_pos_f(&mut b, &mut cols[r], &mut fixed[r], &acc_in_f[r]);
                 push_neg_f(&mut b, &mut cols[r], &mut fixed[r], &bias_f[r]);
                 push_neg_f(&mut b, &mut cols[r], &mut fixed[r], &acc_out_f[r]);
             }
@@ -2883,6 +2916,7 @@ impl Fp64SlotDotTable {
                     push_neg_f(&mut b, &mut cols[r], &mut fixed[r], &wp0);
                     push_neg_f(&mut b, &mut cols[r], &mut fixed[r], &wp1);
                     fixed[r] = (fixed[r] + neg_wp_fix) % m_val;
+                    Self::csa_reduce_fermat_fifo(&mut b, &mut cols[r], &mut fixed[r], df, &one);
                 }
             }
             for r in 0..4 {
@@ -2905,14 +2939,17 @@ impl Fp64SlotDotTable {
                         }
                     }
                 }
+                Self::csa_reduce_fermat_fifo(&mut b, &mut cols[r], &mut fixed[r], df, &one);
+                // Now cols[r] has <= 2 bits/col over 0..df and fixed[r] < 2^df + 1.
+                // Add fixed[r] non-cyclically in a (df + 3)-bit CSA so no further wrap occurs.
+                let mut wide_cols = std::mem::take(&mut cols[r]);
+                wide_cols.resize(df + 3, Vec::new());
                 for bit in 0..=df {
                     if (fixed[r] >> bit) & 1 == 1 {
-                        cols[r][bit].push(one.clone());
+                        wide_cols[bit].push(one.clone());
                     }
                 }
-                let mut wide_cols = std::mem::take(&mut cols[r]);
-                wide_cols.resize(df + 8, Vec::new());
-                b.csa_reduce_columns(&mut wide_cols);
+                csa_reduce_columns_fifo(&mut b, &mut wide_cols);
                 let aa: Vec<Expr> = wide_cols.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
                 let bb: Vec<Expr> = wide_cols.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
                 let s = b.add_trunc(&aa, &bb);
@@ -3690,8 +3727,9 @@ impl Fp64Ext2FoldTable {
                 q_top += 1;
                 rem += (FP64_OFFSET as u128) << 64;
             }
-            let q = (q_top << 64) + (rem / p);
-            (q, (rem % p) as u64)
+            let (q_rem, r_rem) = div_rem_fp64(rem);
+            let q = (q_top << 64) + q_rem;
+            (q, r_rem)
         };
         let (d0, qd0) = sub_mod(b[0], a[0]);
         let (d1, qd1) = sub_mod(b[1], a[1]);
@@ -3894,7 +3932,6 @@ impl Fp64Ext2MulTable {
         let a1c = fp64_canonical(a1) as u128;
         let b0c = fp64_canonical(b0) as u128;
         let b1c = fp64_canonical(b1) as u128;
-        let p = FP64_MODULUS as u128;
         let div_rem = |t0: u128, t1: u128, t2: u128| -> (u128, u64) {
             let mut lo = t0;
             let mut hi = 0u64;
@@ -3914,8 +3951,8 @@ impl Fp64Ext2MulTable {
                 q_top += 1;
                 rem += (FP64_OFFSET as u128) << 64;
             }
-            let q = (q_top << 64) + (rem / p);
-            (q, (rem % p) as u64)
+            let (q_rem, r_rem) = div_rem_fp64(rem);
+            ((q_top << 64) + q_rem, r_rem)
         };
         let (q0, c0) = div_rem(a0c * b0c, a1c * b1c, a1c * b1c);
         let (q1, c1) = div_rem(a0c * b1c, a1c * b0c, 0);
@@ -5548,18 +5585,18 @@ impl SparseToDense64Table {
         let blk0 = vec![5 * 128 + 64];
         let blk1 = vec![5 * 128 + 65];
 
-        let mut acc_pm1: Vec<Vec<Expr>> = vec![Vec::new(); 64];
-        let mut acc_pm2: Vec<Vec<Expr>> = vec![Vec::new(); 64];
-        let mut acc_neg: Vec<Vec<Expr>> = vec![Vec::new(); 64];
+        // Precompute per-term 8-way one-hot decoders (768 wires total) so we can reduce
+        // each output coordinate `j in 0..64` sequentially without keeping all 48*64*3 = 9,216
+        // product wires live simultaneously (shrinks peak live regs 13,378 -> ~5,500, 0 extra gates).
+        let mut lo_oh_all: Vec<[Expr; 8]> = Vec::with_capacity(Self::MAX_W);
+        let mut hi_oh_all: Vec<[Expr; 8]> = Vec::with_capacity(Self::MAX_W);
 
         for t in 0..Self::MAX_W {
             let chunk = t / 6;
             let sub = t % 6;
             let p_base = (chunk / 2) * 128 + (chunk % 2) * 64 + sub * 8;
             let p: [Expr; 8] = std::array::from_fn(|bit| vec![p_base + bit]);
-            let sign_t = vec![4 * 128 + t];
             let act_t = vec![4 * 128 + 64 + t];
-            let pm2_t = vec![5 * 128 + t];
 
             // in_block_t = act_t & (p[6] == blk0) & (p[7] == blk1)
             let d6 = b.xor(&p[6], &blk0);
@@ -5577,7 +5614,7 @@ impl SparseToDense64Table {
             let lo10 = b.and(&p[0], &np1);
             let lo01 = b.and(&np0, &p[1]);
             let lo11 = b.and(&p[0], &p[1]);
-            let lo_oh = [
+            lo_oh_all.push([
                 b.and(&lo00, &np2),
                 b.and(&lo10, &np2),
                 b.and(&lo01, &np2),
@@ -5586,7 +5623,7 @@ impl SparseToDense64Table {
                 b.and(&lo10, &p[2]),
                 b.and(&lo01, &p[2]),
                 b.and(&lo11, &p[2]),
-            ];
+            ]);
 
             // Decode p[3..6] gated by in_blk -> hi_oh[0..8]
             let np3 = b.xor(&p[3], &one);
@@ -5598,7 +5635,7 @@ impl SparseToDense64Table {
             let hi11 = b.and(&p[3], &p[4]);
             let hi_g0 = b.and(&in_blk, &np5);
             let hi_g1 = b.and(&in_blk, &p[5]);
-            let hi_oh = [
+            hi_oh_all.push([
                 b.and(&hi00, &hi_g0),
                 b.and(&hi10, &hi_g0),
                 b.and(&hi01, &hi_g0),
@@ -5607,34 +5644,29 @@ impl SparseToDense64Table {
                 b.and(&hi10, &hi_g1),
                 b.and(&hi01, &hi_g1),
                 b.and(&hi11, &hi_g1),
-            ];
-
-            for hi in 0..8usize {
-                for lo in 0..8usize {
-                    let j = hi * 8 + lo;
-                    let oh = b.and(&hi_oh[hi], &lo_oh[lo]);
-                    let m2 = b.and(&oh, &pm2_t);
-                    let m1 = b.xor(&oh, &m2);
-                    let ng = b.and(&oh, &sign_t);
-                    acc_pm1[j].push(m1);
-                    acc_pm2[j].push(m2);
-                    acc_neg[j].push(ng);
-                }
-            }
+            ]);
         }
 
-        let xor_reduce = |b: &mut BooleanBuilder, list: Vec<Expr>| -> Expr {
-            let mut acc = vec![];
-            for e in list {
-                acc = b.xor(&acc, &e);
-            }
-            b.materialize(vec![acc], 16).pop().unwrap()
-        };
-
         for j in 0..64usize {
-            let pm1 = xor_reduce(&mut b, std::mem::take(&mut acc_pm1[j]));
-            let pm2 = xor_reduce(&mut b, std::mem::take(&mut acc_pm2[j]));
-            let neg = xor_reduce(&mut b, std::mem::take(&mut acc_neg[j]));
+            let hi = j >> 3;
+            let lo = j & 7;
+            let mut acc_pm1 = vec![];
+            let mut acc_pm2 = vec![];
+            let mut acc_neg = vec![];
+            for t in 0..Self::MAX_W {
+                let sign_t = vec![4 * 128 + t];
+                let pm2_t = vec![5 * 128 + t];
+                let oh = b.and(&hi_oh_all[t][hi], &lo_oh_all[t][lo]);
+                let m2 = b.and(&oh, &pm2_t);
+                let m1 = b.xor(&oh, &m2);
+                let ng = b.and(&oh, &sign_t);
+                acc_pm1 = b.xor(&acc_pm1, &m1);
+                acc_pm2 = b.xor(&acc_pm2, &m2);
+                acc_neg = b.xor(&acc_neg, &ng);
+            }
+            let pm1 = b.materialize(vec![acc_pm1], 16).pop().unwrap();
+            let pm2 = b.materialize(vec![acc_pm2], 16).pop().unwrap();
+            let neg = b.materialize(vec![acc_neg], 16).pop().unwrap();
             let pm1_neg = b.and(&pm1, &neg);
             let pm2_neg = b.and(&pm2, &neg);
             let pm1_pos = b.xor(&pm1, &pm1_neg);
@@ -5944,7 +5976,6 @@ impl F128LiftEvalTable {
     /// Computes exact `(q0, q1, out_c0, out_c1)` for `sum_{b=0}^{127} bit_b(e) * xi_pows[b]`.
     pub fn advice(e: F128, xi_pows: &[[u64; 2]; 128]) -> ([u8; 2], [u64; 2]) {
         let e_u128 = (e.lo as u128) | ((e.hi as u128) << 64);
-        let p = FP64_MODULUS as u128;
         let mut s0 = 0u128;
         let mut s1 = 0u128;
         for b in 0..128 {
@@ -5955,10 +5986,10 @@ impl F128LiftEvalTable {
                 s1 += xi_pows[b][1] as u128;
             }
         }
-        let q0 = (s0 / p) as u8;
-        let r0 = (s0 % p) as u64;
-        let q1 = (s1 / p) as u8;
-        let r1 = (s1 % p) as u64;
+        let (q0_u, r0) = div_rem_fp64(s0);
+        let (q1_u, r1) = div_rem_fp64(s1);
+        let q0 = q0_u as u8;
+        let q1 = q1_u as u8;
         debug_assert!(q0 < 128 && q1 < 128);
         ([q0, q1], [r0, r1])
     }
@@ -6296,11 +6327,11 @@ impl FastBoolTernary64Table {
                     let t = b.xor(&masked, &neg);
                     cols[bit].push(t);
                 }
-                if (j + 1) % 8 == 0 {
-                    b.csa_reduce_columns(&mut cols);
+                if (j + 1) % 4 == 0 {
+                    csa_reduce_columns_fifo(&mut b, &mut cols);
                 }
             }
-            b.csa_reduce_columns(&mut cols);
+            csa_reduce_columns_fifo(&mut b, &mut cols);
 
             let aa: Vec<Expr> = cols
                 .iter()
@@ -6679,15 +6710,12 @@ pub fn small_crt_chunk_bias(vals: &[u64; SMALL_CRT_M]) -> (u128, u16) {
 /// Returns `(q: u128, rem: u64)` where `q * p + rem == hi64 * 2^128 + lo128` and `rem < p`.
 #[inline(always)]
 pub fn div_rem_fp64_u192(hi64: u64, lo128: u128) -> (u128, u64) {
-    let p = FP64_MODULUS as u128;
     let mid = (lo128 >> 64) as u64;
     let lo = lo128 as u64;
     let top = ((hi64 as u128) << 64) | (mid as u128);
-    let q_top = top / p;
-    let r_top = top % p;
-    let bot = (r_top << 64) | (lo as u128);
-    let q_bot = bot / p;
-    let rem = (bot % p) as u64;
+    let (q_top, r_top) = div_rem_fp64(top);
+    let bot = ((r_top as u128) << 64) | (lo as u128);
+    let (q_bot, rem) = div_rem_fp64(bot);
     ((q_top << 64) | q_bot, rem)
 }
 
@@ -6817,6 +6845,72 @@ fn push_negated_bits(
     (1u64 << bits.len()) - 1
 }
 
+const fn make_mod_byte_lut<const M: u32, const BYTES: usize>(
+    init_w: u32,
+    negate: bool,
+) -> [[u16; 256]; BYTES] {
+    let mut lut = [[0u16; 256]; BYTES];
+    let mut w = init_w;
+    let mut b = 0usize;
+    while b < BYTES {
+        let mut weights = [0u16; 8];
+        let mut k = 0usize;
+        while k < 8 {
+            let contrib = if negate {
+                if w == 0 { 0 } else { M - w }
+            } else {
+                w
+            };
+            weights[k] = contrib as u16;
+            let w2 = w << 1;
+            w = if w2 >= M { w2 - M } else { w2 };
+            k += 1;
+        }
+        let mut v = 0usize;
+        while v < 256 {
+            let mut sum = 0u16;
+            let mut bit = 0usize;
+            while bit < 8 {
+                if ((v >> bit) & 1) != 0 {
+                    sum += weights[bit];
+                }
+                bit += 1;
+            }
+            lut[b][v] = sum;
+            v += 1;
+        }
+        b += 1;
+    }
+    lut
+}
+
+#[inline(always)]
+fn eval_u64_byte_lut(x: u64, lut: &[[u16; 256]; 8]) -> u32 {
+    let b = x.to_le_bytes();
+    u32::from(lut[0][b[0] as usize])
+        + u32::from(lut[1][b[1] as usize])
+        + u32::from(lut[2][b[2] as usize])
+        + u32::from(lut[3][b[3] as usize])
+        + u32::from(lut[4][b[4] as usize])
+        + u32::from(lut[5][b[5] as usize])
+        + u32::from(lut[6][b[6] as usize])
+        + u32::from(lut[7][b[7] as usize])
+}
+
+#[inline(always)]
+fn eval_u72_byte_lut(q: u128, lut: &[[u16; 256]; 9]) -> u32 {
+    let b = q.to_le_bytes();
+    u32::from(lut[0][b[0] as usize])
+        + u32::from(lut[1][b[1] as usize])
+        + u32::from(lut[2][b[2] as usize])
+        + u32::from(lut[3][b[3] as usize])
+        + u32::from(lut[4][b[4] as usize])
+        + u32::from(lut[5][b[5] as usize])
+        + u32::from(lut[6][b[6] as usize])
+        + u32::from(lut[7][b[7] as usize])
+        + u32::from(lut[8][b[8] as usize])
+}
+
 /// Table 1: `Fp64SmallCrtChunkTable` — converts 32 canonical `Fp64` values `x[0..32]`
 /// into 32 packed odd CRT residue words + 4 packed `mod 2^16` words + Winograd self-biases `(bx_odd, bx_pow2)`.
 pub struct Fp64SmallCrtChunkTable {
@@ -6882,58 +6976,44 @@ impl Fp64SmallCrtChunkTable {
         [u16; SMALL_CRT_NUM_ODD],
     ) {
         let mut x_crt_odd = [0u128; SMALL_CRT_M];
-        let mut x_res = [[0u16; SMALL_CRT_NUM_ODD]; SMALL_CRT_M];
         let mut qx = [[0u8; SMALL_CRT_NUM_ODD]; SMALL_CRT_M];
-        for j in 0..SMALL_CRT_M {
-            let xj = x[j];
-            let mut packed = 0u128;
-            macro_rules! step_x {
-                ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
-                    const M: u32 = $m;
-                    let mut s = 0u32;
-                    let mut pow2 = 1u32;
-                    let mut tmp = xj;
-                    while tmp != 0 {
-                        if (tmp & 1) != 0 {
-                            s += pow2;
-                        }
-                        tmp >>= 1;
-                        let p2 = pow2 << 1;
-                        pow2 = if p2 >= M { p2 - M } else { p2 };
-                    }
+        let mut bx_odd = 0u128;
+        let mut qbx = [0u16; SMALL_CRT_NUM_ODD];
+
+        // Modulus-outer loop keeps each 4 KiB byte-LUT 100% L1-resident and replaces
+        // 64 unpredictable bit-branches per (x[j], mod) with 8 branchless LUT additions.
+        macro_rules! step_mod {
+            ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+                const M: u32 = $m;
+                const LUT: [[u16; 256]; 8] = make_mod_byte_lut::<M, 8>(1, false);
+                let mut res = [0u32; SMALL_CRT_M];
+                for j in 0..SMALL_CRT_M {
+                    let s = eval_u64_byte_lut(x[j], &LUT);
                     let q = s / M;
                     let r = s - q * M;
                     debug_assert!(q < 64);
                     qx[j][$idx] = q as u8;
-                    x_res[j][$idx] = r as u16;
-                    packed |= (r as u128) << $off;
-                }};
-            }
-            for_each_small_crt_odd_mod!(step_x);
-            x_crt_odd[j] = packed;
+                    res[j] = r;
+                    x_crt_odd[j] |= (r as u128) << $off;
+                }
+                let mut sb = 0u32;
+                for k in 0..(SMALL_CRT_M / 2) {
+                    sb += res[2 * k] * res[2 * k + 1];
+                }
+                let qb = sb / M;
+                let rb = sb - qb * M;
+                debug_assert!(qb < (1u32 << ($bits + 4)));
+                qbx[$idx] = qb as u16;
+                bx_odd |= (rb as u128) << $off;
+            }};
         }
+        for_each_small_crt_odd_mod!(step_mod);
+
         let mut x_mod16 = [0u128; 4];
         for g in 0..4 {
             let vals: [u16; 8] = std::array::from_fn(|k| x[g * 8 + k] as u16);
             x_mod16[g] = small_crt_pack_8x16(vals);
         }
-        let mut bx_odd = 0u128;
-        let mut qbx = [0u16; SMALL_CRT_NUM_ODD];
-        macro_rules! step_bx {
-            ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
-                const M: u32 = $m;
-                let mut s = 0u32;
-                for k in 0..(SMALL_CRT_M / 2) {
-                    s += (x_res[2 * k][$idx] as u32) * (x_res[2 * k + 1][$idx] as u32);
-                }
-                let q = s / M;
-                let r = s - q * M;
-                debug_assert!(q < (1u32 << ($bits + 4)));
-                qbx[$idx] = q as u16;
-                bx_odd |= (r as u128) << $off;
-            }};
-        }
-        for_each_small_crt_odd_mod!(step_bx);
         let mut bx_pow2 = 0u16;
         for k in 0..(SMALL_CRT_M / 2) {
             bx_pow2 = bx_pow2.wrapping_add((x[2 * k] as u16).wrapping_mul(x[2 * k + 1] as u16));
@@ -7193,25 +7273,51 @@ impl Fp64Ext2SlotDotTable {
             }
         }
 
-        for r in 0..4usize {
-            let bw_p2 = ((bw_pow2 >> (r * 16)) & 0xFFFF) as u16;
-            for c in 0..2usize {
-                let lane = r * 2 + c;
-                let mut packed_out = 0u128;
-                macro_rules! step_dot {
-                    ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
-                        const M: u32 = $m;
-                        const OFF: usize = $off;
-                        const MASK: u128 = (1u128 << $bits) - 1;
-                        let acc_in_i = ((acc_in_odd[lane] >> OFF) & MASK) as u32;
-                        let bw_i = ((bw_odd[r] >> OFF) & MASK) as u32;
-                        let bx_i = ((bx_odd[c] >> OFF) & MASK) as u32;
+        #[inline(always)]
+        fn extract_u128_bits<const OFF: usize, const BITS: usize>(v: u128) -> u32 {
+            let mask = (1u64 << BITS) - 1;
+            if OFF + BITS <= 64 {
+                (((v as u64) >> OFF) & mask) as u32
+            } else if OFF >= 64 {
+                ((((v >> 64) as u64) >> (OFF - 64)) & mask) as u32
+            } else {
+                (((v >> OFF) as u64) & mask) as u32
+            }
+        }
+
+        // Invert loop order (modulus outer) so `x_crt_odd` is unpacked once (not 4x) and
+        // `w_crt_odd` is unpacked once (not 2x), using single-register 64-bit shifts.
+        macro_rules! step_mod {
+            ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+                const M: u32 = $m;
+                const OFF: usize = $off;
+                const BITS: usize = $bits;
+                let mut x_m = [[0u32; SMALL_CRT_M]; 2];
+                for c in 0..2usize {
+                    for j in 0..SMALL_CRT_M {
+                        x_m[c][j] = extract_u128_bits::<OFF, BITS>(x_crt_odd[c][j]);
+                    }
+                }
+                let bx_m = [
+                    extract_u128_bits::<OFF, BITS>(bx_odd[0]),
+                    extract_u128_bits::<OFF, BITS>(bx_odd[1]),
+                ];
+                for r in 0..4usize {
+                    let mut w_m = [0u32; SMALL_CRT_M];
+                    for j in 0..SMALL_CRT_M {
+                        w_m[j] = extract_u128_bits::<OFF, BITS>(w_crt_odd[r][j]);
+                    }
+                    let bw_i = extract_u128_bits::<OFF, BITS>(bw_odd[r]);
+                    for c in 0..2usize {
+                        let lane = r * 2 + c;
+                        let acc_in_i = extract_u128_bits::<OFF, BITS>(acc_in_odd[lane]);
+                        let bx_i = bx_m[c];
                         let mut sum_pairs = 0u32;
                         for k in 0..(SMALL_CRT_M / 2) {
-                            let w0 = ((w_crt_odd[r][2 * k] >> OFF) & MASK) as u32;
-                            let w1 = ((w_crt_odd[r][2 * k + 1] >> OFF) & MASK) as u32;
-                            let x0 = ((x_crt_odd[c][2 * k] >> OFF) & MASK) as u32;
-                            let x1 = ((x_crt_odd[c][2 * k + 1] >> OFF) & MASK) as u32;
+                            let w0 = w_m[2 * k];
+                            let w1 = w_m[2 * k + 1];
+                            let x0 = x_m[c][2 * k];
+                            let x1 = x_m[c][2 * k + 1];
                             sum_pairs += (w0 + x1) * (w1 + x0);
                         }
                         let lhs = 2 * M + acc_in_i + sum_pairs;
@@ -7220,14 +7326,19 @@ impl Fp64Ext2SlotDotTable {
                         let out_i = num - q_num * M;
                         let q = q_num - 2;
                         debug_assert_eq!(lhs, q * M + out_i + bw_i + bx_i);
-                        debug_assert!(q < (1u32 << ($bits + 6)));
-                        packed_out |= (out_i as u128) << OFF;
+                        debug_assert!(q < (1u32 << (BITS + 6)));
+                        acc_out_odd[lane] |= (out_i as u128) << OFF;
                         q_dot[lane][$idx] = q as u16;
-                    }};
+                    }
                 }
-                for_each_small_crt_odd_mod!(step_dot);
-                acc_out_odd[lane] = packed_out;
+            }};
+        }
+        for_each_small_crt_odd_mod!(step_mod);
 
+        for r in 0..4usize {
+            let bw_p2 = ((bw_pow2 >> (r * 16)) & 0xFFFF) as u16;
+            for c in 0..2usize {
+                let lane = r * 2 + c;
                 let mut sum16 = acc_in_p2[lane];
                 for k in 0..(SMALL_CRT_M / 2) {
                     let a = w16[r][2 * k].wrapping_add(x16[c][2 * k + 1]);
@@ -7337,6 +7448,9 @@ impl Fp64Ext2SlotDotTable {
                                 }
                             }
                         }
+                        if (k + 1) % 2 == 0 {
+                            csa_reduce_columns_fifo(&mut b, &mut cols);
+                        }
                     }
 
                     // Complement RHS: acc_out + bw + bx + q * m
@@ -7397,6 +7511,9 @@ impl Fp64Ext2SlotDotTable {
                                 cols[a_bit + b_bit].push(p);
                             }
                         }
+                    }
+                    if (k + 1) % 4 == 0 {
+                        csa_reduce_columns_trunc_fifo(&mut b, &mut cols);
                     }
                 }
                 constrain_csa_trunc_zero(&mut b, &mut cols);
@@ -7543,47 +7660,32 @@ impl Fp64CrtReduceTable {
             debug_assert!(q < (1u128 << SMALL_CRT_Q_BITS));
             acc_next[lane] = rem;
             q_arr[lane] = q;
+        }
 
-            macro_rules! step_red {
-                ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
-                    const M: u32 = $m;
-                    const OFF: usize = $off;
-                    const MASK: u128 = (1u128 << $bits) - 1;
+        // Modulus-outer branchless 8-bit LUT evaluation across all 8 lanes (L1-resident).
+        macro_rules! step_red {
+            ($idx:expr, $m:expr, $bits:expr, $off:expr) => {{
+                const M: u32 = $m;
+                const OFF: usize = $off;
+                const MASK: u128 = (1u128 << $bits) - 1;
+                const AP_LUT: [[u16; 256]; 8] = make_mod_byte_lut::<M, 8>(1, false);
+                const RM_LUT: [[u16; 256]; 8] = make_mod_byte_lut::<M, 8>(1, true);
+                const QP_LUT: [[u16; 256]; 9] =
+                    make_mod_byte_lut::<M, 9>((FP64_MODULUS % (M as u64)) as u32, true);
+                for lane in 0..8usize {
                     let dot_i = ((dot_crt_odd[lane] >> OFF) & MASK) as u32;
-                    let mut s = dot_i;
-                    let mut pow2 = 1u32;
-                    let mut ap = acc_prev[lane];
-                    let mut rm = rem;
-                    while (ap | rm) != 0 {
-                        if (ap & 1) != 0 {
-                            s += pow2;
-                        }
-                        if (rm & 1) != 0 {
-                            s += M - pow2;
-                        }
-                        ap >>= 1;
-                        rm >>= 1;
-                        let p2 = pow2 << 1;
-                        pow2 = if p2 >= M { p2 - M } else { p2 };
-                    }
-                    let mut qp = (FP64_MODULUS % (M as u64)) as u32;
-                    let mut qv = q;
-                    while qv != 0 {
-                        if (qv & 1) != 0 {
-                            s += if qp == 0 { 0 } else { M - qp };
-                        }
-                        qv >>= 1;
-                        let p2 = qp << 1;
-                        qp = if p2 >= M { p2 - M } else { p2 };
-                    }
+                    let s = dot_i
+                        + eval_u64_byte_lut(acc_prev[lane], &AP_LUT)
+                        + eval_u64_byte_lut(acc_next[lane], &RM_LUT)
+                        + eval_u72_byte_lut(q_arr[lane], &QP_LUT);
                     let qr = s / M;
                     debug_assert_eq!(s - qr * M, 0);
                     debug_assert!(qr < 256);
                     q_red[lane][$idx] = qr as u8;
-                }};
-            }
-            for_each_small_crt_odd_mod!(step_red);
+                }
+            }};
         }
+        for_each_small_crt_odd_mod!(step_red);
         (acc_next, q_arr, q_red)
     }
 

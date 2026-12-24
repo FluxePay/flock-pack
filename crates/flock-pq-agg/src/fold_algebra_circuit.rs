@@ -1,8 +1,8 @@
-//! Complete In-Circuit `FoldProof` Algebraic Verifier (`8` sumchecks: `SC_RHO_BOOL`,
-//! `SC_FOLD_S64`, `SC_ROW_ROUNDS`, `SC_DOT_ROUNDS`, `SC_MUL3`, `SC_EQ1_PROD`, `SC_TRIPLE_DOTS`,
-//! `SC_H_LANE`) matching `fluxe_batch_statement::fold_algebra::verify_fold_algebra` bit-for-bit!
+//! Complete In-Circuit `FoldProof` Algebraic Verifier (`4` sumchecks: `SC_FOLD_S64`,
+//! `SC_ALGEBRA_ZERO`, `SC_TRIPLE_DOTS`, `SC_H_LANE`) matching
+//! `fluxe_batch_statement::fold_algebra::verify_fold_algebra` bit-for-bit!
 
-use fluxe_batch_statement::fold_algebra::{REG1_ONE_POS, RHO_TOTAL_BITS};
+use fluxe_batch_statement::fold_algebra::REG1_ONE_POS;
 use fluxe_batch_statement::layout::{
     K1_BLOCKS, K2_BLOCKS, MODULE_RANK, RING_DEGREE, SUBRING_DEGREE, V_OFF_BETA1, V_OFF_BETA1_HI,
     V_OFF_BETA1_LO, V_OFF_CONST_EVAL, V_OFF_CONST_REG2, V_OFF_DELTA1, V_OFF_DELTA1_HI,
@@ -13,7 +13,7 @@ use fluxe_batch_statement::layout::{
     V_OFF_R1_COL_CLAIMS, V_OFF_R1_COL_SC, V_OFF_R1_COL_W_EVAL, V_OFF_R1_PT, V_OFF_R1_ROW_CLAIMS,
     V_OFF_R1_ROW_EVALS, V_OFF_R1_ROW_SC, V_OFF_R2COL_PT, V_OFF_R2_CLAIMS, V_OFF_R2_SC,
     V_OFF_R2_W_EVAL, V_OFF_RCOL_PT, V_OFF_REG1_EQ_SUF, V_OFF_REG1_PREF, V_OFF_REG1_PREF_XY,
-    V_OFF_REG1_TERMS, V_OFF_RHO_BITS, V_OFF_RX_PT, V_OFF_RX_SQ, V_OFF_T1, V_OFF_T_STAR1, V_OFF_U2,
+    V_OFF_REG1_TERMS, V_OFF_RX_PT, V_OFF_RX_SQ, V_OFF_T1, V_OFF_T_STAR1, V_OFF_U2,
     V_OFF_U_DERIVED, V_OFF_V_FINAL,
 };
 
@@ -25,16 +25,30 @@ use crate::sponge_circuit::{
 };
 use crate::tables::{FP64_MODULUS, Fp64Ext2};
 
-const RHO_BOOL_VARS: usize = 11;
-const K_TOTAL_RHOS: usize = K1_BLOCKS + K2_BLOCKS; // 8
-const S64_K_BITS: usize = 3;
-const S64_LOCAL_VARS: usize = S64_K_BITS + 6; // 9
+pub(crate) const K_TOTAL_RHOS: usize = K1_BLOCKS + K2_BLOCKS; // 12
+const S64_K_BITS: usize = 4;
+const S64_LOCAL_VARS: usize = S64_K_BITS + 6; // 10
+
+/// Structured linear claim on `G` (`SLICE_RHO_BITS_START..+9`) emitted by `SC_FOLD_S64`:
+/// `sum_{slot} eq(slot_pt, slot) * sum_{k=0..12, j=0..64} eq_k[k] * eq_j[j] *
+///  (G[base] + G[base+1] + 2*G[base+2]) == target`.
+#[derive(Clone)]
+pub(crate) struct FoldAlgGClaim {
+    pub slot_pt: Vec<CircuitExt2>,
+    pub eq_k: Vec<CircuitExt2>,
+    pub eq_j: Vec<CircuitExt2>,
+    pub target: CircuitExt2,
+}
+
+/// Output of [`verify_fold_algebra_circuit`].
+pub(crate) struct FoldAlgebraCircuitOutput {
+    pub v_claims: Vec<SparseVClaim>,
+    pub g_claims: Vec<FoldAlgGClaim>,
+}
 
 #[derive(Clone, Copy)]
 struct FoldAlgLayout {
     k2_blocks: usize,
-    rho_total_bits: usize,
-    rho_bool_vars: usize,
     k_total_rhos: usize,
     s64_k_bits: usize,
     s64_local_vars: usize,
@@ -82,7 +96,6 @@ struct FoldAlgLayout {
     t_star1: usize,
     p_star1: usize,
     p_star2: usize,
-    rho_bits: usize,
     eta_sq: usize,
     const_reg2: usize,
     q1_reg2: usize,
@@ -97,8 +110,6 @@ struct FoldAlgLayout {
 impl FoldAlgLayout {
     const CANONICAL: Self = Self {
         k2_blocks: K2_BLOCKS,
-        rho_total_bits: RHO_TOTAL_BITS,
-        rho_bool_vars: RHO_BOOL_VARS,
         k_total_rhos: K_TOTAL_RHOS,
         s64_k_bits: S64_K_BITS,
         s64_local_vars: S64_LOCAL_VARS,
@@ -146,7 +157,6 @@ impl FoldAlgLayout {
         t_star1: V_OFF_T_STAR1,
         p_star1: V_OFF_P_STAR1,
         p_star2: V_OFF_P_STAR2,
-        rho_bits: V_OFF_RHO_BITS,
         eta_sq: V_OFF_ETA_SQ,
         const_reg2: V_OFF_CONST_REG2,
         q1_reg2: V_OFF_Q1_REG2,
@@ -293,7 +303,7 @@ where
 }
 
 fn build_mul3_rows_circuit(tb: &mut TraceBuilder<'_>, lo: &FoldAlgLayout) -> Vec<[VTermCircuit; 4]> {
-    let mut rows = Vec::with_capacity(276);
+    let mut rows = Vec::with_capacity(260);
     let one = VTermCircuit::Const(CircuitExt2::one(tb));
 
     // 1. eta_sq == eta * eta
@@ -362,26 +372,26 @@ fn build_mul3_rows_circuit(tb: &mut TraceBuilder<'_>, lo: &FoldAlgLayout) -> Vec
         ]);
     }
 
-    // 6. eq2_hi[0..4] = eq_2_msb(r2_col[0..2])
-    for idx in 0..4usize {
+    // 6. eq2_hi[0..8] = eq_3_msb(r2_col[0..3]) (K2 = 8)
+    for idx in 0..8usize {
         rows.push([
-            VTermCircuit::bit_lin(tb, lo.r2col_pt, (idx >> 1) & 1),
-            VTermCircuit::bit_lin(tb, lo.r2col_pt + 2, idx & 1),
-            one,
+            VTermCircuit::bit_lin(tb, lo.r2col_pt, (idx >> 2) & 1),
+            VTermCircuit::bit_lin(tb, lo.r2col_pt + 2, (idx >> 1) & 1),
+            VTermCircuit::bit_lin(tb, lo.r2col_pt + 4, idx & 1),
             VTermCircuit::ext2(tb, lo.eq2_hi + 2 * idx),
         ]);
     }
-    // 7a. eq2_ring_mid[0..8] = eq_3_msb(r2_col[2..5])
-    for m in 0..8usize {
+    // 7a. eq2_ring_mid[0..4] = eq_2_msb(r2_col[3..5])
+    for m in 0..4usize {
         rows.push([
-            VTermCircuit::bit_lin(tb, lo.r2col_pt + 4, (m >> 2) & 1),
             VTermCircuit::bit_lin(tb, lo.r2col_pt + 6, (m >> 1) & 1),
             VTermCircuit::bit_lin(tb, lo.r2col_pt + 8, m & 1),
+            one,
             VTermCircuit::ext2(tb, lo.eq2_ring_mid + 2 * m),
         ]);
     }
-    // 7b. eq2_ring[0..32] = eq2_ring_mid[m] * eq_2_msb(r2_col[5..7])
-    for m in 0..8usize {
+    // 7b. eq2_ring[0..16] = eq2_ring_mid[m] * eq_2_msb(r2_col[5..7]) (M_S_RINGS = 16)
+    for m in 0..4usize {
         for sub in 0..4usize {
             rows.push([
                 VTermCircuit::ext2(tb, lo.eq2_ring_mid + 2 * m),
@@ -473,7 +483,7 @@ fn build_mul3_rows_circuit(tb: &mut TraceBuilder<'_>, lo: &FoldAlgLayout) -> Vec
         one,
         VTermCircuit::ext2(tb, lo.r2_claims + 2 * 15),
     ]);
-    debug_assert_eq!(rows.len(), 276);
+    debug_assert_eq!(rows.len(), 260);
     rows
 }
 
@@ -654,7 +664,7 @@ fn build_triple_dot_spec_circuit(
     push_v_ext2_entry(tb, &mut lhs_entries, lo.q2_a1, neg_mu9);
     push_v_ext2_entry(tb, &mut lhs_entries, lo.q2_p, neg_mu9);
 
-    debug_assert_eq!(terms.len(), 678);
+    debug_assert_eq!(terms.len(), 682);
     (terms, lhs_entries)
 }
 
@@ -668,7 +678,7 @@ pub(crate) fn verify_fold_algebra_circuit(
     r_slot_a1: &[CircuitExt2],
     gamma_p: CircuitExt2,
     h_lane_claim: CircuitExt2,
-) -> Vec<SparseVClaim> {
+) -> FoldAlgebraCircuitOutput {
     verify_fold_algebra_layout(
         &FoldAlgLayout::CANONICAL,
         tb,
@@ -691,53 +701,13 @@ fn verify_fold_algebra_layout(
     r_slot_a1: &[CircuitExt2],
     gamma_p: CircuitExt2,
     h_lane_claim: CircuitExt2,
-) -> Vec<SparseVClaim> {
+) -> FoldAlgebraCircuitOutput {
     let one_c = CircuitExt2::one(tb);
     let zero_c = CircuitExt2::zero(tb);
-    let mut v_claims: Vec<SparseVClaim> = Vec::with_capacity(20);
+    let mut v_claims: Vec<SparseVClaim> = Vec::with_capacity(12);
+    let mut g_claims: Vec<FoldAlgGClaim> = Vec::with_capacity(1);
 
-    // 1. `SC_RHO_BOOL`
-    {
-        let tau_rho = ks.challenge_ext2(tb, lo.rho_bool_vars + log_n);
-        let mut running = zero_c;
-        let mut r_pt = Vec::with_capacity(lo.rho_bool_vars + log_n);
-        for _round in 0..(lo.rho_bool_vars + log_n) {
-            let msg = ks.receive_ext2_group(tb, proof_bytes, 3);
-            let [c0, c2, c3] = [msg[0], msg[1], msg[2]];
-            let two_c0 = CircuitExt2::add(tb, c0, c0);
-            let t0 = CircuitExt2::sub(tb, running, two_c0);
-            let t1 = CircuitExt2::sub(tb, t0, c2);
-            let c1 = CircuitExt2::sub(tb, t1, c3);
-            let r = ks.challenge_ext2(tb, 1)[0];
-            r_pt.push(r);
-            let p3 = CircuitExt2::mul(tb, r, c3);
-            let s2 = CircuitExt2::add(tb, c2, p3);
-            let p2 = CircuitExt2::mul(tb, r, s2);
-            let s1 = CircuitExt2::add(tb, c1, p2);
-            let p1 = CircuitExt2::mul(tb, r, s1);
-            running = CircuitExt2::add(tb, c0, p1);
-        }
-        let fin = ks.receive_ext2_group(tb, proof_bytes, 1)[0];
-        let eq_v = eval_eq_circuit(tb, &tau_rho, &r_pt);
-        let fm1 = CircuitExt2::sub(tb, fin, one_c);
-        let f_fm1 = CircuitExt2::mul(tb, fin, fm1);
-        let lhs = CircuitExt2::mul(tb, eq_v, f_fm1);
-        CircuitExt2::assert_eq(tb, lhs, running);
-
-        let (r_b, r_s) = r_pt.split_at(lo.rho_bool_vars);
-        let eq_lo = build_eq_table_circuit(tb, &r_b[0..8]);
-        let eq_hi = build_eq_table_circuit(tb, &r_b[8..lo.rho_bool_vars]);
-        let entries: Vec<(usize, CircuitExt2)> = (0..lo.rho_total_bits)
-            .map(|j| (lo.rho_bits + j, CircuitExt2::mul(tb, eq_hi[j >> 8], eq_lo[j & 255])))
-            .collect();
-        v_claims.push(SparseVClaim {
-            slot_pt: r_s.to_vec(),
-            entries,
-            target: fin,
-        });
-    }
-
-    // 2. `SC_FOLD_S64`
+    // 1. `SC_FOLD_S64` (reads Boolean `rho_bits` from `G`!)
     {
         let tau_s64 = ks.challenge_ext2(tb, log_n);
         let z_s64 = ks.challenge_ext2(tb, 1)[0];
@@ -832,24 +802,16 @@ fn verify_fold_algebra_layout(
         let eq_k = build_eq_table_circuit(tb, &r_loc[0..lo.s64_k_bits]);
         let eq_j = build_eq_table_circuit(tb, &r_loc[lo.s64_k_bits..s64_local_vars]);
 
-        let mut rho_entries = Vec::with_capacity(lo.k_total_rhos * 64 * 3);
+        // `rho_const = -2 * sum_{k=0..12} eq_k[k] * sum_{j=0..64} eq_j[j] = -2 * sum_{k=0..12} eq_k[k]`
         let mut sum_eq_k = zero_c;
         for k in 0..lo.k_total_rhos {
-            let ek = eq_k[k];
-            sum_eq_k = CircuitExt2::add(tb, sum_eq_k, ek);
-            for j in 0..SUBRING_DEGREE {
-                let w = CircuitExt2::mul(tb, ek, eq_j[j]);
-                let two_w = CircuitExt2::add(tb, w, w);
-                let base = lo.rho_bits + k * 192 + 3 * j;
-                rho_entries.push((base, w));
-                rho_entries.push((base + 1, w));
-                rho_entries.push((base + 2, two_w));
-            }
+            sum_eq_k = CircuitExt2::add(tb, sum_eq_k, eq_k[k]);
         }
         let two_sum_k = CircuitExt2::add(tb, sum_eq_k, sum_eq_k);
-        v_claims.push(SparseVClaim {
+        g_claims.push(FoldAlgGClaim {
             slot_pt: r_slot.clone(),
-            entries: rho_entries,
+            eq_k: eq_k.clone(),
+            eq_j: eq_j.clone(),
             target: CircuitExt2::add(tb, fin[0], two_sum_k),
         });
 
@@ -916,35 +878,96 @@ fn verify_fold_algebra_layout(
         });
     }
 
-    // 3. `SC_ROW_ROUNDS`
+    // 2. `SC_ALGEBRA_ZERO` (batched `SC_ROW_ROUNDS` + `SC_DOT_ROUNDS` + `SC_EQ1_PROD` + `SC_MUL3`)
     {
-        let tau = ks.challenge_ext2(tb, 5 + log_n);
-        let alpha_sq = ks.challenge_ext2(tb, 1)[0];
+        let mul3_rows = build_mul3_rows_circuit(tb, lo);
+        let eq1_rows = build_eq1_prod_rows_circuit(tb, lo);
+        let tau = ks.challenge_ext2(tb, 9 + log_n);
+        let alpha_b = ks.challenge_ext2(tb, 1)[0];
+        let alpha_sq = alpha_b;
+        let alpha_dot = CircuitExt2::mul(tb, alpha_sq, alpha_b);
+        let alpha_eq1 = CircuitExt2::mul(tb, alpha_dot, alpha_b);
+        let alpha_mul3 = CircuitExt2::mul(tb, alpha_eq1, alpha_b);
+
         let (r_pt, term) =
-            verify_deg4_zero_sc_circuit::<7, _>(tb, ks, proof_bytes, &tau, |tb, x| {
-                let [c0, c2, c3, r, rsq, cl0, cl1] = *x;
-                let two_c0 = CircuitExt2::add(tb, c0, c0);
-                let t0 = CircuitExt2::sub(tb, cl0, two_c0);
-                let t1 = CircuitExt2::sub(tb, t0, c2);
-                let c1 = CircuitExt2::sub(tb, t1, c3);
-                let rc1 = CircuitExt2::mul(tb, r, c1);
-                let rc3 = CircuitExt2::mul(tb, r, c3);
-                let c2_rc3 = CircuitExt2::add(tb, c2, rc3);
-                let rsq_t = CircuitExt2::mul(tb, rsq, c2_rc3);
-                let s0 = CircuitExt2::sub(tb, cl1, c0);
-                let s1 = CircuitExt2::sub(tb, s0, rc1);
-                let f_chain = CircuitExt2::sub(tb, s1, rsq_t);
-                let rr = CircuitExt2::mul(tb, r, r);
-                let f_sq = CircuitExt2::sub(tb, rsq, rr);
-                let af = CircuitExt2::mul(tb, alpha_sq, f_sq);
-                CircuitExt2::add(tb, f_chain, af)
+            verify_deg4_zero_sc_circuit::<20, _>(tb, ks, proof_bytes, &tau, |tb, x| {
+                // 0..7: SC_ROW_ROUNDS
+                let [r_c0, r_c2, r_c3, r_r, r_rsq, r_cl0, r_cl1] =
+                    [x[0], x[1], x[2], x[3], x[4], x[5], x[6]];
+                let two_rc0 = CircuitExt2::add(tb, r_c0, r_c0);
+                let rt0 = CircuitExt2::sub(tb, r_cl0, two_rc0);
+                let rt1 = CircuitExt2::sub(tb, rt0, r_c2);
+                let r_c1 = CircuitExt2::sub(tb, rt1, r_c3);
+                let r_rc1 = CircuitExt2::mul(tb, r_r, r_c1);
+                let r_rc3 = CircuitExt2::mul(tb, r_r, r_c3);
+                let r_c2_rc3 = CircuitExt2::add(tb, r_c2, r_rc3);
+                let r_rsq_t = CircuitExt2::mul(tb, r_rsq, r_c2_rc3);
+                let rs0 = CircuitExt2::sub(tb, r_cl1, r_c0);
+                let rs1 = CircuitExt2::sub(tb, rs0, r_rc1);
+                let f_row_chain = CircuitExt2::sub(tb, rs1, r_rsq_t);
+                let r_rr = CircuitExt2::mul(tb, r_r, r_r);
+                let f_row_sq = CircuitExt2::sub(tb, r_rsq, r_rr);
+
+                // 7..12: SC_DOT_ROUNDS
+                let [d_c0, d_c2, d_r, d_cl0, d_cl1] = [x[7], x[8], x[9], x[10], x[11]];
+                let two_dc0 = CircuitExt2::add(tb, d_c0, d_c0);
+                let dt0 = CircuitExt2::sub(tb, d_cl0, two_dc0);
+                let d_c1 = CircuitExt2::sub(tb, dt0, d_c2);
+                let d_rc1 = CircuitExt2::mul(tb, d_r, d_c1);
+                let d_rr = CircuitExt2::mul(tb, d_r, d_r);
+                let d_rrc2 = CircuitExt2::mul(tb, d_rr, d_c2);
+                let ds0 = CircuitExt2::sub(tb, d_cl1, d_c0);
+                let ds1 = CircuitExt2::sub(tb, ds0, d_rc1);
+                let f_dot = CircuitExt2::sub(tb, ds1, d_rrc2);
+
+                // 12..16: SC_EQ1_PROD
+                let [e_p, e_a, e_b, e_out] = [x[12], x[13], x[14], x[15]];
+                let e_ab = CircuitExt2::mul(tb, e_a, e_b);
+                let two_eab = CircuitExt2::add(tb, e_ab, e_ab);
+                let es0 = CircuitExt2::sub(tb, two_eab, e_a);
+                let es1 = CircuitExt2::sub(tb, es0, e_b);
+                let eq_ab = CircuitExt2::add(tb, es1, one_c);
+                let e_prod = CircuitExt2::mul(tb, e_p, eq_ab);
+                let f_eq1 = CircuitExt2::sub(tb, e_out, e_prod);
+
+                // 16..20: SC_MUL3
+                let [m_a, m_b, m_c, m_out] = [x[16], x[17], x[18], x[19]];
+                let m_ab = CircuitExt2::mul(tb, m_a, m_b);
+                let m_abc = CircuitExt2::mul(tb, m_ab, m_c);
+                let f_mul3 = CircuitExt2::sub(tb, m_out, m_abc);
+
+                let t_sq = CircuitExt2::mul(tb, alpha_sq, f_row_sq);
+                let t_dot = CircuitExt2::mul(tb, alpha_dot, f_dot);
+                let t_eq1 = CircuitExt2::mul(tb, alpha_eq1, f_eq1);
+                let t_mul3 = CircuitExt2::mul(tb, alpha_mul3, f_mul3);
+                let s01 = CircuitExt2::add(tb, f_row_chain, t_sq);
+                let s23 = CircuitExt2::add(tb, t_dot, t_eq1);
+                let s0123 = CircuitExt2::add(tb, s01, s23);
+                CircuitExt2::add(tb, s0123, t_mul3)
             });
-        let (rk, rs) = r_pt.split_at(5);
-        let eq_k = build_eq_table_circuit(tb, rk);
+
+        let (rk, rs) = r_pt.split_at(9);
+        // Only `260` active rows out of `512` (`eq_lo[0..256]` + `r8`)!
+        let eq_lo = build_eq_table_circuit(tb, &rk[0..8]);
+        let r8 = rk[8];
+        let one_m_r8 = CircuitExt2::sub(tb, one_c, r8);
+        let eq_k: Vec<CircuitExt2> = (0..mul3_rows.len())
+            .map(|k| {
+                if k < 256 {
+                    CircuitExt2::mul(tb, one_m_r8, eq_lo[k])
+                } else {
+                    CircuitExt2::mul(tb, r8, eq_lo[k - 256])
+                }
+            })
+            .collect();
+
         let gamma_c = ks.challenge_ext2(tb, 1)[0];
-        let mut entries = Vec::with_capacity(7 * 17 * 2);
+        let mut entries = Vec::with_capacity(mul3_rows.len() * 6 + 600);
         let mut target = zero_c;
+        let mut const_acc = zero_c;
         let mut p = one_c;
+
+        // 0..7: SC_ROW_ROUNDS (k in 0..17)
         for col in 0..7usize {
             let pt = CircuitExt2::mul(tb, p, term[col]);
             target = CircuitExt2::add(tb, target, pt);
@@ -961,41 +984,12 @@ fn verify_fold_algebra_layout(
                 };
                 push_v_ext2_entry(tb, &mut entries, cell, w);
             }
-            if col + 1 < 7 {
-                p = CircuitExt2::mul(tb, p, gamma_c);
-            }
+            p = CircuitExt2::mul(tb, p, gamma_c);
         }
-        v_claims.push(SparseVClaim {
-            slot_pt: rs.to_vec(),
-            entries,
-            target,
-        });
-    }
 
-    // 4. `SC_DOT_ROUNDS`
-    {
-        let tau = ks.challenge_ext2(tb, 5 + log_n);
-        let (r_pt, term) =
-            verify_deg4_zero_sc_circuit::<5, _>(tb, ks, proof_bytes, &tau, |tb, x| {
-                let [c0, c2, r, cl0, cl1] = *x;
-                let two_c0 = CircuitExt2::add(tb, c0, c0);
-                let t0 = CircuitExt2::sub(tb, cl0, two_c0);
-                let c1 = CircuitExt2::sub(tb, t0, c2);
-                let rc1 = CircuitExt2::mul(tb, r, c1);
-                let rr = CircuitExt2::mul(tb, r, r);
-                let rrc2 = CircuitExt2::mul(tb, rr, c2);
-                let s0 = CircuitExt2::sub(tb, cl1, c0);
-                let s1 = CircuitExt2::sub(tb, s0, rc1);
-                CircuitExt2::sub(tb, s1, rrc2)
-            });
-        let (rk, rs) = r_pt.split_at(5);
-        let eq_k = build_eq_table_circuit(tb, rk);
-        let gamma_c = ks.challenge_ext2(tb, 1)[0];
-        let mut entries = Vec::with_capacity(5 * 32 * 2);
-        let mut target = zero_c;
-        let mut p = one_c;
+        // 7..12: SC_DOT_ROUNDS (k in 0..17 for r1_col, 17..32 for r2)
         for col in 0..5usize {
-            let pt = CircuitExt2::mul(tb, p, term[col]);
+            let pt = CircuitExt2::mul(tb, p, term[7 + col]);
             target = CircuitExt2::add(tb, target, pt);
             for k in 0..17usize {
                 let w = CircuitExt2::mul(tb, p, eq_k[k]);
@@ -1019,99 +1013,37 @@ fn verify_fold_algebra_layout(
                 };
                 push_v_ext2_entry(tb, &mut entries, cell, w);
             }
-            if col + 1 < 5 {
-                p = CircuitExt2::mul(tb, p, gamma_c);
-            }
+            p = CircuitExt2::mul(tb, p, gamma_c);
         }
-        v_claims.push(SparseVClaim {
-            slot_pt: rs.to_vec(),
-            entries,
-            target,
-        });
-    }
 
-    // 5. `SC_MUL3`
-    {
-        let rows = build_mul3_rows_circuit(tb, lo);
-        let tau = ks.challenge_ext2(tb, 9 + log_n);
-        let (r_pt, term) =
-            verify_deg4_zero_sc_circuit::<4, _>(tb, ks, proof_bytes, &tau, |tb, x| {
-                let ab = CircuitExt2::mul(tb, x[0], x[1]);
-                let abc = CircuitExt2::mul(tb, ab, x[2]);
-                CircuitExt2::sub(tb, x[3], abc)
-            });
-        let (rk, rs) = r_pt.split_at(9);
-        // Only `264` active rows out of `512` (`eq_lo[0..256]` + `eq_hi[0..2]`)!
-        let eq_lo = build_eq_table_circuit(tb, &rk[0..8]);
-        let r8 = rk[8];
-        let one_m_r8 = CircuitExt2::sub(tb, one_c, r8);
-        let eq_k: Vec<CircuitExt2> = (0..rows.len())
-            .map(|k| {
-                if k < 256 {
-                    CircuitExt2::mul(tb, one_m_r8, eq_lo[k])
-                } else {
-                    CircuitExt2::mul(tb, r8, eq_lo[k - 256])
-                }
-            })
-            .collect();
-        let gamma_c = ks.challenge_ext2(tb, 1)[0];
-        let mut entries = Vec::with_capacity(rows.len() * 6);
-        let mut target = zero_c;
-        let mut const_acc = zero_c;
-        let mut p = one_c;
-        for c in 0..4usize {
-            let pt = CircuitExt2::mul(tb, p, term[c]);
+        // 12..16: SC_EQ1_PROD (k in 0..33)
+        for col in 0..4usize {
+            let pt = CircuitExt2::mul(tb, p, term[12 + col]);
             target = CircuitExt2::add(tb, target, pt);
-            for (k, row) in rows.iter().enumerate() {
-                if !matches!(row[c], VTermCircuit::Zero) {
+            for (k, row) in eq1_rows.iter().enumerate() {
+                if !matches!(row[col], VTermCircuit::Zero) {
                     let w = CircuitExt2::mul(tb, p, eq_k[k]);
-                    row[c].add_to_entries(tb, &mut entries, w, &mut const_acc);
+                    row[col].add_to_entries(tb, &mut entries, w, &mut const_acc);
                 }
             }
-            if c + 1 < 4 {
-                p = CircuitExt2::mul(tb, p, gamma_c);
-            }
+            p = CircuitExt2::mul(tb, p, gamma_c);
         }
-        v_claims.push(SparseVClaim {
-            slot_pt: rs.to_vec(),
-            entries,
-            target: CircuitExt2::sub(tb, target, const_acc),
-        });
-    }
 
-    // 6. `SC_EQ1_PROD`
-    {
-        let rows = build_eq1_prod_rows_circuit(tb, lo);
-        let tau = ks.challenge_ext2(tb, 6 + log_n);
-        let (r_pt, term) =
-            verify_deg4_zero_sc_circuit::<4, _>(tb, ks, proof_bytes, &tau, |tb, x| {
-                let [p, a, b, out] = *x;
-                let ab = CircuitExt2::mul(tb, a, b);
-                let two_ab = CircuitExt2::add(tb, ab, ab);
-                let s0 = CircuitExt2::sub(tb, two_ab, a);
-                let s1 = CircuitExt2::sub(tb, s0, b);
-                let eq_ab = CircuitExt2::add(tb, s1, one_c);
-                let prod = CircuitExt2::mul(tb, p, eq_ab);
-                CircuitExt2::sub(tb, out, prod)
-            });
-        let (rk, rs) = r_pt.split_at(6);
-        let eq_k = build_eq_table_circuit(tb, rk);
-        let gamma_c = ks.challenge_ext2(tb, 1)[0];
-        let mut entries = Vec::with_capacity(rows.len() * 8);
-        let mut target = zero_c;
-        let mut const_acc = zero_c;
-        let mut p = one_c;
-        for c in 0..4usize {
-            let pt = CircuitExt2::mul(tb, p, term[c]);
+        // 16..20: SC_MUL3 (k in 0..260)
+        for col in 0..4usize {
+            let pt = CircuitExt2::mul(tb, p, term[16 + col]);
             target = CircuitExt2::add(tb, target, pt);
-            for (k, row) in rows.iter().enumerate() {
-                let w = CircuitExt2::mul(tb, p, eq_k[k]);
-                row[c].add_to_entries(tb, &mut entries, w, &mut const_acc);
+            for (k, row) in mul3_rows.iter().enumerate() {
+                if !matches!(row[col], VTermCircuit::Zero) {
+                    let w = CircuitExt2::mul(tb, p, eq_k[k]);
+                    row[col].add_to_entries(tb, &mut entries, w, &mut const_acc);
+                }
             }
-            if c + 1 < 4 {
+            if col + 1 < 4 {
                 p = CircuitExt2::mul(tb, p, gamma_c);
             }
         }
+
         v_claims.push(SparseVClaim {
             slot_pt: rs.to_vec(),
             entries,
@@ -1395,5 +1327,5 @@ fn verify_fold_algebra_layout(
         });
     }
 
-    v_claims
+    FoldAlgebraCircuitOutput { v_claims, g_claims }
 }

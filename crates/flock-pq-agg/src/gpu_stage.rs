@@ -4,7 +4,7 @@
 //! Kept outside `#[cfg(feature = "gpu")]` so CPU unit tests and benchmarks continuously verify
 //! 100% bit-exact parity against the scalar reference bit-packer without requiring a GPU.
 
-use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
+use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator, ParallelSliceMut};
 
 use crate::{
     circuit::{PqTrace, TableKind},
@@ -127,6 +127,195 @@ fn stage_bytes_bits(program: &GateProgram, gate_base: usize, bytes: &[u8], row_b
     }
 }
 
+#[inline(always)]
+fn is_contig_range(prog: &GateProgram, gate_base: usize, nbits: usize, expected_reg0: u32) -> bool {
+    prog.input_regs[gate_base] == expected_reg0
+        && prog.input_regs[gate_base + nbits - 1] == expected_reg0 + (nbits as u32) - 1
+}
+
+/// Zero-fill-free sequential bit-stream writer for contiguous `GateProgram` input layouts.
+struct BitStreamWriter<'a> {
+    dst: &'a mut [u32],
+    pos: usize,
+    buf: u64,
+    filled: u32, // invariant: filled < 32 and buf < (1u64 << filled)
+}
+
+impl<'a> BitStreamWriter<'a> {
+    #[inline(always)]
+    fn new(dst: &'a mut [u32]) -> Self {
+        Self {
+            dst,
+            pos: 0,
+            buf: 0,
+            filled: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn from_prefix(dst: &'a mut [u32], pos: usize, buf: u64, filled: u32) -> Self {
+        Self {
+            dst,
+            pos,
+            buf,
+            filled,
+        }
+    }
+
+    #[inline(always)]
+    fn push_bits(&mut self, v: u64, k: u32) {
+        let masked = if k >= 32 {
+            v & 0xFFFF_FFFF
+        } else {
+            v & ((1u64 << k) - 1)
+        };
+        self.buf |= masked << self.filled;
+        self.filled += k;
+        if self.filled >= 32 {
+            self.dst[self.pos] = self.buf as u32;
+            self.pos += 1;
+            self.buf >>= 32;
+            self.filled -= 32;
+        }
+    }
+
+    #[inline(always)]
+    fn push_u64(&mut self, v: u64) {
+        if self.filled == 0 {
+            self.dst[self.pos] = v as u32;
+            self.dst[self.pos + 1] = (v >> 32) as u32;
+            self.pos += 2;
+        } else {
+            let lo = self.buf | (v << self.filled);
+            self.dst[self.pos] = lo as u32;
+            self.dst[self.pos + 1] = (lo >> 32) as u32;
+            self.pos += 2;
+            self.buf = v >> (64 - self.filled);
+        }
+    }
+
+    #[inline(always)]
+    fn push_u128(&mut self, v: u128) {
+        self.push_u64(v as u64);
+        self.push_u64((v >> 64) as u64);
+    }
+
+    #[inline(always)]
+    fn push_u127(&mut self, v: u128) {
+        self.push_u64(v as u64);
+        let hi63 = ((v >> 64) as u64) & 0x7FFF_FFFF_FFFF_FFFF;
+        let lo = self.buf | (hi63 << self.filled);
+        self.dst[self.pos] = lo as u32;
+        self.pos += 1;
+        if self.filled == 0 {
+            self.buf = hi63 >> 32;
+            self.filled = 31;
+        } else {
+            self.dst[self.pos] = (lo >> 32) as u32;
+            self.pos += 1;
+            self.buf = hi63 >> (64 - self.filled);
+            self.filled -= 1;
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self) {
+        if self.filled > 0 {
+            self.dst[self.pos] = self.buf as u32;
+            debug_assert_eq!(self.pos + 1, self.dst.len());
+        } else {
+            debug_assert_eq!(self.pos, self.dst.len());
+        }
+    }
+}
+
+fn is_ext2_slot_dot_stream_layout(prog: &GateProgram, one_gate: usize) -> bool {
+    if prog.num_input_regs != 32_675 {
+        return false;
+    }
+    let mut reg = 0u32;
+    let mut check = |gate_base: usize, nbits: usize| -> bool {
+        let ok = is_contig_range(prog, gate_base, nbits, reg);
+        reg += nbits as u32;
+        ok
+    };
+    for j in 0..SMALL_CRT_M {
+        if !check((Fp64Ext2SlotDotTable::X0_CRT_ODD_START + j) * 128, SMALL_CRT_TOTAL_ODD_BITS) {
+            return false;
+        }
+    }
+    for j in 0..SMALL_CRT_M {
+        if !check((Fp64Ext2SlotDotTable::X1_CRT_ODD_START + j) * 128, SMALL_CRT_TOTAL_ODD_BITS) {
+            return false;
+        }
+    }
+    for g in 0..4 {
+        if !check((Fp64Ext2SlotDotTable::X0_MOD16_START + g) * 128, 128) {
+            return false;
+        }
+    }
+    for g in 0..4 {
+        if !check((Fp64Ext2SlotDotTable::X1_MOD16_START + g) * 128, 128) {
+            return false;
+        }
+    }
+    for c in 0..2 {
+        if !check((Fp64Ext2SlotDotTable::BX_ODD_START + c) * 128, SMALL_CRT_TOTAL_ODD_BITS) {
+            return false;
+        }
+    }
+    for c in 0..2 {
+        if !check((Fp64Ext2SlotDotTable::BX_POW2_START + c) * 128, 16) {
+            return false;
+        }
+    }
+    for r in 0..4 {
+        for j in 0..SMALL_CRT_M {
+            if !check(
+                (Fp64Ext2SlotDotTable::W_CRT_ODD_START + r * SMALL_CRT_M + j) * 128,
+                SMALL_CRT_TOTAL_ODD_BITS,
+            ) {
+                return false;
+            }
+        }
+    }
+    for r in 0..4 {
+        for g in 0..4 {
+            if !check((Fp64Ext2SlotDotTable::W_MOD16_START + r * 4 + g) * 128, 128) {
+                return false;
+            }
+        }
+    }
+    for r in 0..4 {
+        if !check((Fp64Ext2SlotDotTable::BW_ODD_START + r) * 128, SMALL_CRT_TOTAL_ODD_BITS) {
+            return false;
+        }
+    }
+    if !check(Fp64Ext2SlotDotTable::BW_POW2_WORD * 128, 64) {
+        return false;
+    }
+    for l in 0..8 {
+        if !check((Fp64Ext2SlotDotTable::ACC_IN_ODD_START + l) * 128, SMALL_CRT_TOTAL_ODD_BITS) {
+            return false;
+        }
+    }
+    if !check(Fp64Ext2SlotDotTable::ACC_IN_POW2_WORD * 128, 128) {
+        return false;
+    }
+    for l in 0..8 {
+        if !check((Fp64Ext2SlotDotTable::ACC_OUT_ODD_START + l) * 128, SMALL_CRT_TOTAL_ODD_BITS) {
+            return false;
+        }
+    }
+    if !check(Fp64Ext2SlotDotTable::ACC_OUT_POW2_WORD * 128, 128) {
+        return false;
+    }
+    if !check(Fp64Ext2SlotDotTable::ADVICE_BIT, 8 * Fp64Ext2SlotDotTable::Q_BITS_PER_LANE) {
+        return false;
+    }
+    prog.input_regs[one_gate] == reg && reg + 1 == 32_675
+}
+
 /// Stage per-row bit-packed input registers (`n_t * prog.num_input_regs.div_ceil(32)` `u32`s)
 /// in parallel for direct GPU `GateProgram` execution (`gpu_pack.cuh`).
 ///
@@ -147,8 +336,14 @@ pub(crate) fn stage_gpu_input_bits(
     }
 
     let one_reg = prog.input_regs[one_gate];
-    let chunk_rows = if n_t >= 2048 {
-        (n_t / (rayon::current_num_threads().max(1) * 4)).clamp(256, 4096)
+    // Scale parallelism by total staged words (`n_t * input_u32s`) rather than row count alone
+    // so wide-row tables (`Fp64SlotDot`, `Fp64SmallCrtChunk`, `Fp64CrtReduce`, `F128LiftEval`,
+    // `SparseToDense64`) saturate all cores instead of running single-threaded or in few chunks.
+    let total_work = n_t.saturating_mul(input_u32s);
+    let chunk_rows = if total_work >= 32_768 && n_t >= 16 {
+        let min_rows = (16_384 / input_u32s.max(1)).clamp(8, 256);
+        let target = n_t.div_ceil(rayon::current_num_threads().max(1) * 4);
+        target.clamp(min_rows, 4096)
     } else {
         n_t
     };
@@ -199,6 +394,381 @@ pub(crate) fn stage_gpu_input_bits(
                         | (u32::from(q_u[2]) << 16)
                         | (u32::from(q_u[3]) << 24);
                     dst[161] = 1u32;
+                }
+            });
+        return;
+    }
+
+    // Ultra-fast zero-fill-free specialized path for `Fp64Ext2SlotDot` (~52% of all staged bytes!):
+    // Pre-packs each unique `x_pre` prefix (`9,438` bits = `294` full u32s + `30` residual bits)
+    // once and streams the rest sequentially via `BitStreamWriter` (zero `fill(0)`, zero RMW).
+    if kind == TableKind::Fp64Ext2SlotDot
+        && input_u32s == 1022
+        && is_ext2_slot_dot_stream_layout(prog, one_gate)
+    {
+        let x_packed: Vec<[u32; 295]> = trace
+            .ext2_slot_dot_x_chunks
+            .par_iter()
+            .map(|x_pre| {
+                let mut buf = [0u32; 295];
+                let mut w = BitStreamWriter::new(&mut buf);
+                for j in 0..SMALL_CRT_M {
+                    w.push_u127(x_pre.x_crt_odd[0][j]);
+                }
+                for j in 0..SMALL_CRT_M {
+                    w.push_u127(x_pre.x_crt_odd[1][j]);
+                }
+                for g in 0..4 {
+                    w.push_u128(x_pre.x_mod16[0][g]);
+                }
+                for g in 0..4 {
+                    w.push_u128(x_pre.x_mod16[1][g]);
+                }
+                for c in 0..2 {
+                    w.push_u127(x_pre.bx_odd[c]);
+                }
+                for c in 0..2 {
+                    w.push_bits(u64::from(x_pre.bx_pow2[c]), 16);
+                }
+                debug_assert_eq!(w.pos, 294);
+                debug_assert_eq!(w.filled, 30);
+                w.finish();
+                buf
+            })
+            .collect();
+
+        out_bits
+            .par_chunks_mut(chunk_rows * 1022)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let row_base = chunk_idx * chunk_rows;
+                let rows_in_chunk = chunk.len() / 1022;
+                for local_row in 0..rows_in_chunk {
+                    let row = &trace.ext2_slot_dot_rows[row_base + local_row];
+                    let mat = &trace.ext2_slot_dot_mats[row.mat_idx as usize];
+                    let w_pre = &mat.chunks[row.chunk_idx as usize];
+                    let x_idx = row.x_chunk_idx as usize;
+                    let x_pre = &trace.ext2_slot_dot_x_chunks[x_idx];
+                    let (acc_out_odd, acc_out_pow2, q_dot) = Fp64Ext2SlotDotTable::advice(
+                        &x_pre.x_crt_odd,
+                        &x_pre.x_mod16,
+                        &x_pre.bx_odd,
+                        &x_pre.bx_pow2,
+                        &w_pre.w_crt_odd,
+                        &w_pre.w_mod16,
+                        &w_pre.bw_odd,
+                        w_pre.bw_pow2,
+                        &row.acc_in_odd,
+                        row.acc_in_pow2,
+                    );
+                    let dst = &mut chunk[local_row * 1022..(local_row + 1) * 1022];
+                    let xp = &x_packed[x_idx];
+                    dst[..294].copy_from_slice(&xp[..294]);
+                    let mut w = BitStreamWriter::from_prefix(dst, 294, u64::from(xp[294]), 30);
+                    for r in 0..4 {
+                        for j in 0..SMALL_CRT_M {
+                            w.push_u127(w_pre.w_crt_odd[r][j]);
+                        }
+                    }
+                    for r in 0..4 {
+                        for g in 0..4 {
+                            w.push_u128(w_pre.w_mod16[r][g]);
+                        }
+                    }
+                    for r in 0..4 {
+                        w.push_u127(w_pre.bw_odd[r]);
+                    }
+                    w.push_u64(w_pre.bw_pow2);
+                    for l in 0..8 {
+                        w.push_u127(row.acc_in_odd[l]);
+                    }
+                    w.push_u128(row.acc_in_pow2);
+                    for l in 0..8 {
+                        w.push_u127(acc_out_odd[l]);
+                    }
+                    w.push_u128(acc_out_pow2);
+                    for l in 0..8 {
+                        for i in 0..SMALL_CRT_NUM_ODD {
+                            w.push_bits(u64::from(q_dot[l][i]), (SMALL_CRT_ODD_BITS[i] + 6) as u32);
+                        }
+                    }
+                    w.push_bits(1, 1);
+                    w.finish();
+                }
+            });
+        return;
+    }
+
+    // Zero-fill-free specialized path for `PairPack64` (~817K rows at N=65536).
+    if kind == TableKind::PairPack64
+        && input_u32s == 5
+        && prog.num_input_regs == 129
+        && is_contig_range(prog, 0, 64, 0)
+        && is_contig_range(prog, 128, 64, 64)
+        && one_reg == 128
+    {
+        out_bits
+            .par_chunks_mut(chunk_rows * 5)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let row_base = chunk_idx * chunk_rows;
+                let rows_in_chunk = chunk.len() / 5;
+                for local_row in 0..rows_in_chunk {
+                    let row = &trace.pair_pack_rows[row_base + local_row];
+                    let dst = &mut chunk[local_row * 5..(local_row + 1) * 5];
+                    dst[0] = row.a as u32;
+                    dst[1] = (row.a >> 32) as u32;
+                    dst[2] = row.b as u32;
+                    dst[3] = (row.b >> 32) as u32;
+                    dst[4] = 1u32;
+                }
+            });
+        return;
+    }
+
+    // Zero-fill-free specialized path for `Fp64ModAddSub` (~514K rows at N=65536).
+    if kind == TableKind::Fp64ModAddSub
+        && input_u32s == 7
+        && prog.num_input_regs == 195
+        && is_contig_range(prog, 0, 64, 0)
+        && is_contig_range(prog, 128, 64, 64)
+        && prog.input_regs[256] == 128
+        && is_contig_range(prog, 384, 64, 129)
+        && prog.input_regs[Fp64ModAddSubTable::QUOTIENT_BIT] == 193
+        && one_reg == 194
+    {
+        out_bits
+            .par_chunks_mut(chunk_rows * 7)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let row_base = chunk_idx * chunk_rows;
+                let rows_in_chunk = chunk.len() / 7;
+                for local_row in 0..rows_in_chunk {
+                    let row = &trace.add_sub_rows[row_base + local_row];
+                    let (q, c) = Fp64ModAddSubTable::advice(row.a, row.b, row.is_sub);
+                    let dst = &mut chunk[local_row * 7..(local_row + 1) * 7];
+                    dst[0] = row.a as u32;
+                    dst[1] = (row.a >> 32) as u32;
+                    dst[2] = row.b as u32;
+                    dst[3] = (row.b >> 32) as u32;
+                    dst[4] = u32::from(row.is_sub) | ((c as u32) << 1);
+                    dst[5] = (c >> 31) as u32;
+                    dst[6] = ((c >> 63) as u32) | (((q as u32) & 1) << 1) | (1u32 << 2);
+                }
+            });
+        return;
+    }
+
+    // Zero-fill-free specialized path for `Fp64ModAddSub2` (~514K rows at N=65536).
+    if kind == TableKind::Fp64ModAddSub2
+        && input_u32s == 13
+        && prog.num_input_regs == 389
+        && is_contig_range(prog, 0, 64, 0)
+        && is_contig_range(prog, 128, 64, 64)
+        && is_contig_range(prog, 256, 64, 128)
+        && is_contig_range(prog, 384, 64, 192)
+        && is_contig_range(prog, 512, 2, 256)
+        && is_contig_range(prog, 640, 64, 258)
+        && is_contig_range(prog, 768, 64, 322)
+        && prog.input_regs[Fp64ModAddSub2Table::QUOTIENT0_BIT] == 386
+        && prog.input_regs[Fp64ModAddSub2Table::QUOTIENT1_BIT] == 387
+        && one_reg == 388
+    {
+        out_bits
+            .par_chunks_mut(chunk_rows * 13)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let row_base = chunk_idx * chunk_rows;
+                let rows_in_chunk = chunk.len() / 13;
+                for local_row in 0..rows_in_chunk {
+                    let row = &trace.add_sub2_rows[row_base + local_row];
+                    let (q0, c0) = Fp64ModAddSubTable::advice(row.a0, row.b0, row.is_sub0);
+                    let (q1, c1) = Fp64ModAddSubTable::advice(row.a1, row.b1, row.is_sub1);
+                    let flags = u32::from(row.is_sub0) | (u32::from(row.is_sub1) << 1);
+                    let dst = &mut chunk[local_row * 13..(local_row + 1) * 13];
+                    dst[0] = row.a0 as u32;
+                    dst[1] = (row.a0 >> 32) as u32;
+                    dst[2] = row.b0 as u32;
+                    dst[3] = (row.b0 >> 32) as u32;
+                    dst[4] = row.a1 as u32;
+                    dst[5] = (row.a1 >> 32) as u32;
+                    dst[6] = row.b1 as u32;
+                    dst[7] = (row.b1 >> 32) as u32;
+                    dst[8] = flags | ((c0 as u32) << 2);
+                    dst[9] = (c0 >> 30) as u32;
+                    dst[10] = ((c0 >> 62) as u32) | ((c1 as u32) << 2);
+                    dst[11] = (c1 >> 30) as u32;
+                    dst[12] = ((c1 >> 62) as u32)
+                        | (((q0 as u32) & 1) << 2)
+                        | (((q1 as u32) & 1) << 3)
+                        | (1u32 << 4);
+                }
+            });
+        return;
+    }
+
+    // Zero-fill-free specialized path for `Fp64Ext2Mul` (~353K rows at N=65536).
+    if kind == TableKind::Fp64Ext2Mul
+        && input_u32s == 17
+        && prog.num_input_regs == 516
+        && is_contig_range(prog, 0, 64, 0)
+        && is_contig_range(prog, 128, 64, 64)
+        && is_contig_range(prog, 256, 64, 128)
+        && is_contig_range(prog, 384, 64, 192)
+        && is_contig_range(prog, 512, 64, 256)
+        && is_contig_range(prog, 640, 64, 320)
+        && is_contig_range(prog, Fp64Ext2MulTable::Q0_BIT, 66, 384)
+        && is_contig_range(prog, Fp64Ext2MulTable::Q1_BIT, 65, 450)
+        && one_reg == 515
+    {
+        out_bits
+            .par_chunks_mut(chunk_rows * 17)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let row_base = chunk_idx * chunk_rows;
+                let rows_in_chunk = chunk.len() / 17;
+                for local_row in 0..rows_in_chunk {
+                    let row = &trace.ext2_mul_rows[row_base + local_row];
+                    let (q0, q1, c0, c1) =
+                        Fp64Ext2MulTable::advice(row.a0, row.a1, row.b0, row.b1);
+                    let dst = &mut chunk[local_row * 17..(local_row + 1) * 17];
+                    dst[0] = row.a0 as u32;
+                    dst[1] = (row.a0 >> 32) as u32;
+                    dst[2] = row.a1 as u32;
+                    dst[3] = (row.a1 >> 32) as u32;
+                    dst[4] = row.b0 as u32;
+                    dst[5] = (row.b0 >> 32) as u32;
+                    dst[6] = row.b1 as u32;
+                    dst[7] = (row.b1 >> 32) as u32;
+                    dst[8] = c0 as u32;
+                    dst[9] = (c0 >> 32) as u32;
+                    dst[10] = c1 as u32;
+                    dst[11] = (c1 >> 32) as u32;
+                    let q0_lo = q0 as u64;
+                    let q0_hi = ((q0 >> 64) as u32) & 0x3;
+                    let q1_lo = q1 as u64;
+                    let q1_hi = ((q1 >> 64) as u32) & 0x1;
+                    dst[12] = q0_lo as u32;
+                    dst[13] = (q0_lo >> 32) as u32;
+                    dst[14] = q0_hi | ((q1_lo as u32) << 2);
+                    dst[15] = (q1_lo >> 30) as u32;
+                    dst[16] = ((q1_lo >> 62) as u32) | (q1_hi << 2) | (1u32 << 3);
+                }
+            });
+        return;
+    }
+
+    // Zero-fill-free specialized path for `Word64Check` (~317K rows at N=65536).
+    if kind == TableKind::Word64Check
+        && input_u32s == 9
+        && prog.num_input_regs == 258
+        && is_contig_range(prog, 0, 64, 0)
+        && is_contig_range(prog, 64, 64, 64)
+        && is_contig_range(prog, 128, 64, 128)
+        && is_contig_range(prog, 256, 64, 192)
+        && prog.input_regs[320] == 256
+        && one_reg == 257
+    {
+        out_bits
+            .par_chunks_mut(chunk_rows * 9)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let row_base = chunk_idx * chunk_rows;
+                let rows_in_chunk = chunk.len() / 9;
+                for local_row in 0..rows_in_chunk {
+                    let row = &trace.word_check_rows[row_base + local_row];
+                    let (canon, is_canon) = Word64CheckTable::advice(row.val);
+                    let dst = &mut chunk[local_row * 9..(local_row + 1) * 9];
+                    dst[0] = row.val as u32;
+                    dst[1] = (row.val >> 32) as u32;
+                    dst[2] = row.mask as u32;
+                    dst[3] = (row.mask >> 32) as u32;
+                    dst[4] = row.flags as u32;
+                    dst[5] = (row.flags >> 32) as u32;
+                    dst[6] = canon as u32;
+                    dst[7] = (canon >> 32) as u32;
+                    dst[8] = ((is_canon as u32) & 1) | (1u32 << 1);
+                }
+            });
+        return;
+    }
+
+    // Zero-fill-free specialized path for `Fp64PseudoMersenneMul` (~292K rows at N=65536).
+    if kind == TableKind::Fp64PseudoMersenneMul
+        && input_u32s == 9
+        && prog.num_input_regs == 257
+        && is_contig_range(prog, 0, 64, 0)
+        && is_contig_range(prog, 128, 64, 64)
+        && is_contig_range(prog, 256, 64, 128)
+        && is_contig_range(prog, Fp64PseudoMersenneMulTable::QUOTIENT_BIT, 64, 192)
+        && one_reg == 256
+    {
+        out_bits
+            .par_chunks_mut(chunk_rows * 9)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let row_base = chunk_idx * chunk_rows;
+                let rows_in_chunk = chunk.len() / 9;
+                for local_row in 0..rows_in_chunk {
+                    let row = &trace.mul_rows[row_base + local_row];
+                    let (q, c) = Fp64PseudoMersenneMulTable::advice(row.a, row.b);
+                    let dst = &mut chunk[local_row * 9..(local_row + 1) * 9];
+                    dst[0] = row.a as u32;
+                    dst[1] = (row.a >> 32) as u32;
+                    dst[2] = row.b as u32;
+                    dst[3] = (row.b >> 32) as u32;
+                    dst[4] = c as u32;
+                    dst[5] = (c >> 32) as u32;
+                    dst[6] = q as u32;
+                    dst[7] = (q >> 32) as u32;
+                    dst[8] = 1u32;
+                }
+            });
+        return;
+    }
+
+    // Zero-fill-free specialized path for `Fp64Mul2` (~135K rows at N=65536).
+    if kind == TableKind::Fp64Mul2
+        && input_u32s == 17
+        && prog.num_input_regs == 513
+        && is_contig_range(prog, 0, 64, 0)
+        && is_contig_range(prog, 128, 64, 64)
+        && is_contig_range(prog, 256, 64, 128)
+        && is_contig_range(prog, 384, 64, 192)
+        && is_contig_range(prog, 512, 64, 256)
+        && is_contig_range(prog, 640, 64, 320)
+        && is_contig_range(prog, Fp64Mul2Table::QUOTIENT0_BIT, 64, 384)
+        && is_contig_range(prog, Fp64Mul2Table::QUOTIENT1_BIT, 64, 448)
+        && one_reg == 512
+    {
+        out_bits
+            .par_chunks_mut(chunk_rows * 17)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let row_base = chunk_idx * chunk_rows;
+                let rows_in_chunk = chunk.len() / 17;
+                for local_row in 0..rows_in_chunk {
+                    let row = &trace.mul2_rows[row_base + local_row];
+                    let (q0, c0) = Fp64PseudoMersenneMulTable::advice(row.a0, row.b0);
+                    let (q1, c1) = Fp64PseudoMersenneMulTable::advice(row.a1, row.b1);
+                    let dst = &mut chunk[local_row * 17..(local_row + 1) * 17];
+                    dst[0] = row.a0 as u32;
+                    dst[1] = (row.a0 >> 32) as u32;
+                    dst[2] = row.b0 as u32;
+                    dst[3] = (row.b0 >> 32) as u32;
+                    dst[4] = row.a1 as u32;
+                    dst[5] = (row.a1 >> 32) as u32;
+                    dst[6] = row.b1 as u32;
+                    dst[7] = (row.b1 >> 32) as u32;
+                    dst[8] = c0 as u32;
+                    dst[9] = (c0 >> 32) as u32;
+                    dst[10] = c1 as u32;
+                    dst[11] = (c1 >> 32) as u32;
+                    dst[12] = q0 as u32;
+                    dst[13] = (q0 >> 32) as u32;
+                    dst[14] = q1 as u32;
+                    dst[15] = (q1 >> 32) as u32;
+                    dst[16] = 1u32;
                 }
             });
         return;
@@ -1270,6 +1840,12 @@ mod tests {
             let n_t = raw_counts[kind as usize];
             assert!(n_t > 0, "{kind:?} should have live rows");
             let (prog, one_gate, _) = program_for_kind(&tables, kind);
+            if kind == TableKind::Fp64Ext2SlotDot {
+                assert!(
+                    is_ext2_slot_dot_stream_layout(prog, one_gate),
+                    "Fp64Ext2SlotDot specialized stream layout guard must match!"
+                );
+            }
             let in_u32s = prog.num_input_regs.div_ceil(32);
             let mut gpu_bits = vec![0xDEAD_BEEFu32; n_t * in_u32s];
             stage_gpu_input_bits(&trace, kind, prog, one_gate, n_t, &mut gpu_bits);
@@ -1294,6 +1870,96 @@ mod tests {
                 }
             }
             assert_eq!(gpu_bits, cpu_bits, "{kind:?} stage_gpu_input_bits != CPU stage_rows_for_kind");
+        }
+    }
+
+    #[test]
+    fn test_specialized_zero_fill_free_stagers_match_cpu_backend_bit_exact() {
+        use crate::backend::stage_rows_for_kind;
+        use crate::circuit::{
+            AddSub2RowData, AddSubRowData, BuildMode, Ext2MulRowData, Mul2RowData, MulRowData,
+            PairPackRowData, TraceBuilder, Word64CheckRowData,
+        };
+        use crate::tables::{FP64_MODULUS, Plane, set_reg_bit};
+
+        let tables = PqTables::new();
+        let mut tb = TraceBuilder::new_witness_only(&tables.weight_crt, BuildMode::Honest);
+
+        let mut seed = 0x1357_9BDF_2468_ACE0u64;
+        let mut next_u64 = || {
+            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^ (z >> 31)
+        };
+
+        for r in 0..16usize {
+            let a = if r == 0 { FP64_MODULUS - 1 } else if r == 1 { 0 } else { next_u64() % FP64_MODULUS };
+            let b = if r == 0 { FP64_MODULUS - 1 } else if r == 1 { 1 } else { next_u64() % FP64_MODULUS };
+            let a1 = next_u64() % FP64_MODULUS;
+            let b1 = next_u64() % FP64_MODULUS;
+            tb.pair_pack_rows.push(PairPackRowData { a: next_u64(), b: next_u64() });
+            tb.add_sub_rows.push(AddSubRowData { a, b, is_sub: (r & 1) != 0 });
+            tb.add_sub2_rows.push(AddSub2RowData {
+                a0: a,
+                b0: b,
+                a1,
+                b1,
+                is_sub0: (r & 1) != 0,
+                is_sub1: (r & 2) != 0,
+            });
+            tb.ext2_mul_rows.push(Ext2MulRowData { a0: a, a1, b0: b, b1 });
+            tb.word_check_rows.push(Word64CheckRowData {
+                val: if r == 0 { u64::MAX } else if r == 1 { FP64_MODULUS } else { next_u64() },
+                mask: next_u64(),
+                flags: (r as u64) & 7,
+            });
+            tb.mul_rows.push(MulRowData { a, b });
+            tb.mul2_rows.push(Mul2RowData { a0: a, b0: b, a1, b1 });
+        }
+
+        let trace = tb.finish(1, Vec::new());
+        let raw_counts = trace.raw_counts();
+        for kind in [
+            TableKind::PairPack64,
+            TableKind::Fp64ModAddSub,
+            TableKind::Fp64ModAddSub2,
+            TableKind::Fp64Ext2Mul,
+            TableKind::Word64Check,
+            TableKind::Fp64PseudoMersenneMul,
+            TableKind::Fp64Mul2,
+        ] {
+            let n_t = raw_counts[kind as usize];
+            assert!(n_t > 0);
+            let (prog, one_gate, _) = program_for_kind(&tables, kind);
+            let in_u32s = prog.num_input_regs.div_ceil(32);
+            // Poison buffer with 0xDEAD_BEEF to prove zero-fill-free stagers overwrite every word!
+            let mut gpu_bits = vec![0xDEAD_BEEFu32; n_t * in_u32s];
+            stage_gpu_input_bits(&trace, kind, prog, one_gate, n_t, &mut gpu_bits);
+
+            let mut regs = vec![Plane::ZERO; prog.num_regs];
+            let one_reg = prog.input_regs[one_gate] as usize;
+            for r in 0..n_t {
+                set_reg_bit(&mut regs, one_reg, r, true);
+            }
+            stage_rows_for_kind(&tables, &trace, kind, 0, n_t, &mut regs);
+
+            let mut cpu_bits = vec![0u32; n_t * in_u32s];
+            for row in 0..n_t {
+                let lane = row / 64;
+                let bp = row % 64;
+                let dst = &mut cpu_bits[row * in_u32s..(row + 1) * in_u32s];
+                for reg in 0..prog.num_input_regs {
+                    if (regs[reg][lane] >> bp) & 1 != 0 {
+                        dst[reg >> 5] |= 1u32 << (reg & 31);
+                    }
+                }
+            }
+            assert_eq!(
+                gpu_bits, cpu_bits,
+                "{kind:?} specialized stage_gpu_input_bits != CPU stage_rows_for_kind"
+            );
         }
     }
 }

@@ -1571,20 +1571,6 @@ impl KeccakSpongeCircuit {
         self.absorb_wire_chunks(tb, &chunks);
     }
 
-    /// Absorbs one `F128` wire as 16 little-endian bytes (`[lo, hi]` two `u64` words),
-    /// matching `AkitaGf128Challenger::observe(x)` (`channel.public(&x.to_le_bytes())`).
-    pub(crate) fn absorb_f128_wire(&mut self, tb: &mut TraceBuilder<'_>, w: WireId) {
-        let (lo, hi) = unpack_pair64(tb, w);
-        self.absorb_u64_wires(tb, &[lo, hi]);
-    }
-
-    /// Squeezes 16 uniform challenge bytes packed into a single `F128` wire,
-    /// matching `AkitaGf128Challenger::sample()` (`channel.challenge_message(16, ...)`).
-    pub(crate) fn squeeze_f128_wire(&mut self, tb: &mut TraceBuilder<'_>) -> WireId {
-        let words = self.squeeze_u64_wires(tb, 2);
-        tb.emit_pair_pack(words[0], words[1])
-    }
-
     pub(crate) fn absorb_padded_u64_wires(
         &mut self,
         tb: &mut TraceBuilder<'_>,

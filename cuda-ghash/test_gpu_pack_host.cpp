@@ -406,6 +406,225 @@ void run_gpu_pack_kernel_sim(
     }
 }
 
+// Exact host mirror of `gpu_pack_coop_warp_kernel<G, HYBRID_REGS, true>`.
+template <uint32_t G, bool HYBRID_REGS>
+void run_gpu_pack_coop_kernel_sim(
+    const std::vector<PackedGate16Host>& gates,
+    const std::vector<uint16_t>& sources,
+    const uint16_t* in_to_reg,
+    const std::vector<uint32_t>& inputs,
+    uint32_t n_t,
+    uint32_t real_used_words,
+    uint32_t num_regs,
+    uint32_t smem_regs,
+    uint32_t input_u32s,
+    uint32_t grid_dim,
+    std::vector<F128Host>& out_q,
+    std::vector<F128Host>& out_a,
+    std::vector<F128Host>& out_b)
+{
+    constexpr uint32_t SHIFT_G       = (G == 1u) ? 0u : (G == 2u ? 1u : (G == 4u ? 2u : 3u));
+    constexpr uint32_t K             = 32u / G;
+    constexpr uint32_t SHIFT_K       = 5u - SHIFT_G;
+    constexpr uint32_t ROWS_PER_TILE = G * 32u;
+    constexpr uint32_t SHIFT_TILE    = 5u + SHIFT_G;
+    constexpr uint32_t PLANE_STRIDE  = (G == 1u) ? 1u : (G + 1u);
+
+    out_q.assign((size_t)real_used_words * n_t, F128Host{0xDEADBEEFull, 0xCAFEBABEull});
+    out_a.assign((size_t)real_used_words * n_t, F128Host{0xDEADBEEFull, 0xCAFEBABEull});
+    out_b.assign((size_t)real_used_words * n_t, F128Host{0xDEADBEEFull, 0xCAFEBABEull});
+
+    const uint32_t total_tiles = (n_t + ROWS_PER_TILE - 1u) >> SHIFT_TILE;
+    const uint32_t sink_reg = num_regs - 1u;
+    const uint32_t init_input_regs = std::min<uint32_t>(input_u32s * 32u, num_regs);
+    const uint32_t cold_regs = (num_regs > smem_regs) ? (num_regs - smem_regs) : 0u;
+
+    std::vector<uint32_t> g_regs_all(HYBRID_REGS ? (size_t)grid_dim * cold_regs * G : 0u, 0xAAAAAAAAu);
+
+    for (uint32_t blk = 0; blk < grid_dim; ++blk) {
+        std::vector<uint32_t> s_regs((size_t)smem_regs * G, 0x55555555u);
+        uint32_t* g_regs = HYBRID_REGS ? (g_regs_all.data() + (size_t)blk * cold_regs * G) : nullptr;
+        uint32_t s_planes_z[32][PLANE_STRIDE];
+        uint32_t s_planes_a[32][PLANE_STRIDE];
+        uint32_t s_planes_b[32][PLANE_STRIDE];
+
+        auto load_reg = [&](uint32_t r, uint32_t g) -> uint32_t {
+            if (!HYBRID_REGS || r < smem_regs) return s_regs[(r << SHIFT_G) | g];
+            return g_regs[((size_t)(r - smem_regs) << SHIFT_G) | g];
+        };
+        auto store_reg = [&](uint32_t r, uint32_t g, uint32_t v) {
+            if (!HYBRID_REGS || r < smem_regs) s_regs[(r << SHIFT_G) | g] = v;
+            else g_regs[((size_t)(r - smem_regs) << SHIFT_G) | g] = v;
+        };
+
+        for (uint32_t tile = blk; tile < total_tiles; tile += grid_dim) {
+            const uint32_t tile_row_base = tile << SHIFT_TILE;
+            const uint32_t rows_rem = n_t - tile_row_base;
+            const uint32_t active_groups = (rows_rem >= ROWS_PER_TILE) ? G : ((rows_rem + 31u) >> 5);
+
+            uint32_t one_word[G];
+            for (uint32_t g = 0; g < G; ++g) {
+                const uint32_t group_row_base = tile_row_base + (g << 5);
+                const uint32_t rem = (group_row_base < n_t) ? (n_t - group_row_base) : 0u;
+                one_word[g] = (rem >= 32u) ? 0xFFFFFFFFu : ((rem == 0u) ? 0u : ((1u << rem) - 1u));
+            }
+
+            if (in_to_reg != nullptr) {
+                std::fill(s_regs.begin(), s_regs.end(), 0u);
+                if (HYBRID_REGS && cold_regs > 0) {
+                    std::memset(g_regs, 0, (size_t)cold_regs * G * sizeof(uint32_t));
+                }
+            }
+            for (uint32_t w = 0; w < input_u32s; ++w) {
+                const uint32_t r_base = w << 5;
+                if (r_base >= init_input_regs) break;
+                const uint32_t r_cnt = std::min<uint32_t>(32u, init_input_regs - r_base);
+                const uint32_t g_end = (in_to_reg != nullptr) ? active_groups : G;
+                for (uint32_t g_idx = 0; g_idx < g_end; ++g_idx) {
+                    uint32_t words[32] = {0};
+                    if (g_idx < active_groups) {
+                        for (uint32_t lane = 0; lane < 32; ++lane) {
+                            const uint32_t row = tile_row_base + (g_idx << 5) + lane;
+                            words[lane] = (row < n_t) ? inputs[(size_t)row * input_u32s + w] : 0u;
+                        }
+                        warp_transpose_plane32(words);
+                    }
+                    for (uint32_t lane = 0; lane < r_cnt; ++lane) {
+                        const uint32_t dst_r = in_to_reg ? in_to_reg[r_base + lane] : (r_base + lane);
+                        store_reg(dst_r, g_idx, words[lane]);
+                    }
+                }
+            }
+            if (in_to_reg == nullptr) {
+                for (uint32_t r = init_input_regs; r < num_regs; ++r) {
+                    for (uint32_t g = 0; g < G; ++g) store_reg(r, g, 0u);
+                }
+            }
+
+            for (uint32_t word = 0; word < real_used_words; ++word) {
+                const uint32_t w_gate_base = word << 7;
+                const size_t word_off = (size_t)word * n_t + tile_row_base;
+                uint32_t* dst_q = reinterpret_cast<uint32_t*>(out_q.data() + word_off);
+                uint32_t* dst_a = reinterpret_cast<uint32_t*>(out_a.data() + word_off);
+                uint32_t* dst_b = reinterpret_cast<uint32_t*>(out_b.data() + word_off);
+
+                for (uint32_t q = 0; q < 4; ++q) {
+                    const uint32_t q_gate_base = w_gate_base + (q << 5);
+                    for (uint32_t j = 0; j < 32; ++j) {
+                        const uint32_t i = q_gate_base + j;
+                        uint32_t zw[G] = {0}, aw[G] = {0}, bw[G] = {0};
+                        if (i < gates.size()) {
+                            const auto& gdesc = gates[i];
+                            const uint32_t tag = gdesc.tag_lens & 0xFFu;
+                            const uint32_t len0 = (gdesc.tag_lens >> 8) & 0xFFu;
+                            const uint32_t len1 = (gdesc.tag_lens >> 16) & 0xFFu;
+                            const uint32_t expr0_dst = gdesc.expr_dsts & 0xFFFFu;
+                            const uint32_t expr1_dst = gdesc.expr_dsts >> 16;
+                            const uint32_t gate_dst = gdesc.gate_dst;
+                            const uint32_t src_off = gdesc.src_off;
+
+                            // Exact sub-warp cooperative reduction simulation across 32 lanes!
+                            auto eval_xor_coop = [&](uint32_t off, uint32_t len, uint32_t out_g[G]) {
+                                uint32_t lane_acc[32] = {0};
+                                for (uint32_t lane = 0; lane < 32; ++lane) {
+                                    const uint32_t grp = lane >> SHIFT_K;
+                                    const uint32_t sub = lane & (K - 1u);
+                                    uint32_t acc = 0;
+                                    for (uint32_t k = sub; k < len; k += K) {
+                                        acc ^= load_reg(sources[off + k], grp);
+                                    }
+                                    lane_acc[lane] = acc;
+                                }
+                                for (uint32_t delta = K >> 1; delta >= 1u; delta >>= 1) {
+                                    uint32_t next[32];
+                                    for (uint32_t lane = 0; lane < 32; ++lane) {
+                                        next[lane] = lane_acc[lane] ^ lane_acc[lane ^ delta];
+                                    }
+                                    std::memcpy(lane_acc, next, sizeof(next));
+                                }
+                                for (uint32_t grp = 0; grp < G; ++grp) {
+                                    out_g[grp] = lane_acc[grp << SHIFT_K];
+                                    for (uint32_t sub = 1; sub < K; ++sub) {
+                                        assert(lane_acc[(grp << SHIFT_K) | sub] == out_g[grp]);
+                                    }
+                                }
+                            };
+
+                            if (tag == GPACK_TAG_INPUT) {
+                                for (uint32_t grp = 0; grp < G; ++grp) {
+                                    zw[grp] = load_reg(gate_dst, grp);
+                                    aw[grp] = zw[grp];
+                                    bw[grp] = zw[grp];
+                                }
+                            } else {
+                                uint32_t x[G];
+                                eval_xor_coop(src_off, len0, x);
+                                if (expr0_dst != sink_reg) {
+                                    for (uint32_t grp = 0; grp < G; ++grp) store_reg(expr0_dst, grp, x[grp]);
+                                }
+                                if (tag == GPACK_TAG_LINEAR) {
+                                    for (uint32_t grp = 0; grp < G; ++grp) {
+                                        zw[grp] = x[grp] & one_word[grp];
+                                        if (gate_dst != sink_reg && gate_dst != expr0_dst) {
+                                            store_reg(gate_dst, grp, zw[grp]);
+                                        }
+                                        aw[grp] = x[grp];
+                                        bw[grp] = one_word[grp];
+                                    }
+                                } else if (tag == GPACK_TAG_PRODUCT) {
+                                    uint32_t y[G];
+                                    eval_xor_coop(src_off + len0, len1, y);
+                                    if (expr1_dst != sink_reg) {
+                                        for (uint32_t grp = 0; grp < G; ++grp) store_reg(expr1_dst, grp, y[grp]);
+                                    }
+                                    for (uint32_t grp = 0; grp < G; ++grp) {
+                                        zw[grp] = x[grp] & y[grp];
+                                        if (gate_dst != sink_reg) store_reg(gate_dst, grp, zw[grp]);
+                                        aw[grp] = x[grp];
+                                        bw[grp] = y[grp];
+                                    }
+                                } else {
+                                    for (uint32_t grp = 0; grp < G; ++grp) {
+                                        zw[grp] = 0u;
+                                        aw[grp] = one_word[grp];
+                                        bw[grp] = x[grp];
+                                    }
+                                }
+                            }
+                        }
+                        for (uint32_t grp = 0; grp < G; ++grp) {
+                            s_planes_z[j][grp] = zw[grp];
+                            s_planes_a[j][grp] = aw[grp];
+                            s_planes_b[j][grp] = bw[grp];
+                        }
+                    }
+
+                    for (uint32_t c = 0; c < active_groups; ++c) {
+                        uint32_t vz[32], va[32], vb[32];
+                        for (uint32_t lane = 0; lane < 32; ++lane) {
+                            vz[lane] = s_planes_z[lane][c];
+                            va[lane] = s_planes_a[lane][c];
+                            vb[lane] = s_planes_b[lane][c];
+                        }
+                        warp_transpose_plane32(vz);
+                        warp_transpose_plane32(va);
+                        warp_transpose_plane32(vb);
+                        for (uint32_t lane = 0; lane < 32; ++lane) {
+                            const uint32_t local_row = (c << 5) + lane;
+                            if (tile_row_base + local_row < n_t) {
+                                const uint32_t dst_idx = (local_row << 2) | q;
+                                dst_q[dst_idx] = vz[lane];
+                                dst_a[dst_idx] = va[lane];
+                                dst_b[dst_idx] = vb[lane];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 uint64_t splitmix64(uint64_t& s) {
     s += 0x9e3779b97f4a7c15ull;
     uint64_t z = s;
@@ -603,10 +822,39 @@ void test_program_all_modes(uint32_t num_inputs, uint32_t num_regs, uint32_t num
     // Also test remapped d_in_to_reg with 100%-SMEM modes (when write_ab=false is SMEM while write_ab=true is Hybrid).
     run_gpu_pack_kernel_sim<uint8_t, false>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, num_regs, input_u32s, 3, q, a, b);
     check("u8_smem_remapped", q, a, b);
+
+    // Exhaustively test all 4 sub-warp cooperative kernels (G = 1/2/4/8 => K = 32/16/8/4):
+    // 100% SMEM, remapped SMEM, Hybrid unremapped, Hybrid remapped, and Hybrid zero-SMEM!
+    auto test_coop_group = [&](auto tag_g, const char* name) {
+        constexpr uint32_t G = decltype(tag_g)::value;
+        char lbl[64];
+        run_gpu_pack_coop_kernel_sim<G, false>(packed, sources, nullptr, inputs, n_t, real_used_words, num_regs, num_regs, input_u32s, 3, q, a, b);
+        std::snprintf(lbl, sizeof(lbl), "%s_smem", name);
+        check(lbl, q, a, b);
+        run_gpu_pack_coop_kernel_sim<G, false>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, num_regs, input_u32s, 2, q, a, b);
+        std::snprintf(lbl, sizeof(lbl), "%s_smem_remapped", name);
+        check(lbl, q, a, b);
+        run_gpu_pack_coop_kernel_sim<G, true>(packed, sources, nullptr, inputs, n_t, real_used_words, num_regs, hybrid_smem, input_u32s, 3, q, a, b);
+        std::snprintf(lbl, sizeof(lbl), "%s_hybrid_unremapped", name);
+        check(lbl, q, a, b);
+        run_gpu_pack_coop_kernel_sim<G, true>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, hybrid_smem, input_u32s, 3, q, a, b);
+        std::snprintf(lbl, sizeof(lbl), "%s_hybrid_remapped", name);
+        check(lbl, q, a, b);
+        run_gpu_pack_coop_kernel_sim<G, true>(packed_remap, sources_remap, in_to_reg.data(), inputs, n_t, real_used_words, num_regs, 0u, input_u32s, 2, q, a, b);
+        std::snprintf(lbl, sizeof(lbl), "%s_hybrid_zero_smem", name);
+        check(lbl, q, a, b);
+    };
+    test_coop_group(std::integral_constant<uint32_t, 1u>{}, "c32");
+    test_coop_group(std::integral_constant<uint32_t, 2u>{}, "c16");
+    test_coop_group(std::integral_constant<uint32_t, 4u>{}, "c8");
+    test_coop_group(std::integral_constant<uint32_t, 8u>{}, "c4");
 }
 
 // Mirror of `choose_gpu_pack_plan` from gpu_pack.cuh to verify Blackwell & 32 GiB mode selection.
-enum class PlanModeHost : uint8_t { U32Smem, U16Smem, U8Smem, U32Hybrid, U16Hybrid, U8Hybrid };
+enum class PlanModeHost : uint8_t {
+    U32Smem, U16Smem, U8Smem, U32Hybrid, U16Hybrid, U8Hybrid,
+    C4Smem, C8Smem, C16Smem, C32Smem, C4Hybrid, C8Hybrid, C16Hybrid, C32Hybrid
+};
 
 struct PlanHost {
     PlanModeHost mode;
@@ -614,60 +862,119 @@ struct PlanHost {
     uint32_t grid;
     uint32_t smem_regs;
     uint32_t cold_regs;
+    uint32_t target_bps;
     uint64_t spill_bytes;
 };
 
-template <typename PlaneT>
-PlanHost build_hybrid_host(PlanModeHost m, uint32_t n_t, uint32_t num_regs, size_t usable_smem, size_t ab_mult, uint32_t sms, uint32_t bps, uint64_t max_bytes) {
-    using T = PlaneTraitsHost<PlaneT>;
-    const size_t base = ab_mult * 32ull * T::PLANE_STRIDE * sizeof(PlaneT);
-    const uint32_t tiles = (n_t + T::ROWS_PER_TILE - 1u) >> T::SHIFT_TILE;
-    const size_t budget = (bps >= 2u) ? (usable_smem / 2ull) : usable_smem;
-    uint32_t smem_r = (budget > base) ? (uint32_t)((budget - base) / (32ull * sizeof(PlaneT))) : 0u;
+template <uint32_t G>
+bool build_coop_smem_host(PlanModeHost m, uint32_t n_t, uint32_t num_regs, size_t usable, size_t ab, PlanHost& out) {
+    constexpr uint32_t pstride = (G == 1u) ? 1u : (G + 1u);
+    constexpr size_t pbytes = 32ull * pstride * sizeof(uint32_t);
+    constexpr uint32_t rpt = G * 32u;
+    constexpr uint32_t sh = (G == 1u) ? 5u : (G == 2u ? 6u : (G == 4u ? 7u : 8u));
+    const size_t need = ab * pbytes + (size_t)num_regs * G * 4ull;
+    if (need > usable) return false;
+    const size_t aligned = (need + 255ull) & ~255ull;
+    const uint32_t bps = std::max<uint32_t>(1u, std::min<uint32_t>(8u, (uint32_t)(usable / std::max<size_t>(256ull, aligned))));
+    const uint32_t tiles = (n_t + rpt - 1u) >> sh;
+    out = PlanHost{m, tiles, tiles, num_regs, 0u, bps, 0ull};
+    return true;
+}
+
+template <uint32_t G>
+PlanHost build_coop_hybrid_host(PlanModeHost m, uint32_t n_t, uint32_t num_regs, size_t usable, size_t ab, uint32_t sms, uint32_t bps, uint64_t max_bytes) {
+    constexpr uint32_t pstride = (G == 1u) ? 1u : (G + 1u);
+    constexpr size_t pbytes = 32ull * pstride * sizeof(uint32_t);
+    constexpr uint32_t rpt = G * 32u;
+    constexpr uint32_t sh = (G == 1u) ? 5u : (G == 2u ? 6u : (G == 4u ? 7u : 8u));
+    const size_t base = ab * pbytes;
+    const uint32_t tiles = (n_t + rpt - 1u) >> sh;
+    const size_t budget = (bps > 1u) ? ((usable / (size_t)bps) & ~255ull) : usable;
+    uint32_t smem_r = (budget > base) ? (uint32_t)((budget - base) / (G * 4ull)) : 0u;
     if (smem_r >= num_regs) smem_r = num_regs - 1u;
     const uint32_t cold_r = num_regs - smem_r;
-    const uint64_t bpw = (uint64_t)cold_r * 32ull * sizeof(PlaneT);
+    const uint64_t bpw = (uint64_t)cold_r * G * 4ull;
     const uint32_t by_mem = (bpw > 0) ? (uint32_t)std::max<uint64_t>(1ull, max_bytes / bpw) : tiles;
     const uint32_t grid = std::max<uint32_t>(1u, std::min<uint32_t>(tiles, std::min<uint32_t>(by_mem, sms * bps)));
-    return PlanHost{m, tiles, grid, smem_r, cold_r, (uint64_t)grid * bpw};
+    return PlanHost{m, tiles, grid, smem_r, cold_r, bps, (uint64_t)grid * bpw};
+}
+
+PlanHost build_u8_hybrid_host(uint32_t n_t, uint32_t num_regs, size_t usable, size_t ab, uint32_t sms, uint32_t bps, uint64_t max_bytes) {
+    const size_t base = ab * 1152ull;
+    const uint32_t tiles = (n_t + 255u) >> 8;
+    const size_t budget = (bps >= 2u) ? (usable / 2ull) : usable;
+    uint32_t smem_r = (budget > base) ? (uint32_t)((budget - base) / 32ull) : 0u;
+    if (smem_r >= num_regs) smem_r = num_regs - 1u;
+    const uint32_t cold_r = num_regs - smem_r;
+    const uint64_t bpw = (uint64_t)cold_r * 32ull;
+    const uint32_t by_mem = (bpw > 0) ? (uint32_t)std::max<uint64_t>(1ull, max_bytes / bpw) : tiles;
+    const uint32_t grid = std::max<uint32_t>(1u, std::min<uint32_t>(tiles, std::min<uint32_t>(by_mem, sms * bps)));
+    return PlanHost{PlanModeHost::U8Hybrid, tiles, grid, smem_r, cold_r, bps, (uint64_t)grid * bpw};
 }
 
 PlanHost choose_plan_host(uint32_t n_t, uint32_t num_regs, int max_smem_optin, int sm_count, bool write_ab, uint64_t max_bytes) {
     const size_t raw_smem = (max_smem_optin > 49152) ? (size_t)max_smem_optin : 49152ull;
     const size_t usable = raw_smem - 1024ull;
     const size_t ab = write_ab ? 3ull : 1ull;
-    if (ab * 4224ull + (size_t)num_regs * 128ull <= usable) {
-        uint32_t t = (n_t + 1023u) >> 10;
-        return PlanHost{PlanModeHost::U32Smem, t, t, num_regs, 0, 0};
-    }
-    if (ab * 2176ull + (size_t)num_regs * 64ull <= usable) {
-        uint32_t t = (n_t + 511u) >> 9;
-        return PlanHost{PlanModeHost::U16Smem, t, t, num_regs, 0, 0};
-    }
-    if (ab * 1152ull + (size_t)num_regs * 32ull <= usable) {
-        uint32_t t = (n_t + 255u) >> 8;
-        return PlanHost{PlanModeHost::U8Smem, t, t, num_regs, 0, 0};
-    }
-    const uint32_t t8 = (n_t + 255u) >> 8;
-    const uint32_t t16 = (n_t + 511u) >> 9;
-    const uint32_t t32 = (n_t + 1023u) >> 10;
     const uint32_t sms = (uint32_t)std::max(sm_count, 32);
-    const uint32_t half_sms = std::max<uint32_t>(1u, sms >> 1);
-    if (t8 <= sms) return build_hybrid_host<uint8_t>(PlanModeHost::U8Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
-    if (t16 <= sms) {
-        PlanHost p16 = build_hybrid_host<uint16_t>(PlanModeHost::U16Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
-        if (p16.grid >= std::min<uint32_t>(t16, half_sms)) return p16;
-        return build_hybrid_host<uint8_t>(PlanModeHost::U8Hybrid, n_t, num_regs, usable, ab, sms, 2u, max_bytes);
+    if (ab * 4224ull + (size_t)num_regs * 128ull <= usable) {
+        const size_t need = ab * 4224ull + (size_t)num_regs * 128ull;
+        const size_t aligned = (need + 255ull) & ~255ull;
+        const uint32_t bps = std::max<uint32_t>(1u, std::min<uint32_t>(8u, (uint32_t)(usable / std::max<size_t>(256ull, aligned))));
+        uint32_t t = (n_t + 1023u) >> 10;
+        return PlanHost{PlanModeHost::U32Smem, t, t, num_regs, 0, bps, 0};
     }
-    if (t32 > sms && t32 <= sms + (sms >> 2)) {
-        PlanHost p32_2 = build_hybrid_host<uint32_t>(PlanModeHost::U32Hybrid, n_t, num_regs, usable, ab, sms, 2u, max_bytes);
-        if (p32_2.grid >= t32) return p32_2;
+    if (num_regs > 1100u) {
+        const size_t need = ab * 2176ull + (size_t)num_regs * 64ull;
+        const uint32_t t = (n_t + 511u) >> 9;
+        if (need <= usable && t >= sms) {
+            const size_t aligned = (need + 255ull) & ~255ull;
+            const uint32_t bps = std::max<uint32_t>(1u, std::min<uint32_t>(8u, (uint32_t)(usable / std::max<size_t>(256ull, aligned))));
+            return PlanHost{PlanModeHost::U16Smem, t, t, num_regs, 0, bps, 0};
+        }
     }
-    PlanHost p32 = build_hybrid_host<uint32_t>(PlanModeHost::U32Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
-    if (p32.grid >= std::min<uint32_t>(t32, half_sms)) return p32;
-    PlanHost p16 = build_hybrid_host<uint16_t>(PlanModeHost::U16Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
-    if (p16.grid >= std::min<uint32_t>(t16, half_sms)) return p16;
-    return build_hybrid_host<uint8_t>(PlanModeHost::U8Hybrid, n_t, num_regs, usable, ab, sms, 2u, max_bytes);
+    {
+        const uint32_t tu8 = (n_t + 255u) >> 8;
+        if (num_regs > 4096u && tu8 >= (sms >> 1)) {
+            PlanHost pu8 = build_u8_hybrid_host(n_t, num_regs, usable, ab, sms, 1u, max_bytes);
+            if (pu8.grid >= std::min<uint32_t>(tu8, sms) && pu8.smem_regs >= 2048u) return pu8;
+        }
+    }
+    PlanHost cands[4];
+    bool ok[4] = {
+        build_coop_smem_host<8u>(PlanModeHost::C4Smem,  n_t, num_regs, usable, ab, cands[0]),
+        build_coop_smem_host<4u>(PlanModeHost::C8Smem,  n_t, num_regs, usable, ab, cands[1]),
+        build_coop_smem_host<2u>(PlanModeHost::C16Smem, n_t, num_regs, usable, ab, cands[2]),
+        build_coop_smem_host<1u>(PlanModeHost::C32Smem, n_t, num_regs, usable, ab, cands[3]),
+    };
+    int best_idx = -1;
+    for (int i = 0; i < 4; ++i) {
+        if (!ok[i]) continue;
+        if (best_idx < 0) { best_idx = i; continue; }
+        const auto& cur = cands[best_idx];
+        const auto& nxt = cands[i];
+        const uint32_t cur_ebps = std::min<uint32_t>(4u, cur.target_bps);
+        const uint32_t nxt_ebps = std::min<uint32_t>(4u, nxt.target_bps);
+        const uint32_t cur_waves = (cur.total_tiles + sms * cur_ebps - 1u) / (sms * cur_ebps);
+        const uint32_t nxt_waves = (nxt.total_tiles + sms * nxt_ebps - 1u) / (sms * nxt_ebps);
+        if (cur.total_tiles < sms ||
+            (cur_ebps == 1u && nxt_ebps > 1u && nxt_waves <= cur_waves) ||
+            (nxt_ebps > cur_ebps && nxt_waves < cur_waves)) {
+            best_idx = i;
+        } else {
+            break;
+        }
+    }
+    if (best_idx >= 0) return cands[best_idx];
+
+    const uint32_t t1 = (n_t + 31u) >> 5;
+    const uint32_t tu8 = (n_t + 255u) >> 8;
+    if (t1 <= sms) return build_coop_hybrid_host<1u>(PlanModeHost::C32Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
+    {
+        PlanHost pu8 = build_u8_hybrid_host(n_t, num_regs, usable, ab, sms, 1u, max_bytes);
+        if (tu8 >= (sms >> 1) && pu8.grid >= std::min<uint32_t>(tu8, sms >> 1)) return pu8;
+    }
+    return build_coop_hybrid_host<2u>(PlanModeHost::C16Hybrid, n_t, num_regs, usable, ab, sms, 2u, max_bytes);
 }
 
 void test_blackwell_plan_selection() {
@@ -675,43 +982,48 @@ void test_blackwell_plan_selection() {
     const int sms = 188;
     const uint64_t budget96g = 768ull << 20;
 
-    // Fp64SlotDot: 82922 rows -> 162 u16 tiles <= 188 SMs -> U16Hybrid 1-wave!
-    auto slot = choose_plan_host(82922, 37255, smem, sms, true, budget96g);
-    assert(slot.mode == PlanModeHost::U16Hybrid && slot.grid == 162 && slot.total_tiles == 162 && slot.smem_regs == 1466);
+    // Grid-starved tables -> C32Smem, 0.0 MiB spill, 6x-8x more SMs!
+    auto slot = choose_plan_host(604, 21410, smem, sms, true, budget96g);
+    assert(slot.mode == PlanModeHost::C32Smem && slot.grid == 19 && slot.cold_regs == 0 && slot.spill_bytes == 0);
 
-    // Fp64Ext2Mul: 668439 rows -> 653 u32 tiles -> U32Hybrid 1 blk/SM!
-    auto ext2 = choose_plan_host(668439, 12032, smem, sms, true, budget96g);
-    assert(ext2.mode == PlanModeHost::U32Hybrid && ext2.grid == 188 && ext2.smem_regs == 685);
+    auto scrt = choose_plan_host(2228, 10759, smem, sms, true, budget96g);
+    assert(scrt.mode == PlanModeHost::C32Smem && scrt.grid == 70 && scrt.cold_regs == 0 && scrt.spill_bytes == 0);
 
-    // FastBoolTernary64: 206730 rows -> 202 u32 tiles (1.07x sms) -> U32Hybrid 2 blk/SM 1-wave!
-    auto fb = choose_plan_host(206730, 8880, smem, sms, true, budget96g);
-    assert(fb.mode == PlanModeHost::U32Hybrid && fb.grid == 202 && fb.total_tiles == 202 && fb.smem_regs == 293);
+    auto cred = choose_plan_host(5344, 4361, smem, sms, true, budget96g);
+    assert(cred.mode == PlanModeHost::C32Smem && cred.grid == 167 && cred.cold_regs == 0 && cred.spill_bytes == 0);
 
-    // Fp64Mul2 & Fp64PseudoMersenneMul: U32Hybrid 1 blk/SM fitting in 96 MiB L2!
-    auto mul2 = choose_plan_host(255698, 4742, smem, sms, true, budget96g);
-    assert(mul2.mode == PlanModeHost::U32Hybrid && mul2.grid == 188 && mul2.spill_bytes <= (96ull << 20));
-    auto pmul = choose_plan_host(409417, 4486, smem, sms, true, budget96g);
-    assert(pmul.mode == PlanModeHost::U32Hybrid && pmul.grid == 188 && pmul.spill_bytes <= (96ull << 20));
+    auto s2d = choose_plan_host(4873, 5169, smem, sms, true, budget96g);
+    assert(s2d.mode == PlanModeHost::C32Smem && s2d.grid == 153 && s2d.cold_regs == 0 && s2d.spill_bytes == 0);
 
-    // KeccakF1600: 8465 rows -> 34 u8 tiles <= 188 SMs -> U8Hybrid 1 blk/SM (3028 SMEM regs)!
-    auto kec = choose_plan_host(8465, 33992, smem, sms, true, budget96g);
-    assert(kec.mode == PlanModeHost::U8Hybrid && kec.grid == 34 && kec.smem_regs == 3028);
+    // FastBoolTernary64 (46,850 rows, 5,984 regs) -> U8Hybrid (K=1, 1 wave of 184 blks, 42ms vs 87ms C32Smem)
+    auto fb = choose_plan_host(46850, 5984, smem, sms, true, budget96g);
+    assert(fb.mode == PlanModeHost::U8Hybrid && fb.grid == 184 && fb.smem_regs == 3028);
 
-    // 32 GiB GPU tight spill budget (128 MiB): Fp64SlotDot gracefully stays within 128 MiB!
-    auto slot32g = choose_plan_host(82922, 37255, smem, 170, true, 128ull << 20);
-    assert(slot32g.spill_bytes <= (128ull << 20));
-
-    // New shrunk Karatsuba tables: 100% U16Smem (0 spill bytes!) on Blackwell:
-    auto ext2_new = choose_plan_host(666641, 1336, smem, sms, true, budget96g);
+    // Wide SM-saturating mul tables (>1100 regs) -> U16Smem (K=1, 512 rows/warp, 62ms vs 126ms C8Smem)
+    auto ext2_new = choose_plan_host(353333, 1336, smem, sms, true, budget96g);
     assert(ext2_new.mode == PlanModeHost::U16Smem && ext2_new.cold_regs == 0 && ext2_new.spill_bytes == 0);
-    auto mul2_new = choose_plan_host(229570, 1205, smem, sms, true, budget96g);
+    auto mul2_new = choose_plan_host(134764, 1205, smem, sms, true, budget96g);
     assert(mul2_new.mode == PlanModeHost::U16Smem && mul2_new.cold_regs == 0 && mul2_new.spill_bytes == 0);
-    auto pmul_new = choose_plan_host(409417, 949, smem, sms, true, budget96g);
-    assert(pmul_new.mode == PlanModeHost::U16Smem && pmul_new.cold_regs == 0 && pmul_new.spill_bytes == 0);
 
-    // New fused Fp64Ext2SlotDot: 38694 rows -> 152 u8 tiles <= 188 SMs -> U8Hybrid 1-wave (3028 SMEM regs, 89.8% hit)!
-    auto ext2_sd = choose_plan_host(38694, 32989, smem, sms, true, budget96g);
-    assert(ext2_sd.mode == PlanModeHost::U8Hybrid && ext2_sd.grid == 152 && ext2_sd.total_tiles == 152 && ext2_sd.smem_regs == 3028);
+    // Compact <=1100 reg table (Fp64PseudoMersenneMul 949 regs) -> C4Smem/C8Smem (0 spill)
+    auto pmul_new = choose_plan_host(291656, 949, smem, sms, true, budget96g);
+    assert((pmul_new.mode == PlanModeHost::C4Smem || pmul_new.mode == PlanModeHost::C8Smem) && pmul_new.cold_regs == 0 && pmul_new.spill_bytes == 0);
+
+    // F128TowerMul (83,914 rows, 1,933 regs) -> C8Smem/C16Smem (0 spill)
+    auto f128 = choose_plan_host(83914, 1933, smem, sms, true, budget96g);
+    assert((f128.mode == PlanModeHost::C8Smem || f128.mode == PlanModeHost::C16Smem) && f128.cold_regs == 0 && f128.spill_bytes == 0);
+
+    // Fp64Ext2SlotDot (40,166 rows, 32,775 regs) -> U8Hybrid (157 blks, 370ms vs 733ms C16Hybrid!)
+    auto ext2_sd = choose_plan_host(40166, 32775, smem, sms, true, budget96g);
+    assert(ext2_sd.mode == PlanModeHost::U8Hybrid && ext2_sd.grid == 157 && ext2_sd.smem_regs == 3028);
+
+    // Tight 128 MiB spill budget: gracefully caps grid <= budget
+    auto ext2_sd_32g = choose_plan_host(40166, 32775, smem, 170, true, 128ull << 20);
+    assert(ext2_sd_32g.spill_bytes <= (128ull << 20));
+
+    // Tiny row count > 24,992 regs: C32Hybrid (G=1, K=32, 24,992 SMEM regs)!
+    auto tiny_big = choose_plan_host(1000, 32775, smem, sms, true, budget96g);
+    assert(tiny_big.mode == PlanModeHost::C32Hybrid && tiny_big.grid == 32 && tiny_big.smem_regs == 24992);
 }
 
 // Reference gate-by-gate Keccak-f[1600] R1CS oracle matching `KeccakF1600Table::builder()`
@@ -1058,7 +1370,7 @@ int main() {
     test_keccak_gpu_witness_host();
     test_publics_digest_mt_host();
     test_lincheck_step10_11_host();
-    std::printf("PASS: test_gpu_pack_host (all %zu row counts x 3 shapes x 13 modes + Blackwell plan + KeccakF1600Gpu + publics_digest MT + lincheck Step10/11 bit-exact!)\n",
+    std::printf("PASS: test_gpu_pack_host (all %zu row counts x 3 shapes x 33 modes incl. C4/C8/C16/C32 + Blackwell plan + KeccakF1600Gpu + publics_digest MT + lincheck Step10/11 bit-exact!)\n",
                 sizeof(row_counts) / sizeof(row_counts[0]));
     return 0;
 }

@@ -33,7 +33,6 @@ pq-fold = { path = "../../../fluxe-pq-client/crates/pq-fold" }
 pq-lnps-zk = { path = "../../../fluxe-pq-client/crates/pq-lnps-zk" }
 pq-spend-circuit = { path = "../../../fluxe-pq-client/crates/pq-spend-circuit" }
 fluxe-bit-test = { path = "../../../fluxe-akita-agg/crates/fluxe-bit-test" }
-fluxe-keccak-gkr = { path = "../../../fluxe-akita-agg/crates/fluxe-keccak-gkr" }
 fluxe-batch-statement = { path = "../../../fluxe-akita-agg/crates/fluxe-batch-statement" }
 fluxe-stage-a-prover = { path = "../../../fluxe-akita-agg/crates/fluxe-stage-a-prover" }
 akita-algebra = { path = "../../../fluxe-akita-agg/third-party/akita/crates/akita-algebra", default-features = false, features = ["parallel"] }

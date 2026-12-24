@@ -307,9 +307,8 @@ impl StageBCompiledShape {
     /// Reconstructs the exact Stage-B public-value vector for any batch statement `st`
     /// without rebuilding the circuit or reading `stage_a_proof`, enforcing:
     /// 1. `D_pub == compute_d_pub(pubs)`
-    /// 2. `VPublicBinding` (Keccak-GKR `v_public`)
-    /// 3. `StageBPublicBindings` (`FoldSponge` `PubWord` waves + `SpendCcs` `fee`)
-    /// 4. `BatchDigestsCheck::verify_native(pubs, digests)` (`digests <-> pubs` + MLE)
+    /// 2. `StageBPublicBindings` (`FoldSponge` `PubWord` wave + `SpendCcs` `fee`)
+    /// 3. `BatchDigestsCheck::verify_native(pubs, digests)` (`digests <-> pubs` + MLE)
     pub fn extract_public_values(
         &self,
         st: &StageBStatement<'_>,
@@ -343,22 +342,14 @@ impl StageBCompiledShape {
             ));
         }
 
-        // 1. Native Stage-B verifier `v_public` check.
-        let v_pub_binding =
-            crate::stage_a_verifier::VPublicBinding::from_stage_a_public_check(&pa.public_check);
-        if !v_pub_binding.verify_against_pubs(st.pubs) {
-            return Err(StageBVerifyError::MalformedStatement(
-                "Stage-B native VPublicBinding check failed against batch public inputs".into(),
-            ));
-        }
-        // 2. Native Stage-B verifier `FoldSponge` `PubWord` + `SpendCcs` `fee` checks.
+        // 1. Native Stage-B verifier `FoldSponge` `PubWord` + `SpendCcs` `fee` checks.
         if !bindings.verify_against_pubs(st.pubs) {
             return Err(StageBVerifyError::MalformedStatement(
                 "Stage-B native sponge/fee public binding check failed against batch public inputs"
                     .into(),
             ));
         }
-        // 3. Native `digests` <-> `pubs` + MLE check.
+        // 2. Native `digests` <-> `pubs` + MLE check.
         pa.digests_check
             .verify_native(st.pubs, st.digests)
             .map_err(|e| {
@@ -426,14 +417,7 @@ impl StageBCompiledShape {
                 dyn_vals.push(F128::new(u64::from_le_bytes(buf), 0));
             }
         }
-        // 4. Native VPublicBinding wires: Block(1) (`boundaries[0]`) first, then Block(0) (`bottoms`)
-        dyn_vals.extend_from_slice(&v_pub_binding.r_b1);
-        dyn_vals.extend_from_slice(&v_pub_binding.w_b1_pub);
-        dyn_vals.push(v_pub_binding.v_pub_b1);
-        dyn_vals.extend_from_slice(&v_pub_binding.r_bot);
-        dyn_vals.extend_from_slice(&v_pub_binding.w_bot_pub);
-        dyn_vals.push(v_pub_binding.v_pub_bot);
-        // 5. FoldSponge `PubWord` wave bindings
+        // 4. FoldSponge `PubWord` wave bindings
         for sb in &bindings.sponge_pub_bindings {
             for &x in &sb.r_slot {
                 push_ext2(&mut dyn_vals, x);
@@ -2067,8 +2051,7 @@ pub fn rebuild_verifier_circuit(
 }
 
 /// Verifies a Stage-B proof against a precompiled batch-invariant [`StageBCompiledShape`],
-/// enforcing `D_pub`, `VPublicBinding`, sponge/fee bindings, and `digests_check` with zero
-/// circuit rebuild.
+/// enforcing `D_pub`, sponge/fee bindings, and `digests_check` with zero circuit rebuild.
 pub fn verify_with_shape(
     tables: &PqTables,
     shape: &StageBCompiledShape,
@@ -2100,8 +2083,7 @@ pub fn verify_with_shape(
 }
 
 /// Full standalone Stage-B verifier: rebuilds circuit shape from `st`, verifies all native public
-/// bindings (`D_pub`, `VPublicBinding`, sponge/fee, `digests`), and verifies `bundle` against
-/// the rebuilt circuit.
+/// bindings (`D_pub`, sponge/fee, `digests`), and verifies `bundle` against the rebuilt circuit.
 pub fn verify_stage_b(
     tables: &PqTables,
     st: &StageBStatement<'_>,

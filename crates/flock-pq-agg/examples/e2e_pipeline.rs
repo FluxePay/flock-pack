@@ -10,9 +10,9 @@
 //!     - `sanitize`: verify/extract N client proofs (`unpack_and_sanitize_proofs`)
 //!
 //!   Per-batch E2E (the measured steady-state throughput metric):
-//!     - Stage A: `pack+D` + `prove` (`prove_slots_with_reused_buffers_cuda` / `stream_pack_slots_cpu` + `prove_witness`)
-//!     - Stage B: `trace_build` (`build_stage_b_witness_only`) + `pack` + `prove` (`prove_trace` / `prove_cpu_with_shape`)
-//!     - Total Per-Batch E2E = Stage A per-batch + Stage B per-batch
+//!     - Stage A: `pack+D` + `prove` (`prove_slots_with_reused_buffers_cuda_with_hook` / `stream_pack_slots_cpu` + `prove_witness`)
+//!     - Stage B: `trace_build` (Half-1 overlapped concurrently with GPU Akita PCS -> Half-2 -> `prove_trace`, or sequential CPU)
+//!     - Total Per-Batch E2E = wall-clock time from Stage-A start to Stage-B proof ready!
 //!
 //!   Verify (timed separately):
 //!     - `verify_with_shape` (`flock_verify` + native public bindings; 0.000s circuit rebuild)
@@ -22,10 +22,18 @@
 //!   GPU: `cargo run --release -p flock-pq-agg --features cuda-e2e --example e2e_pipeline -- [N] --gpu [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
 
 use flock_pq_agg::backend::{StageBCompiledShape, prove_cpu_with_shape, verify_with_shape};
+#[cfg(feature = "cuda-e2e")]
+use flock_pq_agg::circuit::{
+    StageBWitnessPart1, build_stage_b_witness_part1_stmt, build_stage_b_witness_part2_pcs,
+};
 use flock_pq_agg::circuit::{
     BuildMode, PqTables, StageBStatement, build_stage_b_witness_only,
 };
+#[cfg(feature = "cuda-e2e")]
+use fluxe_batch_statement::layout::PROTOCOL_VERSION;
 use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
+#[cfg(feature = "cuda-e2e")]
+use fluxe_stage_a_prover::StageAPublicInputs;
 use fluxe_stage_a_prover::{StageAProver, StageAVerifier, stream_pack_slots_cpu};
 use pq_lnps_zk::{ClientPublicParams, prove_client_proof};
 use pq_spend_circuit::SpendWitness;
@@ -87,7 +95,7 @@ fn main() {
         .stack_size(16 * 1024 * 1024)
         .build_global();
 
-    // Spawn on a 32 MiB stack thread so nv=34 (N=65,536) never risks stack overflow.
+    // Spawn on a 32 MiB stack thread so nv=33 (N=65,536) never risks stack overflow.
     std::thread::Builder::new()
         .name("e2e_pipeline".into())
         .stack_size(32 * 1024 * 1024)
@@ -340,28 +348,114 @@ fn run_pipeline(
     // 4. Per-Batch E2E Benchmark Loop (strictly per-batch work only!)
     // =========================================================================
     for iter in 1..=iters {
-        let (bundle_a, digests, t_a_pack_d, t_a_prove, t_stage_a) = if use_gpu {
+        let t_e2e_start = Instant::now();
+        let (
+            bundle_a,
+            digests,
+            trace,
+            t_a_pack_d,
+            t_a_prove,
+            t_stage_a,
+            t_part1,
+            t_part2,
+            t_join_wait,
+        ) = if use_gpu {
             #[cfg(feature = "cuda-e2e")]
             {
                 let (cuda_ctx, pinned_ws) = gpu_stage_a_state.as_mut().unwrap();
+                let slots_ref = sanitized.as_ref().unwrap();
+                let pp_ref = &pp;
+                let matrices_ref = &matrices;
+                let pubs_ref = &pubs;
+
                 let t_a = Instant::now();
-                let (bundle_a, _pubs_a, digests) = prover
-                    .prove_slots_with_reused_buffers_cuda(
-                        cuda_ctx,
-                        &pp,
-                        &matrices,
-                        sanitized.as_ref().unwrap(),
-                        pinned_ws,
-                    )
-                    .expect("Stage-A CUDA prove_slots_with_reused_buffers_cuda");
-                let t_stage_a = t_a.elapsed().as_secs_f64();
+                let ((bundle_a, _pubs_a, digests), t_stage_a, (part1, t_part1), t_join_wait) =
+                    std::thread::scope(|scope| {
+                        let mut part1_handle: Option<
+                            std::thread::ScopedJoinHandle<'_, (StageBWitnessPart1, f64)>,
+                        > = None;
+
+                        let stage_a_res = prover
+                            .prove_slots_with_reused_buffers_cuda_with_hook(
+                                cuda_ctx,
+                                pp_ref,
+                                matrices_ref,
+                                slots_ref,
+                                pinned_ws,
+                                |hook_data| {
+                                    let stmt_tx = hook_data.statement_transcript.to_vec();
+                                    let stmt_bytes = hook_data.statement_proof_bytes;
+                                    let stage_a_pub_hook = StageAPublicInputs {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        n_slots: hook_data.n_slots,
+                                        nv_g: hook_data.nv_g,
+                                        nv_v: hook_data.nv_v,
+                                        matrix_seed: matrices_ref.matrix_seed,
+                                        d_pub: hook_data.d_pub,
+                                        commit_g_bytes: hook_data.commit_g_bytes.to_vec(),
+                                        commit_v_bytes: hook_data.commit_v_bytes.to_vec(),
+                                        digests_check: hook_data.openings.digests_check.clone(),
+                                    };
+                                    let h = std::thread::Builder::new()
+                                        .name("stage_b_part1".into())
+                                        .stack_size(32 * 1024 * 1024)
+                                        .spawn_scoped(scope, move || {
+                                            let t_p1 = Instant::now();
+                                            let p1 = build_stage_b_witness_part1_stmt(
+                                                pp_ref,
+                                                matrices_ref,
+                                                &stage_a_pub_hook,
+                                                &stmt_tx,
+                                                stmt_bytes,
+                                                pubs_ref,
+                                                BuildMode::Honest,
+                                            );
+                                            (p1, t_p1.elapsed().as_secs_f64())
+                                        })
+                                        .expect("spawn stage_b_part1 thread");
+                                    part1_handle = Some(h);
+                                },
+                            )
+                            .expect("Stage-A CUDA prove_slots_with_reused_buffers_cuda_with_hook");
+                        cuda_ctx
+                            .release_stmt_scratch()
+                            .expect("Stage-A release_stmt_scratch");
+                        let t_stage_a = t_a.elapsed().as_secs_f64();
+
+                        let t_jw = Instant::now();
+                        let part1_out = part1_handle
+                            .expect("Stage-A on_statement_ready hook must fire")
+                            .join()
+                            .expect("stage_b_part1 thread panicked");
+                        let t_join_wait = t_jw.elapsed().as_secs_f64();
+                        (stage_a_res, t_stage_a, part1_out, t_join_wait)
+                    });
+
+                let t_p2 = Instant::now();
+                let trace = build_stage_b_witness_part2_pcs(
+                    part1,
+                    &prover.verifier_setup,
+                    &bundle_a.public_inputs,
+                    &bundle_a.proof.selection_bytes,
+                    &bundle_a.proof.embedded_transcript,
+                );
+                assert_eq!(trace.violations, 0);
+                let t_part2 = t_p2.elapsed().as_secs_f64();
+
                 let t_a_prove =
                     bundle_a.commit_seconds + bundle_a.statement_seconds + bundle_a.pcs_prove_seconds;
                 let t_a_pack_d = (t_stage_a - t_a_prove).max(0.0);
-                if iter == iters {
-                    drop(sanitized.take());
-                }
-                (bundle_a, digests, t_a_pack_d, t_a_prove, t_stage_a)
+                (
+                    bundle_a,
+                    digests,
+                    trace,
+                    t_a_pack_d,
+                    t_a_prove,
+                    t_stage_a,
+                    t_part1,
+                    t_part2,
+                    t_join_wait,
+                )
             }
             #[cfg(not(feature = "cuda-e2e"))]
             {
@@ -383,10 +477,84 @@ fn run_pipeline(
                 .expect("Stage-A CPU prove_witness");
             let t_a_prove = t_p.elapsed().as_secs_f64();
             let t_stage_a = t_a.elapsed().as_secs_f64();
-            // Drop Stage-A witness buffers (`v_cells`, `g_table`, `keccak_witness`) BEFORE Stage B!
+            // Drop Stage-A witness buffers (`v_cells`, `g_table`) BEFORE Stage B!
             drop(witness);
-            (bundle_a, digests, t_a_pack_d, t_a_prove, t_stage_a)
+
+            let st_tmp = StageBStatement {
+                pp: &pp,
+                matrices: &matrices,
+                verifier_setup: &prover.verifier_setup,
+                stage_a_pub: &bundle_a.public_inputs,
+                stage_a_proof: &bundle_a.proof,
+                pubs: &pubs,
+                digests: &digests,
+            };
+            let t_tb = Instant::now();
+            let trace = build_stage_b_witness_only(&st_tmp, BuildMode::Honest);
+            assert_eq!(trace.violations, 0);
+            let t_tb_s = t_tb.elapsed().as_secs_f64();
+            (
+                bundle_a,
+                digests,
+                trace,
+                t_a_pack_d,
+                t_a_prove,
+                t_stage_a,
+                t_tb_s,
+                0.0,
+                0.0,
+            )
         };
+
+        let shape_ref = shape.get_or_insert_with(compile_shape);
+        let t_trace_build = t_part1 + t_part2;
+
+        let (bundle_b, t_b_pack, t_b_prove, gpu_detail) = if use_gpu {
+            #[cfg(feature = "cuda-e2e")]
+            {
+                let sess = stage_b_gpu_session.as_mut().unwrap();
+                let (bundle_b, gt) = sess
+                    .prove_trace(&tables, &trace)
+                    .expect("Stage-B GPU prove_trace");
+                let t_pack = gt.pack_ns as f64 / 1e9;
+                let t_prove = gt.prove_ns as f64 / 1e9;
+                let detail = format!(
+                    " (gpack={:.3}s commit={:.3}s zc={:.3}s lc={:.3}s wir={:.3}s open={:.3}s gpu_tot={:.3}s) | peak VRAM {:.1} MiB",
+                    gt.gpu_pack_ns as f64 / 1e9,
+                    gt.commit_ns as f64 / 1e9,
+                    gt.zerocheck_ns as f64 / 1e9,
+                    gt.lincheck_ns as f64 / 1e9,
+                    gt.wiring_ns as f64 / 1e9,
+                    gt.merged_open_ns as f64 / 1e9,
+                    gt.gpu_total_ns as f64 / 1e9,
+                    gt.peak_vram_bytes as f64 / (1024.0 * 1024.0),
+                );
+                (bundle_b, t_pack, t_prove, detail)
+            }
+            #[cfg(not(feature = "cuda-e2e"))]
+            {
+                unreachable!()
+            }
+        } else {
+            let (bundle_b, timing) = prove_cpu_with_shape(&tables, shape_ref, &trace);
+            let t_pack = timing.pack_ns as f64 / 1e9;
+            let t_prove = timing.prove_ns as f64 / 1e9;
+            (bundle_b, t_pack, t_prove, String::new())
+        };
+        let t_e2e = if use_gpu {
+            t_e2e_start.elapsed().as_secs_f64()
+        } else {
+            t_stage_a + t_trace_build + t_b_pack + t_b_prove
+        };
+        drop(trace);
+        if iter == iters {
+            drop(sanitized.take());
+        }
+        let stage_b_proof_bytes =
+            bincode::serialized_size(&(&bundle_b.proof, &bundle_b.commitment)).unwrap_or(0);
+
+        let t_stage_b = t_trace_build + t_b_pack + t_b_prove;
+        let overlap_saved = (t_stage_a + t_stage_b - t_e2e).max(0.0);
 
         // Native Stage-A verify check (outside per-batch E2E timer)
         let t_va = Instant::now();
@@ -412,9 +580,12 @@ fn run_pipeline(
             vm_rss_mib(),
             vm_hwm_mib(),
         );
+        println!(
+            "[iter {iter} stage-B {}] trace_build={t_trace_build:.3}s (part1={t_part1:.3}s part2={t_part2:.3}s join_wait={t_join_wait:.3}s) pack={t_b_pack:.3}s prove={t_b_prove:.3}s{gpu_detail} | Stage-B(unoverlapped)={t_stage_b:.3}s | overlap_saved={overlap_saved:.3}s",
+            if use_gpu { "GPU" } else { "CPU" },
+        );
 
-        let shape_ref = shape.get_or_insert_with(compile_shape);
-
+        // ---- Outer verify (separate: precompiled shape, 0.000s rebuild, D_pub + sponge/fee + digests + flock_verify) ----
         let st = StageBStatement {
             pp: &pp,
             matrices: &matrices,
@@ -424,62 +595,14 @@ fn run_pipeline(
             pubs: &pubs,
             digests: &digests,
         };
-        let t_b = Instant::now();
-        let trace = build_stage_b_witness_only(&st, BuildMode::Honest);
-        assert_eq!(trace.violations, 0);
-        let t_trace_build = t_b.elapsed().as_secs_f64();
-
-        let (bundle_b, t_b_pack, t_b_prove, t_stage_b) = if use_gpu {
-            #[cfg(feature = "cuda-e2e")]
-            {
-                let sess = stage_b_gpu_session.as_mut().unwrap();
-                let (bundle_b, gt) = sess
-                    .prove_trace(&tables, &trace)
-                    .expect("Stage-B GPU prove_trace");
-                let t_pack = gt.pack_ns as f64 / 1e9;
-                let t_prove = gt.prove_ns as f64 / 1e9;
-                let t_total = t_b.elapsed().as_secs_f64();
-                println!(
-                    "[iter {iter} stage-B GPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s (gpack={:.3}s commit={:.3}s zc={:.3}s lc={:.3}s wir={:.3}s open={:.3}s gpu_tot={:.3}s) | Stage-B={t_total:.3}s | peak VRAM {:.1} MiB",
-                    gt.gpu_pack_ns as f64 / 1e9,
-                    gt.commit_ns as f64 / 1e9,
-                    gt.zerocheck_ns as f64 / 1e9,
-                    gt.lincheck_ns as f64 / 1e9,
-                    gt.wiring_ns as f64 / 1e9,
-                    gt.merged_open_ns as f64 / 1e9,
-                    gt.gpu_total_ns as f64 / 1e9,
-                    gt.peak_vram_bytes as f64 / (1024.0 * 1024.0),
-                );
-                (bundle_b, t_pack, t_prove, t_total)
-            }
-            #[cfg(not(feature = "cuda-e2e"))]
-            {
-                unreachable!()
-            }
-        } else {
-            let (bundle_b, timing) = prove_cpu_with_shape(&tables, shape_ref, &trace);
-            let t_pack = timing.pack_ns as f64 / 1e9;
-            let t_prove = timing.prove_ns as f64 / 1e9;
-            let t_total = t_b.elapsed().as_secs_f64();
-            println!(
-                "[iter {iter} stage-B CPU] trace_build={t_trace_build:.3}s pack={t_pack:.3}s prove={t_prove:.3}s | Stage-B={t_total:.3}s"
-            );
-            (bundle_b, t_pack, t_prove, t_total)
-        };
-        drop(trace);
-        let stage_b_proof_bytes =
-            bincode::serialized_size(&(&bundle_b.proof, &bundle_b.commitment)).unwrap_or(0);
-
-        // ---- Outer verify (separate: precompiled shape, 0.000s rebuild, D_pub + VPublicBinding + flock_verify) ----
         let t_v = Instant::now();
         let (_, v_ns) = verify_with_shape(&tables, shape_ref, &st, &bundle_b)
             .expect("outer flock-pack verify");
         let t_verify_total = t_v.elapsed().as_secs_f64();
         let t_verify_flock = v_ns as f64 / 1e9;
 
-        let t_e2e = t_stage_a + t_stage_b;
         println!(
-            "[iter {iter} per-batch E2E {} N={n}] Stage-A={t_stage_a:.3}s (pack+D={t_a_pack_d:.3}s + prove={t_a_prove:.3}s) + Stage-B={t_stage_b:.3}s (trace_build={t_trace_build:.3}s + pack={t_b_pack:.3}s + prove={t_b_prove:.3}s) => TOTAL={t_e2e:.3}s ({:.0} tx/s) | verify={t_verify_total:.3}s (flock={t_verify_flock:.3}s) | proof={} B | liveRSS {} MiB HWM {} MiB",
+            "[iter {iter} per-batch E2E {} N={n}] Stage-A={t_stage_a:.3}s (pack+D={t_a_pack_d:.3}s + prove={t_a_prove:.3}s) + Stage-B={t_stage_b:.3}s (trace={t_trace_build:.3}s + pack={t_b_pack:.3}s + prove={t_b_prove:.3}s) - overlap={overlap_saved:.3}s => TOTAL={t_e2e:.3}s ({:.0} tx/s) | verify={t_verify_total:.3}s (flock={t_verify_flock:.3}s) | proof={} B | liveRSS {} MiB HWM {} MiB",
             if use_gpu { "GPU" } else { "CPU" },
             n as f64 / t_e2e,
             stage_b_proof_bytes,

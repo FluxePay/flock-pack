@@ -720,6 +720,7 @@ impl StageBGpuSession {
                 ));
             }
         }
+        let pack_t0 = Instant::now();
         let public = &trace.public_values;
         // Stage public words directly into persistent context-owned pinned host memory
         // (eliminates fresh 52 MiB pageable `Vec<FlockF128>` allocation + ~11 ms pageable H2D stall).
@@ -752,7 +753,8 @@ impl StageBGpuSession {
             unsafe { core::slice::from_raw_parts(pub_pinned_ptr, public.len()) }
         };
 
-        let (out, pack_ns, prove_ns) = if self.dense_words == 0 {
+        let (out, pack_ns, prove_t0) = if self.dense_words == 0 {
+            let pack_ns = pack_t0.elapsed().as_nanos();
             let prove_t0 = Instant::now();
             let dummy = FlockF128::default();
             let q_in = FlockQInput {
@@ -763,10 +765,8 @@ impl StageBGpuSession {
             };
             // SAFETY: `q_in` and `public_ffi` remain valid for the duration of `prove`.
             let out = unsafe { self.ctx.prove(&q_in, public_ffi) }.map_err(|e| e.to_string())?;
-            let prove_ns = prove_t0.elapsed().as_nanos();
-            (out, 0u128, prove_ns)
+            (out, pack_ns, prove_t0)
         } else {
-            let pack_t0 = Instant::now();
             let nb = self.order.len();
             let mut modes: Vec<FlockGpuPackMode> = vec![FlockGpuPackMode::Skip; nb];
             let mut gpu_offs: Vec<usize> = vec![0usize; nb];
@@ -939,23 +939,17 @@ impl StageBGpuSession {
                     .prove_gpu_pack(&table_inputs, self.dense_words as u64, public_ffi)
             }
             .map_err(|e| e.to_string())?;
-            let prove_ns = prove_t0.elapsed().as_nanos();
-            (out, pack_ns, prove_ns)
+            (out, pack_ns, prove_t0)
         };
 
-        let timing = StageBGpuTiming {
-            ctx_create_ns: 0,
-            pack_ns,
-            prove_ns,
-            commit_ns: out.commit_ns(),
-            zerocheck_ns: out.zerocheck_ns(),
-            lincheck_ns: out.lincheck_ns(),
-            wiring_ns: out.wiring_ns(),
-            merged_open_ns: out.merged_open_ns(),
-            gpu_pack_ns: out.gpu_pack_ns(),
-            gpu_total_ns: out.total_ns(),
-            peak_vram_bytes: out.peak_vram_bytes(),
-        };
+        let commit_ns = out.commit_ns();
+        let zerocheck_ns = out.zerocheck_ns();
+        let lincheck_ns = out.lincheck_ns();
+        let wiring_ns = out.wiring_ns();
+        let merged_open_ns = out.merged_open_ns();
+        let gpu_pack_ns = out.gpu_pack_ns();
+        let gpu_total_ns = out.total_ns();
+        let peak_vram_bytes = out.peak_vram_bytes();
 
         let bytes = out.as_bytes();
         let options = bincode::DefaultOptions::new()
@@ -978,6 +972,20 @@ impl StageBGpuSession {
             public_values: public.clone(),
             geometry: self.geometry.clone(),
             pub_bindings: trace.pub_bindings.clone(),
+        };
+
+        let timing = StageBGpuTiming {
+            ctx_create_ns: 0,
+            pack_ns,
+            prove_ns: prove_t0.elapsed().as_nanos(),
+            commit_ns,
+            zerocheck_ns,
+            lincheck_ns,
+            wiring_ns,
+            merged_open_ns,
+            gpu_pack_ns,
+            gpu_total_ns,
+            peak_vram_bytes,
         };
 
         Ok((bundle, timing))

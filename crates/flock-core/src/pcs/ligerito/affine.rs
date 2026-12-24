@@ -1101,6 +1101,7 @@ fn recompute_l0_query_rows_direct(
 
     let n_groups = n_q / 4;
     let pairs = chunk >> 1;
+    #[allow(unused_variables)]
     let packed_groups: Vec<Vec<F128>> = if pairs > 0 {
         (0..n_groups)
             .map(|g| {

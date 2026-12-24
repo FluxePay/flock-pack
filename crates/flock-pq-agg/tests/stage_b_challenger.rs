@@ -5,7 +5,7 @@
 //! 1. Full `N = 64` Stage-B proof tamper & replay rejection (serialized Ligerito / merged proof
 //!    byte-flips, commitment cap/params tamper, binding tamper, cross-batch replay).
 //! 2. Mutated `StageBStatement` public fields (`d_pub`, `n_slots`, `protocol_version`, `pubs`,
-//!    `digests`, `matrix_seed`, `commit_g_bytes`, `commit_v_bytes`, `public_check`, `digests_check`,
+//!    `digests`, `matrix_seed`, `commit_g_bytes`, `commit_v_bytes`, `sponge_pub_bindings`, `digests_check`,
 //!    and `nv_g`/`nv_v` binding probe) -> verifier rejects cleanly with zero panics.
 //! 3. Wire version-tag mutation rejection on `StageAPublicInputs::from_bytes`.
 //! 4. Missing `cuda` / `gpu` feature fail-hard verification (no silent CPU fallback).
@@ -722,18 +722,28 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         false,
     );
 
-    // 8. Mutate `public_check` and `digests_check`
-    let mut pub_pc = fx.b1.bundle.public_inputs.clone();
-    pub_pc.public_check.v_pub_b1 += fluxe_keccak_gkr::F::ONE;
+    // 8. Mutate `sponge_pub_bindings` and `digests_check`
+    let mut bad_sponge_bundle = StageBProofBundle {
+        proof: fx.b1_proof.proof.clone(),
+        commitment: fx.b1_proof.commitment.clone(),
+        claims: fx.b1_proof.claims.clone(),
+        public_values: fx.b1_proof.public_values.clone(),
+        geometry: fx.b1_proof.geometry.clone(),
+        pub_bindings: fx.b1_proof.pub_bindings.clone(),
+    };
+    bad_sponge_bundle
+        .pub_bindings
+        .as_mut()
+        .expect("pub_bindings present")
+        .sponge_pub_bindings[0]
+        .v_pub_eval
+        .c0 ^= 1;
     assert_verify_rejects_no_panic(
-        "mutate_public_check_v_pub_b1",
+        "mutate_sponge_pub_binding_v_pub_eval",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
-            stage_a_pub: &pub_pc,
-            ..st1
-        },
-        &fx.b1_proof,
+        &st1,
+        &bad_sponge_bundle,
         false,
     );
 

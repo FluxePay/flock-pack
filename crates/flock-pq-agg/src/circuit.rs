@@ -1600,11 +1600,6 @@ impl<'a> TraceBuilder<'a> {
     }
 
     #[inline]
-    fn pair_wire_val(w: &WireEntry) -> [u64; 2] {
-        [w.val.lo, w.val.hi]
-    }
-
-    #[inline]
     pub(crate) fn const_u64(&self, w: WireId) -> Option<u64> {
         let idx = w.0 as usize;
         if self.is_shared_const[idx] && self.wires[idx].val.hi == 0 {
@@ -1790,23 +1785,6 @@ impl<'a> TraceBuilder<'a> {
         self.bind_gate(c0, TableKind::Fp64Ext2Mul, row, 4);
         self.bind_gate(c1, TableKind::Fp64Ext2Mul, row, 5);
         (c0, c1)
-    }
-
-    /// Evaluates `a + r * (b - a)` on packed `F128(c0, c1)` wires in one `Fp64Ext2Fold` row.
-    pub(crate) fn emit_ext2_fold(&mut self, a: WireId, b: WireId, r: WireId) -> WireId {
-        let av = Self::pair_wire_val(&self.wires[a.0 as usize]);
-        let bv = Self::pair_wire_val(&self.wires[b.0 as usize]);
-        let rv = Self::pair_wire_val(&self.wires[r.0 as usize]);
-        let (_, _, _, _, cv) = Fp64Ext2FoldTable::advice(av, bv, rv);
-        let row = self.ext2_fold_rows.len();
-        self.ext2_fold_rows
-            .push(Ext2FoldRowData { a: av, b: bv, r: rv });
-        let out = self.new_wire(F128::new(cv[0], cv[1]));
-        self.bind_gate(a, TableKind::Fp64Ext2Fold, row, 0);
-        self.bind_gate(b, TableKind::Fp64Ext2Fold, row, 1);
-        self.bind_gate(r, TableKind::Fp64Ext2Fold, row, 2);
-        self.bind_gate(out, TableKind::Fp64Ext2Fold, row, 3);
-        out
     }
 
     pub(crate) fn emit_weight_crt(&mut self, x: WireId) -> WireId {
@@ -2162,87 +2140,6 @@ impl<'a> TraceBuilder<'a> {
         out
     }
 
-    /// General GF(2^128) multiplication `out = a * b` via `F128TowerMulTable`.
-    pub(crate) fn emit_f128_mul(&mut self, a: WireId, b: WireId) -> WireId {
-        let zero = self.pub_const(F128::ZERO);
-        self.emit_f128_fma(a, b, zero)
-    }
-
-    /// Register a shared `xi_pows[0..128]` precomp table for `F128LiftEval`.
-    pub(crate) fn register_f128_lift_precomp(&mut self, xi_pow_wires: &[WireId; 128]) -> u32 {
-        let mut xi_pows = [[0u64; 2]; 128];
-        for b in 0..128 {
-            let v = self.wires[xi_pow_wires[b].0 as usize].val;
-            xi_pows[b] = [v.lo, v.hi];
-        }
-        let idx = self.f128_lift_eval_precomps.len() as u32;
-        self.f128_lift_eval_precomps
-            .push(F128LiftEvalPrecomp { xi_pows });
-        idx
-    }
-
-    /// Packed-wire 3-chunk binary-to-prime lift: `out = sum_{b=0}^{127} bit_b(e) * xi_pow_wires[b] (mod p)` in F_{p^2}.
-    pub(crate) fn emit_f128_lift_eval(
-        &mut self,
-        e: WireId,
-        xi_pow_wires: &[WireId; 128],
-        precomp_idx: u32,
-    ) -> WireId {
-        let ev = self.wires[e.0 as usize].val;
-        let xi_pows = &self.f128_lift_eval_precomps[precomp_idx as usize].xi_pows;
-        let (_, out_pair) = F128LiftEvalTable::advice(ev, xi_pows);
-        let row = self.f128_lift_eval_rows.len();
-        self.f128_lift_eval_rows.push(F128LiftEvalRowData {
-            e: ev,
-            precomp: precomp_idx,
-        });
-        self.bind_gate(e, TableKind::F128LiftEval, row, 0);
-        for b in 0..128 {
-            self.bind_gate(
-                xi_pow_wires[b],
-                TableKind::F128LiftEval,
-                row,
-                F128LiftEvalTable::XI_POW_START + b,
-            );
-        }
-        let out = self.new_wire(F128::new(out_pair[0], out_pair[1]));
-        self.bind_gate(out, TableKind::F128LiftEval, row, F128LiftEvalTable::OUT_WORD);
-        out
-    }
-
-    /// Enforces canonical `c_j < p` on 32 lift coefficient wires and packs their 32 LSB parity bits.
-    pub(crate) fn emit_lift_coeff_check32(
-        &mut self,
-        coeff_wires: &[WireId; LiftCoeffCheck32Table::NUM_COEFFS],
-    ) -> WireId {
-        let mut coeffs = [0u64; LiftCoeffCheck32Table::NUM_COEFFS];
-        for j in 0..LiftCoeffCheck32Table::NUM_COEFFS {
-            let v = self.wires[coeff_wires[j].0 as usize].val;
-            if v.hi != 0 || v.lo >= crate::tables::FP64_MODULUS {
-                self.record_violation(format!(
-                    "lift coeff {j} non-canonical: lo={} hi={}",
-                    v.lo, v.hi
-                ));
-            }
-            coeffs[j] = v.lo;
-        }
-        let lsb32 = LiftCoeffCheck32Table::pack_lsbs(&coeffs);
-        let row = self.lift_coeff_check32_rows.len();
-        self.lift_coeff_check32_rows
-            .push(LiftCoeffCheck32RowData { coeffs });
-        for (j, &cw) in coeff_wires.iter().enumerate() {
-            self.bind_gate(cw, TableKind::LiftCoeffCheck32, row, j);
-        }
-        let out = self.new_wire(lsb32);
-        self.bind_gate(
-            out,
-            TableKind::LiftCoeffCheck32,
-            row,
-            LiftCoeffCheck32Table::OUT_WORD,
-        );
-        out
-    }
-
     /// Registers a shared 64-weight vector (packed as 32 `F128(w[2k], w[2k+1])` wires) for `FastBoolTernary64`.
     pub(crate) fn register_fast_bool_ternary64_weights(
         &mut self,
@@ -2472,23 +2369,23 @@ pub enum BuildMode {
 }
 
 // ============================================================================
-// Canonical Stage-B Pipeline (`t=24, K2=4, m_s=32, nv_G=18+logN`)
+// Canonical Stage-B Pipeline (`t=24, K2=8, m_s=16, nv_G=17+logN`)
 // ============================================================================
 
-/// Canonical Stage-B statement (`K1=4, K2=4, m_s=32`, `Poseidon2` `t=24`, `nv_G=18+log2(N)`).
+/// Canonical Stage-B statement (`K1=4, K2=8, m_s=16`, 3-wave `Poseidon2` `t=24`, `nv_G=17+log2(N)`).
 pub struct StageBStatement<'a> {
     /// Client public params (`circuit`, `fold`, `seed_32b`).
     pub pp: &'a pq_lnps_zk::ClientPublicParams,
-    /// Public matrices (`A_1`, `A_0`, `delta`, `A_ring`, `matrix_seed`).
+    /// Public matrices (`A_1`, `A_0`, `delta`, `matrix_seed`).
     pub matrices: &'a PublicMatrices,
-    /// Pinned B3 3-slot Akita verifier setup (`fluxe_fp64_n65536.aks`).
+    /// Pinned Akita verifier setup (`fluxe_fp64_n65536.aks`).
     pub verifier_setup: &'a AkitaVerifierSetup<FluxeBaseField>,
-    /// Stage-A public inputs (`n_slots`, `nv_g`, `nv_v`, `matrix_seed`, `d_pub`, `commit_{g,v}`, `public_check`, `digests_check`).
+    /// Stage-A public inputs (`n_slots`, `nv_g`, `nv_v`, `matrix_seed`, `d_pub`, `commit_{g,v}`, `digests_check`).
     pub stage_a_pub: &'a StageAPublicInputs,
-    /// Stage-A proof (`gkr_messages`, `binary_batch_rounds`, `v_h`, `selection_bytes`, `embedded_transcript`).
+    /// Stage-A proof (`selection_bytes`, `embedded_transcript`, `statement_proof_bytes`, `pcs_proof_bytes`).
     pub stage_a_proof: &'a StageAProof,
     /// Batch public inputs `pub_0..pub_{N-1}` (verified natively by the outer Stage-B verifier via
-    /// `D_pub` + `VPublicBinding` + `StageBPublicBindings` + `digests_check` at 0 extra dense words).
+    /// `D_pub` + `StageBPublicBindings` + `digests_check` at 0 extra dense words).
     pub pubs: &'a [pq_wire::PublicInputs],
     /// Batch public Ajtai digests `digests_0..digests_{N-1}` verified natively via
     /// `digests_check.verify_native(pubs, digests)`.
@@ -2510,14 +2407,19 @@ pub fn build_stage_b_witness_only(st: &StageBStatement<'_>, mode: BuildMode) -> 
 }
 
 /// Intermediate Stage-B witness state produced after verifying the Stage-A statement
-/// (`A1 + A2 + A3 + A4 + SC_V`), ready to overlap with Stage-A Akita PCS proving and finish
-/// via [`build_stage_b_witness_part2_pcs`].
+/// (`3-wave P2-GKR + CCS + FoldAlg + SC_A1/GZ/L2 + FastBool + SC_V`), ready to overlap with
+/// Stage-A Akita PCS proving and finish via [`build_stage_b_witness_part2_pcs`].
 pub struct StageBWitnessPart1 {
     tb: TraceBuilder<'static>,
     ks: KeccakSpongeCircuit,
     out: crate::stage_a_verifier::StageACircuitOutput,
     n_slots: usize,
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<StageBWitnessPart1>();
+};
 
 /// Half 1 of Stage-B witness-only trace build: runs `verify_stage_a_statement_circuit` using
 /// only the Stage-A statement outputs + transcript prefix (can run concurrently with Stage-A PCS!).
@@ -2526,7 +2428,6 @@ pub fn build_stage_b_witness_part1_stmt(
     pp: &pq_lnps_zk::ClientPublicParams,
     matrices: &PublicMatrices,
     stage_a_pub: &StageAPublicInputs,
-    statement_proof: &fluxe_batch_statement::statement::BatchStatementProof,
     statement_transcript_prefix: &[u8],
     statement_proof_bytes: usize,
     pubs: &[pq_wire::PublicInputs],
@@ -2538,7 +2439,6 @@ pub fn build_stage_b_witness_part1_stmt(
         pp,
         matrices,
         stage_a_pub,
-        statement_proof,
         statement_transcript_prefix,
         statement_proof_bytes,
         pubs,
@@ -2590,11 +2490,7 @@ pub fn build_stage_b_shape_trace(
         FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
     };
     use fluxe_batch_statement::layout::batch_nv_gv;
-    use fluxe_batch_statement::statement::{
-        BatchDigestsCheck, BatchPublicCheck, BatchStatementProof,
-    };
-    use fluxe_keccak_gkr::F as Gf128;
-    use fluxe_keccak_gkr::chain::{ChainParams, ChainShape};
+    use fluxe_batch_statement::statement::BatchDigestsCheck;
     use jolt_field::Zero;
 
     let (nv_g, nv_v) = batch_nv_gv(n_slots).expect("supported batch size");
@@ -2646,12 +2542,6 @@ pub fn build_stage_b_shape_trace(
         .serialize_with_mode(&mut selection_bytes, Compress::Yes)
         .expect("serialize OpeningScheduleSelection");
 
-    let gkr_shape = ChainShape::with_params(log_n, ChainParams::FLUXE).expect("ChainShape");
-    let statement_proof = BatchStatementProof {
-        gkr_messages: vec![Gf128::ZERO; gkr_shape.proof_len()],
-        binary_batch_rounds: vec![[Gf128::ZERO; 2]; 14 + log_n],
-        v_h: Gf128::ZERO,
-    };
     let stage_a_pub = StageAPublicInputs {
         protocol_version: PROTOCOL_VERSION,
         n_slots,
@@ -2661,14 +2551,6 @@ pub fn build_stage_b_shape_trace(
         d_pub: [0u8; 32],
         commit_g_bytes,
         commit_v_bytes,
-        public_check: BatchPublicCheck {
-            r_bot: vec![Gf128::ZERO; log_n],
-            w_bot_pub: vec![Gf128::ZERO; 15 * 64],
-            v_pub_bot: Gf128::ZERO,
-            r_b1: vec![Gf128::ZERO; log_n],
-            w_b1_pub: vec![Gf128::ZERO; 6 * 64],
-            v_pub_b1: Gf128::ZERO,
-        },
         digests_check: BatchDigestsCheck {
             r_dig_slot: vec![FluxeExtField::zero(); log_n],
             r_dig_idx: vec![FluxeExtField::zero(); 7],
@@ -2677,7 +2559,6 @@ pub fn build_stage_b_shape_trace(
     };
     let stage_a_proof = StageAProof {
         selection_bytes,
-        statement_proof,
         embedded_transcript: vec![0u8; 8 * 1024 * 1024],
         statement_proof_bytes: 0,
         pcs_proof_bytes: 0,
@@ -2738,7 +2619,6 @@ fn build_stage_b_part1_inner(
     pp: &pq_lnps_zk::ClientPublicParams,
     matrices: &PublicMatrices,
     pa: &StageAPublicInputs,
-    statement_proof: &fluxe_batch_statement::statement::BatchStatementProof,
     statement_transcript: &[u8],
     statement_proof_bytes: usize,
     pubs: &[pq_wire::PublicInputs],
@@ -2785,7 +2665,6 @@ fn build_stage_b_part1_inner(
             tb.word_check_rows.reserve(480_000);
             tb.mul_rows.reserve(420_000);
             tb.mul2_rows.reserve(270_000);
-            tb.f128_tower_mul_rows.reserve(210_000);
             tb.fact_lookup256_rows.reserve(190_000);
             tb.xor_rows.reserve(140_000);
         }
@@ -2838,7 +2717,7 @@ fn build_stage_b_part1_inner(
     let commit_g_words = pack_pub_words(&mut tb, &pa.commit_g_bytes);
     let commit_v_words = pack_pub_words(&mut tb, &pa.commit_v_bytes);
 
-    // 2. Complete Stage-A Statement Verifier (`A1 + A2 + A3 + A4` + `SC_V`):
+    // 2. Complete Stage-A Statement Verifier:
     let mut ks = KeccakSpongeCircuit::new_standalone_verifier_with_session(&mut tb, n, d_pub_w);
     let out = verify_stage_a_statement_circuit(
         &mut tb,
@@ -2854,10 +2733,9 @@ fn build_stage_b_part1_inner(
         &commit_v_words,
         pa.commit_v_bytes.len(),
         statement_transcript,
-        statement_proof,
         pubs,
     );
-    tb.profile("Stage-A statement (Keccak-GKR + Lift + 8-wave P2(t=24) + CCS + FoldAlg + SC_A1..PAR + FastBool + SC_V)");
+    tb.profile("Stage-A statement (3-wave P2(t=24) + CCS + FoldAlg + SC_A1/GZ/L2 + FastBool + SC_V)");
     let cursor = ks.proof_cursor;
     tb.soft_assert(cursor == statement_proof_bytes, || {
         format!("Stage-A statement transcript length {cursor} != {statement_proof_bytes}")
@@ -2934,7 +2812,6 @@ fn build_stage_b_trace_inner(
         st.pp,
         st.matrices,
         st.stage_a_pub,
-        &proof.statement_proof,
         &proof.embedded_transcript,
         proof.statement_proof_bytes,
         st.pubs,
@@ -2966,11 +2843,7 @@ mod perf_profile_tests {
             FluxeBaseField, FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
         };
         use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
-        use fluxe_batch_statement::statement::{
-            BatchDigestsCheck, BatchPublicCheck, BatchStatementProof,
-        };
-        use fluxe_keccak_gkr::F as Gf128;
-        use fluxe_keccak_gkr::chain::{ChainParams, ChainShape};
+        use fluxe_batch_statement::statement::BatchDigestsCheck;
         use fluxe_stage_a_prover::StageAProver;
         use jolt_field::Zero;
         use pq_lnps_zk::ClientPublicParams;
@@ -3015,12 +2888,6 @@ mod perf_profile_tests {
         };
         let mut selection_bytes = Vec::new();
         selection.serialize_with_mode(&mut selection_bytes, Compress::Yes).unwrap();
-        let gkr_shape = ChainShape::with_params(log_n, ChainParams::FLUXE).unwrap();
-        let statement_proof = BatchStatementProof {
-            gkr_messages: vec![Gf128::ZERO; gkr_shape.proof_len()],
-            binary_batch_rounds: vec![[Gf128::ZERO; 2]; 14 + log_n],
-            v_h: Gf128::ZERO,
-        };
         let stage_a_pub = StageAPublicInputs {
             protocol_version: PROTOCOL_VERSION,
             n_slots,
@@ -3030,14 +2897,6 @@ mod perf_profile_tests {
             d_pub: [0u8; 32],
             commit_g_bytes,
             commit_v_bytes,
-            public_check: BatchPublicCheck {
-                r_bot: vec![Gf128::ZERO; log_n],
-                w_bot_pub: vec![Gf128::ZERO; 15 * 64],
-                v_pub_bot: Gf128::ZERO,
-                r_b1: vec![Gf128::ZERO; log_n],
-                w_b1_pub: vec![Gf128::ZERO; 6 * 64],
-                v_pub_b1: Gf128::ZERO,
-            },
             digests_check: BatchDigestsCheck {
                 r_dig_slot: vec![FluxeExtField::zero(); log_n],
                 r_dig_idx: vec![FluxeExtField::zero(); 7],
@@ -3046,7 +2905,6 @@ mod perf_profile_tests {
         };
         let stage_a_proof = StageAProof {
             selection_bytes,
-            statement_proof,
             embedded_transcript: vec![0u8; 8 * 1024 * 1024],
             statement_proof_bytes: 0,
             pcs_proof_bytes: 0,
@@ -3300,11 +3158,7 @@ mod perf_profile_tests {
             FluxeBaseField, FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
         };
         use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
-        use fluxe_batch_statement::statement::{
-            BatchDigestsCheck, BatchPublicCheck, BatchStatementProof,
-        };
-        use fluxe_keccak_gkr::F as Gf128;
-        use fluxe_keccak_gkr::chain::{ChainParams, ChainShape};
+        use fluxe_batch_statement::statement::BatchDigestsCheck;
         use fluxe_stage_a_prover::StageAProver;
         use jolt_field::Zero;
         use pq_lnps_zk::ClientPublicParams;
@@ -3349,12 +3203,6 @@ mod perf_profile_tests {
         };
         let mut selection_bytes = Vec::new();
         selection.serialize_with_mode(&mut selection_bytes, Compress::Yes).unwrap();
-        let gkr_shape = ChainShape::with_params(log_n, ChainParams::FLUXE).unwrap();
-        let statement_proof = BatchStatementProof {
-            gkr_messages: vec![Gf128::ZERO; gkr_shape.proof_len()],
-            binary_batch_rounds: vec![[Gf128::ZERO; 2]; 14 + log_n],
-            v_h: Gf128::ZERO,
-        };
         let stage_a_pub = StageAPublicInputs {
             protocol_version: PROTOCOL_VERSION,
             n_slots,
@@ -3364,14 +3212,6 @@ mod perf_profile_tests {
             d_pub: [0u8; 32],
             commit_g_bytes,
             commit_v_bytes,
-            public_check: BatchPublicCheck {
-                r_bot: vec![Gf128::ZERO; log_n],
-                w_bot_pub: vec![Gf128::ZERO; 15 * 64],
-                v_pub_bot: Gf128::ZERO,
-                r_b1: vec![Gf128::ZERO; log_n],
-                w_b1_pub: vec![Gf128::ZERO; 6 * 64],
-                v_pub_b1: Gf128::ZERO,
-            },
             digests_check: BatchDigestsCheck {
                 r_dig_slot: vec![FluxeExtField::zero(); log_n],
                 r_dig_idx: vec![FluxeExtField::zero(); 7],
@@ -3380,7 +3220,6 @@ mod perf_profile_tests {
         };
         let stage_a_proof = StageAProof {
             selection_bytes,
-            statement_proof,
             embedded_transcript: vec![0u8; 2 * 1024 * 1024],
             statement_proof_bytes: 0,
             pcs_proof_bytes: 0,
@@ -3405,7 +3244,6 @@ mod perf_profile_tests {
                 st.pp,
                 st.matrices,
                 st.stage_a_pub,
-                &st.stage_a_proof.statement_proof,
                 &st.stage_a_proof.embedded_transcript,
                 st.stage_a_proof.statement_proof_bytes,
                 st.pubs,
