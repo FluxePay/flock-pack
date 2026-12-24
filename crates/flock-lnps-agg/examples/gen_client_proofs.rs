@@ -2,10 +2,10 @@
 //!
 //! ```text
 //! # generate (default N = 65,536) -> cache/client_proofs_n{N}.bin
-//! cargo run --release -p flock-pq-agg --example gen_client_proofs -- [N] [--out PATH]
+//! cargo run --release -p flock-lnps-agg --example gen_client_proofs -- [N] [--out PATH]
 //!     [--threads T] [--chunk C] [--dummy-every K]
 //! # re-load an existing cache and re-verify a random sample (default 256 proofs)
-//! cargo run --release -p flock-pq-agg --example gen_client_proofs -- [N] --check [--samples S]
+//! cargo run --release -p flock-lnps-agg --example gen_client_proofs -- [N] --check [--samples S]
 //! ```
 //!
 //! Every slot `i` uses `ClientPublicParams::from_seed([0x42; 32])` (same pp as the golden
@@ -20,10 +20,10 @@
 mod client_cache;
 
 use client_cache::{ClientCacheWriter, default_cache_path, load_client_proofs_with_header};
-use pq_lnps_zk::{ClientPublicParams, prove_client_proof, verify_client_proof};
-use pq_ring::Fp64;
-use pq_spend_circuit::{HASH_FP_ELEMS, MERKLE_DEPTH, MerklePath, NoteWitness, SpendWitness};
-use pq_wire::{ClientPqProof, DUMMY_NOOP_PUB, PublicInputs};
+use lnps_zk::{ClientPublicParams, prove_client_proof, verify_client_proof};
+use lnps_ring::Fp64;
+use lnps_spend_circuit::{HASH_FP_ELEMS, MERKLE_DEPTH, MerklePath, NoteWitness, SpendWitness};
+use lnps_wire::{ClientPqProof, DUMMY_NOOP_PUB, PublicInputs};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use std::collections::HashSet;
 use std::path::PathBuf;

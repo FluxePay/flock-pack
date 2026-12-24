@@ -25,14 +25,14 @@ use akita_types::{
     SetupContributionGroupInputs, SetupContributionPlan,
 };
 use flock_field::F128;
-use fluxe_batch_statement::config::FluxeBaseField;
+use lnps_batch_statement::config::AggBaseField;
 use jolt_field::{Ring, Zero};
 
 #[inline]
-fn ext_u64(v: u64) -> fluxe_batch_statement::config::FluxeExtField {
-    fluxe_batch_statement::config::FluxeExtField::new(
-        FluxeBaseField::from_u64(v),
-        FluxeBaseField::zero(),
+fn ext_u64(v: u64) -> lnps_batch_statement::config::AggExtField {
+    lnps_batch_statement::config::AggExtField::new(
+        AggBaseField::from_u64(v),
+        AggBaseField::zero(),
     )
 }
 use std::collections::BTreeMap;
@@ -436,12 +436,12 @@ pub(crate) fn terminal_residue_kernel_circuit(
     #[cfg(debug_assertions)]
     {
         use akita_algebra::ring::terminal_residue_kernel as native_trk;
-        use fluxe_batch_statement::config::FluxeExtField;
-        let to_fluxe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> FluxeExtField {
+        use lnps_batch_statement::config::AggExtField;
+        let to_fluxe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> AggExtField {
             let v = c.val(tb);
-            FluxeExtField::new(FluxeBaseField::from_u64(v.c0), FluxeBaseField::from_u64(v.c1))
+            AggExtField::new(AggBaseField::from_u64(v.c0), AggBaseField::from_u64(v.c1))
         };
-        let native_w: Vec<FluxeExtField> = weights.iter().map(|&c| to_fluxe(ctx.tb, c)).collect();
+        let native_w: Vec<AggExtField> = weights.iter().map(|&c| to_fluxe(ctx.tb, c)).collect();
         let expected = native_trk(&native_w, to_fluxe(ctx.tb, alpha)).unwrap();
         for (idx, (&got, &exp)) in res.iter().zip(&expected).enumerate() {
             debug_assert_eq!(to_fluxe(ctx.tb, got), exp, "terminal_residue_kernel mismatch at {idx}");
@@ -629,14 +629,14 @@ pub(crate) fn eval_circuit_tensor_families_mode(
     #[cfg(debug_assertions)]
     {
         use akita_algebra::offset_eq::{EqPairTensorAxis, EqPairTensorFamily, EqPairTensorWeights, eval_boolean_pair_tensor_families};
-        use fluxe_batch_statement::config::FluxeExtField;
-        let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> FluxeExtField {
+        use lnps_batch_statement::config::AggExtField;
+        let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> AggExtField {
             let v = c.val(tb);
-            FluxeExtField::new(FluxeBaseField::from_u64(v.c0), FluxeBaseField::from_u64(v.c1))
+            AggExtField::new(AggBaseField::from_u64(v.c0), AggBaseField::from_u64(v.c1))
         };
-        let l_nat: Vec<FluxeExtField> = left.iter().map(|&c| to_fe(ctx.tb, c)).collect();
-        let r_nat: Vec<FluxeExtField> = right.iter().map(|&c| to_fe(ctx.tb, c)).collect();
-        let f_nat: Vec<EqPairTensorFamily<FluxeExtField>> = families
+        let l_nat: Vec<AggExtField> = left.iter().map(|&c| to_fe(ctx.tb, c)).collect();
+        let r_nat: Vec<AggExtField> = right.iter().map(|&c| to_fe(ctx.tb, c)).collect();
+        let f_nat: Vec<EqPairTensorFamily<AggExtField>> = families
             .iter()
             .map(|f| EqPairTensorFamily {
                 left_offset: f.left_offset,
@@ -663,7 +663,7 @@ pub(crate) fn eval_circuit_tensor_families_mode(
                     .collect(),
             })
             .collect();
-        let exp_nat = eval_boolean_pair_tensor_families::<FluxeExtField, false, false>(&l_nat, &r_nat, &f_nat).unwrap();
+        let exp_nat = eval_boolean_pair_tensor_families::<AggExtField, false, false>(&l_nat, &r_nat, &f_nat).unwrap();
         let got_nat = to_fe(ctx.tb, total);
         if got_nat != exp_nat {
             ctx.tb.record_violation(format!("eval_circuit_tensor_families_mode mismatch! got={got_nat:?} exp={exp_nat:?} families={}", families.len()));
@@ -1255,15 +1255,15 @@ pub(crate) fn eval_affine_digit_intervals_circuit(
     #[cfg(debug_assertions)]
     if low_len.is_power_of_two() {
         use akita_algebra::offset_eq::eval_affine_digit_intervals;
-        use fluxe_batch_statement::config::FluxeExtField;
-        let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> FluxeExtField {
+        use lnps_batch_statement::config::AggExtField;
+        let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> AggExtField {
             let v = c.val(tb);
-            FluxeExtField::new(FluxeBaseField::from_u64(v.c0), FluxeBaseField::from_u64(v.c1))
+            AggExtField::new(AggBaseField::from_u64(v.c0), AggBaseField::from_u64(v.c1))
         };
-        let to_vec = |tb: &crate::circuit::TraceBuilder<'_>, v: &[CircuitExt2]| -> Vec<FluxeExtField> {
+        let to_vec = |tb: &crate::circuit::TraceBuilder<'_>, v: &[CircuitExt2]| -> Vec<AggExtField> {
             v.iter().map(|&c| to_fe(tb, c)).collect()
         };
-        let exp = eval_affine_digit_intervals::<FluxeExtField, FluxeExtField, [FluxeExtField]>(
+        let exp = eval_affine_digit_intervals::<AggExtField, AggExtField, [AggExtField]>(
             &to_vec(ctx.tb, challenges),
             base_offsets,
             outer_start,
@@ -1316,8 +1316,8 @@ pub(crate) fn verify_stage1_circuit(
     equality_point.extend_from_slice(col_part);
 
     let plan = DigitRangePlan::new(b_radix).expect("valid digit range plan");
-    let leaf_coeffs_native: Vec<Vec<fluxe_batch_statement::config::FluxeExtField>> =
-        plan.leaf_coeffs::<fluxe_batch_statement::config::FluxeExtField>();
+    let leaf_coeffs_native: Vec<Vec<lnps_batch_statement::config::AggExtField>> =
+        plan.leaf_coeffs::<lnps_batch_statement::config::AggExtField>();
     let mut leaf_coeffs: Vec<CircuitExt2> = leaf_coeffs_native[0]
         .iter()
         .map(|&v| ctx.from_ext(v))
@@ -1400,7 +1400,7 @@ pub(crate) fn verify_stage1_circuit(
         // Specifically, `new_coeffs[k] = sum_j current_weights[j] * basis_leaf[j][k]`!
         let mut basis_polys: Vec<Vec<CircuitExt2>> = Vec::with_capacity(poly_count);
         for j in 0..poly_count {
-            let mut unit_w = vec![fluxe_batch_statement::config::FluxeExtField::zero(); poly_count];
+            let mut unit_w = vec![lnps_batch_statement::config::AggExtField::zero(); poly_count];
             unit_w[j] = ext_u64(1);
             let poly = plan.batch_leaf_polynomials(&unit_w, &leaf_coeffs_native).unwrap();
             basis_polys.push(poly.into_iter().map(|c| ctx.from_ext(c)).collect());
@@ -1527,7 +1527,7 @@ pub(crate) fn verify_stage1_circuit(
 fn convert_eq_weights(
     ctx: &mut AkitaCtx<'_, '_>,
     len: usize,
-    weights: &EqPairTensorWeights<fluxe_batch_statement::config::FluxeExtField>,
+    weights: &EqPairTensorWeights<lnps_batch_statement::config::AggExtField>,
 ) -> CircuitTensorWeights {
     match weights {
         EqPairTensorWeights::Unit => CircuitTensorWeights::Unit,
@@ -1551,7 +1551,7 @@ fn convert_eq_weights(
 
 fn convert_native_constant_family(
     ctx: &mut AkitaCtx<'_, '_>,
-    nf: &akita_algebra::offset_eq::EqPairTensorFamily<fluxe_batch_statement::config::FluxeExtField>,
+    nf: &akita_algebra::offset_eq::EqPairTensorFamily<lnps_batch_statement::config::AggExtField>,
     scalar_override: CircuitExt2,
 ) -> CircuitTensorFamily {
     let mut axes = Vec::with_capacity(nf.axes.len());
@@ -1844,7 +1844,7 @@ pub(crate) fn evaluate_compression_oracle_circuit(
     };
 
     // Push initial recompositions (factor `rw` and `low_val` out of `bit in 0..64`!):
-    let scalars = gadget_row_scalars::<FluxeBaseField>(64, 1);
+    let scalars = gadget_row_scalars::<AggBaseField>(64, 1);
     for rel_g in 0..relation_layout.groups.len() {
         let (group_index, plan) = relation_layout.group_compression_plan(rel_g).unwrap();
         let b_range = lp.commitment_row_range(opening_batch, group_index).unwrap();
@@ -2116,8 +2116,8 @@ pub(crate) fn evaluate_compression_oracle_circuit(
                 map_eval = ctx.add(map_eval, term);
             }
             // Quotient recomposition for CompressionF / CompressionH (`compression_relation_weights.rs:799-816`)
-            let q_levels = r_decomp_levels::<FluxeBaseField>(lp.open().digits.log_basis);
-            let q_scalars = gadget_row_scalars::<FluxeBaseField>(q_levels, lp.open().digits.log_basis);
+            let q_levels = r_decomp_levels::<AggBaseField>(lp.open().digits.log_basis);
+            let q_scalars = gadget_row_scalars::<AggBaseField>(q_levels, lp.open().digits.log_basis);
             let mut denom_cache: BTreeMap<usize, CircuitExt2> = BTreeMap::new();
             for (row_idx, family) in row_families.iter().enumerate() {
                 if let RelationRowFamily::CompressionF { .. } | RelationRowFamily::CompressionH { .. } =
@@ -2299,18 +2299,18 @@ pub(crate) fn evaluate_relation_matrix_circuit(
         });
     }
     let fold_gadget_native =
-        akita_types::shared_setup_fold_gadget::<FluxeBaseField>(lp, opening_batch, &group_inputs);
+        akita_types::shared_setup_fold_gadget::<AggBaseField>(lp, opening_batch, &group_inputs);
     let t_prep = std::time::Instant::now();
     let plan_geom_only = {
-        let dummy_eq: std::sync::Arc<[fluxe_batch_statement::config::FluxeExtField]> = (0..eq_tau1.len())
+        let dummy_eq: std::sync::Arc<[lnps_batch_statement::config::AggExtField]> = (0..eq_tau1.len())
             .map(|r| ext_u64(r as u64 + 1))
             .collect::<Vec<_>>()
             .into();
         let dummy_addr = akita_types::PreparedRelationAddress::new(
-            &vec![fluxe_batch_statement::config::FluxeExtField::zero(); lane_col_point.len()],
+            &vec![lnps_batch_statement::config::AggExtField::zero(); lane_col_point.len()],
         )
         .unwrap();
-        SetupContributionPlan::prepare::<FluxeBaseField>(
+        SetupContributionPlan::prepare::<AggBaseField>(
             lp,
             opening_batch,
             2,
@@ -2441,7 +2441,7 @@ pub(crate) enum OpeningMethodCircuit {
 /// entries, combining duplicate `(out_col, r_idx)` terms purely on host (zero circuit gates!).
 fn expand_role_tensors_native(
     tensors: &[akita_algebra::offset_eq::EqPairTensorFamily<
-        fluxe_batch_statement::config::FluxeExtField,
+        lnps_batch_statement::config::AggExtField,
     >],
     col_len: usize,
 ) -> Vec<Vec<(usize, (u64, u64))>> {
@@ -2577,7 +2577,7 @@ fn eval_lo_pattern_cached(
 /// and memoizing `fold_gadget * eq_lo` patterns across columns.
 fn build_group_etz_weights_lifted(
     ctx: &mut AkitaCtx<'_, '_>,
-    plan: &SetupContributionPlan<fluxe_batch_statement::config::FluxeExtField>,
+    plan: &SetupContributionPlan<lnps_batch_statement::config::AggExtField>,
     group_idx: usize,
     _eq_tau1: &[CircuitExt2],
     lane_col_point: &[CircuitExt2],
@@ -2589,7 +2589,7 @@ fn build_group_etz_weights_lifted(
     let eval_role_tensors = |ctx: &mut AkitaCtx<'_, '_>,
                              ratio: usize,
                              tensors: &[akita_algebra::offset_eq::EqPairTensorFamily<
-        fluxe_batch_statement::config::FluxeExtField,
+        lnps_batch_statement::config::AggExtField,
     >],
                              col_len: usize|
      -> Vec<CircuitExt2> {
@@ -2713,7 +2713,7 @@ fn build_group_etz_weights_lifted(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_lifted_structured_closed_form_circuit(
     ctx: &mut AkitaCtx<'_, '_>,
-    plan: &SetupContributionPlan<fluxe_batch_statement::config::FluxeExtField>,
+    plan: &SetupContributionPlan<lnps_batch_statement::config::AggExtField>,
     eq_tau1: &[CircuitExt2],
     lane_col_point: &[CircuitExt2],
     alpha: CircuitExt2,
@@ -2744,17 +2744,17 @@ fn evaluate_lifted_structured_closed_form_circuit(
             eval_sparse_challenges_at_alpha_circuit(ctx, chals, &ambient_pows);
 
         let open_g: Vec<CircuitExt2> =
-            gadget_row_scalars::<FluxeBaseField>(g.depth_open(), g.log_basis_open())
+            gadget_row_scalars::<AggBaseField>(g.depth_open(), g.log_basis_open())
                 .into_iter()
                 .map(|v| ctx.from_u64(v.to_canonical_u64()))
                 .collect();
         let comm_g: Vec<CircuitExt2> =
-            gadget_row_scalars::<FluxeBaseField>(g.depth_commit(), g.log_basis_outer())
+            gadget_row_scalars::<AggBaseField>(g.depth_commit(), g.log_basis_outer())
                 .into_iter()
                 .map(|v| ctx.from_u64(v.to_canonical_u64()))
                 .collect();
         let wit_g: Vec<CircuitExt2> =
-            gadget_row_scalars::<FluxeBaseField>(g.depth_witness(), g.log_basis_inner())
+            gadget_row_scalars::<AggBaseField>(g.depth_witness(), g.log_basis_inner())
                 .into_iter()
                 .map(|v| ctx.from_u64(v.to_canonical_u64()))
                 .collect();
@@ -3033,8 +3033,8 @@ fn evaluate_quotient_tail_circuit(
 ) -> CircuitExt2 {
     let relation_geometry = RelationWitnessGeometry::for_level(lp, opening_batch, 2).unwrap();
     let row_families = relation_geometry.rhs_layout().row_families().unwrap();
-    let levels = r_decomp_levels::<FluxeBaseField>(lp.open().digits.log_basis);
-    let q_gadget: Vec<CircuitExt2> = gadget_row_scalars::<FluxeBaseField>(levels, lp.open().digits.log_basis)
+    let levels = r_decomp_levels::<AggBaseField>(lp.open().digits.log_basis);
+    let q_gadget: Vec<CircuitExt2> = gadget_row_scalars::<AggBaseField>(levels, lp.open().digits.log_basis)
         .into_iter()
         .map(|v| ctx.from_u64(v.to_canonical_u64()))
         .collect();
@@ -3098,7 +3098,7 @@ fn evaluate_direct_scan_lifted_circuit(
     lp: &CommittedGroupParams,
     opening_batch: &OpeningClaimsLayout,
     witness_layout: &WitnessLayout,
-    plan: &SetupContributionPlan<fluxe_batch_statement::config::FluxeExtField>,
+    plan: &SetupContributionPlan<lnps_batch_statement::config::AggExtField>,
     eq_tau1: &[CircuitExt2],
     lane_col_point: &[CircuitExt2],
     alpha: CircuitExt2,
@@ -3167,7 +3167,7 @@ fn evaluate_direct_scan_lifted_circuit(
                                states: &mut BTreeMap<usize, LaneLookupState>,
                                ratio: usize,
                                tensors: &[akita_algebra::offset_eq::EqPairTensorFamily<
-        fluxe_batch_statement::config::FluxeExtField,
+        lnps_batch_statement::config::AggExtField,
     >],
                                col_len: usize|
      -> Vec<CircuitExt2> {
@@ -3451,11 +3451,11 @@ fn evaluate_direct_scan_lifted_circuit(
     // Using `dot_dual_with_slot_dot` for each coordinate `c`!
     #[cfg(debug_assertions)]
     {
-        let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> fluxe_batch_statement::config::FluxeExtField {
+        let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> lnps_batch_statement::config::AggExtField {
             let v = c.val(tb);
-            fluxe_batch_statement::config::FluxeExtField::new(FluxeBaseField::from_u64(v.c0), FluxeBaseField::from_u64(v.c1))
+            lnps_batch_statement::config::AggExtField::new(AggBaseField::from_u64(v.c0), AggBaseField::from_u64(v.c1))
         };
-        let eq_t1_nat: std::sync::Arc<[fluxe_batch_statement::config::FluxeExtField]> =
+        let eq_t1_nat: std::sync::Arc<[lnps_batch_statement::config::AggExtField]> =
             eq_tau1.iter().map(|&c| to_fe(ctx.tb, c)).collect::<Vec<_>>().into();
         let lane_nat: Vec<_> = lane_col_point.iter().map(|&c| to_fe(ctx.tb, c)).collect();
         let group_order = opening_batch.root_group_order().unwrap();
@@ -3471,10 +3471,10 @@ fn evaluate_direct_scan_lifted_circuit(
                 b_row_start: lp.commitment_row_range(opening_batch, g).unwrap().start,
             });
         }
-        let fg_nat = akita_types::shared_setup_fold_gadget::<FluxeBaseField>(lp, opening_batch, &group_inputs);
+        let fg_nat = akita_types::shared_setup_fold_gadget::<AggBaseField>(lp, opening_batch, &group_inputs);
         let rel_addr_geom = plan.relation_address_geometry();
         let addr_nat = akita_types::PreparedRelationAddress::new(&lane_nat).unwrap();
-        let plan_nat = SetupContributionPlan::prepare::<FluxeBaseField>(
+        let plan_nat = SetupContributionPlan::prepare::<AggBaseField>(
             lp, opening_batch, 2, eq_t1_nat, witness_layout, &group_inputs, addr_nat, fg_nat.as_deref(), rel_addr_geom,
         ).unwrap();
         let rw_nat = plan_nat.materialize_setup_index_weights(to_fe(ctx.tb, alpha)).unwrap();
@@ -3541,7 +3541,7 @@ fn evaluate_reduced_relation_and_scan_circuit(
     lp: &CommittedGroupParams,
     opening_batch: &OpeningClaimsLayout,
     witness_layout: &WitnessLayout,
-    plan: &SetupContributionPlan<fluxe_batch_statement::config::FluxeExtField>,
+    plan: &SetupContributionPlan<lnps_batch_statement::config::AggExtField>,
     eq_tau1: &[CircuitExt2],
     coeff_point: &[CircuitExt2],
     lane_col_point: &[CircuitExt2],
@@ -3632,15 +3632,15 @@ fn evaluate_reduced_relation_and_scan_circuit(
 
         // Structured reduced contraction:
         let chals = &group_challenges[g.group_id()];
-        let open_g: Vec<CircuitExt2> = gadget_row_scalars::<FluxeBaseField>(g.depth_open(), g.log_basis_open())
+        let open_g: Vec<CircuitExt2> = gadget_row_scalars::<AggBaseField>(g.depth_open(), g.log_basis_open())
             .into_iter()
             .map(|v| ctx.from_u64(v.to_canonical_u64()))
             .collect();
-        let comm_g: Vec<CircuitExt2> = gadget_row_scalars::<FluxeBaseField>(g.depth_commit(), g.log_basis_outer())
+        let comm_g: Vec<CircuitExt2> = gadget_row_scalars::<AggBaseField>(g.depth_commit(), g.log_basis_outer())
             .into_iter()
             .map(|v| ctx.from_u64(v.to_canonical_u64()))
             .collect();
-        let wit_g: Vec<CircuitExt2> = gadget_row_scalars::<FluxeBaseField>(g.depth_witness(), g.log_basis_inner())
+        let wit_g: Vec<CircuitExt2> = gadget_row_scalars::<AggBaseField>(g.depth_witness(), g.log_basis_inner())
             .into_iter()
             .map(|v| ctx.from_u64(v.to_canonical_u64()))
             .collect();
@@ -3947,7 +3947,7 @@ pub(crate) fn evaluate_coefficient_packing_weight_circuit(
             .physical_coefficient_width();
 
         // Prepare point split (`PreparedSubringCoefficientPackingPoint::new`):
-        let dummy_pt = vec![fluxe_batch_statement::config::FluxeExtField::zero(); src_vars];
+        let dummy_pt = vec![lnps_batch_statement::config::AggExtField::zero(); src_vars];
         let dummy_prep = akita_types::PreparedSubringCoefficientPackingPoint::new(
             geom,
             basis,
@@ -3979,9 +3979,9 @@ pub(crate) fn evaluate_coefficient_packing_weight_circuit(
         let _ = packing_pt;
         let plane_basis = [
             ctx.one(),
-            ctx.from_ext(fluxe_batch_statement::config::FluxeExtField::new(
-                FluxeBaseField::zero(),
-                FluxeBaseField::from_u64(1),
+            ctx.from_ext(lnps_batch_statement::config::AggExtField::new(
+                AggBaseField::zero(),
+                AggBaseField::from_u64(1),
             )),
         ];
         let alpha_pows_d_a = scalar_powers_circuit(ctx, alpha, d_a);
@@ -4016,27 +4016,27 @@ pub(crate) fn evaluate_coefficient_packing_weight_circuit(
         let depth_open = g_lp.num_digits_open();
         let log_b_open = g_lp.log_basis_open();
         let open_gadget: Vec<CircuitExt2> =
-            gadget_row_scalars::<FluxeBaseField>(depth_open, log_b_open)
+            gadget_row_scalars::<AggBaseField>(depth_open, log_b_open)
                 .into_iter()
                 .map(|v| ctx.from_u64(v.to_canonical_u64()))
                 .collect();
-        let q_levels = r_decomp_levels::<FluxeBaseField>(lp.open().digits.log_basis);
+        let q_levels = r_decomp_levels::<AggBaseField>(lp.open().digits.log_basis);
         let q_gadget: Vec<CircuitExt2> =
-            gadget_row_scalars::<FluxeBaseField>(q_levels, lp.open().digits.log_basis)
+            gadget_row_scalars::<AggBaseField>(q_levels, lp.open().digits.log_basis)
                 .into_iter()
                 .map(|v| ctx.from_u64(v.to_canonical_u64()))
                 .collect();
         let w_levels = g_lp.num_digits_inner();
         let w_log_b = g_lp.log_basis_inner();
         let wit_gadget: Vec<CircuitExt2> =
-            gadget_row_scalars::<FluxeBaseField>(w_levels, w_log_b)
+            gadget_row_scalars::<AggBaseField>(w_levels, w_log_b)
                 .into_iter()
                 .map(|v| ctx.from_u64(v.to_canonical_u64()))
                 .collect();
         let f_levels = g_lp.num_digits_fold();
         let f_log_b = g_lp.log_basis_open();
         let fold_gadget: Vec<CircuitExt2> =
-            gadget_row_scalars::<FluxeBaseField>(f_levels, f_log_b)
+            gadget_row_scalars::<AggBaseField>(f_levels, f_log_b)
                 .into_iter()
                 .map(|v| ctx.from_u64(v.to_canonical_u64()))
                 .collect();
@@ -4385,7 +4385,7 @@ pub(crate) fn evaluate_trace_weight_circuit(
         let inner_pt = &padded_pt[..alpha_bits - 1];
         let block_pt: &[CircuitExt2] = &padded_pt[block_start..block_start + block_bits];
         let open_digit_w: Vec<CircuitExt2> =
-            gadget_row_scalars::<FluxeBaseField>(g_lp.num_digits_open(), g_lp.log_basis_open())
+            gadget_row_scalars::<AggBaseField>(g_lp.num_digits_open(), g_lp.log_basis_open())
                 .into_iter()
                 .map(|v| ctx.from_u64(v.to_canonical_u64()))
                 .collect();
@@ -4616,17 +4616,17 @@ pub(crate) fn verify_stage3_circuit(
         });
     }
     let fold_gadget_native =
-        akita_types::shared_setup_fold_gadget::<FluxeBaseField>(lp, opening_batch, &group_inputs);
+        akita_types::shared_setup_fold_gadget::<AggBaseField>(lp, opening_batch, &group_inputs);
     let plan = {
-        let dummy_eq: std::sync::Arc<[fluxe_batch_statement::config::FluxeExtField]> = (0..eq_tau1.len())
+        let dummy_eq: std::sync::Arc<[lnps_batch_statement::config::AggExtField]> = (0..eq_tau1.len())
             .map(|r| ext_u64(r as u64 + 1))
             .collect::<Vec<_>>()
             .into();
         let dummy_addr = akita_types::PreparedRelationAddress::new(
-            &vec![fluxe_batch_statement::config::FluxeExtField::zero(); setup_x_chals.len()],
+            &vec![lnps_batch_statement::config::AggExtField::zero(); setup_x_chals.len()],
         )
         .unwrap();
-        SetupContributionPlan::prepare::<FluxeBaseField>(
+        SetupContributionPlan::prepare::<AggBaseField>(
             lp,
             opening_batch,
             2,
@@ -4745,11 +4745,11 @@ pub(crate) fn verify_stage3_circuit(
     let build_lifted_role_fams =
         |ctx: &mut AkitaCtx<'_, '_>,
          fam_list: &[akita_algebra::offset_eq::EqPairTensorFamily<
-            fluxe_batch_statement::config::FluxeExtField,
+            lnps_batch_statement::config::AggExtField,
         >],
          row_stride: usize,
          col_offset: usize,
-         row_tags: &[fluxe_batch_statement::config::FluxeExtField]|
+         row_tags: &[lnps_batch_statement::config::AggExtField]|
          -> Vec<CircuitTensorFamily> {
             if fam_list.is_empty() || row_tags.is_empty() {
                 return Vec::new();

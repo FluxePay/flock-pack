@@ -28,6 +28,7 @@ dependencies = [
 [[package]]
 name = "akita-algebra"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-error",
  "akita-serialization",
@@ -39,8 +40,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "akita-bit-test"
+version = "1.0.0"
+dependencies = [
+ "aes",
+ "blake3",
+ "ctr",
+ "jolt-field",
+ "rayon",
+ "serde",
+ "shake",
+]
+
+[[package]]
 name = "akita-challenges"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-error",
  "akita-transcript",
@@ -53,6 +68,7 @@ dependencies = [
 [[package]]
 name = "akita-config"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-challenges",
  "akita-error",
@@ -67,6 +83,7 @@ dependencies = [
 [[package]]
 name = "akita-cpu-backend"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -89,6 +106,7 @@ name = "akita-cuda-backend"
 version = "0.1.0"
 dependencies = [
  "akita-algebra",
+ "akita-bit-test",
  "akita-challenges",
  "akita-config",
  "akita-cpu-backend",
@@ -104,15 +122,14 @@ dependencies = [
  "akita-verifier",
  "blake3",
  "cc",
- "fluxe-batch-statement",
- "fluxe-bit-test",
  "jolt-field",
  "jolt-poly",
  "libc",
- "pq-fold",
- "pq-ring",
- "pq-spend-circuit",
- "pq-wire",
+ "lnps-batch-statement",
+ "lnps-fold",
+ "lnps-ring",
+ "lnps-spend-circuit",
+ "lnps-wire",
  "rayon",
  "thiserror 2.0.21",
  "tracing",
@@ -121,6 +138,7 @@ dependencies = [
 [[package]]
 name = "akita-error"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -128,6 +146,7 @@ dependencies = [
 [[package]]
 name = "akita-params"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -144,6 +163,7 @@ dependencies = [
 [[package]]
 name = "akita-pcs"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -165,6 +185,7 @@ dependencies = [
 [[package]]
 name = "akita-prover"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -183,6 +204,7 @@ dependencies = [
 [[package]]
 name = "akita-schedules"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-challenges",
  "akita-error",
@@ -196,6 +218,7 @@ dependencies = [
 [[package]]
 name = "akita-serialization"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "jolt-field",
  "jolt-poly",
@@ -205,6 +228,7 @@ dependencies = [
 [[package]]
 name = "akita-setup"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-config",
  "akita-cpu-backend",
@@ -219,6 +243,7 @@ dependencies = [
 [[package]]
 name = "akita-sumcheck"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-algebra",
  "akita-error",
@@ -231,6 +256,7 @@ dependencies = [
 [[package]]
 name = "akita-transcript"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-error",
  "jolt-field",
@@ -242,6 +268,7 @@ dependencies = [
 [[package]]
 name = "akita-types"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -260,6 +287,7 @@ dependencies = [
 [[package]]
 name = "akita-verifier"
 version = "0.1.0"
+source = "git+https://github.com/LayerZero-Labs/akita?rev=b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96#b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96"
 dependencies = [
  "akita-algebra",
  "akita-challenges",
@@ -955,6 +983,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "flock-lnps-agg"
+version = "0.1.0"
+dependencies = [
+ "akita-algebra",
+ "akita-bit-test",
+ "akita-challenges",
+ "akita-config",
+ "akita-error",
+ "akita-params",
+ "akita-serialization",
+ "akita-transcript",
+ "akita-types",
+ "akita-verifier",
+ "bincode",
+ "blake3",
+ "flock-core",
+ "flock-cuda-ffi",
+ "flock-field",
+ "flock-hash",
+ "flock-prover",
+ "flock-transcript",
+ "jolt-field",
+ "jolt-transcript",
+ "keccak 0.1.6",
+ "lnps-akita-agg",
+ "lnps-batch-statement",
+ "lnps-fold",
+ "lnps-ring",
+ "lnps-spend-circuit",
+ "lnps-wire",
+ "lnps-zk",
+ "mimalloc",
+ "num-bigint",
+ "rayon",
+ "serde",
+ "serde_json",
+ "spongefish",
+]
+
+[[package]]
 name = "flock-merkle"
 version = "0.1.0"
 dependencies = [
@@ -977,46 +1045,6 @@ name = "flock-parallel"
 version = "0.1.0"
 dependencies = [
  "rayon",
-]
-
-[[package]]
-name = "flock-pq-agg"
-version = "0.1.0"
-dependencies = [
- "akita-algebra",
- "akita-challenges",
- "akita-config",
- "akita-error",
- "akita-params",
- "akita-serialization",
- "akita-transcript",
- "akita-types",
- "akita-verifier",
- "bincode",
- "blake3",
- "flock-core",
- "flock-cuda-ffi",
- "flock-field",
- "flock-hash",
- "flock-prover",
- "flock-transcript",
- "fluxe-batch-statement",
- "fluxe-bit-test",
- "fluxe-stage-a-prover",
- "jolt-field",
- "jolt-transcript",
- "keccak 0.1.6",
- "mimalloc",
- "num-bigint",
- "pq-fold",
- "pq-lnps-zk",
- "pq-ring",
- "pq-spend-circuit",
- "pq-wire",
- "rayon",
- "serde",
- "serde_json",
- "spongefish",
 ]
 
 [[package]]
@@ -1045,86 +1073,6 @@ dependencies = [
  "flock-hash",
  "rayon",
  "sha2",
-]
-
-[[package]]
-name = "fluxe-batch-statement"
-version = "0.1.0"
-dependencies = [
- "akita-algebra",
- "akita-challenges",
- "akita-config",
- "akita-cpu-backend",
- "akita-error",
- "akita-params",
- "akita-pcs",
- "akita-prover",
- "akita-schedules",
- "akita-serialization",
- "akita-sumcheck",
- "akita-transcript",
- "akita-types",
- "akita-verifier",
- "blake3",
- "fluxe-bit-test",
- "jolt-field",
- "jolt-poly",
- "jolt-transcript",
- "pq-fold",
- "pq-lnps-zk",
- "pq-ring",
- "pq-spend-circuit",
- "pq-wire",
- "rayon",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "fluxe-bit-test"
-version = "1.0.0"
-dependencies = [
- "aes",
- "blake3",
- "ctr",
- "jolt-field",
- "rayon",
- "serde",
- "shake",
-]
-
-[[package]]
-name = "fluxe-stage-a-prover"
-version = "0.1.0"
-dependencies = [
- "akita-algebra",
- "akita-config",
- "akita-cpu-backend",
- "akita-cuda-backend",
- "akita-error",
- "akita-params",
- "akita-pcs",
- "akita-prover",
- "akita-schedules",
- "akita-serialization",
- "akita-setup",
- "akita-sumcheck",
- "akita-transcript",
- "akita-types",
- "akita-verifier",
- "blake3",
- "fluxe-batch-statement",
- "jolt-field",
- "jolt-poly",
- "jolt-transcript",
- "pq-fold",
- "pq-lnps-zk",
- "pq-ring",
- "pq-spend-circuit",
- "pq-wire",
- "rayon",
- "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1345,6 +1293,124 @@ dependencies = [
 ]
 
 [[package]]
+name = "lnps-akita-agg"
+version = "0.1.0"
+dependencies = [
+ "akita-algebra",
+ "akita-config",
+ "akita-cpu-backend",
+ "akita-cuda-backend",
+ "akita-error",
+ "akita-params",
+ "akita-pcs",
+ "akita-prover",
+ "akita-schedules",
+ "akita-serialization",
+ "akita-setup",
+ "akita-sumcheck",
+ "akita-transcript",
+ "akita-types",
+ "akita-verifier",
+ "blake3",
+ "jolt-field",
+ "jolt-poly",
+ "jolt-transcript",
+ "lnps-batch-statement",
+ "lnps-fold",
+ "lnps-ring",
+ "lnps-spend-circuit",
+ "lnps-wire",
+ "lnps-zk",
+ "rayon",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lnps-batch-statement"
+version = "0.1.0"
+dependencies = [
+ "akita-algebra",
+ "akita-bit-test",
+ "akita-challenges",
+ "akita-config",
+ "akita-cpu-backend",
+ "akita-error",
+ "akita-params",
+ "akita-pcs",
+ "akita-prover",
+ "akita-schedules",
+ "akita-serialization",
+ "akita-sumcheck",
+ "akita-transcript",
+ "akita-types",
+ "akita-verifier",
+ "blake3",
+ "jolt-field",
+ "jolt-poly",
+ "jolt-transcript",
+ "lnps-fold",
+ "lnps-ring",
+ "lnps-spend-circuit",
+ "lnps-wire",
+ "lnps-zk",
+ "rayon",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "lnps-fold"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "lnps-ring",
+ "lnps-spend-circuit",
+ "lnps-wire",
+ "serde",
+]
+
+[[package]]
+name = "lnps-ring"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "lnps-spend-circuit"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "lnps-ring",
+ "lnps-wire",
+ "serde",
+]
+
+[[package]]
+name = "lnps-wire"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "lnps-ring",
+ "serde",
+]
+
+[[package]]
+name = "lnps-zk"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "lnps-fold",
+ "lnps-ring",
+ "lnps-spend-circuit",
+ "lnps-wire",
+ "serde",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1436,57 +1502,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
-]
-
-[[package]]
-name = "pq-fold"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "pq-ring",
- "pq-spend-circuit",
- "pq-wire",
- "serde",
-]
-
-[[package]]
-name = "pq-lnps-zk"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "pq-fold",
- "pq-ring",
- "pq-spend-circuit",
- "pq-wire",
- "serde",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "pq-ring"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "pq-spend-circuit"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "pq-ring",
- "pq-wire",
- "serde",
-]
-
-[[package]]
-name = "pq-wire"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "pq-ring",
- "serde",
 ]
 
 [[package]]

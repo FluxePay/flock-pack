@@ -1,5 +1,5 @@
 //! Stage-B typed boolean tables, Stage-A statement verifier, and `akita-verifier`
-//! circuit for `SPEC-PQ-FLUXE-AGG`.
+//! circuit for `LNPS-over-Akita Flock outer aggregation`.
 
 pub(crate) mod akita_stage2_circuit;
 pub(crate) mod akita_verifier_circuit;
@@ -14,5 +14,5 @@ pub mod gpu;
 pub(crate) mod gpu_stage;
 pub(crate) mod poseidon2_gkr_circuit;
 pub mod sponge_circuit;
-pub(crate) mod stage_a_verifier;
+pub(crate) mod akita_agg_verifier;
 pub mod tables;

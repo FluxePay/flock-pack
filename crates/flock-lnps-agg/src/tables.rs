@@ -1,4 +1,4 @@
-//! Pure `TableClass::Boolean` R1CS tables for `SPEC-PQ-FLUXE-AGG` Stage B:
+//! Pure `TableClass::Boolean` R1CS tables for `LNPS-over-Akita Flock outer aggregation` Stage B:
 //! - [`Fp64PseudoMersenneMulTable`]: exact multiplication mod $p = 2^{64} - 59$
 //!   with nondeterministic $q \in [0, p)$ and explicit `carry_out_128 == 0` + $c < p$.
 //! - [`Fp64ModAddSubTable`]: unified modular add/sub mod $p = 2^{64} - 59$ with $< p$.
@@ -4477,7 +4477,7 @@ impl Default for TernaryFsDeriveTable {
 //    packs W_{i,0..65} into 33 F128 words matching Fp64SlotDot's W_packed input.
 // ---------------------------------------------------------------------------
 
-pub const DOMAIN_FS_BYTES: &[u8; 14] = b"FLUXE-PQ-FS-V1";
+pub const DOMAIN_FS_BYTES: &[u8; 14] = b"FLOCK-LNPS-FS\0";
 
 pub struct SlotPack62Table {
     pub table: BooleanTable,
@@ -6180,7 +6180,7 @@ impl Default for LiftCoeffCheck32Table {
 // ============================================================================
 // 16. FastBoolTernary64Table: 64-address x 4-channel signed ternary dot product
 //     mod p = 2^64 - 59 directly on 4 F128 selector words (one 64-byte BLAKE3
-//     XOF output block of `fluxe-bit-test` `Sampler::Blake3`).
+//     XOF output block of `akita-bit-test` `Sampler::Blake3`).
 //
 //     Byte j in 0..64 holds 4 two-bit pairs (p_c, n_c) for channel c in 0..4,
 //     encoding s_{c,j} = p_c - n_c in {-1, 0, +1}.

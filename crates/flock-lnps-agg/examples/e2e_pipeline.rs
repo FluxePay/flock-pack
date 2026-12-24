@@ -3,8 +3,8 @@
 //!   One-time setup (EXCLUDED from per-batch E2E):
 //!     - Generate/load client proofs, public params, matrices, pinned Akita setup, PqTables
 //!     - Stage-A GPU context (`create_cuda_context`) + reusable pinned workspace (`PinnedBatchWorkspace`)
-//!     - Stage-B batch-invariant compiled circuit shape (`StageBCompiledShape::compile_from_catalog` or `--shape-cache`)
-//!     - Stage-B GPU session (`StageBGpuSession::from_shape`)
+//!     - Stage-B batch-invariant compiled circuit shape (`FlockLnpsCompiledShape::compile_from_catalog` or `--shape-cache`)
+//!     - Stage-B GPU session (`FlockLnpsGpuSession::from_shape`)
 //!
 //!   Pre-batch admission (timed separately, EXCLUDED from per-batch E2E):
 //!     - `sanitize`: verify/extract N client proofs (`unpack_and_sanitize_proofs`)
@@ -18,26 +18,26 @@
 //!     - `verify_with_shape` (`flock_verify` + native public bindings; 0.000s circuit rebuild)
 //!
 //! Usage:
-//!   CPU: `cargo run --release -p flock-pq-agg --example e2e_pipeline -- [N] [--cpu] [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
-//!   GPU: `cargo run --release -p flock-pq-agg --features cuda-e2e --example e2e_pipeline -- [N] --gpu [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
+//!   CPU: `cargo run --release -p flock-lnps-agg --example e2e_pipeline -- [N] [--cpu] [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
+//!   GPU: `cargo run --release -p flock-lnps-agg --features cuda-e2e --example e2e_pipeline -- [N] --gpu [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
 
-use flock_pq_agg::backend::{StageBCompiledShape, prove_cpu_with_shape, verify_with_shape};
+use flock_lnps_agg::backend::{FlockLnpsCompiledShape, prove_cpu_with_shape, verify_with_shape};
 #[cfg(feature = "cuda-e2e")]
-use flock_pq_agg::circuit::{
-    StageBWitnessPart1, build_stage_b_witness_part1_stmt, build_stage_b_witness_part2_pcs,
+use flock_lnps_agg::circuit::{
+    FlockLnpsWitnessPart1, build_flock_lnps_witness_part1_stmt, build_flock_lnps_witness_part2_pcs,
 };
-use flock_pq_agg::circuit::{
-    BuildMode, PqTables, StageBStatement, build_stage_b_witness_only,
+use flock_lnps_agg::circuit::{
+    BuildMode, PqTables, FlockLnpsStatement, build_flock_lnps_witness_only,
 };
 #[cfg(feature = "cuda-e2e")]
-use fluxe_batch_statement::layout::PROTOCOL_VERSION;
-use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
+use lnps_batch_statement::layout::PROTOCOL_VERSION;
+use lnps_batch_statement::layout::{PublicMatrices, batch_nv_gv};
 #[cfg(feature = "cuda-e2e")]
-use fluxe_stage_a_prover::StageAPublicInputs;
-use fluxe_stage_a_prover::{StageAProver, StageAVerifier, stream_pack_slots_cpu};
-use pq_lnps_zk::{ClientPublicParams, prove_client_proof};
-use pq_spend_circuit::SpendWitness;
-use pq_wire::{ClientPqProof, DUMMY_NOOP_PUB};
+use lnps_akita_agg::AkitaAggPublicInputs;
+use lnps_akita_agg::{AkitaAggProver, AkitaAggVerifier, stream_pack_slots_cpu};
+use lnps_zk::{ClientPublicParams, prove_client_proof};
+use lnps_spend_circuit::SpendWitness;
+use lnps_wire::{ClientPqProof, DUMMY_NOOP_PUB};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -108,7 +108,7 @@ fn main() {
 fn load_or_generate_client_proofs(
     pp: &ClientPublicParams,
     cache_path: Option<&std::path::Path>,
-) -> (ClientPqProof, Vec<(pq_wire::PublicInputs, ClientPqProof)>, bool) {
+) -> (ClientPqProof, Vec<(lnps_wire::PublicInputs, ClientPqProof)>, bool) {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct ClientProofCache {
         magic: [u8; 8],
@@ -200,13 +200,13 @@ fn run_pipeline(
     let matrices = PublicMatrices::from_client_pp(&pp);
     let (dummy_proof, base_proofs, proofs_from_cache) =
         load_or_generate_client_proofs(&pp, proofs_cache.as_deref());
-    let raw: Vec<(pq_wire::PublicInputs, ClientPqProof)> =
+    let raw: Vec<(lnps_wire::PublicInputs, ClientPqProof)> =
         (0..n).map(|i| base_proofs[i % base_proofs.len()].clone()).collect();
     drop(base_proofs);
-    let prover = StageAProver::from_pinned_catalog(nv_g)
-        .expect("StageAProver::from_pinned_catalog");
-    let verifier_a = StageAVerifier::from_pinned_catalog(prover.verifier_setup.clone())
-        .expect("StageAVerifier::from_pinned_catalog");
+    let prover = AkitaAggProver::from_pinned_catalog(nv_g)
+        .expect("AkitaAggProver::from_pinned_catalog");
+    let verifier_a = AkitaAggVerifier::from_pinned_catalog(prover.verifier_setup.clone())
+        .expect("AkitaAggVerifier::from_pinned_catalog");
     let tables = PqTables::new();
     let t_setup_clients = t_setup.elapsed().as_secs_f64();
     println!(
@@ -245,7 +245,7 @@ fn run_pipeline(
             .expect("Stage-A create_cuda_context (zero silent fallback)");
         let t_ctx_s = t_ctx.elapsed().as_secs_f64();
         let t_ws = Instant::now();
-        let pinned_ws = fluxe_stage_a_prover::PinnedBatchWorkspace::alloc(n)
+        let pinned_ws = lnps_akita_agg::PinnedBatchWorkspace::alloc(n)
             .expect("PinnedBatchWorkspace::alloc");
         let t_ws_s = t_ws.elapsed().as_secs_f64();
         println!(
@@ -261,14 +261,14 @@ fn run_pipeline(
         let t_sh = Instant::now();
         let (shape, from_cache) = if let Some(ref p) = shape_cache {
             if p.exists() {
-                match StageBCompiledShape::load_from_file(&tables, p, n) {
+                match FlockLnpsCompiledShape::load_from_file(&tables, p, n) {
                     Ok(sh) => (sh, true),
                     Err(e) => {
                         eprintln!(
                             "[warn] shape cache {} unusable ({e}); recompiling fresh",
                             p.display()
                         );
-                        let sh = StageBCompiledShape::compile_from_catalog(
+                        let sh = FlockLnpsCompiledShape::compile_from_catalog(
                             &tables,
                             &pp,
                             &matrices,
@@ -282,7 +282,7 @@ fn run_pipeline(
                     }
                 }
             } else {
-                let sh = StageBCompiledShape::compile_from_catalog(
+                let sh = FlockLnpsCompiledShape::compile_from_catalog(
                     &tables,
                     &pp,
                     &matrices,
@@ -296,7 +296,7 @@ fn run_pipeline(
             }
         } else {
             (
-                StageBCompiledShape::compile_from_catalog(
+                FlockLnpsCompiledShape::compile_from_catalog(
                     &tables,
                     &pp,
                     &matrices,
@@ -332,8 +332,8 @@ fn run_pipeline(
 
     #[cfg(feature = "cuda-e2e")]
     let mut stage_b_gpu_session = if use_gpu {
-        let sess = flock_pq_agg::gpu::StageBGpuSession::from_shape(&tables, shape.as_ref().unwrap())
-            .expect("StageBGpuSession::from_shape (zero silent fallback)");
+        let sess = flock_lnps_agg::gpu::FlockLnpsGpuSession::from_shape(&tables, shape.as_ref().unwrap())
+            .expect("FlockLnpsGpuSession::from_shape (zero silent fallback)");
         println!(
             "[one-time setup] Stage-B GPU ctx_create={:.3}s | RSS {} MiB",
             sess.ctx_create_ns() as f64 / 1e9,
@@ -372,7 +372,7 @@ fn run_pipeline(
                 let ((bundle_a, _pubs_a, digests), t_stage_a, (part1, t_part1), t_join_wait) =
                     std::thread::scope(|scope| {
                         let mut part1_handle: Option<
-                            std::thread::ScopedJoinHandle<'_, (StageBWitnessPart1, f64)>,
+                            std::thread::ScopedJoinHandle<'_, (FlockLnpsWitnessPart1, f64)>,
                         > = None;
 
                         let stage_a_res = prover
@@ -385,7 +385,7 @@ fn run_pipeline(
                                 |hook_data| {
                                     let stmt_tx = hook_data.statement_transcript.to_vec();
                                     let stmt_bytes = hook_data.statement_proof_bytes;
-                                    let stage_a_pub_hook = StageAPublicInputs {
+                                    let stage_a_pub_hook = AkitaAggPublicInputs {
                                         protocol_version: PROTOCOL_VERSION,
                                         n_slots: hook_data.n_slots,
                                         nv_g: hook_data.nv_g,
@@ -401,7 +401,7 @@ fn run_pipeline(
                                         .stack_size(32 * 1024 * 1024)
                                         .spawn_scoped(scope, move || {
                                             let t_p1 = Instant::now();
-                                            let p1 = build_stage_b_witness_part1_stmt(
+                                            let p1 = build_flock_lnps_witness_part1_stmt(
                                                 pp_ref,
                                                 matrices_ref,
                                                 &stage_a_pub_hook,
@@ -432,7 +432,7 @@ fn run_pipeline(
                     });
 
                 let t_p2 = Instant::now();
-                let trace = build_stage_b_witness_part2_pcs(
+                let trace = build_flock_lnps_witness_part2_pcs(
                     part1,
                     &prover.verifier_setup,
                     &bundle_a.public_inputs,
@@ -480,7 +480,7 @@ fn run_pipeline(
             // Drop Stage-A witness buffers (`v_cells`, `g_table`) BEFORE Stage B!
             drop(witness);
 
-            let st_tmp = StageBStatement {
+            let st_tmp = FlockLnpsStatement {
                 pp: &pp,
                 matrices: &matrices,
                 verifier_setup: &prover.verifier_setup,
@@ -490,7 +490,7 @@ fn run_pipeline(
                 digests: &digests,
             };
             let t_tb = Instant::now();
-            let trace = build_stage_b_witness_only(&st_tmp, BuildMode::Honest);
+            let trace = build_flock_lnps_witness_only(&st_tmp, BuildMode::Honest);
             assert_eq!(trace.violations, 0);
             let t_tb_s = t_tb.elapsed().as_secs_f64();
             (
@@ -586,7 +586,7 @@ fn run_pipeline(
         );
 
         // ---- Outer verify (separate: precompiled shape, 0.000s rebuild, D_pub + sponge/fee + digests + flock_verify) ----
-        let st = StageBStatement {
+        let st = FlockLnpsStatement {
             pp: &pp,
             matrices: &matrices,
             verifier_setup: &prover.verifier_setup,

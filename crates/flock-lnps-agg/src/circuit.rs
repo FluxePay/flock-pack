@@ -132,11 +132,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::akita_verifier_circuit::verify_akita_groups_proof_circuit;
 use crate::sponge_circuit::KeccakSpongeCircuit;
-use crate::stage_a_verifier::verify_stage_a_statement_circuit;
+use crate::akita_agg_verifier::verify_stage_a_statement_circuit;
 use akita_types::AkitaVerifierSetup;
-use fluxe_batch_statement::config::FluxeBaseField;
-use fluxe_batch_statement::layout::{PROTOCOL_VERSION, PublicMatrices};
-use fluxe_stage_a_prover::{StageAProof, StageAPublicInputs};
+use lnps_batch_statement::config::AggBaseField;
+use lnps_batch_statement::layout::{PROTOCOL_VERSION, PublicMatrices};
+use lnps_akita_agg::{AkitaAggProof, AkitaAggPublicInputs};
 use crate::tables::{
     F128LiftEvalTable, F128TowerMulTable, FactLookup256Table, FastBoolTernary64Table,
     Fp64CrtReduceTable, Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64Ext2SlotDotTable,
@@ -723,8 +723,8 @@ pub struct PqTrace {
     pub violations: usize,
     pub first_violation: Option<String>,
     /// Native Stage-B public bindings (`FoldSponge` `PubWord` waves + `SpendCcs` `fee`),
-    /// populated by `build_stage_b_*` and verified natively against `pubs` in `< 2 ms`.
-    pub pub_bindings: Option<crate::stage_a_verifier::StageBPublicBindings>,
+    /// populated by `build_flock_lnps_*` and verified natively against `pubs` in `< 2 ms`.
+    pub pub_bindings: Option<crate::akita_agg_verifier::FlockLnpsPublicBindings>,
 }
 
 impl PqTrace {
@@ -2373,68 +2373,68 @@ pub enum BuildMode {
 // ============================================================================
 
 /// Canonical Stage-B statement (`K1=4, K2=8, m_s=16`, 3-wave `Poseidon2` `t=24`, `nv_G=17+log2(N)`).
-pub struct StageBStatement<'a> {
+pub struct FlockLnpsStatement<'a> {
     /// Client public params (`circuit`, `fold`, `seed_32b`).
-    pub pp: &'a pq_lnps_zk::ClientPublicParams,
+    pub pp: &'a lnps_zk::ClientPublicParams,
     /// Public matrices (`A_1`, `A_0`, `delta`, `matrix_seed`).
     pub matrices: &'a PublicMatrices,
-    /// Pinned Akita verifier setup (`fluxe_fp64_n65536.aks`).
-    pub verifier_setup: &'a AkitaVerifierSetup<FluxeBaseField>,
+    /// Pinned Akita verifier setup (`lnps_agg_fp64_n65536.aks`).
+    pub verifier_setup: &'a AkitaVerifierSetup<AggBaseField>,
     /// Stage-A public inputs (`n_slots`, `nv_g`, `nv_v`, `matrix_seed`, `d_pub`, `commit_{g,v}`, `digests_check`).
-    pub stage_a_pub: &'a StageAPublicInputs,
+    pub stage_a_pub: &'a AkitaAggPublicInputs,
     /// Stage-A proof (`selection_bytes`, `embedded_transcript`, `statement_proof_bytes`, `pcs_proof_bytes`).
-    pub stage_a_proof: &'a StageAProof,
+    pub stage_a_proof: &'a AkitaAggProof,
     /// Batch public inputs `pub_0..pub_{N-1}` (verified natively by the outer Stage-B verifier via
-    /// `D_pub` + `StageBPublicBindings` + `digests_check` at 0 extra dense words).
-    pub pubs: &'a [pq_wire::PublicInputs],
+    /// `D_pub` + `FlockLnpsPublicBindings` + `digests_check` at 0 extra dense words).
+    pub pubs: &'a [lnps_wire::PublicInputs],
     /// Batch public Ajtai digests `digests_0..digests_{N-1}` verified natively via
     /// `digests_check.verify_native(pubs, digests)`.
-    pub digests: &'a [pq_spend_circuit::SpendPublicDigests],
+    pub digests: &'a [lnps_spend_circuit::SpendPublicDigests],
 }
 
 /// Builds a full Stage-B trace (including copy-constraint wiring) for one-time
-/// batch-invariant [`crate::backend::StageBCompiledShape`] compilation.
-pub fn build_stage_b_trace(st: &StageBStatement<'_>, mode: BuildMode) -> PqTrace {
+/// batch-invariant [`crate::backend::FlockLnpsCompiledShape`] compilation.
+pub fn build_flock_lnps_trace(st: &FlockLnpsStatement<'_>, mode: BuildMode) -> PqTrace {
     let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
-    build_stage_b_trace_inner(wcrt, st, mode, true)
+    build_flock_lnps_trace_inner(wcrt, st, mode, true)
 }
 
 /// Fast per-batch witness-only Stage-B trace builder (skips union-find wiring construction,
-/// producing bit-identical table rows and `public_values` to [`build_stage_b_trace`]).
-pub fn build_stage_b_witness_only(st: &StageBStatement<'_>, mode: BuildMode) -> PqTrace {
+/// producing bit-identical table rows and `public_values` to [`build_flock_lnps_trace`]).
+pub fn build_flock_lnps_witness_only(st: &FlockLnpsStatement<'_>, mode: BuildMode) -> PqTrace {
     let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
-    build_stage_b_trace_inner(wcrt, st, mode, false)
+    build_flock_lnps_trace_inner(wcrt, st, mode, false)
 }
 
 /// Intermediate Stage-B witness state produced after verifying the Stage-A statement
 /// (`3-wave P2-GKR + CCS + FoldAlg + SC_A1/GZ/L2 + FastBool + SC_V`), ready to overlap with
-/// Stage-A Akita PCS proving and finish via [`build_stage_b_witness_part2_pcs`].
-pub struct StageBWitnessPart1 {
+/// Stage-A Akita PCS proving and finish via [`build_flock_lnps_witness_part2_pcs`].
+pub struct FlockLnpsWitnessPart1 {
     tb: TraceBuilder<'static>,
     ks: KeccakSpongeCircuit,
-    out: crate::stage_a_verifier::StageACircuitOutput,
+    out: crate::akita_agg_verifier::AkitaAggCircuitOutput,
     n_slots: usize,
 }
 
 const _: fn() = || {
     fn assert_send<T: Send>() {}
-    assert_send::<StageBWitnessPart1>();
+    assert_send::<FlockLnpsWitnessPart1>();
 };
 
 /// Half 1 of Stage-B witness-only trace build: runs `verify_stage_a_statement_circuit` using
 /// only the Stage-A statement outputs + transcript prefix (can run concurrently with Stage-A PCS!).
 #[allow(clippy::too_many_arguments)]
-pub fn build_stage_b_witness_part1_stmt(
-    pp: &pq_lnps_zk::ClientPublicParams,
+pub fn build_flock_lnps_witness_part1_stmt(
+    pp: &lnps_zk::ClientPublicParams,
     matrices: &PublicMatrices,
-    stage_a_pub: &StageAPublicInputs,
+    stage_a_pub: &AkitaAggPublicInputs,
     statement_transcript_prefix: &[u8],
     statement_proof_bytes: usize,
-    pubs: &[pq_wire::PublicInputs],
+    pubs: &[lnps_wire::PublicInputs],
     mode: BuildMode,
-) -> StageBWitnessPart1 {
+) -> FlockLnpsWitnessPart1 {
     let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
-    build_stage_b_part1_inner(
+    build_flock_lnps_part1_inner(
         wcrt,
         pp,
         matrices,
@@ -2448,16 +2448,16 @@ pub fn build_stage_b_witness_part1_stmt(
 }
 
 /// Half 2 of Stage-B witness-only trace build: finishes the 2-group `(G, V)` Akita PCS verifier
-/// tail from [`StageBWitnessPart1`], producing a `PqTrace` bit-identical to [`build_stage_b_witness_only`].
-pub fn build_stage_b_witness_part2_pcs(
-    part1: StageBWitnessPart1,
-    verifier_setup: &AkitaVerifierSetup<FluxeBaseField>,
-    stage_a_pub: &StageAPublicInputs,
+/// tail from [`FlockLnpsWitnessPart1`], producing a `PqTrace` bit-identical to [`build_flock_lnps_witness_only`].
+pub fn build_flock_lnps_witness_part2_pcs(
+    part1: FlockLnpsWitnessPart1,
+    verifier_setup: &AkitaVerifierSetup<AggBaseField>,
+    stage_a_pub: &AkitaAggPublicInputs,
     selection_bytes: &[u8],
     embedded_transcript: &[u8],
 ) -> PqTrace {
     let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
-    build_stage_b_part2_inner(
+    build_flock_lnps_part2_inner(
         wcrt,
         part1,
         verifier_setup,
@@ -2468,16 +2468,16 @@ pub fn build_stage_b_witness_part2_pcs(
 }
 
 /// Verifier-side Stage-B circuit + public-value rebuild from the public statement.
-pub fn build_stage_b_verifier_trace(st: &StageBStatement<'_>) -> PqTrace {
-    build_stage_b_trace(st, BuildMode::VerifierShape)
+pub fn build_flock_lnps_verifier_trace(st: &FlockLnpsStatement<'_>) -> PqTrace {
+    build_flock_lnps_trace(st, BuildMode::VerifierShape)
 }
 
 /// Builds the exact batch-invariant Stage-B circuit shape trace directly from the pinned
 /// B3 catalog row `(nv_G, nv_V)` + `verifier_setup` + `matrices` without needing a live Stage-A proof.
-pub fn build_stage_b_shape_trace(
-    pp: &pq_lnps_zk::ClientPublicParams,
+pub fn build_flock_lnps_shape_trace(
+    pp: &lnps_zk::ClientPublicParams,
     matrices: &PublicMatrices,
-    verifier_setup: &AkitaVerifierSetup<FluxeBaseField>,
+    verifier_setup: &AkitaVerifierSetup<AggBaseField>,
     n_slots: usize,
 ) -> PqTrace {
     use akita_config::TrustedScheduleCatalog;
@@ -2486,17 +2486,17 @@ pub fn build_stage_b_shape_trace(
     };
     use akita_serialization::{AkitaSerialize, Compress};
     use akita_types::{Commitment, CommittedGroup, RingVec};
-    use fluxe_batch_statement::config::{
-        FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
+    use lnps_batch_statement::config::{
+        AggExtField, AggFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
     };
-    use fluxe_batch_statement::layout::batch_nv_gv;
-    use fluxe_batch_statement::statement::BatchDigestsCheck;
+    use lnps_batch_statement::layout::batch_nv_gv;
+    use lnps_batch_statement::statement::BatchDigestsCheck;
     use jolt_field::Zero;
 
     let (nv_g, nv_v) = batch_nv_gv(n_slots).expect("supported batch size");
     let log_n = n_slots.ilog2() as usize;
 
-    let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+    let catalog = TrustedScheduleCatalog::<AggFp64Config>::from_artifact_bytes(
         PINNED_SCHEDULE_ARTIFACT_BYTES,
         ChunkedWitnessCfg::default_non_chunked(),
     )
@@ -2522,7 +2522,7 @@ pub fn build_stage_b_shape_trace(
             .terminal_coefficients();
         let cg = CommittedGroup::new(
             prof,
-            Commitment::new(RingVec::from_coeffs(vec![FluxeBaseField::zero(); n_coeffs])),
+            Commitment::new(RingVec::from_coeffs(vec![AggBaseField::zero(); n_coeffs])),
         )
         .expect("zero CommittedGroup");
         let mut out = Vec::new();
@@ -2542,7 +2542,7 @@ pub fn build_stage_b_shape_trace(
         .serialize_with_mode(&mut selection_bytes, Compress::Yes)
         .expect("serialize OpeningScheduleSelection");
 
-    let stage_a_pub = StageAPublicInputs {
+    let stage_a_pub = AkitaAggPublicInputs {
         protocol_version: PROTOCOL_VERSION,
         n_slots,
         nv_g,
@@ -2552,19 +2552,19 @@ pub fn build_stage_b_shape_trace(
         commit_g_bytes,
         commit_v_bytes,
         digests_check: BatchDigestsCheck {
-            r_dig_slot: vec![FluxeExtField::zero(); log_n],
-            r_dig_idx: vec![FluxeExtField::zero(); 7],
-            v_dig_claim: FluxeExtField::zero(),
+            r_dig_slot: vec![AggExtField::zero(); log_n],
+            r_dig_idx: vec![AggExtField::zero(); 7],
+            v_dig_claim: AggExtField::zero(),
         },
     };
-    let stage_a_proof = StageAProof {
+    let stage_a_proof = AkitaAggProof {
         selection_bytes,
         embedded_transcript: vec![0u8; 8 * 1024 * 1024],
         statement_proof_bytes: 0,
         pcs_proof_bytes: 0,
     };
-    let pubs = vec![pq_wire::DUMMY_NOOP_PUB; n_slots];
-    let st = StageBStatement {
+    let pubs = vec![lnps_wire::DUMMY_NOOP_PUB; n_slots];
+    let st = FlockLnpsStatement {
         pp,
         matrices,
         verifier_setup,
@@ -2573,21 +2573,21 @@ pub fn build_stage_b_shape_trace(
         pubs: &pubs,
         digests: &[],
     };
-    build_stage_b_trace(&st, BuildMode::VerifierShape)
+    build_flock_lnps_trace(&st, BuildMode::VerifierShape)
 }
 
 pub(crate) fn validate_stage_b_metadata(
-    st: &StageBStatement<'_>,
+    st: &FlockLnpsStatement<'_>,
 ) -> Result<(usize, usize), String> {
     let pa = st.stage_a_pub;
     if pa.protocol_version != PROTOCOL_VERSION {
         return Err(format!(
-            "StageBStatement requires protocol_version == {PROTOCOL_VERSION}, got {}",
+            "FlockLnpsStatement requires protocol_version == {PROTOCOL_VERSION}, got {}",
             pa.protocol_version
         ));
     }
     let (expected_nv_g, expected_nv_v) =
-        fluxe_batch_statement::layout::batch_nv_gv(pa.n_slots).map_err(|e| {
+        lnps_batch_statement::layout::batch_nv_gv(pa.n_slots).map_err(|e| {
             format!("invalid Stage-A n_slots {}: {e}", pa.n_slots)
         })?;
     if pa.nv_g != expected_nv_g || pa.nv_v != expected_nv_v {
@@ -2598,7 +2598,7 @@ pub(crate) fn validate_stage_b_metadata(
     }
     if st.pubs.len() != pa.n_slots {
         return Err(format!(
-            "StageBStatement pubs.len() {} != n_slots {}",
+            "FlockLnpsStatement pubs.len() {} != n_slots {}",
             st.pubs.len(),
             pa.n_slots
         ));
@@ -2606,35 +2606,35 @@ pub(crate) fn validate_stage_b_metadata(
     Ok((expected_nv_g, expected_nv_v))
 }
 
-pub(crate) fn try_build_stage_b_verifier_trace(
-    st: &StageBStatement<'_>,
+pub(crate) fn try_build_flock_lnps_verifier_trace(
+    st: &FlockLnpsStatement<'_>,
 ) -> Result<PqTrace, String> {
     validate_stage_b_metadata(st)?;
-    Ok(build_stage_b_verifier_trace(st))
+    Ok(build_flock_lnps_verifier_trace(st))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_stage_b_part1_inner(
+fn build_flock_lnps_part1_inner(
     wcrt: &'static WeightCrtTable,
-    pp: &pq_lnps_zk::ClientPublicParams,
+    pp: &lnps_zk::ClientPublicParams,
     matrices: &PublicMatrices,
-    pa: &StageAPublicInputs,
+    pa: &AkitaAggPublicInputs,
     statement_transcript: &[u8],
     statement_proof_bytes: usize,
-    pubs: &[pq_wire::PublicInputs],
+    pubs: &[lnps_wire::PublicInputs],
     mode: BuildMode,
     record_wiring: bool,
-) -> StageBWitnessPart1 {
+) -> FlockLnpsWitnessPart1 {
     let n = pa.n_slots;
     let (expected_nv_g, expected_nv_v) =
-        fluxe_batch_statement::layout::batch_nv_gv(n).unwrap_or_else(|e| {
+        lnps_batch_statement::layout::batch_nv_gv(n).unwrap_or_else(|e| {
             panic!("invalid Stage-A n_slots {n}: {e}");
         });
-    assert_eq!(pubs.len(), n, "StageBStatement pubs.len() != n_slots");
+    assert_eq!(pubs.len(), n, "FlockLnpsStatement pubs.len() != n_slots");
     if mode != BuildMode::Lenient {
         assert_eq!(
             pa.protocol_version, PROTOCOL_VERSION,
-            "StageBStatement requires protocol_version == {PROTOCOL_VERSION}, got {}",
+            "FlockLnpsStatement requires protocol_version == {PROTOCOL_VERSION}, got {}",
             pa.protocol_version
         );
         assert!(
@@ -2673,7 +2673,7 @@ fn build_stage_b_part1_inner(
     if mode == BuildMode::Lenient {
         tb.soft_assert(pa.protocol_version == PROTOCOL_VERSION, || {
             format!(
-                "StageBStatement requires protocol_version == {PROTOCOL_VERSION}, got {}",
+                "FlockLnpsStatement requires protocol_version == {PROTOCOL_VERSION}, got {}",
                 pa.protocol_version
             )
         });
@@ -2741,7 +2741,7 @@ fn build_stage_b_part1_inner(
         format!("Stage-A statement transcript length {cursor} != {statement_proof_bytes}")
     });
 
-    StageBWitnessPart1 {
+    FlockLnpsWitnessPart1 {
         tb,
         ks,
         out,
@@ -2749,11 +2749,11 @@ fn build_stage_b_part1_inner(
     }
 }
 
-fn build_stage_b_part2_inner(
+fn build_flock_lnps_part2_inner(
     wcrt: &WeightCrtTable,
-    mut part1: StageBWitnessPart1,
-    verifier_setup: &AkitaVerifierSetup<FluxeBaseField>,
-    pa: &StageAPublicInputs,
+    mut part1: FlockLnpsWitnessPart1,
+    verifier_setup: &AkitaVerifierSetup<AggBaseField>,
+    pa: &AkitaAggPublicInputs,
     selection_bytes: &[u8],
     embedded_transcript: &[u8],
 ) -> PqTrace {
@@ -2800,14 +2800,14 @@ fn build_stage_b_part2_inner(
     trace
 }
 
-fn build_stage_b_trace_inner(
+fn build_flock_lnps_trace_inner(
     wcrt: &'static WeightCrtTable,
-    st: &StageBStatement<'_>,
+    st: &FlockLnpsStatement<'_>,
     mode: BuildMode,
     record_wiring: bool,
 ) -> PqTrace {
     let proof = st.stage_a_proof;
-    let part1 = build_stage_b_part1_inner(
+    let part1 = build_flock_lnps_part1_inner(
         wcrt,
         st.pp,
         st.matrices,
@@ -2818,7 +2818,7 @@ fn build_stage_b_trace_inner(
         mode,
         record_wiring,
     );
-    build_stage_b_part2_inner(
+    build_flock_lnps_part2_inner(
         wcrt,
         part1,
         st.verifier_setup,
@@ -2839,24 +2839,24 @@ mod perf_profile_tests {
         use akita_params::{ChunkedWitnessCfg, OpeningScheduleSelection, schedule_row_digest};
         use akita_serialization::{AkitaSerialize, Compress};
         use akita_types::{Commitment, CommittedGroup, RingVec};
-        use fluxe_batch_statement::config::{
-            FluxeBaseField, FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
+        use lnps_batch_statement::config::{
+            AggBaseField, AggExtField, AggFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
         };
-        use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
-        use fluxe_batch_statement::statement::BatchDigestsCheck;
-        use fluxe_stage_a_prover::StageAProver;
+        use lnps_batch_statement::layout::{PublicMatrices, batch_nv_gv};
+        use lnps_batch_statement::statement::BatchDigestsCheck;
+        use lnps_akita_agg::AkitaAggProver;
         use jolt_field::Zero;
-        use pq_lnps_zk::ClientPublicParams;
+        use lnps_zk::ClientPublicParams;
 
         let n_slots = 65_536usize;
         let (nv_g, nv_v) = batch_nv_gv(n_slots).unwrap();
         let log_n = n_slots.ilog2() as usize;
         let pp = ClientPublicParams::from_seed([0x42u8; 32]);
         let matrices = PublicMatrices::from_client_pp(&pp);
-        let prover = StageAProver::from_pinned_catalog(nv_g).unwrap();
+        let prover = AkitaAggProver::from_pinned_catalog(nv_g).unwrap();
         let tables = PqTables::new();
 
-        let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+        let catalog = TrustedScheduleCatalog::<AggFp64Config>::from_artifact_bytes(
             PINNED_SCHEDULE_ARTIFACT_BYTES,
             ChunkedWitnessCfg::default_non_chunked(),
         )
@@ -2874,7 +2874,7 @@ mod perf_profile_tests {
             let n_coeffs = prof.outer_compression_plan().unwrap().terminal_coefficients();
             let cg = CommittedGroup::new(
                 prof,
-                Commitment::new(RingVec::from_coeffs(vec![FluxeBaseField::zero(); n_coeffs])),
+                Commitment::new(RingVec::from_coeffs(vec![AggBaseField::zero(); n_coeffs])),
             )
             .unwrap();
             let mut out = Vec::new();
@@ -2888,7 +2888,7 @@ mod perf_profile_tests {
         };
         let mut selection_bytes = Vec::new();
         selection.serialize_with_mode(&mut selection_bytes, Compress::Yes).unwrap();
-        let stage_a_pub = StageAPublicInputs {
+        let stage_a_pub = AkitaAggPublicInputs {
             protocol_version: PROTOCOL_VERSION,
             n_slots,
             nv_g,
@@ -2898,19 +2898,19 @@ mod perf_profile_tests {
             commit_g_bytes,
             commit_v_bytes,
             digests_check: BatchDigestsCheck {
-                r_dig_slot: vec![FluxeExtField::zero(); log_n],
-                r_dig_idx: vec![FluxeExtField::zero(); 7],
-                v_dig_claim: FluxeExtField::zero(),
+                r_dig_slot: vec![AggExtField::zero(); log_n],
+                r_dig_idx: vec![AggExtField::zero(); 7],
+                v_dig_claim: AggExtField::zero(),
             },
         };
-        let stage_a_proof = StageAProof {
+        let stage_a_proof = AkitaAggProof {
             selection_bytes,
             embedded_transcript: vec![0u8; 8 * 1024 * 1024],
             statement_proof_bytes: 0,
             pcs_proof_bytes: 0,
         };
-        let pubs = vec![pq_wire::DUMMY_NOOP_PUB; n_slots];
-        let st = StageBStatement {
+        let pubs = vec![lnps_wire::DUMMY_NOOP_PUB; n_slots];
+        let st = FlockLnpsStatement {
             pp: &pp,
             matrices: &matrices,
             verifier_setup: &prover.verifier_setup,
@@ -2921,14 +2921,14 @@ mod perf_profile_tests {
         };
 
         let t0 = std::time::Instant::now();
-        let trace1 = build_stage_b_witness_only(&st, BuildMode::VerifierShape);
+        let trace1 = build_flock_lnps_witness_only(&st, BuildMode::VerifierShape);
         let dt1 = t0.elapsed().as_secs_f64() * 1e3;
         drop(trace1);
         let t1 = std::time::Instant::now();
-        let trace = build_stage_b_witness_only(&st, BuildMode::VerifierShape);
+        let trace = build_flock_lnps_witness_only(&st, BuildMode::VerifierShape);
         let dt = t1.elapsed().as_secs_f64() * 1e3;
         eprintln!(
-            "\n=== N=65536 build_stage_b_witness_only: cold={dt1:.1}ms warm={dt:.1}ms | slot_dot_chunks={} fast_bool_weights={} public_values={} ===",
+            "\n=== N=65536 build_flock_lnps_witness_only: cold={dt1:.1}ms warm={dt:.1}ms | slot_dot_chunks={} fast_bool_weights={} public_values={} ===",
             trace.slot_dot_chunks.len(),
             trace.fast_bool_ternary64_weights.len(),
             trace.public_values.len(),
@@ -3134,7 +3134,7 @@ mod perf_profile_tests {
             .unwrap();
         let (trace_8t_ms, stage_8t_ms) = pool8.install(|| {
             let tb0 = std::time::Instant::now();
-            let tr8 = build_stage_b_witness_only(&st, BuildMode::VerifierShape);
+            let tr8 = build_flock_lnps_witness_only(&st, BuildMode::VerifierShape);
             let tb_ms = tb0.elapsed().as_secs_f64() * 1e3;
             drop(tr8);
             let ts8 = std::time::Instant::now();
@@ -3154,24 +3154,24 @@ mod perf_profile_tests {
         use akita_params::{ChunkedWitnessCfg, OpeningScheduleSelection, schedule_row_digest};
         use akita_serialization::{AkitaSerialize, Compress};
         use akita_types::{Commitment, CommittedGroup, RingVec};
-        use fluxe_batch_statement::config::{
-            FluxeBaseField, FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
+        use lnps_batch_statement::config::{
+            AggBaseField, AggExtField, AggFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
         };
-        use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
-        use fluxe_batch_statement::statement::BatchDigestsCheck;
-        use fluxe_stage_a_prover::StageAProver;
+        use lnps_batch_statement::layout::{PublicMatrices, batch_nv_gv};
+        use lnps_batch_statement::statement::BatchDigestsCheck;
+        use lnps_akita_agg::AkitaAggProver;
         use jolt_field::Zero;
-        use pq_lnps_zk::ClientPublicParams;
+        use lnps_zk::ClientPublicParams;
 
         let n_slots = 64usize;
         let (nv_g, nv_v) = batch_nv_gv(n_slots).unwrap();
         let log_n = n_slots.ilog2() as usize;
         let pp = ClientPublicParams::from_seed([0x42u8; 32]);
         let matrices = PublicMatrices::from_client_pp(&pp);
-        let prover = StageAProver::from_pinned_catalog(nv_g).unwrap();
+        let prover = AkitaAggProver::from_pinned_catalog(nv_g).unwrap();
         let tables = PqTables::new();
 
-        let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+        let catalog = TrustedScheduleCatalog::<AggFp64Config>::from_artifact_bytes(
             PINNED_SCHEDULE_ARTIFACT_BYTES,
             ChunkedWitnessCfg::default_non_chunked(),
         )
@@ -3189,7 +3189,7 @@ mod perf_profile_tests {
             let n_coeffs = prof.outer_compression_plan().unwrap().terminal_coefficients();
             let cg = CommittedGroup::new(
                 prof,
-                Commitment::new(RingVec::from_coeffs(vec![FluxeBaseField::zero(); n_coeffs])),
+                Commitment::new(RingVec::from_coeffs(vec![AggBaseField::zero(); n_coeffs])),
             )
             .unwrap();
             let mut out = Vec::new();
@@ -3203,7 +3203,7 @@ mod perf_profile_tests {
         };
         let mut selection_bytes = Vec::new();
         selection.serialize_with_mode(&mut selection_bytes, Compress::Yes).unwrap();
-        let stage_a_pub = StageAPublicInputs {
+        let stage_a_pub = AkitaAggPublicInputs {
             protocol_version: PROTOCOL_VERSION,
             n_slots,
             nv_g,
@@ -3213,19 +3213,19 @@ mod perf_profile_tests {
             commit_g_bytes,
             commit_v_bytes,
             digests_check: BatchDigestsCheck {
-                r_dig_slot: vec![FluxeExtField::zero(); log_n],
-                r_dig_idx: vec![FluxeExtField::zero(); 7],
-                v_dig_claim: FluxeExtField::zero(),
+                r_dig_slot: vec![AggExtField::zero(); log_n],
+                r_dig_idx: vec![AggExtField::zero(); 7],
+                v_dig_claim: AggExtField::zero(),
             },
         };
-        let stage_a_proof = StageAProof {
+        let stage_a_proof = AkitaAggProof {
             selection_bytes,
             embedded_transcript: vec![0u8; 2 * 1024 * 1024],
             statement_proof_bytes: 0,
             pcs_proof_bytes: 0,
         };
-        let pubs = vec![pq_wire::DUMMY_NOOP_PUB; n_slots];
-        let st = StageBStatement {
+        let pubs = vec![lnps_wire::DUMMY_NOOP_PUB; n_slots];
+        let st = FlockLnpsStatement {
             pp: &pp,
             matrices: &matrices,
             verifier_setup: &prover.verifier_setup,
@@ -3237,10 +3237,10 @@ mod perf_profile_tests {
 
         // Full wiring trace (`record_wiring = true`) vs parallel witness-only (`record_wiring = false`)
         let wcrt = GLOBAL_WEIGHT_CRT.get_or_init(WeightCrtTable::new);
-        let wit = build_stage_b_witness_only(&st, BuildMode::VerifierShape);
+        let wit = build_flock_lnps_witness_only(&st, BuildMode::VerifierShape);
         // Split Half-1 / Half-2 witness build must ALSO be 100% bit-identical to `wit`!
         {
-            let part1 = build_stage_b_witness_part1_stmt(
+            let part1 = build_flock_lnps_witness_part1_stmt(
                 st.pp,
                 st.matrices,
                 st.stage_a_pub,
@@ -3249,7 +3249,7 @@ mod perf_profile_tests {
                 st.pubs,
                 BuildMode::VerifierShape,
             );
-            let split_wit = build_stage_b_witness_part2_pcs(
+            let split_wit = build_flock_lnps_witness_part2_pcs(
                 part1,
                 st.verifier_setup,
                 st.stage_a_pub,
@@ -3260,7 +3260,7 @@ mod perf_profile_tests {
             assert_eq!(wit.public_values, split_wit.public_values, "split public_values mismatch");
             assert_eq!(wit.fixed_public, split_wit.fixed_public, "split fixed_public mismatch");
         }
-        let full = build_stage_b_trace_inner(wcrt, &st, BuildMode::VerifierShape, true);
+        let full = build_flock_lnps_trace_inner(wcrt, &st, BuildMode::VerifierShape, true);
 
         assert_eq!(full.raw_counts(), wit.raw_counts(), "raw_counts mismatch");
         assert_eq!(full.public_values, wit.public_values, "public_values mismatch");
@@ -3321,8 +3321,8 @@ mod perf_profile_tests {
         assert_eq!(full.fact_lookup256_rows, wit.fact_lookup256_rows);
         drop(wit);
 
-        // Verify StageBCompiledShape save/load round-trip preserves exact digests & metadata
-        let shape = crate::backend::StageBCompiledShape::compile(&tables, full);
+        // Verify FlockLnpsCompiledShape save/load round-trip preserves exact digests & metadata
+        let shape = crate::backend::FlockLnpsCompiledShape::compile(&tables, full);
         let cache_path = std::env::temp_dir().join(format!(
             "flock_stage_b_shape_cache_test_{}.bin",
             std::process::id()
@@ -3338,7 +3338,7 @@ mod perf_profile_tests {
         let exp_copy_classes = shape.geometry.copy_classes;
         drop(shape);
         let loaded =
-            crate::backend::StageBCompiledShape::load_from_file(&tables, &cache_path, n_slots)
+            crate::backend::FlockLnpsCompiledShape::load_from_file(&tables, &cache_path, n_slots)
                 .expect("load_from_file");
         let _ = std::fs::remove_file(&cache_path);
         assert_eq!(exp_reg_digest, loaded.registry.digest());

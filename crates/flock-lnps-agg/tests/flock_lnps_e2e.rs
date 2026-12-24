@@ -1,20 +1,20 @@
 //! End-to-end Stage-B CPU integration tests for the canonical Fluxe PQ aggregation pipeline.
 
-use flock_pq_agg::backend::{
-    StageBCompiledShape, StageBProofBundle, StageBTiming, prove_cpu_with_shape,
-    rebuild_verifier_circuit, verify_stage_b, verify_with_shape,
+use flock_lnps_agg::backend::{
+    FlockLnpsCompiledShape, FlockLnpsProofBundle, FlockLnpsTiming, prove_cpu_with_shape,
+    rebuild_verifier_circuit, verify_flock_lnps, verify_with_shape,
 };
-use flock_pq_agg::circuit::{
-    BuildMode, CellRef, PqTables, StageBStatement, build_stage_b_trace,
-    build_stage_b_witness_only,
+use flock_lnps_agg::circuit::{
+    BuildMode, CellRef, PqTables, FlockLnpsStatement, build_flock_lnps_trace,
+    build_flock_lnps_witness_only,
 };
-use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
-use fluxe_batch_statement::statement::{ClientSlotWitness, PackedBatchWitness};
-use fluxe_stage_a_prover::{StageABundle, StageAProver, StageAVerifier};
-use pq_lnps_zk::{ClientPublicParams, prove_client_proof, verify_client_proof_extract};
-use pq_ring::Fp64;
-use pq_spend_circuit::{MerklePath, NoteWitness, SpendPublicDigests, SpendWitness};
-use pq_wire::{DUMMY_NOOP_PUB, PublicInputs};
+use lnps_batch_statement::layout::{PublicMatrices, batch_nv_gv};
+use lnps_batch_statement::statement::{ClientSlotWitness, PackedBatchWitness};
+use lnps_akita_agg::{AkitaAggBundle, AkitaAggProver, AkitaAggVerifier};
+use lnps_zk::{ClientPublicParams, prove_client_proof, verify_client_proof_extract};
+use lnps_ring::Fp64;
+use lnps_spend_circuit::{MerklePath, NoteWitness, SpendPublicDigests, SpendWitness};
+use lnps_wire::{DUMMY_NOOP_PUB, PublicInputs};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -41,14 +41,14 @@ fn hash_wire_classes(classes: &[Vec<CellRef>]) -> [u8; 32] {
 }
 
 struct Batch {
-    bundle: StageABundle,
+    bundle: AkitaAggBundle,
     pubs: Vec<PublicInputs>,
     digests: Vec<SpendPublicDigests>,
 }
 
 struct SharedN64Fixture {
     tables: PqTables,
-    prover: StageAProver,
+    prover: AkitaAggProver,
     pp: ClientPublicParams,
     matrices: PublicMatrices,
     real_spend_slot: ClientSlotWitness,
@@ -57,9 +57,9 @@ struct SharedN64Fixture {
     b2: Batch,
     b1_wire_classes_len: usize,
     b1_wire_classes_digest: [u8; 32],
-    shape: StageBCompiledShape,
-    b1_proof: StageBProofBundle,
-    b1_prove_timing: StageBTiming,
+    shape: FlockLnpsCompiledShape,
+    b1_proof: FlockLnpsProofBundle,
+    b1_prove_timing: FlockLnpsTiming,
     b1_build_ms: f64,
     prove_lock: Mutex<()>,
 }
@@ -132,7 +132,7 @@ fn sample_real_spend(pp: &ClientPublicParams) -> (PublicInputs, SpendWitness) {
 }
 
 fn prove_stage_a(
-    prover: &StageAProver,
+    prover: &AkitaAggProver,
     pp: &ClientPublicParams,
     matrices: &PublicMatrices,
     slots: Vec<ClientSlotWitness>,
@@ -143,8 +143,8 @@ fn prove_stage_a(
     let bundle = prover
         .prove_witness(pp, matrices, &witness)
         .expect("Stage-A prove");
-    let verifier = StageAVerifier::from_pinned_catalog(prover.verifier_setup.clone())
-        .expect("StageAVerifier");
+    let verifier = AkitaAggVerifier::from_pinned_catalog(prover.verifier_setup.clone())
+        .expect("AkitaAggVerifier");
     verifier
         .verify(pp, matrices, &pubs, &digests, &bundle.public_inputs, &bundle.proof)
         .expect("native Stage-A verifier must accept");
@@ -156,12 +156,12 @@ fn prove_stage_a(
 }
 
 fn make_st<'a>(
-    prover: &'a StageAProver,
+    prover: &'a AkitaAggProver,
     pp: &'a ClientPublicParams,
     matrices: &'a PublicMatrices,
     b: &'a Batch,
-) -> StageBStatement<'a> {
-    StageBStatement {
+) -> FlockLnpsStatement<'a> {
+    FlockLnpsStatement {
         pp,
         matrices,
         verifier_setup: &prover.verifier_setup,
@@ -178,8 +178,8 @@ fn shared_n64() -> &'static SharedN64Fixture {
         let n = 64usize;
         let (nv_g, _) = batch_nv_gv(n).unwrap();
         let tables = PqTables::new();
-        let prover = StageAProver::from_pinned_catalog(nv_g)
-            .expect("StageAProver::from_pinned_catalog");
+        let prover = AkitaAggProver::from_pinned_catalog(nv_g)
+            .expect("AkitaAggProver::from_pinned_catalog");
         let pp = ClientPublicParams::from_seed([0x42u8; 32]);
         let matrices = PublicMatrices::from_client_pp(&pp);
 
@@ -236,14 +236,14 @@ fn shared_n64() -> &'static SharedN64Fixture {
 
         let st1 = make_st(&prover, &pp, &matrices, &b1);
         let t = Instant::now();
-        let trace1 = build_stage_b_trace(&st1, BuildMode::Honest);
+        let trace1 = build_flock_lnps_trace(&st1, BuildMode::Honest);
         assert_eq!(trace1.violations, 0);
         let b1_build_ms = t.elapsed().as_secs_f64() * 1e3;
         let b1_wire_classes_len = trace1.wire_classes.len();
         let b1_wire_classes_digest = hash_wire_classes(&trace1.wire_classes);
-        let shape = StageBCompiledShape::compile(&tables, trace1);
+        let shape = FlockLnpsCompiledShape::compile(&tables, trace1);
 
-        let wit1 = build_stage_b_witness_only(&st1, BuildMode::Honest);
+        let wit1 = build_flock_lnps_witness_only(&st1, BuildMode::Honest);
         assert_eq!(wit1.violations, 0);
         let (b1_proof, b1_prove_timing) = prove_cpu_with_shape(&tables, &shape, &wit1);
 
@@ -306,13 +306,13 @@ fn test_stage_b_real_stage_a_prove_and_verify_cpu_n64() {
     assert_eq!(vprep.circuit.wires(), fx.shape.circuit.wires(), "wiring differs");
     drop(vprep);
 
-    let (_, v_timing) = verify_stage_b(&fx.tables, &st, &fx.b1_proof)
-        .expect("honest Stage-B proof must verify via verify_stage_b");
+    let (_, v_timing) = verify_flock_lnps(&fx.tables, &st, &fx.b1_proof)
+        .expect("honest Stage-B proof must verify via verify_flock_lnps");
     let flock_verify_ns = v_timing.flock_verify_ns;
     let (_, shape_verify_ns) = verify_with_shape(&fx.tables, &fx.shape, &st, &fx.b1_proof)
         .expect("honest Stage-B verify_with_shape must verify");
 
-    let cat_shape = StageBCompiledShape::compile_from_catalog(
+    let cat_shape = FlockLnpsCompiledShape::compile_from_catalog(
         &fx.tables,
         &fx.pp,
         &fx.matrices,
@@ -335,13 +335,13 @@ fn test_stage_b_real_stage_a_prove_and_verify_cpu_n64() {
         .expect("catalog-compiled shape must verify honest Stage-B proof!");
 
     // Verify Half-1 / Half-2 threaded overlap witness build (exact `std::thread::scope` +
-    // `StageAStatementHookData` + `spawn_scoped` pattern used by `--gpu` `e2e_pipeline`)
-    // produces bit-identical counts, public values, and public bindings to `build_stage_b_witness_only`!
+    // `AggStatementHookData` + `spawn_scoped` pattern used by `--gpu` `e2e_pipeline`)
+    // produces bit-identical counts, public values, and public bindings to `build_flock_lnps_witness_only`!
     {
         let pp_ref = st.pp;
         let matrices_ref = st.matrices;
         let pubs_ref = st.pubs;
-        let hook_payload = fluxe_stage_a_prover::StageAStatementHookData {
+        let hook_payload = lnps_akita_agg::AggStatementHookData {
             statement_transcript:
                 &st.stage_a_proof.embedded_transcript[..st.stage_a_proof.statement_proof_bytes],
             statement_proof_bytes: st.stage_a_proof.statement_proof_bytes,
@@ -349,7 +349,7 @@ fn test_stage_b_real_stage_a_prove_and_verify_cpu_n64() {
             commit_g_bytes: &st.stage_a_pub.commit_g_bytes,
             commit_v_bytes: &st.stage_a_pub.commit_v_bytes,
             d_pub: st.stage_a_pub.d_pub,
-            session: fluxe_batch_statement::layout::build_session(
+            session: lnps_batch_statement::layout::build_session(
                 st.stage_a_pub.n_slots,
                 &st.stage_a_pub.d_pub,
             ),
@@ -357,18 +357,18 @@ fn test_stage_b_real_stage_a_prove_and_verify_cpu_n64() {
             nv_g: st.stage_a_pub.nv_g,
             nv_v: st.stage_a_pub.nv_v,
         };
-        let invoke_hook = |f: Box<dyn FnOnce(&fluxe_stage_a_prover::StageAStatementHookData<'_>) + '_>| {
+        let invoke_hook = |f: Box<dyn FnOnce(&lnps_akita_agg::AggStatementHookData<'_>) + '_>| {
             f(&hook_payload);
         };
         let (part1, _t_p1) = std::thread::scope(|scope| {
             let mut part1_handle: Option<
-                std::thread::ScopedJoinHandle<'_, (flock_pq_agg::circuit::StageBWitnessPart1, f64)>,
+                std::thread::ScopedJoinHandle<'_, (flock_lnps_agg::circuit::FlockLnpsWitnessPart1, f64)>,
             > = None;
             invoke_hook(Box::new(|hook_data| {
                 let stmt_tx = hook_data.statement_transcript.to_vec();
                 let stmt_bytes = hook_data.statement_proof_bytes;
-                let stage_a_pub_hook = fluxe_stage_a_prover::StageAPublicInputs {
-                    protocol_version: fluxe_batch_statement::layout::PROTOCOL_VERSION,
+                let stage_a_pub_hook = lnps_akita_agg::AkitaAggPublicInputs {
+                    protocol_version: lnps_batch_statement::layout::PROTOCOL_VERSION,
                     n_slots: hook_data.n_slots,
                     nv_g: hook_data.nv_g,
                     nv_v: hook_data.nv_v,
@@ -383,7 +383,7 @@ fn test_stage_b_real_stage_a_prove_and_verify_cpu_n64() {
                     .stack_size(32 * 1024 * 1024)
                     .spawn_scoped(scope, move || {
                         let t_p1 = Instant::now();
-                        let p1 = flock_pq_agg::circuit::build_stage_b_witness_part1_stmt(
+                        let p1 = flock_lnps_agg::circuit::build_flock_lnps_witness_part1_stmt(
                             pp_ref,
                             matrices_ref,
                             &stage_a_pub_hook,
@@ -402,7 +402,7 @@ fn test_stage_b_real_stage_a_prove_and_verify_cpu_n64() {
                 .join()
                 .expect("stage_b_part1_test panicked")
         });
-        let split_tr = flock_pq_agg::circuit::build_stage_b_witness_part2_pcs(
+        let split_tr = flock_lnps_agg::circuit::build_flock_lnps_witness_part2_pcs(
             part1,
             st.verifier_setup,
             st.stage_a_pub,
@@ -430,7 +430,7 @@ fn test_stage_b_batch_invariant_shape_reuse_cpu_n64() {
     let st1 = make_st(&fx.prover, &fx.pp, &fx.matrices, &fx.b1);
     let st2 = make_st(&fx.prover, &fx.pp, &fx.matrices, &fx.b2);
 
-    let full2 = build_stage_b_trace(&st2, BuildMode::Honest);
+    let full2 = build_flock_lnps_trace(&st2, BuildMode::Honest);
     assert_eq!(full2.violations, 0);
     assert_eq!(full2.counts_for(&fx.tables), fx.shape.counts, "row counts diverged!");
     assert_eq!(full2.fixed_public, fx.shape.fixed_public, "fixed_public diverged!");
@@ -441,7 +441,7 @@ fn test_stage_b_batch_invariant_shape_reuse_cpu_n64() {
         "wire_classes diverged between B1 and B2!"
     );
 
-    let wit2 = build_stage_b_witness_only(&st2, BuildMode::Honest);
+    let wit2 = build_flock_lnps_witness_only(&st2, BuildMode::Honest);
     assert_eq!(wit2.violations, 0);
     assert_eq!(wit2.raw_counts(), full2.raw_counts());
     assert_eq!(wit2.public_values, full2.public_values);
@@ -483,7 +483,7 @@ fn test_stage_b_fault_injection_all_attacks_rejected() {
     // 2. 1-bit flip in batch public input `pubs[5].fee` -> REJECT
     let mut bad_pubs = fx.b1.pubs.clone();
     bad_pubs[5].fee ^= 1;
-    let st_bad_pub = StageBStatement { pubs: &bad_pubs, ..st1 };
+    let st_bad_pub = FlockLnpsStatement { pubs: &bad_pubs, ..st1 };
     assert!(
         verify_with_shape(&fx.tables, &fx.shape, &st_bad_pub, &fx.b1_proof).is_err(),
         "1-bit flipped pub_i accepted!"
@@ -492,7 +492,7 @@ fn test_stage_b_fault_injection_all_attacks_rejected() {
     // 2b. 1-bit flip in `digests[4].out_cm0_ajtai[0]` -> REJECT
     let mut bad_digests = fx.b1.digests.clone();
     bad_digests[4].out_cm0_ajtai[0] = bad_digests[4].out_cm0_ajtai[0] + Fp64::from_u64(1);
-    let st_bad_dig = StageBStatement { digests: &bad_digests, ..st1 };
+    let st_bad_dig = FlockLnpsStatement { digests: &bad_digests, ..st1 };
     assert!(
         verify_with_shape(&fx.tables, &fx.shape, &st_bad_dig, &fx.b1_proof).is_err(),
         "tampered SpendPublicDigests accepted!"
@@ -512,38 +512,38 @@ fn test_stage_b_fault_injection_all_attacks_rejected() {
         "tampered pub_bindings accepted!"
     );
 
-    // 2d. Mutated `nv_g`, `nv_v`, and `protocol_version` on `StageAPublicInputs` -> REJECT cleanly
+    // 2d. Mutated `nv_g`, `nv_v`, and `protocol_version` on `AkitaAggPublicInputs` -> REJECT cleanly
     {
         let mut bad_nv_g = fx.b1.bundle.public_inputs.clone();
         bad_nv_g.nv_g ^= 1;
-        let st_nv_g = StageBStatement { stage_a_pub: &bad_nv_g, ..st1 };
+        let st_nv_g = FlockLnpsStatement { stage_a_pub: &bad_nv_g, ..st1 };
         assert!(verify_with_shape(&fx.tables, &fx.shape, &st_nv_g, &fx.b1_proof).is_err());
-        assert!(verify_stage_b(&fx.tables, &st_nv_g, &fx.b1_proof).is_err());
-        assert!(build_stage_b_witness_only(&st_nv_g, BuildMode::Lenient).violations > 0);
+        assert!(verify_flock_lnps(&fx.tables, &st_nv_g, &fx.b1_proof).is_err());
+        assert!(build_flock_lnps_witness_only(&st_nv_g, BuildMode::Lenient).violations > 0);
 
         let mut bad_nv_v = fx.b1.bundle.public_inputs.clone();
         bad_nv_v.nv_v ^= 1;
-        let st_nv_v = StageBStatement { stage_a_pub: &bad_nv_v, ..st1 };
+        let st_nv_v = FlockLnpsStatement { stage_a_pub: &bad_nv_v, ..st1 };
         assert!(verify_with_shape(&fx.tables, &fx.shape, &st_nv_v, &fx.b1_proof).is_err());
-        assert!(verify_stage_b(&fx.tables, &st_nv_v, &fx.b1_proof).is_err());
-        assert!(build_stage_b_witness_only(&st_nv_v, BuildMode::Lenient).violations > 0);
+        assert!(verify_flock_lnps(&fx.tables, &st_nv_v, &fx.b1_proof).is_err());
+        assert!(build_flock_lnps_witness_only(&st_nv_v, BuildMode::Lenient).violations > 0);
 
         let mut bad_ver = fx.b1.bundle.public_inputs.clone();
         bad_ver.protocol_version = 2;
-        let st_ver = StageBStatement { stage_a_pub: &bad_ver, ..st1 };
+        let st_ver = FlockLnpsStatement { stage_a_pub: &bad_ver, ..st1 };
         assert!(verify_with_shape(&fx.tables, &fx.shape, &st_ver, &fx.b1_proof).is_err());
-        assert!(verify_stage_b(&fx.tables, &st_ver, &fx.b1_proof).is_err());
-        assert!(build_stage_b_witness_only(&st_ver, BuildMode::Lenient).violations > 0);
+        assert!(verify_flock_lnps(&fx.tables, &st_ver, &fx.b1_proof).is_err());
+        assert!(build_flock_lnps_witness_only(&st_ver, BuildMode::Lenient).violations > 0);
     }
 
     // 3. Forged 3-wave Poseidon2-GKR byte -> REJECT
     let mut forged_p2_proof = fx.b1.bundle.proof.clone();
     forged_p2_proof.embedded_transcript[0] ^= 1;
-    let st_forged_p2 = StageBStatement {
+    let st_forged_p2 = FlockLnpsStatement {
         stage_a_proof: &forged_p2_proof,
         ..st1
     };
-    let tr_p2 = build_stage_b_witness_only(&st_forged_p2, BuildMode::Lenient);
+    let tr_p2 = build_flock_lnps_witness_only(&st_forged_p2, BuildMode::Lenient);
     assert!(tr_p2.violations > 0, "forged Poseidon2-GKR byte must violate circuit");
     let (b_p2, _) = {
         let _guard = fx.prove_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -558,11 +558,11 @@ fn test_stage_b_fault_injection_all_attacks_rejected() {
     let mut forged_stmt_proof = fx.b1.bundle.proof.clone();
     let mid_pos = forged_stmt_proof.statement_proof_bytes / 2;
     forged_stmt_proof.embedded_transcript[mid_pos] ^= 1;
-    let st_forged_stmt = StageBStatement {
+    let st_forged_stmt = FlockLnpsStatement {
         stage_a_proof: &forged_stmt_proof,
         ..st1
     };
-    let tr_stmt = build_stage_b_witness_only(&st_forged_stmt, BuildMode::Lenient);
+    let tr_stmt = build_flock_lnps_witness_only(&st_forged_stmt, BuildMode::Lenient);
     assert!(tr_stmt.violations > 0, "forged statement byte must violate circuit");
     let (b_stmt, _) = {
         let _guard = fx.prove_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -577,11 +577,11 @@ fn test_stage_b_fault_injection_all_attacks_rejected() {
     let mut forged_pcs_proof = fx.b1.bundle.proof.clone();
     let pcs_pos = forged_pcs_proof.statement_proof_bytes + 32;
     forged_pcs_proof.embedded_transcript[pcs_pos] ^= 1;
-    let st_forged_pcs = StageBStatement {
+    let st_forged_pcs = FlockLnpsStatement {
         stage_a_proof: &forged_pcs_proof,
         ..st1
     };
-    let tr_pcs = build_stage_b_witness_only(&st_forged_pcs, BuildMode::Lenient);
+    let tr_pcs = build_flock_lnps_witness_only(&st_forged_pcs, BuildMode::Lenient);
     assert!(tr_pcs.violations > 0, "forged Stage-A PCS must violate circuit");
     let (b_pcs, _) = {
         let _guard = fx.prove_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -617,7 +617,7 @@ fn test_stage_b_fault_injection_all_attacks_rejected() {
         .prover
         .prove_witness(&fx.pp, &fx.matrices, &forged_wit)
         .expect("Stage-A prove on Attack 13 forged batch");
-    let st_atk13 = StageBStatement {
+    let st_atk13 = FlockLnpsStatement {
         pp: &fx.pp,
         matrices: &fx.matrices,
         verifier_setup: &fx.prover.verifier_setup,
@@ -626,7 +626,7 @@ fn test_stage_b_fault_injection_all_attacks_rejected() {
         pubs: &forged_pubs,
         digests: &forged_digs,
     };
-    let tr_atk13 = build_stage_b_witness_only(&st_atk13, BuildMode::Lenient);
+    let tr_atk13 = build_flock_lnps_witness_only(&st_atk13, BuildMode::Lenient);
     assert!(
         tr_atk13.violations > 0,
         "Attack 13 zero-witness forged-pub_i slot MUST violate Stage-B circuit!"

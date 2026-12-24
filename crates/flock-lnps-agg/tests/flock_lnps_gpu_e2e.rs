@@ -3,60 +3,60 @@
 #[cfg(not(feature = "cuda-e2e"))]
 #[test]
 fn test_stage_b_gpu_real_stage_a_prove_and_verify_n64() {
-    panic!("stage_b_gpu_e2e requires `--features cuda-e2e` (silent CPU fallback is disabled)");
+    panic!("flock_lnps_gpu_e2e requires `--features cuda-e2e` (silent CPU fallback is disabled)");
 }
 
 #[cfg(not(feature = "cuda-e2e"))]
 #[test]
 fn test_stage_b_gpu_batch_invariant_session_reuse_n64() {
-    panic!("stage_b_gpu_e2e requires `--features cuda-e2e` (silent CPU fallback is disabled)");
+    panic!("flock_lnps_gpu_e2e requires `--features cuda-e2e` (silent CPU fallback is disabled)");
 }
 
 #[cfg(not(feature = "cuda-e2e"))]
 #[test]
 fn test_stage_b_gpu_fault_injection_all_attacks_rejected() {
-    panic!("stage_b_gpu_e2e requires `--features cuda-e2e` (silent CPU fallback is disabled)");
+    panic!("flock_lnps_gpu_e2e requires `--features cuda-e2e` (silent CPU fallback is disabled)");
 }
 
 #[cfg(feature = "cuda-e2e")]
 mod gpu_e2e {
-    use flock_pq_agg::backend::{
-        StageBCompiledShape, StageBProofBundle, verify_stage_b, verify_with_shape,
+    use flock_lnps_agg::backend::{
+        FlockLnpsCompiledShape, FlockLnpsProofBundle, verify_flock_lnps, verify_with_shape,
     };
-    use flock_pq_agg::circuit::{
-        BuildMode, PqTables, StageBStatement, build_stage_b_witness_only,
+    use flock_lnps_agg::circuit::{
+        BuildMode, PqTables, FlockLnpsStatement, build_flock_lnps_witness_only,
     };
-    use flock_pq_agg::gpu::{StageBGpuSession, StageBGpuTiming};
-    use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
-    use fluxe_stage_a_prover::{
-        CudaStageAContext, PinnedBatchWorkspace, StageABundle, StageAProver, StageAVerifier,
+    use flock_lnps_agg::gpu::{FlockLnpsGpuSession, FlockLnpsGpuTiming};
+    use lnps_batch_statement::layout::{PublicMatrices, batch_nv_gv};
+    use lnps_akita_agg::{
+        CudaAggContext, PinnedBatchWorkspace, AkitaAggBundle, AkitaAggProver, AkitaAggVerifier,
     };
-    use pq_lnps_zk::{ClientPublicParams, prove_client_proof};
-    use pq_ring::Fp64;
-    use pq_spend_circuit::{MerklePath, NoteWitness, SpendPublicDigests, SpendWitness};
-    use pq_wire::{ClientPqProof, DUMMY_NOOP_PUB, PublicInputs};
+    use lnps_zk::{ClientPublicParams, prove_client_proof};
+    use lnps_ring::Fp64;
+    use lnps_spend_circuit::{MerklePath, NoteWitness, SpendPublicDigests, SpendWitness};
+    use lnps_wire::{ClientPqProof, DUMMY_NOOP_PUB, PublicInputs};
     use std::sync::{Mutex, OnceLock};
 
     struct Batch {
-        bundle: StageABundle,
+        bundle: AkitaAggBundle,
         pubs: Vec<PublicInputs>,
         digests: Vec<SpendPublicDigests>,
     }
 
     struct SharedGpuN64Fixture {
         tables: PqTables,
-        prover: StageAProver,
-        stage_a_ctx: CudaStageAContext,
+        prover: AkitaAggProver,
+        stage_a_ctx: CudaAggContext,
         pp: ClientPublicParams,
         matrices: PublicMatrices,
         dummy_proof: ClientPqProof,
         raw2: Vec<(PublicInputs, ClientPqProof)>,
         b1: Batch,
         b2: Batch,
-        shape: StageBCompiledShape,
-        session: Mutex<StageBGpuSession>,
-        b1_proof: StageBProofBundle,
-        b1_gpu_timing: StageBGpuTiming,
+        shape: FlockLnpsCompiledShape,
+        session: Mutex<FlockLnpsGpuSession>,
+        b1_proof: FlockLnpsProofBundle,
+        b1_gpu_timing: FlockLnpsGpuTiming,
     }
 
     fn sample_real_spend(pp: &ClientPublicParams) -> (PublicInputs, SpendWitness) {
@@ -127,12 +127,12 @@ mod gpu_e2e {
     }
 
     fn make_st<'a>(
-        prover: &'a StageAProver,
+        prover: &'a AkitaAggProver,
         pp: &'a ClientPublicParams,
         matrices: &'a PublicMatrices,
         b: &'a Batch,
-    ) -> StageBStatement<'a> {
-        StageBStatement {
+    ) -> FlockLnpsStatement<'a> {
+        FlockLnpsStatement {
             pp,
             matrices,
             verifier_setup: &prover.verifier_setup,
@@ -149,8 +149,8 @@ mod gpu_e2e {
             let n = 64usize;
             let (nv_g, nv_v) = batch_nv_gv(n).unwrap();
             let tables = PqTables::new();
-            let prover = StageAProver::from_pinned_catalog(nv_g)
-                .expect("StageAProver::from_pinned_catalog");
+            let prover = AkitaAggProver::from_pinned_catalog(nv_g)
+                .expect("AkitaAggProver::from_pinned_catalog");
             let stage_a_ctx = prover
                 .create_cuda_context(&[(nv_g, nv_v)])
                 .expect("create_cuda_context (zero silent fallback)");
@@ -183,15 +183,15 @@ mod gpu_e2e {
                 })
                 .collect();
 
-            let verifier_a = StageAVerifier::from_pinned_catalog(prover.verifier_setup.clone())
-                .expect("StageAVerifier");
+            let verifier_a = AkitaAggVerifier::from_pinned_catalog(prover.verifier_setup.clone())
+                .expect("AkitaAggVerifier");
             let (bundle1, status1, pubs1, digests1) = prover
                 .prove_clients_cuda(&stage_a_ctx, &pp, &matrices, &raw1, &dummy_proof)
                 .expect("prove_clients_cuda B1");
             assert_eq!(status1.replaced_count(), 0);
             verifier_a
                 .verify(&pp, &matrices, &pubs1, &digests1, &bundle1.public_inputs, &bundle1.proof)
-                .expect("StageAVerifier must verify CUDA B1");
+                .expect("AkitaAggVerifier must verify CUDA B1");
             let b1 = Batch {
                 bundle: bundle1,
                 pubs: pubs1,
@@ -204,14 +204,14 @@ mod gpu_e2e {
             assert_eq!(status2.replaced_count(), 0);
             verifier_a
                 .verify(&pp, &matrices, &pubs2, &digests2, &bundle2.public_inputs, &bundle2.proof)
-                .expect("StageAVerifier must verify CUDA B2");
+                .expect("AkitaAggVerifier must verify CUDA B2");
             let b2 = Batch {
                 bundle: bundle2,
                 pubs: pubs2,
                 digests: digests2,
             };
 
-            let shape = StageBCompiledShape::compile_from_catalog(
+            let shape = FlockLnpsCompiledShape::compile_from_catalog(
                 &tables,
                 &pp,
                 &matrices,
@@ -219,10 +219,10 @@ mod gpu_e2e {
                 n,
             );
             // Fails hard if ANY live non-Blake3 table is not ProgramTape::Compact!
-            let mut session = StageBGpuSession::from_shape(&tables, &shape)
-                .expect("StageBGpuSession::from_shape (zero silent fallback)");
+            let mut session = FlockLnpsGpuSession::from_shape(&tables, &shape)
+                .expect("FlockLnpsGpuSession::from_shape (zero silent fallback)");
             let st1 = make_st(&prover, &pp, &matrices, &b1);
-            let wit1 = build_stage_b_witness_only(&st1, BuildMode::Honest);
+            let wit1 = build_flock_lnps_witness_only(&st1, BuildMode::Honest);
             assert_eq!(wit1.violations, 0);
             let (b1_proof, b1_gpu_timing) = session
                 .prove_trace(&tables, &wit1)
@@ -260,7 +260,7 @@ mod gpu_e2e {
             gt.prove_ns as f64 / 1e6,
             gt.peak_vram_bytes as f64 / (1024.0 * 1024.0),
         );
-        let (_, vt) = verify_stage_b(&fx.tables, &st, &fx.b1_proof)
+        let (_, vt) = verify_flock_lnps(&fx.tables, &st, &fx.b1_proof)
             .expect("honest GPU Stage-B proof must verify");
         verify_with_shape(&fx.tables, &fx.shape, &st, &fx.b1_proof)
             .expect("honest GPU Stage-B verify_with_shape must verify");
@@ -299,7 +299,7 @@ mod gpu_e2e {
         };
         let st2 = make_st(&fx.prover, &fx.pp, &fx.matrices, &b2_batch);
 
-        let wit2 = build_stage_b_witness_only(&st2, BuildMode::Honest);
+        let wit2 = build_flock_lnps_witness_only(&st2, BuildMode::Honest);
         let (p2, gt2) = {
             let mut sess = fx.session.lock().unwrap_or_else(|e| e.into_inner());
             sess.prove_trace(&fx.tables, &wit2).expect("GPU prove B2")
@@ -331,8 +331,8 @@ mod gpu_e2e {
         // 2. Forged 3-wave Poseidon2-GKR byte
         let mut bad_p2 = fx.b1.bundle.proof.clone();
         bad_p2.embedded_transcript[0] ^= 1;
-        let tr_p2 = build_stage_b_witness_only(
-            &StageBStatement { stage_a_proof: &bad_p2, ..st1 },
+        let tr_p2 = build_flock_lnps_witness_only(
+            &FlockLnpsStatement { stage_a_proof: &bad_p2, ..st1 },
             BuildMode::Lenient,
         );
         assert!(tr_p2.violations > 0);
@@ -346,8 +346,8 @@ mod gpu_e2e {
         let mut bad_stmt = fx.b1.bundle.proof.clone();
         let mid_pos = bad_stmt.statement_proof_bytes / 2;
         bad_stmt.embedded_transcript[mid_pos] ^= 1;
-        let tr_stmt = build_stage_b_witness_only(
-            &StageBStatement { stage_a_proof: &bad_stmt, ..st1 },
+        let tr_stmt = build_flock_lnps_witness_only(
+            &FlockLnpsStatement { stage_a_proof: &bad_stmt, ..st1 },
             BuildMode::Lenient,
         );
         assert!(tr_stmt.violations > 0);
@@ -361,8 +361,8 @@ mod gpu_e2e {
         let mut bad_pcs = fx.b1.bundle.proof.clone();
         let pcs_pos = bad_pcs.statement_proof_bytes + 32;
         bad_pcs.embedded_transcript[pcs_pos] ^= 1;
-        let tr_pcs = build_stage_b_witness_only(
-            &StageBStatement { stage_a_proof: &bad_pcs, ..st1 },
+        let tr_pcs = build_flock_lnps_witness_only(
+            &FlockLnpsStatement { stage_a_proof: &bad_pcs, ..st1 },
             BuildMode::Lenient,
         );
         assert!(tr_pcs.violations > 0);
@@ -379,7 +379,7 @@ mod gpu_e2e {
             verify_with_shape(
                 &fx.tables,
                 &fx.shape,
-                &StageBStatement { pubs: &bad_pubs, ..st1 },
+                &FlockLnpsStatement { pubs: &bad_pubs, ..st1 },
                 &fx.b1_proof,
             )
             .is_err()

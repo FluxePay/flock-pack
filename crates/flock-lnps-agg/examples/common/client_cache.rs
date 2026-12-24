@@ -20,7 +20,7 @@
 //! ```
 #![allow(dead_code)]
 
-use pq_wire::{ClientPqProof, DUMMY_NOOP_PUB, PublicInputs};
+use lnps_wire::{ClientPqProof, DUMMY_NOOP_PUB, PublicInputs};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};

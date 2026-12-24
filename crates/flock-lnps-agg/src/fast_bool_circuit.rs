@@ -1,5 +1,5 @@
 //! In-circuit `FastBool` degree-2 Booleanity + linear batch verifier (`Sampler::Blake3`, `160` outputs)
-//! matching `fluxe_batch_statement::fast_bool::verify_fast_bool` and `fluxe-bit-test` bit-for-bit.
+//! matching `lnps_batch_statement::fast_bool::verify_fast_bool` and `akita-bit-test` bit-for-bit.
 //!
 //! Uses:
 //! - [`TableKind::Blake3`] (native `Blake3Gpu` on CUDA!) for the `Sampler::Blake3` projection XOF stream
@@ -7,7 +7,7 @@
 //!   signed ternary contractions over `Fp64`
 //! - Exact wraparound-free running squared-norm cap enforcement (`sum_{k=0}^{39} w_{40*g+k}^2 <= cap`).
 
-use fluxe_bit_test::engine::{GROUPS, OUTPUTS, Parameters, SAMPLER};
+use akita_bit_test::engine::{GROUPS, OUTPUTS, Parameters, SAMPLER};
 use flock_field::F128;
 use flock_hash::blake3_compress;
 use flock_prover::r1cs_hashes::blake3 as hash;
@@ -64,10 +64,10 @@ fn blake3_iv_wires(tb: &mut TraceBuilder<'_>) -> [WireId; 2] {
     [iv_0, iv_1]
 }
 
-/// Prepares the BLAKE3 root chaining value and final 22-byte message block for one `fluxe-bit-test`
+/// Prepares the BLAKE3 root chaining value and final 22-byte message block for one `akita-bit-test`
 /// `Sampler::Blake3` core domain (`150` bytes total = 2 full blocks + 22-byte root block).
 ///
-/// Matches `fluxe_bit_test::packed_projection::core_domain` + `ExpansionKey::Blake3` bit-for-bit.
+/// Matches `akita_bit_test::packed_projection::core_domain` + `ExpansionKey::Blake3` bit-for-bit.
 fn prepare_blake3_core_xof(
     tb: &mut TraceBuilder<'_>,
     params: &Parameters,
@@ -187,7 +187,7 @@ pub(crate) fn unpack_4_channel_ext2s(
 }
 
 /// Evaluates `w(point_msb) = (T^T lambda)~(point_msb)` in-circuit directly from `(params, seed_f128)`
-/// matching `fluxe_bit_test::engine::projection_weight_seeded` (`Sampler::Blake3`) bit-for-bit!
+/// matching `akita_bit_test::engine::projection_weight_seeded` (`Sampler::Blake3`) bit-for-bit!
 pub(crate) fn projection_weight_blake3_circuit(
     tb: &mut TraceBuilder<'_>,
     params: &Parameters,
@@ -598,7 +598,7 @@ pub(crate) fn projection_weight_blake3_circuit(
     unreachable!("FastBool levels are non-empty")
 }
 
-/// Complete in-circuit verifier matching `fluxe_batch_statement::fast_bool::verify_fast_bool`
+/// Complete in-circuit verifier matching `lnps_batch_statement::fast_bool::verify_fast_bool`
 /// (`Sampler::Blake3`, `160` outputs, `balanced160`, exact word/group norm caps).
 pub(crate) fn verify_fast_bool_circuit<F>(
     tb: &mut TraceBuilder<'_>,
@@ -780,18 +780,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{PreparedStageB, debug_check_wiring_values, prove_cpu, verify_cpu};
+    use crate::backend::{PreparedFlockLnps, debug_check_wiring_values, prove_cpu, verify_cpu};
     use crate::circuit::{BuildMode, PqTables};
     use crate::tables::Fp64Ext2;
     use crate::sponge_circuit::eval_eq_circuit;
     use crate::tables::WeightCrtTable;
-    use fluxe_batch_statement::config::{FluxeBaseField, FluxeExtField};
-    use fluxe_batch_statement::fast_bool::{DenseLinearBatch, prove_fast_bool, verify_fast_bool};
-    use fluxe_batch_statement::field::{eq_eval, eq_eval_table};
-    use fluxe_batch_statement::negbit::PackedBitTable;
+    use lnps_batch_statement::config::{AggBaseField, AggExtField};
+    use lnps_batch_statement::fast_bool::{DenseLinearBatch, prove_fast_bool, verify_fast_bool};
+    use lnps_batch_statement::field::{eq_eval, eq_eval_table};
+    use lnps_batch_statement::negbit::PackedBitTable;
     use jolt_field::{Ring, Zero};
 
-    fn jolt_to_ext2(v: FluxeExtField) -> Fp64Ext2 {
+    fn jolt_to_ext2(v: AggExtField) -> Fp64Ext2 {
         Fp64Ext2::new(v.c0().to_canonical_u64(), v.c1().to_canonical_u64())
     }
 
@@ -808,23 +808,23 @@ mod tests {
                 g.set_bit(i, true);
             }
         }
-        let q: Vec<FluxeExtField> = (0..g_nv)
+        let q: Vec<AggExtField> = (0..g_nv)
             .map(|k| {
-                FluxeExtField::new(
-                    FluxeBaseField::from_u64(k as u64 + 7),
-                    FluxeBaseField::from_u64(k as u64 + 19),
+                AggExtField::new(
+                    AggBaseField::from_u64(k as u64 + 7),
+                    AggBaseField::from_u64(k as u64 + 19),
                 )
             })
             .collect();
         let weights = eq_eval_table(&q);
-        let mut target = FluxeExtField::zero();
+        let mut target = AggExtField::zero();
         for i in 0..(1 << g_nv) {
             if g.get_bit(i) {
                 target += weights[i];
             }
         }
 
-        let session = b"FLUXE-FASTBOOL-CIRCUIT-TEST";
+        let session = b"FLOCK-FASTBOOL-CIRCUIT-TEST";
         let mut p_chan = akita_transcript::new_prover_channel(session);
         let p_open = prove_fast_bool(
             &g,
@@ -873,7 +873,7 @@ mod tests {
         // 1. Honest proof: wiring check + full Flock CPU prove + verify!
         let honest = build(&proof_bytes, BuildMode::Honest);
         assert_eq!(honest.violations, 0);
-        let prepared = PreparedStageB::compile(&tables, honest);
+        let prepared = PreparedFlockLnps::compile(&tables, honest);
         eprintln!(
             "[FastBool Sampler::Blake3 g_nv={g_nv}] dense_words={} ({:.2}M) dense_m={} blake3={} ternary64={}",
             prepared.geometry.dense_words,
@@ -892,7 +892,7 @@ mod tests {
         bad_bytes[640] ^= 1;
         let bad_trace = build(&bad_bytes, BuildMode::Lenient);
         assert!(bad_trace.violations > 0, "forged FastBool round must violate circuit");
-        let bad_prep = PreparedStageB::compile(&tables, bad_trace);
+        let bad_prep = PreparedFlockLnps::compile(&tables, bad_trace);
         let (bad_bundle, _) = prove_cpu(&tables, &bad_prep);
         assert!(
             verify_cpu(&tables, &prepared, &bad_bundle).is_err(),

@@ -4,10 +4,10 @@
 //! Probes at `N = 64` with real Stage-A / Stage-B proofs:
 //! 1. Full `N = 64` Stage-B proof tamper & replay rejection (serialized Ligerito / merged proof
 //!    byte-flips, commitment cap/params tamper, binding tamper, cross-batch replay).
-//! 2. Mutated `StageBStatement` public fields (`d_pub`, `n_slots`, `protocol_version`, `pubs`,
+//! 2. Mutated `FlockLnpsStatement` public fields (`d_pub`, `n_slots`, `protocol_version`, `pubs`,
 //!    `digests`, `matrix_seed`, `commit_g_bytes`, `commit_v_bytes`, `sponge_pub_bindings`, `digests_check`,
 //!    and `nv_g`/`nv_v` binding probe) -> verifier rejects cleanly with zero panics.
-//! 3. Wire version-tag mutation rejection on `StageAPublicInputs::from_bytes`.
+//! 3. Wire version-tag mutation rejection on `AkitaAggPublicInputs::from_bytes`.
 //! 4. Missing `cuda` / `gpu` feature fail-hard verification (no silent CPU fallback).
 
 use akita_types::AkitaVerifierSetup;
@@ -16,43 +16,43 @@ use flock_core::pcs::Commitment;
 use flock_core::proof::R1csProofCircuitMerged;
 use flock_core::verifier::FlockVerifyError;
 use flock_field::F128;
-use flock_pq_agg::backend::{
-    StageBCompiledShape, StageBProofBundle, StageBVerifyError, prove_cpu_with_shape,
-    verify_stage_b, verify_with_shape,
+use flock_lnps_agg::backend::{
+    FlockLnpsCompiledShape, FlockLnpsProofBundle, FlockLnpsVerifyError, prove_cpu_with_shape,
+    verify_flock_lnps, verify_with_shape,
 };
-use flock_pq_agg::circuit::{
-    BuildMode, PqTables, StageBStatement, build_stage_b_trace, build_stage_b_witness_only,
+use flock_lnps_agg::circuit::{
+    BuildMode, PqTables, FlockLnpsStatement, build_flock_lnps_trace, build_flock_lnps_witness_only,
 };
-use fluxe_batch_statement::config::FluxeBaseField;
-use fluxe_batch_statement::layout::{PROTOCOL_VERSION, PublicMatrices, batch_nv_gv};
-use fluxe_batch_statement::statement::{ClientSlotWitness, PackedBatchWitness};
-use fluxe_stage_a_prover::{
-    StageABundle, StageAError, StageAPublicInputs, StageAProver, StageAVerifier,
+use lnps_batch_statement::config::AggBaseField;
+use lnps_batch_statement::layout::{PROTOCOL_VERSION, PublicMatrices, batch_nv_gv};
+use lnps_batch_statement::statement::{ClientSlotWitness, PackedBatchWitness};
+use lnps_akita_agg::{
+    AkitaAggBundle, AggError, AkitaAggPublicInputs, AkitaAggProver, AkitaAggVerifier,
 };
-use pq_lnps_zk::{ClientPublicParams, prove_client_proof, verify_client_proof_extract};
-use pq_ring::Fp64;
-use pq_spend_circuit::{MerklePath, NoteWitness, SpendPublicDigests, SpendWitness};
-use pq_wire::{DUMMY_NOOP_PUB, PublicInputs};
+use lnps_zk::{ClientPublicParams, prove_client_proof, verify_client_proof_extract};
+use lnps_ring::Fp64;
+use lnps_spend_circuit::{MerklePath, NoteWitness, SpendPublicDigests, SpendWitness};
+use lnps_wire::{DUMMY_NOOP_PUB, PublicInputs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 struct Batch {
-    bundle: StageABundle,
+    bundle: AkitaAggBundle,
     pubs: Vec<PublicInputs>,
     digests: Vec<SpendPublicDigests>,
 }
 
-/// Memory-lean shared `N = 64` fixture (`StageAProver` is dropped right after Stage-A proving
+/// Memory-lean shared `N = 64` fixture (`AkitaAggProver` is dropped right after Stage-A proving
 /// so peak RSS stays bounded well below host limits).
 struct SharedFixture {
     tables: PqTables,
-    verifier_setup: AkitaVerifierSetup<FluxeBaseField>,
+    verifier_setup: AkitaVerifierSetup<AggBaseField>,
     pp: ClientPublicParams,
     matrices: PublicMatrices,
     b1: Batch,
     b2: Batch,
-    shape: StageBCompiledShape,
-    b1_proof: StageBProofBundle,
+    shape: FlockLnpsCompiledShape,
+    b1_proof: FlockLnpsProofBundle,
 }
 
 fn sample_real_spend(pp: &ClientPublicParams) -> (PublicInputs, SpendWitness) {
@@ -124,12 +124,12 @@ fn sample_real_spend(pp: &ClientPublicParams) -> (PublicInputs, SpendWitness) {
 }
 
 fn make_st<'a>(
-    verifier_setup: &'a AkitaVerifierSetup<FluxeBaseField>,
+    verifier_setup: &'a AkitaVerifierSetup<AggBaseField>,
     pp: &'a ClientPublicParams,
     matrices: &'a PublicMatrices,
     b: &'a Batch,
-) -> StageBStatement<'a> {
-    StageBStatement {
+) -> FlockLnpsStatement<'a> {
+    FlockLnpsStatement {
         pp,
         matrices,
         verifier_setup,
@@ -146,8 +146,8 @@ fn shared_fixture() -> &'static SharedFixture {
         let n = 64usize;
         let tables = PqTables::new();
         let (nv_g, _) = batch_nv_gv(n).unwrap();
-        let prover = StageAProver::from_pinned_catalog(nv_g)
-            .expect("StageAProver::from_pinned_catalog");
+        let prover = AkitaAggProver::from_pinned_catalog(nv_g)
+            .expect("AkitaAggProver::from_pinned_catalog");
         let verifier_setup = prover.verifier_setup.clone();
         let pp = ClientPublicParams::from_seed([0x42u8; 32]);
         let matrices = PublicMatrices::from_client_pp(&pp);
@@ -219,12 +219,12 @@ fn shared_fixture() -> &'static SharedFixture {
 
         let st1 = make_st(&verifier_setup, &pp, &matrices, &b1);
         let shape = {
-            let tr = build_stage_b_trace(&st1, BuildMode::Honest);
+            let tr = build_flock_lnps_trace(&st1, BuildMode::Honest);
             assert_eq!(tr.violations, 0);
-            StageBCompiledShape::compile(&tables, tr)
+            FlockLnpsCompiledShape::compile(&tables, tr)
         };
         let b1_proof = {
-            let wit = build_stage_b_witness_only(&st1, BuildMode::Honest);
+            let wit = build_flock_lnps_witness_only(&st1, BuildMode::Honest);
             assert_eq!(wit.violations, 0);
             let (p, _) = prove_cpu_with_shape(&tables, &shape, &wit);
             p
@@ -253,9 +253,9 @@ fn canonical_bincode_options() -> impl Options {
 fn assert_verify_rejects_no_panic(
     label: &str,
     tables: &PqTables,
-    shape: &StageBCompiledShape,
-    st: &StageBStatement<'_>,
-    bundle: &StageBProofBundle,
+    shape: &FlockLnpsCompiledShape,
+    st: &FlockLnpsStatement<'_>,
+    bundle: &FlockLnpsProofBundle,
     also_full_rebuild: bool,
 ) {
     let r_shape = catch_unwind(AssertUnwindSafe(|| {
@@ -267,14 +267,14 @@ fn assert_verify_rejects_no_panic(
         Err(p) => panic!("[{label}] verify_with_shape PANICKED instead of returning Err: {p:?}"),
     }
     if also_full_rebuild {
-        let r_full = catch_unwind(AssertUnwindSafe(|| verify_stage_b(tables, st, bundle)));
+        let r_full = catch_unwind(AssertUnwindSafe(|| verify_flock_lnps(tables, st, bundle)));
         match r_full {
             Ok(Err(_)) => {}
             Ok(Ok(_)) => {
-                panic!("[{label}] verify_stage_b unexpectedly ACCEPTED tampered input!")
+                panic!("[{label}] verify_flock_lnps unexpectedly ACCEPTED tampered input!")
             }
             Err(p) => {
-                panic!("[{label}] verify_stage_b PANICKED instead of returning Err: {p:?}")
+                panic!("[{label}] verify_flock_lnps PANICKED instead of returning Err: {p:?}")
             }
         }
     }
@@ -288,7 +288,7 @@ fn test_stage_b_proof_byte_tamper_and_replay_rejection_n64() {
 
     verify_with_shape(&fx.tables, &fx.shape, &st1, &fx.b1_proof)
         .expect("honest b1 must verify");
-    verify_stage_b(&fx.tables, &st1, &fx.b1_proof)
+    verify_flock_lnps(&fx.tables, &st1, &fx.b1_proof)
         .expect("honest b1 full verify must verify");
 
     // 1. Canonical bincode roundtrip of (R1csProofCircuitMerged, Commitment) + byte-flip sweep
@@ -299,7 +299,7 @@ fn test_stage_b_proof_byte_tamper_and_replay_rejection_n64() {
     let (rt_proof, rt_commit): (R1csProofCircuitMerged, Commitment) = canonical_bincode_options()
         .deserialize(&serialized)
         .expect("canonical bincode roundtrip");
-    let rt_bundle = StageBProofBundle {
+    let rt_bundle = FlockLnpsProofBundle {
         proof: rt_proof,
         commitment: rt_commit,
         claims: fx.b1_proof.claims.clone(),
@@ -326,7 +326,7 @@ fn test_stage_b_proof_byte_tamper_and_replay_rejection_n64() {
                 deser_rejected += 1;
             }
             Ok(Ok((bad_proof, bad_commit))) => {
-                let bad_bundle = StageBProofBundle {
+                let bad_bundle = FlockLnpsProofBundle {
                     proof: bad_proof,
                     commitment: bad_commit,
                     claims: fx.b1_proof.claims.clone(),
@@ -366,7 +366,7 @@ fn test_stage_b_proof_byte_tamper_and_replay_rejection_n64() {
         let mut bad_lig_bytes = lig_bytes.clone();
         bad_lig_bytes[pos] ^= 0x80;
         if let Ok(bad_lig) = canonical_bincode_options().deserialize(&bad_lig_bytes) {
-            let mut bad_bundle = StageBProofBundle {
+            let mut bad_bundle = FlockLnpsProofBundle {
                 proof: fx.b1_proof.proof.clone(),
                 commitment: fx.b1_proof.commitment.clone(),
                 claims: fx.b1_proof.claims.clone(),
@@ -392,7 +392,7 @@ fn test_stage_b_proof_byte_tamper_and_replay_rejection_n64() {
     );
 
     // 3. Structured proof & commitment mutations (all must reject cleanly, zero panic).
-    let clone_b1 = || StageBProofBundle {
+    let clone_b1 = || FlockLnpsProofBundle {
         proof: fx.b1_proof.proof.clone(),
         commitment: fx.b1_proof.commitment.clone(),
         claims: fx.b1_proof.claims.clone(),
@@ -407,7 +407,7 @@ fn test_stage_b_proof_byte_tamper_and_replay_rejection_n64() {
     let err = verify_with_shape(&fx.tables, &fx.shape, &st1, &no_bool).unwrap_err();
     assert!(matches!(
         err,
-        StageBVerifyError::Flock(FlockVerifyError::ClassMismatch)
+        FlockLnpsVerifyError::Flock(FlockVerifyError::ClassMismatch)
     ));
 
     // (b) Commitment cap byte flip
@@ -491,7 +491,7 @@ fn test_stage_b_proof_byte_tamper_and_replay_rejection_n64() {
         false,
     );
 
-    // 4. Cross-batch replay rejection (both `verify_with_shape` and `verify_stage_b`)
+    // 4. Cross-batch replay rejection (both `verify_with_shape` and `verify_flock_lnps`)
     assert_verify_rejects_no_panic(
         "replay_b1_proof_on_b2_stmt",
         &fx.tables,
@@ -514,7 +514,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "mutate_d_pub",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             stage_a_pub: &pub_d,
             ..st1
         },
@@ -531,7 +531,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
             &format!("mutate_protocol_version_{bad_ver}"),
             &fx.tables,
             &fx.shape,
-            &StageBStatement {
+            &FlockLnpsStatement {
                 stage_a_pub: &pub_v,
                 ..st1
             },
@@ -543,8 +543,8 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         let mut wire_bytes = fx.b1.bundle.public_inputs.to_bytes();
         assert_eq!(wire_bytes[0], PROTOCOL_VERSION);
         wire_bytes[0] = bad_ver;
-        match StageAPublicInputs::from_bytes(&wire_bytes) {
-            Err(StageAError::Serialization(_)) => {}
+        match AkitaAggPublicInputs::from_bytes(&wire_bytes) {
+            Err(AggError::Serialization(_)) => {}
             other => panic!("non-canonical version {bad_ver} decoded: {other:?}"),
         }
     }
@@ -557,7 +557,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
             &format!("mutate_n_slots_{bad_n}_mismatch_pubs"),
             &fx.tables,
             &fx.shape,
-            &StageBStatement {
+            &FlockLnpsStatement {
                 stage_a_pub: &pub_n,
                 ..st1
             },
@@ -573,7 +573,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
             &format!("mutate_n_slots_{bad_n}_resized_pubs"),
             &fx.tables,
             &fx.shape,
-            &StageBStatement {
+            &FlockLnpsStatement {
                 stage_a_pub: &pub_n,
                 pubs: &resized_pubs,
                 digests: &resized_digs,
@@ -591,7 +591,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "mutate_stage_a_pub_matrix_seed",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             stage_a_pub: &pub_seed,
             ..st1
         },
@@ -605,7 +605,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "mutate_matrices_seed",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             matrices: &bad_matrices,
             ..st1
         },
@@ -620,7 +620,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "mutate_pubs_0_fee",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             pubs: &pubs_fee,
             ..st1
         },
@@ -634,7 +634,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "mutate_pubs_63_nullifier",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             pubs: &pubs_null,
             ..st1
         },
@@ -648,7 +648,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "swap_pubs_0_1",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             pubs: &pubs_swap,
             ..st1
         },
@@ -663,7 +663,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "mutate_digests_0",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             digests: &bad_digs,
             ..st1
         },
@@ -674,7 +674,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "truncate_digests_63",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             digests: &fx.b1.digests[..63],
             ..st1
         },
@@ -685,7 +685,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "empty_digests",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             digests: &[],
             ..st1
         },
@@ -700,7 +700,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "mutate_commit_g_bytes",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             stage_a_pub: &pub_cg,
             ..st1
         },
@@ -714,7 +714,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         "truncate_commit_v_bytes",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             stage_a_pub: &pub_cv,
             ..st1
         },
@@ -723,7 +723,7 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
     );
 
     // 8. Mutate `sponge_pub_bindings` and `digests_check`
-    let mut bad_sponge_bundle = StageBProofBundle {
+    let mut bad_sponge_bundle = FlockLnpsProofBundle {
         proof: fx.b1_proof.proof.clone(),
         commitment: fx.b1_proof.commitment.clone(),
         claims: fx.b1_proof.claims.clone(),
@@ -749,12 +749,12 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
 
     let mut pub_dc = fx.b1.bundle.public_inputs.clone();
     pub_dc.digests_check.v_dig_claim +=
-        <fluxe_batch_statement::config::FluxeExtField as jolt_field::One>::one();
+        <lnps_batch_statement::config::AggExtField as jolt_field::One>::one();
     assert_verify_rejects_no_panic(
         "mutate_digests_check_v_dig_claim",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             stage_a_pub: &pub_dc,
             ..st1
         },
@@ -762,11 +762,11 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
         false,
     );
 
-    // 9. Mutate `nv_g` and `nv_v` on `StageAPublicInputs`:
-    //    Both `StageAVerifier` and Stage-B (`verify_with_shape` & `verify_stage_b`)
+    // 9. Mutate `nv_g` and `nv_v` on `AkitaAggPublicInputs`:
+    //    Both `AkitaAggVerifier` and Stage-B (`verify_with_shape` & `verify_flock_lnps`)
     //    must reject `(nv_g, nv_v)` mismatches against `batch_nv_gv(n_slots)`.
-    let verifier_a = StageAVerifier::from_pinned_catalog(fx.verifier_setup.clone())
-        .expect("StageAVerifier");
+    let verifier_a = AkitaAggVerifier::from_pinned_catalog(fx.verifier_setup.clone())
+        .expect("AkitaAggVerifier");
 
     let mut pub_nv_g = fx.b1.bundle.public_inputs.clone();
     pub_nv_g.nv_g ^= 1;
@@ -781,13 +781,13 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
                 &fx.b1.bundle.proof
             )
             .is_err(),
-        "StageAVerifier must reject mutated nv_g"
+        "AkitaAggVerifier must reject mutated nv_g"
     );
     assert_verify_rejects_no_panic(
         "mutate_nv_g",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             stage_a_pub: &pub_nv_g,
             ..st1
         },
@@ -808,13 +808,13 @@ fn test_stage_b_statement_field_mutations_rejected_n64() {
                 &fx.b1.bundle.proof
             )
             .is_err(),
-        "StageAVerifier must reject mutated nv_v"
+        "AkitaAggVerifier must reject mutated nv_v"
     );
     assert_verify_rejects_no_panic(
         "mutate_nv_v",
         &fx.tables,
         &fx.shape,
-        &StageBStatement {
+        &FlockLnpsStatement {
             stage_a_pub: &pub_nv_v,
             ..st1
         },
@@ -834,8 +834,8 @@ fn test_missing_cuda_or_gpu_feature_fail_hard_no_silent_cpu_fallback() {
 
     #[cfg(feature = "gpu")]
     {
-        use flock_pq_agg::circuit::PqTrace;
-        use flock_pq_agg::gpu::StageBGpuSession;
+        use flock_lnps_agg::circuit::PqTrace;
+        use flock_lnps_agg::gpu::FlockLnpsGpuSession;
 
         let fx = shared_fixture();
         let tiny_trace = PqTrace {
@@ -882,11 +882,11 @@ fn test_missing_cuda_or_gpu_feature_fail_hard_no_silent_cpu_fallback() {
             first_violation: None,
             pub_bindings: None,
         };
-        let tiny_shape = StageBCompiledShape::compile(&fx.tables, tiny_trace);
-        let res = StageBGpuSession::from_shape(&fx.tables, &tiny_shape);
+        let tiny_shape = FlockLnpsCompiledShape::compile(&fx.tables, tiny_trace);
+        let res = FlockLnpsGpuSession::from_shape(&fx.tables, &tiny_shape);
         assert!(
             res.is_err(),
-            "StageBGpuSession::from_shape must fail hard on unsupported/non-FastAffine circuit (no silent CPU fallback)"
+            "FlockLnpsGpuSession::from_shape must fail hard on unsupported/non-FastAffine circuit (no silent CPU fallback)"
         );
     }
 

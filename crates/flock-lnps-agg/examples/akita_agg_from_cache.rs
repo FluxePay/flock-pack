@@ -1,24 +1,24 @@
 //! End-to-end validation of the client-proof disk cache with canonical Stage A.
 //!
 //! ```text
-//! cargo run --release -p flock-pq-agg --example stage_a_from_cache -- [N] [--path PATH]
+//! cargo run --release -p flock-lnps-agg --example akita_agg_from_cache -- [N] [--path PATH]
 //! ```
 //!
 //! Loads `cache/client_proofs_n{N}.bin` (see `gen_client_proofs`), builds
-//! `StageAProver::from_pinned_catalog(nv_g)` and runs `unpack_and_sanitize_proofs` ->
-//! `stream_pack_slots_cpu` -> `prove_witness` -> `StageAVerifier::verify`.
+//! `AkitaAggProver::from_pinned_catalog(nv_g)` and runs `unpack_and_sanitize_proofs` ->
+//! `stream_pack_slots_cpu` -> `prove_witness` -> `AkitaAggVerifier::verify`.
 
 #[path = "common/client_cache.rs"]
 mod client_cache;
 
 use client_cache::{default_cache_path, load_client_proofs_with_header};
-use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
-use fluxe_stage_a_prover::{
-    SlotStatus, StageABundle, StageAProver, StageAVerifier, stream_pack_slots_cpu,
+use lnps_batch_statement::layout::{PublicMatrices, batch_nv_gv};
+use lnps_akita_agg::{
+    SlotStatus, AkitaAggBundle, AkitaAggProver, AkitaAggVerifier, stream_pack_slots_cpu,
 };
-use pq_lnps_zk::{ClientPublicParams, prove_client_proof};
-use pq_spend_circuit::SpendWitness;
-use pq_wire::{ClientPqProof, DUMMY_NOOP_PUB, PublicInputs};
+use lnps_zk::{ClientPublicParams, prove_client_proof};
+use lnps_spend_circuit::SpendWitness;
+use lnps_wire::{ClientPqProof, DUMMY_NOOP_PUB, PublicInputs};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -47,7 +47,7 @@ fn check_status(label: &str, status: &SlotStatus, n_real: usize, n_dummy: usize)
     assert_eq!(status.replaced_count(), 0, "some slots were replaced");
 }
 
-fn print_bundle(label: &str, b: &StageABundle) {
+fn print_bundle(label: &str, b: &AkitaAggBundle) {
     println!(
         "[{label}] commit {:.3}s  stmt {:.3}s  pcs {:.3}s  (total {:.3}s); nv_g={} nv_v={} stmt_proof={} B pcs_proof={} B ({:.2} KiB)",
         b.commit_seconds,
@@ -63,7 +63,7 @@ fn print_bundle(label: &str, b: &StageABundle) {
 }
 
 fn run_split(
-    prover: &StageAProver,
+    prover: &AkitaAggProver,
     pp: &ClientPublicParams,
     raw: &[(PublicInputs, ClientPqProof)],
     dummy: &ClientPqProof,
@@ -91,8 +91,8 @@ fn run_split(
         .expect("prove_witness");
     let t_prove = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let verifier = StageAVerifier::from_pinned_catalog(prover.verifier_setup.clone())
-        .expect("StageAVerifier");
+    let verifier = AkitaAggVerifier::from_pinned_catalog(prover.verifier_setup.clone())
+        .expect("AkitaAggVerifier");
     verifier
         .verify(
             pp,
@@ -155,13 +155,13 @@ fn main() {
     );
 
     let t = Instant::now();
-    let prover = StageAProver::from_pinned_catalog(nv_g).expect("StageAProver");
+    let prover = AkitaAggProver::from_pinned_catalog(nv_g).expect("AkitaAggProver");
     println!(
-        "StageAProver::from_pinned_catalog({nv_g}) in {:.2}s",
+        "AkitaAggProver::from_pinned_catalog({nv_g}) in {:.2}s",
         t.elapsed().as_secs_f64()
     );
 
     run_split(&prover, &pp, &raw, &dummy, n_real, n_dummy);
     println!("VmHWM after split: {} MiB", vm_hwm_kib() / 1024);
-    println!("stage_a_from_cache OK (N = {n})");
+    println!("akita_agg_from_cache OK (N = {n})");
 }

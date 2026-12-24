@@ -78,15 +78,15 @@ pub fn ext2_inv_nat(a: Fp64Ext2) -> Fp64Ext2 {
 }
 
 #[inline]
-pub fn pq_to_ext2(v: pq_ring::Fp64Ext2) -> Fp64Ext2 {
+pub fn pq_to_ext2(v: lnps_ring::Fp64Ext2) -> Fp64Ext2 {
     Fp64Ext2::new(v.c0.to_u64(), v.c1.to_u64())
 }
 
 #[inline]
-pub fn ext2_to_pq(v: Fp64Ext2) -> pq_ring::Fp64Ext2 {
-    pq_ring::Fp64Ext2::new(
-        pq_ring::Fp64::from_canonical_u64(v.c0),
-        pq_ring::Fp64::from_canonical_u64(v.c1),
+pub fn ext2_to_pq(v: Fp64Ext2) -> lnps_ring::Fp64Ext2 {
+    lnps_ring::Fp64Ext2::new(
+        lnps_ring::Fp64::from_canonical_u64(v.c0),
+        lnps_ring::Fp64::from_canonical_u64(v.c1),
     )
 }
 
@@ -1386,7 +1386,7 @@ impl KeccakSpongeCircuit {
     pub const RATE_BYTES: usize = 136;
 
     /// Batch-invariant canonical session initializer:
-    /// `session = b"FLUXE-PQ-STAGEA-V3" (18 B) || N (8 B LE) || D_pub (32 B)` (`58 B`).
+    /// `session = b"LNPS-AKITA-AGG-DOM" (18 B) || N (8 B LE) || D_pub (32 B)` (`58 B`).
     /// Binds `d_pub` (`[F128; 2]` public input wires) directly into the sponge without
     /// batch-specific `pub_const`s, handling the exact 2-byte shift (`66 = 64 + 2`).
     pub(crate) fn new_standalone_verifier_with_session(
@@ -1394,7 +1394,7 @@ impl KeccakSpongeCircuit {
         n: usize,
         d_pub: [WireId; 2],
     ) -> Self {
-        const DOMAIN_STAGEA: &[u8; 18] = b"FLUXE-PQ-STAGEA-V3";
+        const DOMAIN_STAGEA: &[u8; 18] = b"LNPS-AKITA-AGG-DOM";
         Self::new_standalone_verifier_with_domain_session(tb, DOMAIN_STAGEA, n, d_pub)
     }
 
@@ -2181,7 +2181,7 @@ impl CachedSetupPages {
 }
 
 /// Evaluates a univariate polynomial given on grid `[0, 1, ..., d-1]` at `x` in `CircuitExt2`
-/// using the exact $O(d)$ barycentric formula from `fluxe_batch_statement::field::eval_univariate_on_grid`.
+/// using the exact $O(d)$ barycentric formula from `lnps_batch_statement::field::eval_univariate_on_grid`.
 #[cfg(test)]
 pub(crate) fn eval_univariate_on_grid_circuit(
     tb: &mut TraceBuilder<'_>,
@@ -2338,7 +2338,7 @@ pub(crate) fn verify_akita_eq_factored_sumcheck_circuit<F: FnMut(usize) -> u32>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{prove_cpu, verify_cpu, PreparedStageB};
+    use crate::backend::{prove_cpu, verify_cpu, PreparedFlockLnps};
     use crate::circuit::PqTables;
 
     #[test]
@@ -2348,7 +2348,7 @@ mod tests {
             new_verifier_channel, public_bytes, CommitmentDigest, ProtocolSiteId,
         };
         use akita_types::{derive_public_matrix_range, AkitaSetupSeed};
-        use fluxe_batch_statement::config::{FluxeBaseField as JF, FluxeExtField as JE};
+        use lnps_batch_statement::config::{AggBaseField as JF, AggExtField as JE};
         use jolt_field::{ExtField, Ring, Zero};
         use jolt_transcript::{ProverTranscript, VerifierTranscript};
 
@@ -2508,7 +2508,7 @@ mod tests {
         CircuitExt2::assert_eq(&mut tb, d2, pd2);
 
         let trace = tb.finish(1, vec![]);
-        let prepared = PreparedStageB::compile(&tables, trace);
+        let prepared = PreparedFlockLnps::compile(&tables, trace);
         crate::backend::debug_check_wiring_values(&tables, &prepared);
         let (bundle, _) = prove_cpu(&tables, &prepared);
         verify_cpu(&tables, &prepared, &bundle).expect("sponge circuit proof must verify!");
@@ -2517,7 +2517,7 @@ mod tests {
     #[test]
     fn test_session_initializer_matches_standalone() {
         use akita_transcript::{ext_challenge, new_prover_channel, ProtocolSiteId};
-        use fluxe_batch_statement::config::FluxeExtField as JE;
+        use lnps_batch_statement::config::AggExtField as JE;
 
         let tables = PqTables::new();
         let mut tb = TraceBuilder::new(&tables.weight_crt);
@@ -2534,7 +2534,7 @@ mod tests {
             )),
         ];
 
-        let session = fluxe_batch_statement::layout::build_session(n, &d_pub_bytes);
+        let session = lnps_batch_statement::layout::build_session(n, &d_pub_bytes);
 
         let mut pch = new_prover_channel(&session);
         let exp_c: JE = ext_challenge(&mut pch, ProtocolSiteId::default()).unwrap();
@@ -2552,7 +2552,7 @@ mod tests {
         CircuitExt2::assert_eq(&mut tb, c_dyn, exp_w);
 
         let trace = tb.finish(1, vec![]);
-        let prepared = PreparedStageB::compile(&tables, trace);
+        let prepared = PreparedFlockLnps::compile(&tables, trace);
         crate::backend::debug_check_wiring_values(&tables, &prepared);
     }
 }

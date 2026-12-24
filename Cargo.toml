@@ -2,7 +2,7 @@
 members = [
     "crates/snarkpack-native",
     "crates/flock-bn254",
-    "crates/flock-pq-agg",
+    "crates/flock-lnps-agg",
     "crates/flock-core",
     "crates/flock-cuda-ffi",
     "crates/flock-field",
@@ -86,7 +86,7 @@ codegen-units = 1
 
 # Fast developer & CI correctness-test profile: keeps -O3 runtime speed on all hot
 # Ligerito / F128 / Keccak / Akita / Jolt kernels while compiling circuit-builder crates
-# (flock-pq-agg) with parallel CGUs + incremental builds (slashing 4m ThinLTO rebuilds).
+# (flock-lnps-agg) with parallel CGUs + incremental builds (slashing 4m ThinLTO rebuilds).
 [profile.fast-test]
 inherits = "release"
 opt-level = 2

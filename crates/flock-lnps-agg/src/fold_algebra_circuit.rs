@@ -1,9 +1,9 @@
 //! Complete In-Circuit `FoldProof` Algebraic Verifier (`4` sumchecks: `SC_FOLD_S64`,
 //! `SC_ALGEBRA_ZERO`, `SC_TRIPLE_DOTS`, `SC_H_LANE`) matching
-//! `fluxe_batch_statement::fold_algebra::verify_fold_algebra` bit-for-bit!
+//! `lnps_batch_statement::fold_algebra::verify_fold_algebra` bit-for-bit!
 
-use fluxe_batch_statement::fold_algebra::REG1_ONE_POS;
-use fluxe_batch_statement::layout::{
+use lnps_batch_statement::fold_algebra::REG1_ONE_POS;
+use lnps_batch_statement::layout::{
     K1_BLOCKS, K2_BLOCKS, MODULE_RANK, RING_DEGREE, SUBRING_DEGREE, V_OFF_BETA1, V_OFF_BETA1_HI,
     V_OFF_BETA1_LO, V_OFF_CONST_EVAL, V_OFF_CONST_REG2, V_OFF_DELTA1, V_OFF_DELTA1_HI,
     V_OFF_DELTA1_LO, V_OFF_DELTA2, V_OFF_DELTA2_HI, V_OFF_DELTA2_LO, V_OFF_EQ1_HI, V_OFF_EQ2_HI,
@@ -315,7 +315,7 @@ fn build_mul3_rows_circuit(tb: &mut TraceBuilder<'_>, lo: &FoldAlgLayout) -> Vec
     ]);
 
     // 2. Region-1 pref[1..17] (16 rows)
-    let m_bin = pq_spend_circuit::layout::NUM_BINARY_VARS;
+    let m_bin = lnps_spend_circuit::layout::NUM_BINARY_VARS;
     for k in 0..16usize {
         let prev = if k == 0 {
             one
@@ -668,7 +668,7 @@ fn build_triple_dot_spec_circuit(
     (terms, lhs_entries)
 }
 
-/// Complete in-circuit verifier matching `fluxe_batch_statement::fold_algebra::verify_fold_algebra`
+/// Complete in-circuit verifier matching `lnps_batch_statement::fold_algebra::verify_fold_algebra`
 /// bit-for-bit!
 pub(crate) fn verify_fold_algebra_circuit(
     tb: &mut TraceBuilder<'_>,

@@ -1,0 +1,54 @@
+[package]
+name = "flock-lnps-agg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Flock outer verifier circuit and typed boolean tables for LNPS-over-Akita batch aggregation"
+
+[features]
+default = []
+gpu = ["flock-cuda-ffi/gpu"]
+cuda-e2e = ["gpu", "lnps-akita-agg/cuda"]
+
+[dependencies]
+flock-core = { path = "../flock-core" }
+flock-field = { workspace = true }
+flock-hash = { workspace = true }
+flock-prover = { path = "../flock-prover" }
+flock-transcript = { workspace = true }
+flock-cuda-ffi = { path = "../flock-cuda-ffi", optional = true }
+bincode.workspace = true
+blake3.workspace = true
+keccak = "0.1.6"
+mimalloc = "0.1"
+num-bigint = "0.4.8"
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Standalone repo dependencies (strictly one-way DAG: lnps-fold <- lnps-akita-agg <- flock-pack)
+lnps-wire = { git = "https://github.com/FluxePay/lnps-fold", branch = "main" }
+lnps-ring = { git = "https://github.com/FluxePay/lnps-fold", branch = "main" }
+lnps-fold = { git = "https://github.com/FluxePay/lnps-fold", branch = "main" }
+lnps-zk = { git = "https://github.com/FluxePay/lnps-fold", branch = "main" }
+lnps-spend-circuit = { git = "https://github.com/FluxePay/lnps-fold", branch = "main" }
+akita-bit-test = { git = "https://github.com/FluxePay/lnps-akita-agg", branch = "main" }
+lnps-batch-statement = { git = "https://github.com/FluxePay/lnps-akita-agg", branch = "main" }
+lnps-akita-agg = { git = "https://github.com/FluxePay/lnps-akita-agg", branch = "main" }
+akita-algebra = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["parallel"] }
+akita-challenges = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["transcript-keccak"] }
+akita-config = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["transcript-keccak"] }
+akita-error = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96" }
+akita-params = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["parallel", "transcript-keccak"] }
+akita-serialization = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96" }
+akita-transcript = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["transcript-keccak", "logging-transcript"] }
+akita-types = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["parallel", "transcript-keccak"] }
+akita-verifier = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["parallel", "transcript-keccak"] }
+jolt-field = { version = "=0.1.0", git = "https://github.com/a16z/jolt", rev = "25d87ba68bde9f4a85ac986f5487b2e7b7db2699", default-features = false, features = ["asm", "solinas", "parallel"] }
+jolt-transcript = { version = "=0.1.0", git = "https://github.com/a16z/jolt", rev = "25d87ba68bde9f4a85ac986f5487b2e7b7db2699", default-features = false }
+spongefish = { version = "0.8.0", default-features = false, features = ["keccak"] }
+
+[dev-dependencies]
+
+[lints]
+workspace = true

@@ -1,5 +1,5 @@
 //! In-circuit 3-wave non-chained `Poseidon2-Q64` (`t = 24, rate = 20, cap = 4`)
-//! Transcript GKR verifier matching `fluxe_batch_statement::fold_sponge::verify_fold_sponge_gkr`
+//! Transcript GKR verifier matching `lnps_batch_statement::fold_sponge::verify_fold_sponge_gkr`
 //! bit-for-bit:
 //! - Wave 2 (Sequential, `128` ckpts, `ckpt_vars = 7`, `80` active perms): binds `V_OFF_P2_CKPT`,
 //!   `SpongePubWordBinding` (`pubs`), squeezed/absorbed `VCell`s, and `SLICE_RHO_BITS`/`SLICE_SEED_C`
@@ -13,18 +13,18 @@
 //! verifier in `< 1 ms` with zero extra Stage-B dense words.
 
 use flock_field::F128;
-use fluxe_batch_statement::config::{FluxeBaseField, FluxeExtField};
-use fluxe_batch_statement::field::eq_eval_table;
-use fluxe_batch_statement::fold_sponge::{
+use lnps_batch_statement::config::{AggBaseField, AggExtField};
+use lnps_batch_statement::field::eq_eval_table;
+use lnps_batch_statement::fold_sponge::{
     FoldSpongeSchedule, L0Source, SeqAbsorbSource, SqueezeTarget,
 };
-use fluxe_batch_statement::layout::{
+use lnps_batch_statement::layout::{
     P2_L0_PERMS, P2_L0_VARS, P2_L1_PERMS, P2_L1_VARS, P2_SEQ_CKPT_VARS, P2_SEQ_CKPTS, RANGE_U0_I,
     RHO_LIMB_COUNT, V_OFF_P2_CKPT, V_OFF_U_DERIVED,
 };
-use fluxe_batch_statement::poseidon2::{POSEIDON2_CAP, POSEIDON2_RATE, POSEIDON2_WIDTH};
+use lnps_batch_statement::poseidon2::{POSEIDON2_CAP, POSEIDON2_RATE, POSEIDON2_WIDTH};
 use jolt_field::{Ring, Zero};
-use pq_wire::PublicInputs;
+use lnps_wire::PublicInputs;
 
 use crate::circuit::{BuildMode, TraceBuilder};
 use crate::poseidon2_gkr_circuit::verify_poseidon2_gkr_weighted_circuit;
@@ -82,27 +82,27 @@ impl SpongePubWordBinding {
         if self.r_slot.len() != log_n {
             return false;
         }
-        let r_jolt: Vec<FluxeExtField> = self
+        let r_jolt: Vec<AggExtField> = self
             .r_slot
             .iter()
             .map(|e| {
-                FluxeExtField::new(FluxeBaseField::from_u64(e.c0), FluxeBaseField::from_u64(e.c1))
+                AggExtField::new(AggBaseField::from_u64(e.c0), AggBaseField::from_u64(e.c1))
             })
             .collect();
         let eq_s = eq_eval_table(&r_jolt);
-        let ww_jolt: [FluxeExtField; 21] = std::array::from_fn(|w| {
-            FluxeExtField::new(
-                FluxeBaseField::from_u64(self.word_weights[w].c0),
-                FluxeBaseField::from_u64(self.word_weights[w].c1),
+        let ww_jolt: [AggExtField; 21] = std::array::from_fn(|w| {
+            AggExtField::new(
+                AggBaseField::from_u64(self.word_weights[w].c0),
+                AggBaseField::from_u64(self.word_weights[w].c1),
             )
         });
-        let mut acc = FluxeExtField::zero();
+        let mut acc = AggExtField::zero();
         for (slot, pub_i) in pubs.iter().enumerate() {
             let words = FoldSpongeSchedule::pub_words(pub_i);
-            let mut local = FluxeExtField::zero();
+            let mut local = AggExtField::zero();
             for w in 0..21 {
-                if ww_jolt[w] != FluxeExtField::zero() {
-                    local += ww_jolt[w] * FluxeExtField::new(words[w], FluxeBaseField::zero());
+                if ww_jolt[w] != AggExtField::zero() {
+                    local += ww_jolt[w] * AggExtField::new(words[w], AggBaseField::zero());
                 }
             }
             acc += eq_s[slot] * local;
@@ -152,7 +152,7 @@ pub(crate) struct FoldSpongeCircuitOutput {
 }
 
 /// Complete in-circuit 3-wave non-chained `Poseidon2-Q64` (`t = 24, rate = 20, cap = 4`)
-/// verifier matching `fluxe_batch_statement::fold_sponge::verify_fold_sponge_gkr` bit-for-bit!
+/// verifier matching `lnps_batch_statement::fold_sponge::verify_fold_sponge_gkr` bit-for-bit!
 ///
 /// When `pubs_opt` is `Some(pubs)`, computes honest `v_pub_eval` for Wave 2;
 /// when `pubs_opt` is `None` (`VerifierShape` mode), uses `0` so the compiled shape is
@@ -375,25 +375,25 @@ pub(crate) fn verify_fold_sponge_gkr_circuit(
 
         let v_pub_val =
             if let (Some(pubs), true) = (pubs_opt, tb.mode != BuildMode::VerifierShape) {
-                let r_jolt: Vec<FluxeExtField> = r_slot_pub
+                let r_jolt: Vec<AggExtField> = r_slot_pub
                     .iter()
                     .map(|e| {
-                        FluxeExtField::new(
-                            FluxeBaseField::from_u64(e.c0),
-                            FluxeBaseField::from_u64(e.c1),
+                        AggExtField::new(
+                            AggBaseField::from_u64(e.c0),
+                            AggBaseField::from_u64(e.c1),
                         )
                     })
                     .collect();
                 let eq_s = eq_eval_table(&r_jolt);
-                let ww_jolt: [FluxeExtField; 21] = std::array::from_fn(|w| {
-                    FluxeExtField::new(
-                        FluxeBaseField::from_u64(ww_pub[w].c0),
-                        FluxeBaseField::from_u64(ww_pub[w].c1),
+                let ww_jolt: [AggExtField; 21] = std::array::from_fn(|w| {
+                    AggExtField::new(
+                        AggBaseField::from_u64(ww_pub[w].c0),
+                        AggBaseField::from_u64(ww_pub[w].c1),
                     )
                 });
-                let active_w: Vec<(usize, FluxeExtField)> = (0..21)
+                let active_w: Vec<(usize, AggExtField)> = (0..21)
                     .filter_map(|w| {
-                        if ww_jolt[w] != FluxeExtField::zero() {
+                        if ww_jolt[w] != AggExtField::zero() {
                             Some((w, ww_jolt[w]))
                         } else {
                             None
@@ -408,20 +408,20 @@ pub(crate) fn verify_fold_sponge_gkr_circuit(
                         .enumerate()
                         .map(|(slot, pub_i)| {
                             let words = FoldSpongeSchedule::pub_words(pub_i);
-                            let mut local = FluxeExtField::zero();
+                            let mut local = AggExtField::zero();
                             for &(w, ww) in &active_w {
-                                local += ww * FluxeExtField::new(words[w], FluxeBaseField::zero());
+                                local += ww * AggExtField::new(words[w], AggBaseField::zero());
                             }
                             eq_s[slot] * local
                         })
-                        .reduce(FluxeExtField::zero, |a, b| a + b)
+                        .reduce(AggExtField::zero, |a, b| a + b)
                 } else {
-                    let mut acc = FluxeExtField::zero();
+                    let mut acc = AggExtField::zero();
                     for (slot, pub_i) in pubs.iter().enumerate() {
                         let words = FoldSpongeSchedule::pub_words(pub_i);
-                        let mut local = FluxeExtField::zero();
+                        let mut local = AggExtField::zero();
                         for &(w, ww) in &active_w {
-                            local += ww * FluxeExtField::new(words[w], FluxeBaseField::zero());
+                            local += ww * AggExtField::new(words[w], AggBaseField::zero());
                         }
                         acc += eq_s[slot] * local;
                     }

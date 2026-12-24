@@ -1,10 +1,10 @@
 //! In-circuit 30-layer `Poseidon2-GKR` verifier (`t = 24, rate = 20, cap = 4, R_F = 8, R_P = 22, x^5`)
-//! matching `fluxe_batch_statement::poseidon2::verify_poseidon2_gkr_weighted` bit-for-bit.
+//! matching `lnps_batch_statement::poseidon2::verify_poseidon2_gkr_weighted` bit-for-bit.
 
 use crate::circuit::TraceBuilder;
 use crate::sponge_circuit::{CircuitExt2, KeccakSpongeCircuit, eval_eq_circuit};
 use crate::tables::{FP64_MODULUS, Fp64Ext2};
-use fluxe_batch_statement::poseidon2::{
+use lnps_batch_statement::poseidon2::{
     POSEIDON2_TOTAL_ROUNDS, POSEIDON2_WIDTH, is_full_round, poseidon2_params,
 };
 
@@ -164,7 +164,7 @@ fn eval_deg6_from_grid_circuit(
 }
 
 /// Complete in-circuit generalized 30-layer `Poseidon2-GKR` (`t = 24, rate = 20, cap = 4`)
-/// verifier matching `fluxe_batch_statement::poseidon2::verify_poseidon2_gkr_weighted` bit-for-bit.
+/// verifier matching `lnps_batch_statement::poseidon2::verify_poseidon2_gkr_weighted` bit-for-bit.
 pub(crate) fn verify_poseidon2_gkr_weighted_circuit<F>(
     tb: &mut TraceBuilder<'_>,
     ks: &mut KeccakSpongeCircuit,
@@ -306,17 +306,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{PreparedStageB, debug_check_wiring_values, prove_cpu, verify_cpu};
+    use crate::backend::{PreparedFlockLnps, debug_check_wiring_values, prove_cpu, verify_cpu};
     use crate::circuit::{BuildMode, PqTables};
     use crate::tables::WeightCrtTable;
-    use fluxe_batch_statement::config::{FluxeBaseField, FluxeExtField};
-    use fluxe_batch_statement::field::{eq_eval, eq_eval_table};
-    use fluxe_batch_statement::poseidon2::{
+    use lnps_batch_statement::config::{AggBaseField, AggExtField};
+    use lnps_batch_statement::field::{eq_eval, eq_eval_table};
+    use lnps_batch_statement::poseidon2::{
         poseidon2_permute, prove_poseidon2_gkr_weighted, verify_poseidon2_gkr_weighted,
     };
     use jolt_field::{Ring, Zero};
 
-    fn jolt_to_ext2(v: FluxeExtField) -> Fp64Ext2 {
+    fn jolt_to_ext2(v: AggExtField) -> Fp64Ext2 {
         Fp64Ext2::new(v.c0().to_canonical_u64(), v.c1().to_canonical_u64())
     }
 
@@ -327,41 +327,41 @@ mod tests {
 
         let log_m = 4usize;
         let m = 1usize << log_m;
-        let inputs: Vec<[FluxeBaseField; POSEIDON2_WIDTH]> = (0..m)
+        let inputs: Vec<[AggBaseField; POSEIDON2_WIDTH]> = (0..m)
             .map(|i| {
                 std::array::from_fn(|l| {
-                    FluxeBaseField::from_u64((i as u64 + 1) * 1009 + (l as u64) * 37 + 13)
+                    AggBaseField::from_u64((i as u64 + 1) * 1009 + (l as u64) * 37 + 13)
                 })
             })
             .collect();
-        let out_point: Vec<FluxeExtField> = (0..log_m)
+        let out_point: Vec<AggExtField> = (0..log_m)
             .map(|k| {
-                FluxeExtField::new(
-                    FluxeBaseField::from_u64(k as u64 + 3),
-                    FluxeBaseField::from_u64(k as u64 + 11),
+                AggExtField::new(
+                    AggBaseField::from_u64(k as u64 + 3),
+                    AggBaseField::from_u64(k as u64 + 11),
                 )
             })
             .collect();
-        let out_weights: [FluxeExtField; POSEIDON2_WIDTH] = std::array::from_fn(|l| {
-            FluxeExtField::new(
-                FluxeBaseField::from_u64(l as u64 + 1),
-                FluxeBaseField::from_u64(l as u64 + 5),
+        let out_weights: [AggExtField; POSEIDON2_WIDTH] = std::array::from_fn(|l| {
+            AggExtField::new(
+                AggBaseField::from_u64(l as u64 + 1),
+                AggBaseField::from_u64(l as u64 + 5),
             )
         });
         let eq_out = eq_eval_table(&out_point);
-        let top_weights: Vec<[FluxeExtField; POSEIDON2_WIDTH]> = eq_out
+        let top_weights: Vec<[AggExtField; POSEIDON2_WIDTH]> = eq_out
             .iter()
             .map(|&e| std::array::from_fn(|l| e * out_weights[l]))
             .collect();
-        let mut out_claim = FluxeExtField::zero();
+        let mut out_claim = AggExtField::zero();
         for (i, &inp) in inputs.iter().enumerate() {
             let st = poseidon2_permute(inp);
             for l in 0..POSEIDON2_WIDTH {
-                out_claim += top_weights[i][l] * FluxeExtField::new(st[l], FluxeBaseField::zero());
+                out_claim += top_weights[i][l] * AggExtField::new(st[l], AggBaseField::zero());
             }
         }
 
-        let session = b"FLUXE-POSEIDON2-GKR-CIRCUIT-TEST";
+        let session = b"FLOCK-POSEIDON2-GKR-CIRCUIT-TEST";
         let mut p_chan = akita_transcript::new_prover_channel(session);
         let p_res =
             prove_poseidon2_gkr_weighted(&mut p_chan, &inputs, &top_weights, out_claim).unwrap();
@@ -415,7 +415,7 @@ mod tests {
 
         let honest = build(&proof_bytes, BuildMode::Honest);
         assert_eq!(honest.violations, 0);
-        let prepared = PreparedStageB::compile(&tables, honest);
+        let prepared = PreparedFlockLnps::compile(&tables, honest);
         debug_check_wiring_values(&tables, &prepared);
         let (bundle, _) = prove_cpu(&tables, &prepared);
         verify_cpu(&tables, &prepared, &bundle)
@@ -425,7 +425,7 @@ mod tests {
         bad_bytes[16] ^= 1;
         let bad_trace = build(&bad_bytes, BuildMode::Lenient);
         assert!(bad_trace.violations > 0, "forged Poseidon2-GKR round must violate circuit");
-        let bad_prep = PreparedStageB::compile(&tables, bad_trace);
+        let bad_prep = PreparedFlockLnps::compile(&tables, bad_trace);
         let (bad_bundle, _) = prove_cpu(&tables, &bad_prep);
         assert!(
             verify_cpu(&tables, &prepared, &bad_bundle).is_err(),

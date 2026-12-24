@@ -1,6 +1,6 @@
 //! In-circuit `SpendCcs` Region-2 (`const_reg2`, `q1_reg2`) + `q2_eval` (`q2_a1`, `q2_p`)
 //! Swap-Summation + Binary Product-Tree GKR verifier matching
-//! `fluxe_batch_statement::ccs_prove::verify_ccs_and_q2_evals` bit-for-bit!
+//! `lnps_batch_statement::ccs_prove::verify_ccs_and_q2_evals` bit-for-bit!
 //!
 //! Uses:
 //! - Factored `eq_lo[0..64] ⊗ eq_hi[0..2048]` (`2,110` Ext2Muls instead of `131,072`!) and
@@ -10,23 +10,23 @@
 //! - Batch-invariant [`CcsFeeBinding`] public input verified natively in `< 0.5 ms` (`0` extra words).
 
 use flock_field::F128;
-use fluxe_batch_statement::ccs_prove::{
+use lnps_batch_statement::ccs_prove::{
     SPEND_CCS_REG2_ROWS, digest_cell_to_reg2_row, reg2_row_to_code,
 };
-use fluxe_batch_statement::config::{FluxeBaseField, FluxeExtField};
-use fluxe_batch_statement::field::eq_eval_table;
-use fluxe_batch_statement::layout::{
+use lnps_batch_statement::config::{AggBaseField, AggExtField};
+use lnps_batch_statement::field::eq_eval_table;
+use lnps_batch_statement::layout::{
     V_OFF_BETA1_HI, V_OFF_BETA1_LO, V_OFF_CONST_REG2, V_OFF_DELTA1_HI, V_OFF_DELTA1_LO,
     V_OFF_DIGESTS, V_OFF_ETA, V_OFF_ETA_SQ, V_OFF_Q1_REG2, V_OFF_Q2_A1, V_OFF_Q2_P,
     V_OFF_R2COL_PT, V_OFF_RCOL_PT, V_OFF_RX_PT,
 };
 use jolt_field::{Ring, Zero};
-use pq_fold::{FoldParams, M1_RINGS, RANK, S64_DIM};
-use pq_ring::{RING_DIM_256, Rq256};
-use pq_spend_circuit::{
+use lnps_fold::{FoldParams, M1_RINGS, RANK, S64_DIM};
+use lnps_ring::{RING_DIM_256, Rq256};
+use lnps_spend_circuit::{
     CircuitParams, HASH_BITS, HASH_FP_ELEMS, MERKLE_DEPTH, NOTE_TOTAL_BITS, PRF_INPUT_BITS, layout,
 };
-use pq_wire::PublicInputs;
+use lnps_wire::PublicInputs;
 
 use crate::circuit::{BuildMode, TraceBuilder};
 use crate::fold_sponge_circuit::{SparseVClaim, alloc_public_ext2, bind_ext2_as_public};
@@ -52,24 +52,24 @@ impl CcsFeeBinding {
         if self.r_i_reg2.len() != log_n {
             return false;
         }
-        let r_jolt: Vec<FluxeExtField> = self
+        let r_jolt: Vec<AggExtField> = self
             .r_i_reg2
             .iter()
             .map(|e| {
-                FluxeExtField::new(FluxeBaseField::from_u64(e.c0), FluxeBaseField::from_u64(e.c1))
+                AggExtField::new(AggBaseField::from_u64(e.c0), AggBaseField::from_u64(e.c1))
             })
             .collect();
         let eq_ri = eq_eval_table(&r_jolt);
-        let eq_fee: [FluxeExtField; 64] = std::array::from_fn(|b| {
-            FluxeExtField::new(
-                FluxeBaseField::from_u64(self.eq_fee_bits[b].c0),
-                FluxeBaseField::from_u64(self.eq_fee_bits[b].c1),
+        let eq_fee: [AggExtField; 64] = std::array::from_fn(|b| {
+            AggExtField::new(
+                AggBaseField::from_u64(self.eq_fee_bits[b].c0),
+                AggBaseField::from_u64(self.eq_fee_bits[b].c1),
             )
         });
-        let mut acc = FluxeExtField::zero();
+        let mut acc = AggExtField::zero();
         for (slot, pub_i) in pubs.iter().enumerate() {
             let mut fee = pub_i.fee;
-            let mut local = FluxeExtField::zero();
+            let mut local = AggExtField::zero();
             while fee != 0 {
                 let b = fee.trailing_zeros() as usize;
                 local += eq_fee[b];
@@ -1259,7 +1259,7 @@ impl CcsOffsets {
 }
 
 /// Complete in-circuit verifier matching
-/// `fluxe_batch_statement::ccs_prove::verify_ccs_and_q2_evals` bit-for-bit!
+/// `lnps_batch_statement::ccs_prove::verify_ccs_and_q2_evals` bit-for-bit!
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_ccs_and_q2_evals_circuit(
     tb: &mut TraceBuilder<'_>,
@@ -1400,7 +1400,7 @@ fn verify_ccs_and_q2_evals_circuit_inner(
         });
 
         // Expose `CcsFeeBinding` (`r_i_reg2`, `eq_x_pub_reg2[994..1058]`, `pub_fee_val`) as
-        // Stage-B public inputs verified natively in `verify_stage_b`!
+        // Stage-B public inputs verified natively in `verify_flock_lnps`!
         let r_i_pub: Vec<Fp64Ext2> = r_i_reg2
             .iter()
             .map(|&x| bind_ext2_as_public(tb, x))
@@ -1410,20 +1410,20 @@ fn verify_ccs_and_q2_evals_circuit_inner(
         let pub_fee_val = if let (Some(pubs), true) =
             (pubs_opt, tb.mode != BuildMode::VerifierShape)
         {
-            let r_jolt: Vec<FluxeExtField> = r_i_pub
+            let r_jolt: Vec<AggExtField> = r_i_pub
                 .iter()
                 .map(|e| {
-                    FluxeExtField::new(
-                        FluxeBaseField::from_u64(e.c0),
-                        FluxeBaseField::from_u64(e.c1),
+                    AggExtField::new(
+                        AggBaseField::from_u64(e.c0),
+                        AggBaseField::from_u64(e.c1),
                     )
                 })
                 .collect();
             let eq_ri = eq_eval_table(&r_jolt);
-            let eq_f: [FluxeExtField; 64] = std::array::from_fn(|b| {
-                FluxeExtField::new(
-                    FluxeBaseField::from_u64(eq_fee_pub[b].c0),
-                    FluxeBaseField::from_u64(eq_fee_pub[b].c1),
+            let eq_f: [AggExtField; 64] = std::array::from_fn(|b| {
+                AggExtField::new(
+                    AggBaseField::from_u64(eq_fee_pub[b].c0),
+                    AggBaseField::from_u64(eq_fee_pub[b].c1),
                 )
             });
             let acc = if pubs.len() >= 1024 {
@@ -1432,7 +1432,7 @@ fn verify_ccs_and_q2_evals_circuit_inner(
                     .enumerate()
                     .map(|(slot, pub_i)| {
                         let mut fee = pub_i.fee;
-                        let mut local = FluxeExtField::zero();
+                        let mut local = AggExtField::zero();
                         while fee != 0 {
                             let b = fee.trailing_zeros() as usize;
                             local += eq_f[b];
@@ -1440,12 +1440,12 @@ fn verify_ccs_and_q2_evals_circuit_inner(
                         }
                         eq_ri[slot] * local
                     })
-                    .reduce(FluxeExtField::zero, |a, b| a + b)
+                    .reduce(AggExtField::zero, |a, b| a + b)
             } else {
-                let mut acc = FluxeExtField::zero();
+                let mut acc = AggExtField::zero();
                 for (slot, pub_i) in pubs.iter().enumerate() {
                     let mut fee = pub_i.fee;
-                    let mut local = FluxeExtField::zero();
+                    let mut local = AggExtField::zero();
                     while fee != 0 {
                         let b = fee.trailing_zeros() as usize;
                         local += eq_f[b];

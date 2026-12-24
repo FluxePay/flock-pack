@@ -1,13 +1,13 @@
 #![cfg(feature = "gpu")]
 //! Stage-B Blackwell (`sm_120`) GPU Prover Module (`flock-cuda-ffi` / `cuda-ghash`).
 //!
-//! Compiles a [`PreparedStageB`] union circuit into a `UnionGpuContext`, registers all
+//! Compiles a [`PreparedFlockLnps`] union circuit into a `UnionGpuContext`, registers all
 //! `ProgramTape::Compact` boolean table `GateProgram`s for direct-to-`d_q` GPU witness
 //! packing (and native `Blake3Gpu` packing for `TableKind::Blake3`, failing hard if any live
 //! table is not GPU-packable), executes the full 5-phase GPU proving pipeline
 //! (`commit -> zerocheck -> lincheck -> wiring Product-GKR -> merged opening + affine Ligerito`),
 //! and deserializes the canonical bincode v1 `(R1csProofCircuitMerged, Commitment)` proof
-//! into a [`StageBProofBundle`] compatible with `verify_stage_b` / `verify_ligerito_union_circuit`.
+//! into a [`FlockLnpsProofBundle`] compatible with `verify_flock_lnps` / `verify_ligerito_union_circuit`.
 
 use std::time::Instant;
 
@@ -32,7 +32,7 @@ use flock_field::F128;
 use rayon::prelude::{IntoParallelRefIterator, ParallelExtend, ParallelIterator};
 
 use crate::{
-    backend::{PreparedStageB, STAGE_B_DOMAIN, StageBProofBundle, pcs_params, program_for_kind},
+    backend::{PreparedFlockLnps, STAGE_B_DOMAIN, FlockLnpsProofBundle, pcs_params, program_for_kind},
     circuit::{PqTables, PqTrace, TableKind},
     gpu_stage::stage_gpu_input_bits,
     tables::{CompactGate, ProgramTape},
@@ -66,7 +66,7 @@ const _: () = {
 
 /// Host + GPU phase timing and VRAM telemetry for a Stage-B GPU proof run.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StageBGpuTiming {
+pub struct FlockLnpsGpuTiming {
     pub ctx_create_ns: u128,
     pub pack_ns: u128,
     pub prove_ns: u128,
@@ -99,7 +99,7 @@ fn csr_from_sparse(m: &SparseBinaryMatrix) -> (Vec<u32>, Vec<u32>) {
 /// GPU witness-pack programs.
 pub(crate) fn build_union_gpu_context(
     tables: &PqTables,
-    prepared: &PreparedStageB,
+    prepared: &PreparedFlockLnps,
     union: &UnionInstance<'_>,
     params: &PcsParams,
 ) -> Result<UnionGpuContext, String> {
@@ -617,7 +617,7 @@ pub(crate) fn build_union_gpu_context_parts(
 /// Reusable Stage-B GPU proving session holding a compiled `UnionGpuContext` and pre-allocated
 /// host staging buffers so repeated per-batch proves incur zero `ctx_create` and zero host
 /// buffer reallocations.
-pub struct StageBGpuSession {
+pub struct FlockLnpsGpuSession {
     ctx: UnionGpuContext,
     order: [TableKind; crate::circuit::NUM_TABLE_KINDS],
     counts: Vec<usize>,
@@ -632,12 +632,12 @@ pub struct StageBGpuSession {
     host_b_bufs: Vec<Vec<F128>>,
 }
 
-impl StageBGpuSession {
-    /// One-time setup from a batch-invariant [`StageBCompiledShape`]: upload circuit wiring,
+impl FlockLnpsGpuSession {
+    /// One-time setup from a batch-invariant [`FlockLnpsCompiledShape`]: upload circuit wiring,
     /// CSR tables, and compact GPU `GateProgram`s to VRAM once per `(N, schedule)`.
     pub fn from_shape(
         tables: &PqTables,
-        shape: &crate::backend::StageBCompiledShape,
+        shape: &crate::backend::FlockLnpsCompiledShape,
     ) -> Result<Self, String> {
         let union = UnionInstance::new(&shape.registry, shape.counts.clone());
         let params = pcs_params(&union);
@@ -673,7 +673,7 @@ impl StageBGpuSession {
     }
 
     /// One-time setup: upload circuit wiring, CSR tables, and compact GPU `GateProgram`s to VRAM.
-    pub fn new(tables: &PqTables, prepared: &PreparedStageB) -> Result<Self, String> {
+    pub fn new(tables: &PqTables, prepared: &PreparedFlockLnps) -> Result<Self, String> {
         let union = UnionInstance::new(&prepared.registry, prepared.counts.clone());
         let params = pcs_params(&union);
         let ctx_t0 = Instant::now();
@@ -708,12 +708,12 @@ impl StageBGpuSession {
         &mut self,
         tables: &PqTables,
         trace: &PqTrace,
-    ) -> Result<(StageBProofBundle, StageBGpuTiming), String> {
+    ) -> Result<(FlockLnpsProofBundle, FlockLnpsGpuTiming), String> {
         let raw_counts = trace.raw_counts();
         for (t_idx, &kind) in self.order.iter().enumerate() {
             if raw_counts[kind as usize] != self.counts[t_idx] {
                 return Err(format!(
-                    "StageBGpuSession row count mismatch for {}: expected {}, got {}",
+                    "FlockLnpsGpuSession row count mismatch for {}: expected {}, got {}",
                     kind.name(),
                     self.counts[t_idx],
                     raw_counts[kind as usize]
@@ -826,7 +826,7 @@ impl StageBGpuSession {
                     modes[t_idx] = FlockGpuPackMode::Gpu;
                 } else {
                     return Err(format!(
-                        "StageBGpuSession::prove_trace: table {} (n_t={n_t}, num_regs={}) is not GPU-packable; silent CPU HostWords fallback is disabled",
+                        "FlockLnpsGpuSession::prove_trace: table {} (n_t={n_t}, num_regs={}) is not GPU-packable; silent CPU HostWords fallback is disabled",
                         kind.name(),
                         prog.num_regs
                     ));
@@ -962,7 +962,7 @@ impl StageBGpuSession {
             .map_err(|e| format!("GPU union prover emitted non-canonical proof encoding: {e}"))?;
         drop(out);
 
-        let bundle = StageBProofBundle {
+        let bundle = FlockLnpsProofBundle {
             proof,
             commitment,
             claims: UnionClassClaims {
@@ -974,7 +974,7 @@ impl StageBGpuSession {
             pub_bindings: trace.pub_bindings.clone(),
         };
 
-        let timing = StageBGpuTiming {
+        let timing = FlockLnpsGpuTiming {
             ctx_create_ns: 0,
             pack_ns,
             prove_ns: prove_t0.elapsed().as_nanos(),
@@ -992,13 +992,13 @@ impl StageBGpuSession {
     }
 }
 
-/// Prove a [`PreparedStageB`] union circuit on the GPU (one-shot convenience wrapper around
-/// [`StageBGpuSession`]).
+/// Prove a [`PreparedFlockLnps`] union circuit on the GPU (one-shot convenience wrapper around
+/// [`FlockLnpsGpuSession`]).
 pub fn prove_gpu(
     tables: &PqTables,
-    prepared: &PreparedStageB,
-) -> Result<(StageBProofBundle, StageBGpuTiming), String> {
-    let mut session = StageBGpuSession::new(tables, prepared)?;
+    prepared: &PreparedFlockLnps,
+) -> Result<(FlockLnpsProofBundle, FlockLnpsGpuTiming), String> {
+    let mut session = FlockLnpsGpuSession::new(tables, prepared)?;
     let ctx_create_ns = session.ctx_create_ns();
     let (bundle, mut timing) = session.prove_trace(tables, &prepared.trace)?;
     timing.ctx_create_ns = ctx_create_ns;

@@ -1,5 +1,5 @@
 use flock_field::F128;
-use flock_pq_agg::tables::{
+use flock_lnps_agg::tables::{
     FP64_MODULUS, Fp64Ext2FoldTable, Fp64ModAddSubTable, Fp64PseudoMersenneMulTable,
     Fp64SlotDotTable, Fp64TailDotTable, GateProgram, GolombStepTable, KeccakF1600Table,
     Pack4x29Table, Plane, ProgramTape, WeightCrtTable, Word64CheckTable, Word64XorTable,
@@ -289,8 +289,8 @@ fn test_fp64_slot_dot_soundness_and_stats() {
     let z = tbl.witness(&wcrt, &w, &w1, &w2, &acc_in, None);
     if !tbl.table.satisfies(&z) {
         for g in 0..tbl.table.gates.len() {
-            let av = flock_pq_agg::tables::BooleanTable::eval(&tbl.table.r1cs.a_0.rows[g], &z);
-            let bv = flock_pq_agg::tables::BooleanTable::eval(&tbl.table.r1cs.b_0.rows[g], &z);
+            let av = flock_lnps_agg::tables::BooleanTable::eval(&tbl.table.r1cs.a_0.rows[g], &z);
+            let bv = flock_lnps_agg::tables::BooleanTable::eval(&tbl.table.r1cs.b_0.rows[g], &z);
             if (av & bv) != z[g] {
                 panic!(
                     "Fp64SlotDot failed at gate {g}/{}: gate={:?} av={av} bv={bv} z[g]={}",

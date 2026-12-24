@@ -3,7 +3,7 @@
 //! and `Terminal` with `EOR`, `GolombStep`, `LastBlockRecovery`, `A_terminal * z`, and `verify_terminal_trace`).
 //!
 //! ZERO stubs or unconstrained replays: every challenge (`alpha`, `tau0`, `tau1`, `Stage1..3`, `FoldChallenge`,
-//! `EOR`, PoW nonces) is derived in-circuit on `KeccakSpongeCircuit` from `StageAProof::embedded_transcript`,
+//! `EOR`, PoW nonces) is derived in-circuit on `KeccakSpongeCircuit` from `AkitaAggProof::embedded_transcript`,
 //! every setup matrix read comes from in-circuit `CachedSetupPages` (`SHAKE256` + `Word64Check < p`),
 //! and every sumcheck + relation + terminal identity is enforced over `TableClass::Boolean` gates.
 
@@ -39,8 +39,8 @@ use akita_types::{
     tensor_opening_split,
 };
 use flock_field::F128;
-use fluxe_batch_statement::config::{
-    FluxeBaseField, FluxeExtField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
+use lnps_batch_statement::config::{
+    AggBaseField, AggExtField, AggFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
 };
 use jolt_field::Ring;
 
@@ -141,7 +141,7 @@ impl<'a, 'b> AkitaCtx<'a, 'b> {
     }
 
     #[inline]
-    pub(crate) fn from_ext(&mut self, v: FluxeExtField) -> CircuitExt2 {
+    pub(crate) fn from_ext(&mut self, v: AggExtField) -> CircuitExt2 {
         CircuitExt2::from_const(
             self.tb,
             crate::tables::Fp64Ext2::new(
@@ -1830,7 +1830,7 @@ fn verify_eor_circuit(
     openings: &[CircuitExt2],
     opening_batch: &OpeningClaimsLayout,
 ) -> EorCircuitOutput {
-    let (split_bits, width) = tensor_opening_split::<FluxeBaseField, FluxeExtField>().unwrap();
+    let (split_bits, width) = tensor_opening_split::<AggBaseField, AggExtField>().unwrap();
     let shape = canonical_extension_opening_reduction_shape(opening_batch, width).unwrap();
     let eor_rounds = shape.sumcheck.len();
     let num_claims = opening_batch.num_total_polynomials();
@@ -2319,7 +2319,7 @@ fn verify_terminal_suffix_circuit(
         d_a,
     );
     let inner_gadget_scalars: Vec<WireId> =
-        gadget_row_scalars::<FluxeBaseField>(num_digits_inner, log_basis_inner)
+        gadget_row_scalars::<AggBaseField>(num_digits_inner, log_basis_inner)
             .into_iter()
             .map(|g| ctx.tb.pub_const(F128::new(g.to_canonical_u64(), 0)))
             .collect();
@@ -2387,9 +2387,9 @@ fn verify_terminal_suffix_circuit(
         })
         .collect();
     let c_last_dense =
-        akita_algebra::CyclotomicRing::<FluxeBaseField, 64>::from_coefficients(
+        akita_algebra::CyclotomicRing::<AggBaseField, 64>::from_coefficients(
             std::array::from_fn(|k| {
-                FluxeBaseField::from_u64(chal_native_polys.last().unwrap()[k])
+                AggBaseField::from_u64(chal_native_polys.last().unwrap()[k])
             }),
         );
     let c_last_inv = c_last_dense.inverse().expect("last challenge unit");
@@ -2403,10 +2403,10 @@ fn verify_terminal_suffix_circuit(
     }
     let e_partial_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
         let neg = if k < 63 { e_unred[64 + k] } else { 0 };
-        FluxeBaseField::from_u64(fp64_sub(e_unred[k], neg))
+        AggBaseField::from_u64(fp64_sub(e_unred[k], neg))
     }));
     let reduced_z_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
-        FluxeBaseField::from_u64(ctx.tb.wires[reduced_z[k].0 as usize].val.lo)
+        AggBaseField::from_u64(ctx.tb.wires[reduced_z[k].0 as usize].val.lo)
     }));
     let e_last_ring = c_last_inv * (reduced_z_ring - e_partial_ring);
     let e_last_native: [u64; 64] =
@@ -2486,11 +2486,11 @@ fn verify_terminal_suffix_circuit(
         }
         let a_z_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
             let neg = if k < 63 { az_unred[64 + k] } else { 0 };
-            FluxeBaseField::from_u64(fp64_sub(az_unred[k], neg))
+            AggBaseField::from_u64(fp64_sub(az_unred[k], neg))
         }));
         let t_part_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
             let neg = if k < 63 { t_unred[64 + k] } else { 0 };
-            FluxeBaseField::from_u64(fp64_sub(t_unred[k], neg))
+            AggBaseField::from_u64(fp64_sub(t_unred[k], neg))
         }));
         let t_last_ring = c_last_inv * (a_z_ring - t_part_ring);
         let t_last_native: [u64; 64] =
@@ -2537,7 +2537,7 @@ fn verify_terminal_suffix_circuit(
     let seed_ext = ctx.ks.challenge_ext2(ctx.tb, 1)[0];
     let mut sz_sponge = KeccakSpongeCircuit::new_standalone_verifier(
         ctx.tb,
-        b"FLUXE-PQ-TERMINAL-AZ-SZ-V1",
+        b"FLOCK-LNPS-TERMINAL-AZ-SZ",
     );
     let seed_w = [seed_ext.c0, seed_ext.c1];
     sz_sponge.absorb_u64_wires(ctx.tb, &seed_w);
@@ -2742,9 +2742,9 @@ struct SuffixCircuitState {
 #[allow(clippy::too_many_arguments)]
 fn verify_fold_level_circuit(
     ctx: &mut AkitaCtx<'_, '_>,
-    setup_exp: &akita_types::AkitaExpandedSetup<FluxeBaseField>,
+    setup_exp: &akita_types::AkitaExpandedSetup<AggBaseField>,
     setup_desc: &AkitaSetupDescriptor,
-    prefix_slots: &SetupPrefixVerifierRegistry<FluxeBaseField>,
+    prefix_slots: &SetupPrefixVerifierRegistry<AggBaseField>,
     lp: &CommittedGroupParams,
     level: u32,
     opening_batch: &OpeningClaimsLayout,
@@ -3078,11 +3078,11 @@ fn verify_fold_level_circuit(
         ctx.add(a, b)
     };
     if s2_output.val(ctx.tb) != expected_s2.val(ctx.tb) {
-        let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> FluxeExtField {
+        let to_fe = |tb: &crate::circuit::TraceBuilder<'_>, c: CircuitExt2| -> AggExtField {
             let v = c.val(tb);
-            FluxeExtField::new(FluxeBaseField::from_u64(v.c0), FluxeBaseField::from_u64(v.c1))
+            AggExtField::new(AggBaseField::from_u64(v.c0), AggBaseField::from_u64(v.c1))
         };
-        let to_fe_vec = |tb: &crate::circuit::TraceBuilder<'_>, v: &[CircuitExt2]| -> Vec<FluxeExtField> {
+        let to_fe_vec = |tb: &crate::circuit::TraceBuilder<'_>, v: &[CircuitExt2]| -> Vec<AggExtField> {
             v.iter().map(|&c| to_fe(tb, c)).collect()
         };
         let mut comp_nat_str = String::new();
@@ -3101,7 +3101,7 @@ fn verify_fold_level_circuit(
                 .unwrap();
             let coeff_bits = rel_addr_geom.relation_coefficient_variable_count();
             let (_, lane_pt) = pt_nat.split_at(coeff_bits);
-            let eq_t1_nat: std::sync::Arc<[FluxeExtField]> = to_fe_vec(ctx.tb, &eq_tau1).into();
+            let eq_t1_nat: std::sync::Arc<[AggExtField]> = to_fe_vec(ctx.tb, &eq_tau1).into();
             let mut group_inputs = Vec::with_capacity(opening_batch.num_groups());
             for g in opening_batch.root_group_order().unwrap() {
                 let g_lp = lp.group_params(opening_batch, g).unwrap();
@@ -3114,9 +3114,9 @@ fn verify_fold_level_circuit(
                     b_row_start: lp.commitment_row_range(opening_batch, g).unwrap().start,
                 });
             }
-            let fg_nat = akita_types::shared_setup_fold_gadget::<FluxeBaseField>(lp, opening_batch, &group_inputs);
+            let fg_nat = akita_types::shared_setup_fold_gadget::<AggBaseField>(lp, opening_batch, &group_inputs);
             let addr_nat = akita_types::PreparedRelationAddress::new(lane_pt).unwrap();
-            let plan_nat = akita_types::SetupContributionPlan::prepare::<FluxeBaseField>(
+            let plan_nat = akita_types::SetupContributionPlan::prepare::<AggBaseField>(
                 lp,
                 opening_batch,
                 2,
@@ -3132,18 +3132,18 @@ fn verify_fold_level_circuit(
             let geom = plan_nat.projection_geometry();
             let bd = geom.base_ring_dim();
             let mut a_pows = Vec::with_capacity(bd);
-            let mut ap = FluxeExtField::new(FluxeBaseField::from_u64(1), FluxeBaseField::from_u64(0));
+            let mut ap = AggExtField::new(AggBaseField::from_u64(1), AggBaseField::from_u64(0));
             for _ in 0..bd {
                 a_pows.push(ap);
                 ap *= alpha_nat;
             }
             let setup_row0 = setup_exp.shared_matrix.as_field_slice();
-            let mut nat_scan = FluxeExtField::new(FluxeBaseField::from_u64(0), FluxeBaseField::from_u64(0));
+            let mut nat_scan = AggExtField::new(AggBaseField::from_u64(0), AggBaseField::from_u64(0));
             for (b, &w) in rw_nat.iter().enumerate() {
-                let mut re = FluxeExtField::new(FluxeBaseField::from_u64(0), FluxeBaseField::from_u64(0));
+                let mut re = AggExtField::new(AggBaseField::from_u64(0), AggBaseField::from_u64(0));
                 for c in 0..bd {
                     let s_val = setup_row0[b * bd + c].to_canonical_u64();
-                    re += a_pows[c] * FluxeExtField::new(FluxeBaseField::from_u64(s_val), FluxeBaseField::from_u64(0));
+                    re += a_pows[c] * AggExtField::new(AggBaseField::from_u64(s_val), AggBaseField::from_u64(0));
                 }
                 nat_scan += w * re;
             }
@@ -3162,8 +3162,8 @@ fn verify_fold_level_circuit(
                     ).unwrap();
                     let pack_ch = akita_types::CoefficientPackingChallenges::new(geom_p, sub_ch).unwrap();
                     let go = akita_types::RingRelationGroupOpening::coefficient_packing(pack_ch);
-                    let f1 = FluxeBaseField::from_u64(1);
-                    let f0 = FluxeBaseField::from_u64(0);
+                    let f1 = AggBaseField::from_u64(1);
+                    let f0 = AggBaseField::from_u64(0);
                     let ring_inst = akita_types::RingRelationInstance::new(
                         vec![go],
                         2,
@@ -3173,7 +3173,7 @@ fn verify_fold_level_circuit(
                         akita_types::RingVec::from_coeffs_with_ring_dim(vec![f0; d_a], d_a).unwrap(),
                         lp.group_role_dims(opening_batch, 0).unwrap(),
                     ).unwrap();
-                    let cw = akita_types::build_compression_relation_weights::<FluxeBaseField, FluxeExtField>(
+                    let cw = akita_types::build_compression_relation_weights::<AggBaseField, AggExtField>(
                         setup_exp,
                         &ring_inst,
                         alpha_nat,
@@ -3186,13 +3186,13 @@ fn verify_fold_level_circuit(
                     let comp_rel = cw.evaluate_at_point(&pt_nat).unwrap();
                     let bin_b_nat = to_fe(ctx.tb, _bin_b);
                     let w_nat = to_fe(ctx.tb, w_eval);
-                    let one_nat = FluxeExtField::new(f1, f0);
+                    let one_nat = AggExtField::new(f1, f0);
                     let cn = w_nat * comp_rel + bin_b_nat * bin_w * w_nat * (w_nat + one_nat);
                     format!(" comp_rel_nat={comp_rel:?} comp_nat={cn:?}")
                 } else {
-                    let f1 = FluxeBaseField::from_u64(1);
-                    let f0 = FluxeBaseField::from_u64(0);
-                    let rcw = akita_types::build_reduced_compression_relation_weights::<FluxeBaseField, FluxeExtField>(
+                    let f1 = AggBaseField::from_u64(1);
+                    let f0 = AggBaseField::from_u64(0);
+                    let rcw = akita_types::build_reduced_compression_relation_weights::<AggBaseField, AggExtField>(
                         alpha_nat,
                         lp,
                         opening_batch,
@@ -3205,7 +3205,7 @@ fn verify_fold_level_circuit(
                     let comp_rel = rcw.evaluate_at_point(setup_exp, &pt_nat).unwrap();
                     let bin_b_nat = to_fe(ctx.tb, _bin_b);
                     let w_nat = to_fe(ctx.tb, w_eval);
-                    let one_nat = FluxeExtField::new(f1, f0);
+                    let one_nat = AggExtField::new(f1, f0);
                     let cn = w_nat * comp_rel + bin_b_nat * bin_w * w_nat * (w_nat + one_nat);
                     let ds_scan = akita_verifier::DirectScan::new(
                         plan_nat,
@@ -3221,7 +3221,7 @@ fn verify_fold_level_circuit(
                 }
             } else { String::new() };
             let w_nat = to_fe(ctx.tb, w_eval);
-            let one_nat = FluxeExtField::new(FluxeBaseField::from_u64(1), FluxeBaseField::from_u64(0));
+            let one_nat = AggExtField::new(AggBaseField::from_u64(1), AggBaseField::from_u64(0));
             let eq_s1_nat = akita_algebra::eq_poly::EqPolynomial::mle(&s1_pt_nat, &pt_nat).unwrap();
             let virt_nat = to_fe(ctx.tb, s1.batching_coeff) * eq_s1_nat * w_nat * (w_nat + one_nat);
             comp_nat_str = format!("bin_w={bin_w:?} nat_scan={nat_scan:?} virt_nat={virt_nat:?}{comp_nat_dbg}");
@@ -3258,7 +3258,7 @@ fn verify_fold_level_circuit(
 
 /// Top-level constrained verifier circuit for 1-group or multi-group `(G, V)` `AkitaVerifier::batched_verify_embedded`
 fn cached_setup_u64s(
-    setup: &akita_types::AkitaVerifierSetup<FluxeBaseField>,
+    setup: &akita_types::AkitaVerifierSetup<AggBaseField>,
 ) -> std::sync::Arc<Vec<u64>> {
     use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
     use std::collections::HashMap;
@@ -3285,25 +3285,25 @@ pub(crate) fn verify_akita_groups_proof_circuit(
     ks: &mut KeccakSpongeCircuit,
     wcrt: &WeightCrtTable,
     setup_seed_wires: &[WireId; 4],
-    setup: &akita_types::AkitaVerifierSetup<FluxeBaseField>,
+    setup: &akita_types::AkitaVerifierSetup<AggBaseField>,
     selection_bytes: &[u8],
     embedded_transcript: &[u8],
     root_groups: &[(&[u8], &[CircuitExt2], CircuitExt2)],
 ) {
     assert!(!root_groups.is_empty(), "Akita verifier requires at least 1 root group");
-    static PINNED_CATALOG: std::sync::OnceLock<TrustedScheduleCatalog<FluxeFp64Config>> =
+    static PINNED_CATALOG: std::sync::OnceLock<TrustedScheduleCatalog<AggFp64Config>> =
         std::sync::OnceLock::new();
     let catalog = PINNED_CATALOG.get_or_init(|| {
-        TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+        TrustedScheduleCatalog::<AggFp64Config>::from_artifact_bytes(
             PINNED_SCHEDULE_ARTIFACT_BYTES,
             ChunkedWitnessCfg::default_non_chunked(),
         )
         .expect("pinned catalog")
     });
-    let committed_groups: Vec<CommittedGroup<FluxeBaseField>> = root_groups
+    let committed_groups: Vec<CommittedGroup<AggBaseField>> = root_groups
         .iter()
         .map(|(bytes, _, _)| {
-            CommittedGroup::<FluxeBaseField>::deserialize_with_mode(
+            CommittedGroup::<AggBaseField>::deserialize_with_mode(
                 &bytes[..],
                 Compress::Yes,
                 Validate::Yes,
@@ -3330,7 +3330,7 @@ pub(crate) fn verify_akita_groups_proof_circuit(
     let resolved = catalog.resolve_selection(selection).unwrap();
     let schedule = resolved.schedule();
     let (grinding_plan, descriptor_bytes) =
-        transcript_instance_descriptor::<FluxeBaseField, FluxeFp64Config>(
+        transcript_instance_descriptor::<AggBaseField, AggFp64Config>(
             setup.expanded().descriptor(),
             &opening_batch,
             selection,
@@ -3425,7 +3425,7 @@ pub(crate) fn verify_akita_groups_proof_circuit(
         0,
         &opening_batch,
         BasisMode::Lagrange,
-        root_lp.output_witness_len::<FluxeBaseField>(&opening_batch, 2).unwrap(),
+        root_lp.output_witness_len::<AggBaseField>(&opening_batch, 2).unwrap(),
         schedule.recursive_folds.first(),
         &schedule.terminal,
         ordered_root_commits,
@@ -3497,7 +3497,7 @@ pub(crate) fn verify_akita_groups_proof_circuit(
                 let mut proto_pts = Vec::with_capacity(group_points.len());
                 let mut g_opens = Vec::with_capacity(group_points.len());
                 let (split_bits, _) =
-                    tensor_opening_split::<FluxeBaseField, FluxeExtField>().unwrap();
+                    tensor_opening_split::<AggBaseField, AggExtField>().unwrap();
                 for (gi, gp) in group_points.iter().enumerate() {
                     let g_lp = lp.group_params(&batch, gi).unwrap();
                     let g_dims = lp.group_role_dims(&batch, gi).unwrap();
@@ -3552,7 +3552,7 @@ pub(crate) fn verify_akita_groups_proof_circuit(
             level,
             &batch,
             state.basis,
-            lp.output_witness_len::<FluxeBaseField>(&batch, 2).unwrap(),
+            lp.output_witness_len::<AggBaseField>(&batch, 2).unwrap(),
             next_params,
             &schedule.terminal,
             ordered_commits,
@@ -3581,13 +3581,13 @@ pub(crate) fn verify_akita_groups_proof_circuit(
 
 #[cfg(test)]
 mod tests {
-    use crate::backend::{PreparedStageB, prove_cpu, verify_cpu};
-    use crate::circuit::{BuildMode, PqTables, StageBStatement, build_stage_b_trace};
-    use fluxe_batch_statement::layout::{PublicMatrices, batch_nv_gv};
-    use fluxe_batch_statement::statement::ClientSlotWitness;
-    use fluxe_stage_a_prover::StageAProver;
-    use pq_lnps_zk::ClientPublicParams;
-    use pq_wire::DUMMY_NOOP_PUB;
+    use crate::backend::{PreparedFlockLnps, prove_cpu, verify_cpu};
+    use crate::circuit::{BuildMode, PqTables, FlockLnpsStatement, build_flock_lnps_trace};
+    use lnps_batch_statement::layout::{PublicMatrices, batch_nv_gv};
+    use lnps_batch_statement::statement::ClientSlotWitness;
+    use lnps_akita_agg::AkitaAggProver;
+    use lnps_zk::ClientPublicParams;
+    use lnps_wire::DUMMY_NOOP_PUB;
 
     #[test]
     fn test_akita_verifier_circuit_real_n64() {
@@ -3595,13 +3595,13 @@ mod tests {
         let (nv_g, _nv_v) = batch_nv_gv(n).unwrap();
         let pp = ClientPublicParams::from_seed([0x17u8; 32]);
         let matrices = PublicMatrices::from_client_pp(&pp);
-        let prover = StageAProver::from_pinned_catalog(nv_g).unwrap();
-        let dummy_wit = pq_spend_circuit::SpendWitness::dummy_noop();
+        let prover = AkitaAggProver::from_pinned_catalog(nv_g).unwrap();
+        let dummy_wit = lnps_spend_circuit::SpendWitness::dummy_noop();
         let dummy_proof =
-            pq_lnps_zk::prove_client_proof(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &[0x66u8; 32])
+            lnps_zk::prove_client_proof(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &[0x66u8; 32])
                 .expect("prove real dummy ClientPqProof");
         let dummy_ext =
-            pq_lnps_zk::verify_client_proof_extract(&pp, &DUMMY_NOOP_PUB, &dummy_proof)
+            lnps_zk::verify_client_proof_extract(&pp, &DUMMY_NOOP_PUB, &dummy_proof)
                 .expect("verify real dummy ClientPqProof");
         let base_slot = ClientSlotWitness::from_verified_extract(
             &pp,
@@ -3614,12 +3614,12 @@ mod tests {
         let slots = vec![base_slot; n];
         let pubs: Vec<_> = slots.iter().map(|s| s.pub_inputs).collect();
         let witness =
-            fluxe_batch_statement::statement::PackedBatchWitness::pack(&pp, slots).unwrap();
+            lnps_batch_statement::statement::PackedBatchWitness::pack(&pp, slots).unwrap();
         let digests = witness.digests();
         let bundle = prover.prove_witness(&pp, &matrices, &witness).unwrap();
 
         let tables = PqTables::new();
-        let st = StageBStatement {
+        let st = FlockLnpsStatement {
             pp: &pp,
             matrices: &matrices,
             verifier_setup: &prover.verifier_setup,
@@ -3628,9 +3628,9 @@ mod tests {
             pubs: &pubs,
             digests: &digests,
         };
-        let trace = build_stage_b_trace(&st, BuildMode::Honest);
+        let trace = build_flock_lnps_trace(&st, BuildMode::Honest);
         assert_eq!(trace.violations, 0);
-        let prepared = PreparedStageB::compile(&tables, trace);
+        let prepared = PreparedFlockLnps::compile(&tables, trace);
         crate::backend::debug_check_wiring_values(&tables, &prepared);
         let (b_proof, _) = prove_cpu(&tables, &prepared);
         verify_cpu(&tables, &prepared, &b_proof)

@@ -29,8 +29,8 @@ use flock_prover::{
 use rayon::prelude::*;
 
 use crate::circuit::{
-    GeometryReport, NUM_TABLE_KINDS, PqTables, PqTrace, StageBStatement, TableKind,
-    try_build_stage_b_verifier_trace, validate_stage_b_metadata,
+    GeometryReport, NUM_TABLE_KINDS, PqTables, PqTrace, FlockLnpsStatement, TableKind,
+    try_build_flock_lnps_verifier_trace, validate_stage_b_metadata,
 };
 use crate::tables::{
     Fp64Ext2FoldTable, Fp64Ext2MulTable, Fp64ModAddSub2Table, Fp64ModAddSubTable, Fp64Mul2Table,
@@ -59,19 +59,19 @@ pub fn pcs_params(union: &UnionInstance<'_>) -> PcsParams {
     }
 }
 
-pub struct StageBProofBundle {
+pub struct FlockLnpsProofBundle {
     pub proof: R1csProofCircuitMerged,
     pub commitment: Commitment,
     pub claims: UnionClassClaims,
     pub public_values: Vec<F128>,
     pub geometry: GeometryReport,
     /// Native Stage-B public bindings (`FoldSponge` `PubWord` waves + `SpendCcs` `fee`),
-    /// verified natively against `pubs` by `verify_with_shape` / `verify_stage_b`.
-    pub pub_bindings: Option<crate::stage_a_verifier::StageBPublicBindings>,
+    /// verified natively against `pubs` by `verify_with_shape` / `verify_flock_lnps`.
+    pub pub_bindings: Option<crate::akita_agg_verifier::FlockLnpsPublicBindings>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct StageBTiming {
+pub struct FlockLnpsTiming {
     pub prepare_ns: u128,
     pub pack_ns: u128,
     pub prove_ns: u128,
@@ -80,7 +80,7 @@ pub struct StageBTiming {
 
 /// Batch-invariant precompiled Stage-B circuit shape (compiled ONCE per `(N, schedule)` and reused
 /// across arbitrary batches for both proving and verification with zero recompilation).
-pub struct StageBCompiledShape {
+pub struct FlockLnpsCompiledShape {
     pub num_slots: usize,
     pub order: [TableKind; NUM_TABLE_KINDS],
     pub registry: Registry,
@@ -92,8 +92,8 @@ pub struct StageBCompiledShape {
     pub geometry: GeometryReport,
 }
 
-impl StageBCompiledShape {
-    pub fn from_prepared(prepared: PreparedStageB) -> Self {
+impl FlockLnpsCompiledShape {
+    pub fn from_prepared(prepared: PreparedFlockLnps) -> Self {
         let pub_input_indices: Vec<usize> = prepared
             .trace
             .fixed_public
@@ -115,20 +115,20 @@ impl StageBCompiledShape {
     }
 
     pub fn compile(tables: &PqTables, trace: PqTrace) -> Self {
-        Self::from_prepared(PreparedStageB::compile(tables, trace))
+        Self::from_prepared(PreparedFlockLnps::compile(tables, trace))
     }
 
     /// Compiles the batch-invariant Stage-B circuit shape directly from the pinned B3
     /// catalog row `(nv_G, nv_V)` without needing a warmup Stage-A proof!
     pub fn compile_from_catalog(
         tables: &PqTables,
-        pp: &pq_lnps_zk::ClientPublicParams,
-        matrices: &fluxe_batch_statement::layout::PublicMatrices,
-        verifier_setup: &akita_types::AkitaVerifierSetup<fluxe_batch_statement::config::FluxeBaseField>,
+        pp: &lnps_zk::ClientPublicParams,
+        matrices: &lnps_batch_statement::layout::PublicMatrices,
+        verifier_setup: &akita_types::AkitaVerifierSetup<lnps_batch_statement::config::AggBaseField>,
         n_slots: usize,
     ) -> Self {
         let trace =
-            crate::circuit::build_stage_b_shape_trace(pp, matrices, verifier_setup, n_slots);
+            crate::circuit::build_flock_lnps_shape_trace(pp, matrices, verifier_setup, n_slots);
         Self::compile(tables, trace)
     }
 
@@ -228,7 +228,7 @@ impl StageBCompiledShape {
         let cached: ShapeCacheOwned = bincode::deserialize_from(reader)
             .map_err(|e| format!("deserialize shape cache {}: {e}", path.display()))?;
         if cached.magic != *b"FLKSHP01" {
-            return Err("invalid StageBCompiledShape cache magic".to_string());
+            return Err("invalid FlockLnpsCompiledShape cache magic".to_string());
         }
         if cached.num_slots != expected_num_slots {
             return Err(format!(
@@ -307,23 +307,23 @@ impl StageBCompiledShape {
     /// Reconstructs the exact Stage-B public-value vector for any batch statement `st`
     /// without rebuilding the circuit or reading `stage_a_proof`, enforcing:
     /// 1. `D_pub == compute_d_pub(pubs)`
-    /// 2. `StageBPublicBindings` (`FoldSponge` `PubWord` wave + `SpendCcs` `fee`)
+    /// 2. `FlockLnpsPublicBindings` (`FoldSponge` `PubWord` wave + `SpendCcs` `fee`)
     /// 3. `BatchDigestsCheck::verify_native(pubs, digests)` (`digests <-> pubs` + MLE)
     pub fn extract_public_values(
         &self,
-        st: &StageBStatement<'_>,
-        bindings: &crate::stage_a_verifier::StageBPublicBindings,
-    ) -> Result<Vec<F128>, StageBVerifyError> {
+        st: &FlockLnpsStatement<'_>,
+        bindings: &crate::akita_agg_verifier::FlockLnpsPublicBindings,
+    ) -> Result<Vec<F128>, FlockLnpsVerifyError> {
         use akita_serialization::{AkitaDeserialize, Compress, Validate};
         use akita_types::CommittedGroup;
-        use fluxe_batch_statement::config::FluxeBaseField;
-        use fluxe_batch_statement::layout::compute_d_pub;
+        use lnps_batch_statement::config::AggBaseField;
+        use lnps_batch_statement::layout::compute_d_pub;
 
         let pa = st.stage_a_pub;
         let (expected_nv_g, expected_nv_v) =
-            validate_stage_b_metadata(st).map_err(StageBVerifyError::MalformedStatement)?;
+            validate_stage_b_metadata(st).map_err(FlockLnpsVerifyError::MalformedStatement)?;
         if pa.n_slots != self.num_slots || st.pubs.len() != self.num_slots {
-            return Err(StageBVerifyError::MalformedStatement(format!(
+            return Err(FlockLnpsVerifyError::MalformedStatement(format!(
                 "statement n_slots {} / pubs.len() {} != shape num_slots {}",
                 pa.n_slots,
                 st.pubs.len(),
@@ -331,20 +331,20 @@ impl StageBCompiledShape {
             )));
         }
         if pa.matrix_seed != st.matrices.matrix_seed || st.matrices.matrix_seed != st.pp.seed_32b {
-            return Err(StageBVerifyError::MalformedStatement(
+            return Err(FlockLnpsVerifyError::MalformedStatement(
                 "Stage-A matrix_seed mismatch".into(),
             ));
         }
         let expected_d_pub = compute_d_pub(st.pubs);
         if expected_d_pub != pa.d_pub {
-            return Err(StageBVerifyError::MalformedStatement(
+            return Err(FlockLnpsVerifyError::MalformedStatement(
                 "Stage-A D_pub mismatch against batch public inputs".into(),
             ));
         }
 
         // 1. Native Stage-B verifier `FoldSponge` `PubWord` + `SpendCcs` `fee` checks.
         if !bindings.verify_against_pubs(st.pubs) {
-            return Err(StageBVerifyError::MalformedStatement(
+            return Err(FlockLnpsVerifyError::MalformedStatement(
                 "Stage-B native sponge/fee public binding check failed against batch public inputs"
                     .into(),
             ));
@@ -353,29 +353,29 @@ impl StageBCompiledShape {
         pa.digests_check
             .verify_native(st.pubs, st.digests)
             .map_err(|e| {
-                StageBVerifyError::MalformedStatement(format!(
+                FlockLnpsVerifyError::MalformedStatement(format!(
                     "Stage-B native digests_check failed: {e}"
                 ))
             })?;
 
-        let commit_g = CommittedGroup::<FluxeBaseField>::deserialize_with_mode(
+        let commit_g = CommittedGroup::<AggBaseField>::deserialize_with_mode(
             &pa.commit_g_bytes[..],
             Compress::Yes,
             Validate::Yes,
             &(),
         )
-        .map_err(|e| StageBVerifyError::MalformedStatement(format!("invalid commit_g: {e}")))?;
-        let commit_v = CommittedGroup::<FluxeBaseField>::deserialize_with_mode(
+        .map_err(|e| FlockLnpsVerifyError::MalformedStatement(format!("invalid commit_g: {e}")))?;
+        let commit_v = CommittedGroup::<AggBaseField>::deserialize_with_mode(
             &pa.commit_v_bytes[..],
             Compress::Yes,
             Validate::Yes,
             &(),
         )
-        .map_err(|e| StageBVerifyError::MalformedStatement(format!("invalid commit_v: {e}")))?;
+        .map_err(|e| FlockLnpsVerifyError::MalformedStatement(format!("invalid commit_v: {e}")))?;
         if commit_g.profile().group.num_vars() != expected_nv_g
             || commit_v.profile().group.num_vars() != expected_nv_v
         {
-            return Err(StageBVerifyError::MalformedStatement(format!(
+            return Err(FlockLnpsVerifyError::MalformedStatement(format!(
                 "Stage-A commitment num_vars ({}, {}) != expected ({expected_nv_g}, {expected_nv_v})",
                 commit_g.profile().group.num_vars(),
                 commit_v.profile().group.num_vars()
@@ -387,7 +387,7 @@ impl StageBCompiledShape {
             dst.push(F128::new(e.c1, 0));
         };
         let push_jolt_ext2 =
-            |dst: &mut Vec<F128>, e: fluxe_batch_statement::config::FluxeExtField| {
+            |dst: &mut Vec<F128>, e: lnps_batch_statement::config::AggExtField| {
                 dst.push(F128::new(e.c0().to_canonical_u64(), 0));
                 dst.push(F128::new(e.c1().to_canonical_u64(), 0));
             };
@@ -458,7 +458,7 @@ impl StageBCompiledShape {
         }
 
         if dyn_vals.len() != self.pub_input_indices.len() {
-            return Err(StageBVerifyError::MalformedStatement(format!(
+            return Err(FlockLnpsVerifyError::MalformedStatement(format!(
                 "dynamic pub_input count {} != shape pub_input_indices {}",
                 dyn_vals.len(),
                 self.pub_input_indices.len()
@@ -473,7 +473,7 @@ impl StageBCompiledShape {
     }
 }
 
-pub struct PreparedStageB {
+pub struct PreparedFlockLnps {
     pub trace: PqTrace,
     pub order: [TableKind; NUM_TABLE_KINDS],
     pub registry: Registry,
@@ -482,7 +482,7 @@ pub struct PreparedStageB {
     pub geometry: GeometryReport,
 }
 
-impl PreparedStageB {
+impl PreparedFlockLnps {
     pub fn compile(tables: &PqTables, trace: PqTrace) -> Self {
         let order = tables.ordered_kinds();
         let counts = trace.counts_for(tables);
@@ -1787,8 +1787,8 @@ pub fn bool_lincheck_circuits<'a>(
 
 pub fn prove_cpu(
     tables: &PqTables,
-    prepared: &PreparedStageB,
-) -> (StageBProofBundle, StageBTiming) {
+    prepared: &PreparedFlockLnps,
+) -> (FlockLnpsProofBundle, FlockLnpsTiming) {
     prove_cpu_parts(
         tables,
         &prepared.order,
@@ -1800,13 +1800,13 @@ pub fn prove_cpu(
     )
 }
 
-/// Per-batch CPU Stage-B prove reusing a precompiled [`StageBCompiledShape`] and a fast
-/// witness-only `PqTrace` built by [`crate::circuit::build_stage_b_witness_only`] (zero circuit recompilation).
+/// Per-batch CPU Stage-B prove reusing a precompiled [`FlockLnpsCompiledShape`] and a fast
+/// witness-only `PqTrace` built by [`crate::circuit::build_flock_lnps_witness_only`] (zero circuit recompilation).
 pub fn prove_cpu_with_shape(
     tables: &PqTables,
-    shape: &StageBCompiledShape,
+    shape: &FlockLnpsCompiledShape,
     trace: &PqTrace,
-) -> (StageBProofBundle, StageBTiming) {
+) -> (FlockLnpsProofBundle, FlockLnpsTiming) {
     assert!(
         trace.pub_bindings.is_some(),
         "Stage-B PqTrace missing required public bindings"
@@ -1816,7 +1816,7 @@ pub fn prove_cpu_with_shape(
         assert_eq!(
             raw_counts[kind as usize],
             shape.counts[t_idx],
-            "StageBCompiledShape row count mismatch for {}",
+            "FlockLnpsCompiledShape row count mismatch for {}",
             kind.name()
         );
     }
@@ -1839,7 +1839,7 @@ fn prove_cpu_parts(
     counts: &[usize],
     geometry: &GeometryReport,
     trace: &PqTrace,
-) -> (StageBProofBundle, StageBTiming) {
+) -> (FlockLnpsProofBundle, FlockLnpsTiming) {
     let t0 = Instant::now();
     let union = UnionInstance::new(registry, counts.to_vec());
     let params = pcs_params(&union);
@@ -1966,7 +1966,7 @@ fn prove_cpu_parts(
     };
 
     let prepare_ns = t0.elapsed().as_nanos().saturating_sub(pack_ns + prove_ns);
-    let bundle = StageBProofBundle {
+    let bundle = FlockLnpsProofBundle {
         proof,
         commitment,
         claims,
@@ -1974,7 +1974,7 @@ fn prove_cpu_parts(
         geometry: geometry.clone(),
         pub_bindings: trace.pub_bindings.clone(),
     };
-    let timing = StageBTiming {
+    let timing = FlockLnpsTiming {
         prepare_ns,
         pack_ns,
         prove_ns,
@@ -1985,8 +1985,8 @@ fn prove_cpu_parts(
 
 pub fn verify_cpu(
     tables: &PqTables,
-    prepared: &PreparedStageB,
-    bundle: &StageBProofBundle,
+    prepared: &PreparedFlockLnps,
+    bundle: &FlockLnpsProofBundle,
 ) -> Result<(UnionClassClaims, u128), FlockVerifyError> {
     let t0 = Instant::now();
     let union = UnionInstance::new(&prepared.registry, prepared.counts.clone());
@@ -2006,23 +2006,23 @@ pub fn verify_cpu(
 }
 
 #[derive(Debug)]
-pub enum StageBVerifyError {
+pub enum FlockLnpsVerifyError {
     /// The public statement is malformed / internally inconsistent (circuit rebuild failed).
     MalformedStatement(String),
     /// The outer Flock proof does not verify against the verifier-rebuilt circuit.
     Flock(FlockVerifyError),
 }
 
-impl core::fmt::Display for StageBVerifyError {
+impl core::fmt::Display for FlockLnpsVerifyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{self:?}")
     }
 }
 
-impl std::error::Error for StageBVerifyError {}
+impl std::error::Error for FlockLnpsVerifyError {}
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct StageBVerifyTiming {
+pub struct FlockLnpsVerifyTiming {
     /// Verifier-side circuit + public-value rebuild from the public statement.
     pub rebuild_ns: u128,
     /// `verify_ligerito_union_circuit` proper.
@@ -2032,11 +2032,11 @@ pub struct StageBVerifyTiming {
 /// Verifier-side compiled Stage-B circuit rebuilt strictly from `st`.
 pub fn rebuild_verifier_circuit(
     tables: &PqTables,
-    st: &StageBStatement<'_>,
-) -> Result<PreparedStageB, StageBVerifyError> {
-    validate_stage_b_metadata(st).map_err(StageBVerifyError::MalformedStatement)?;
+    st: &FlockLnpsStatement<'_>,
+) -> Result<PreparedFlockLnps, FlockLnpsVerifyError> {
+    validate_stage_b_metadata(st).map_err(FlockLnpsVerifyError::MalformedStatement)?;
     let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        try_build_stage_b_verifier_trace(st)
+        try_build_flock_lnps_verifier_trace(st)
     }))
     .map_err(|e| {
         let msg = e
@@ -2044,23 +2044,23 @@ pub fn rebuild_verifier_circuit(
             .cloned()
             .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
             .unwrap_or_else(|| "panic during circuit rebuild".into());
-        StageBVerifyError::MalformedStatement(msg)
+        FlockLnpsVerifyError::MalformedStatement(msg)
     })?
-    .map_err(StageBVerifyError::MalformedStatement)?;
-    Ok(PreparedStageB::compile(tables, trace))
+    .map_err(FlockLnpsVerifyError::MalformedStatement)?;
+    Ok(PreparedFlockLnps::compile(tables, trace))
 }
 
-/// Verifies a Stage-B proof against a precompiled batch-invariant [`StageBCompiledShape`],
+/// Verifies a Stage-B proof against a precompiled batch-invariant [`FlockLnpsCompiledShape`],
 /// enforcing `D_pub`, sponge/fee bindings, and `digests_check` with zero circuit rebuild.
 pub fn verify_with_shape(
     tables: &PqTables,
-    shape: &StageBCompiledShape,
-    st: &StageBStatement<'_>,
-    bundle: &StageBProofBundle,
-) -> Result<(UnionClassClaims, u128), StageBVerifyError> {
+    shape: &FlockLnpsCompiledShape,
+    st: &FlockLnpsStatement<'_>,
+    bundle: &FlockLnpsProofBundle,
+) -> Result<(UnionClassClaims, u128), FlockLnpsVerifyError> {
     let bindings = bundle.pub_bindings.as_ref().ok_or_else(|| {
-        StageBVerifyError::MalformedStatement(
-            "StageBProofBundle missing required public bindings".into(),
+        FlockLnpsVerifyError::MalformedStatement(
+            "FlockLnpsProofBundle missing required public bindings".into(),
         )
     })?;
     let public_values = shape.extract_public_values(st, bindings)?;
@@ -2078,25 +2078,25 @@ pub fn verify_with_shape(
         &params,
         &mut FsChallenger::new(STAGE_B_DOMAIN),
     )
-    .map_err(StageBVerifyError::Flock)?;
+    .map_err(FlockLnpsVerifyError::Flock)?;
     Ok((claims, t0.elapsed().as_nanos()))
 }
 
 /// Full standalone Stage-B verifier: rebuilds circuit shape from `st`, verifies all native public
 /// bindings (`D_pub`, sponge/fee, `digests`), and verifies `bundle` against the rebuilt circuit.
-pub fn verify_stage_b(
+pub fn verify_flock_lnps(
     tables: &PqTables,
-    st: &StageBStatement<'_>,
-    bundle: &StageBProofBundle,
-) -> Result<(UnionClassClaims, StageBVerifyTiming), StageBVerifyError> {
+    st: &FlockLnpsStatement<'_>,
+    bundle: &FlockLnpsProofBundle,
+) -> Result<(UnionClassClaims, FlockLnpsVerifyTiming), FlockLnpsVerifyError> {
     let t0 = Instant::now();
     let prepared = rebuild_verifier_circuit(tables, st)?;
-    let shape = StageBCompiledShape::from_prepared(prepared);
+    let shape = FlockLnpsCompiledShape::from_prepared(prepared);
     let rebuild_ns = t0.elapsed().as_nanos();
     let (claims, flock_verify_ns) = verify_with_shape(tables, &shape, st, bundle)?;
     Ok((
         claims,
-        StageBVerifyTiming {
+        FlockLnpsVerifyTiming {
             rebuild_ns,
             flock_verify_ns,
         },
@@ -2204,7 +2204,7 @@ pub mod gpu_ready {
 }
 
 #[cfg(test)]
-pub(crate) fn debug_check_wiring_values(tables: &PqTables, prepared: &PreparedStageB) {
+pub(crate) fn debug_check_wiring_values(tables: &PqTables, prepared: &PreparedFlockLnps) {
     let union = UnionInstance::new(&prepared.registry, prepared.counts.clone());
     let dense_words = union.dense_words();
     let mut q = vec![F128::ZERO; dense_words.max(union.committed_words())];

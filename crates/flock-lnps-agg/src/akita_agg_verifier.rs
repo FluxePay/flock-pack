@@ -1,6 +1,6 @@
 //! Complete Stage-B In-Circuit Verifier for the canonical Stage-A batch statement.
 //!
-//! Mirrors `fluxe_batch_statement::statement::verify_batch_statement` bit-for-bit on
+//! Mirrors `lnps_batch_statement::statement::verify_batch_statement` bit-for-bit on
 //! `KeccakSpongeCircuit` + `FastBoolTernary64` + `Blake3` + `Fp64Ext2SlotDot`:
 //! 0. Binds `session`, `matrix_seed`, `commit_g_bytes`, `commit_v_bytes` (batch-invariant!).
 //! 1. **Poseidon2-GKR**: 3-wave non-chained `Poseidon2-Q64` (`t = 24, rate = 20, cap = 4`,
@@ -23,11 +23,11 @@
 //!    via tensor-factored `eq_v_lo[0..256] ⊗ eq_v_hi[0..64]` to ONE Akita opening!
 //!
 //! Returns `(g_point_lsb, g_negated_eval, v_point_lsb, v_eval)` ready for
-//! `verify_akita_groups_proof_circuit`, plus `StageBPublicBindings` for the native Stage-B verifier!
+//! `verify_akita_groups_proof_circuit`, plus `FlockLnpsPublicBindings` for the native Stage-B verifier!
 
 use flock_field::F128;
-use fluxe_batch_statement::fold_sponge::FoldSpongeSchedule;
-use fluxe_batch_statement::layout::{
+use lnps_batch_statement::fold_sponge::FoldSpongeSchedule;
+use lnps_batch_statement::layout::{
     B2_SQ, G_LANES, G_LANE_VARS, G_LOCAL_VARS, G_SLICES, LANE_C255_SLACK_START, LANE_FOLD255_FLIP,
     LANE_SEED_C_CANON_BITS, LANE_SEED_C_CANON_END, LANE_SEED_C_CANON_START, LANE_SLOT_VALID,
     MODULE_RANK, PublicMatrices, QUANT_HALF_STEP, QUANT_STEP_GAMMA, RANGE_C255_SLACK,
@@ -38,8 +38,8 @@ use fluxe_batch_statement::layout::{
     V_OFF_P_Y, V_OFF_Q_TRANSPORT, V_OFF_Q_USEHINT, V_OFF_U_DERIVED, V_OFF_U_QUANT, V_OFF_V_FINAL,
     Z_S_RINGS, batch_nv_gv,
 };
-use pq_lnps_zk::ClientPublicParams;
-use pq_wire::PublicInputs;
+use lnps_zk::ClientPublicParams;
+use lnps_wire::PublicInputs;
 
 use crate::ccs_prove_circuit::{
     CcsFeeBinding, push_v_ext2_entry, verify_ccs_and_q2_evals_circuit,
@@ -58,15 +58,15 @@ use crate::sponge_circuit::{
 use crate::tables::{FP64_MODULUS, Fp64Ext2, WeightCrtTable};
 
 /// Bundled native Stage-B public bindings (`FoldSponge` `PubWord` wave + `SpendCcs` `fee`)
-/// carried alongside [`crate::backend::StageBProofBundle`] and verified natively against `pubs`
+/// carried alongside [`crate::backend::FlockLnpsProofBundle`] and verified natively against `pubs`
 /// in `< 2 ms` with zero extra Stage-B dense words.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StageBPublicBindings {
+pub struct FlockLnpsPublicBindings {
     pub sponge_pub_bindings: Vec<SpongePubWordBinding>,
     pub ccs_fee_binding: CcsFeeBinding,
 }
 
-impl StageBPublicBindings {
+impl FlockLnpsPublicBindings {
     pub fn verify_against_pubs(&self, pubs: &[PublicInputs]) -> bool {
         self.sponge_pub_bindings
             .iter()
@@ -79,7 +79,7 @@ const L2_RING_VARS: usize = 5; // 16 z_s + 2 r_e = 18 <= 32
 const L2_LOCAL_VARS: usize = G_LANE_VARS + L2_RING_VARS; // 13
 
 /// Evaluates a degree-2 univariate polynomial given its 3 evaluations on `{0, 1, 2}` at `r`.
-/// Matches `fluxe_batch_statement::statement::eval_deg2_from_grid` bit-for-bit.
+/// Matches `lnps_batch_statement::statement::eval_deg2_from_grid` bit-for-bit.
 fn eval_deg2_from_grid_circuit(
     tb: &mut TraceBuilder<'_>,
     evals: &[CircuitExt2; 3],
@@ -103,7 +103,7 @@ fn eval_deg2_from_grid_circuit(
 }
 
 /// Evaluates a degree-3 univariate polynomial given its 4 evaluations on `{0, 1, 2, 3}` at `r`.
-/// Matches `fluxe_batch_statement::statement::eval_deg3_from_grid` bit-for-bit.
+/// Matches `lnps_batch_statement::statement::eval_deg3_from_grid` bit-for-bit.
 fn eval_deg3_from_grid_circuit(
     tb: &mut TraceBuilder<'_>,
     evals: &[CircuitExt2; 4],
@@ -169,13 +169,13 @@ fn verify_deg3_eq_ab_circuit(
 
 /// Output emitted by [`verify_stage_a_statement_circuit`] for downstream 2-group `(G, V)` Akita opening.
 #[allow(dead_code)]
-pub(crate) struct StageACircuitOutput {
+pub(crate) struct AkitaAggCircuitOutput {
     pub g_point_lsb: Vec<CircuitExt2>,
     pub g_negated_eval: CircuitExt2,
     pub v_point_lsb: Vec<CircuitExt2>,
     pub v_eval: CircuitExt2,
     pub fast_bool: FastBoolCircuitOutput,
-    pub pub_bindings: StageBPublicBindings,
+    pub pub_bindings: FlockLnpsPublicBindings,
 }
 
 struct A1LinearMapsCircuit {
@@ -310,7 +310,7 @@ impl A1LinearMapsCircuit {
     }
 }
 
-/// Absorbs `session = b"FLUXE-PQ-STAGEA-V3" (18 B) || N (8 B LE) || d_pub (32 B)` (`58 B`,
+/// Absorbs `session = b"LNPS-AKITA-AGG-DOM" (18 B) || N (8 B LE) || d_pub (32 B)` (`58 B`,
 /// word-padded to `64 B` = `8` `u64` words) into `ks` using public-input wires `d_pub_w`.
 fn absorb_session_public_bytes(
     tb: &mut TraceBuilder<'_>,
@@ -320,7 +320,7 @@ fn absorb_session_public_bytes(
 ) {
     let n_bytes = (n as u64).to_le_bytes();
     let mut prefix24 = [0u8; 24];
-    prefix24[0..18].copy_from_slice(b"FLUXE-PQ-STAGEA-V3");
+    prefix24[0..18].copy_from_slice(b"LNPS-AKITA-AGG-DOM");
     prefix24[18..24].copy_from_slice(&n_bytes[0..6]);
     ks.absorb_public_bytes(tb, &prefix24);
 
@@ -387,7 +387,7 @@ pub(crate) fn verify_stage_a_statement_circuit(
     commit_v_len: usize,
     proof_bytes: &[u8],
     pubs: &[PublicInputs],
-) -> StageACircuitOutput {
+) -> AkitaAggCircuitOutput {
     let (nv_g, nv_v) = batch_nv_gv(n_slots).expect("supported batch size");
     let log_n = n_slots.ilog2() as usize;
     assert_eq!(pubs.len(), n_slots);
@@ -1266,12 +1266,12 @@ pub(crate) fn verify_stage_a_statement_circuit(
     let lhs_v = CircuitExt2::mul(tb, w_v_at_pt, v_eval);
     CircuitExt2::assert_eq(tb, lhs_v, running_v);
 
-    let pub_bindings = StageBPublicBindings {
+    let pub_bindings = FlockLnpsPublicBindings {
         sponge_pub_bindings: sponge_out.pub_bindings,
         ccs_fee_binding: ccs_out.fee_binding,
     };
 
-    StageACircuitOutput {
+    AkitaAggCircuitOutput {
         g_point_lsb: fast_bool.g_point_lsb.clone(),
         g_negated_eval: fast_bool.g_negated,
         v_point_lsb,
@@ -1284,16 +1284,16 @@ pub(crate) fn verify_stage_a_statement_circuit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{PreparedStageB, debug_check_wiring_values, prove_cpu, verify_cpu};
+    use crate::backend::{PreparedFlockLnps, debug_check_wiring_values, prove_cpu, verify_cpu};
     use crate::circuit::{BuildMode, PqTables};
-    use fluxe_batch_statement::config::FluxeExtField;
-    use fluxe_batch_statement::layout::{build_session, compute_d_pub};
-    use fluxe_batch_statement::statement::{
+    use lnps_batch_statement::config::AggExtField;
+    use lnps_batch_statement::layout::{build_session, compute_d_pub};
+    use lnps_batch_statement::statement::{
         ClientSlotWitness, PackedBatchWitness, prove_batch_statement, verify_batch_statement,
     };
-    use pq_wire::DUMMY_NOOP_PUB;
+    use lnps_wire::DUMMY_NOOP_PUB;
 
-    fn jolt_to_ext2(v: FluxeExtField) -> Fp64Ext2 {
+    fn jolt_to_ext2(v: AggExtField) -> Fp64Ext2 {
         Fp64Ext2::new(v.c0().to_canonical_u64(), v.c1().to_canonical_u64())
     }
 
@@ -1305,12 +1305,12 @@ mod tests {
         let n = 64usize;
         let pp = ClientPublicParams::from_seed([0x42u8; 32]);
         let matrices = PublicMatrices::from_client_pp(&pp);
-        let dummy_wit = pq_spend_circuit::SpendWitness::dummy_noop();
+        let dummy_wit = lnps_spend_circuit::SpendWitness::dummy_noop();
         let dummy_proof =
-            pq_lnps_zk::prove_client_proof(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &[0x66u8; 32])
+            lnps_zk::prove_client_proof(&pp, &DUMMY_NOOP_PUB, &dummy_wit, &[0x66u8; 32])
                 .expect("prove real dummy ClientPqProof");
         let dummy_ext =
-            pq_lnps_zk::verify_client_proof_extract(&pp, &DUMMY_NOOP_PUB, &dummy_proof)
+            lnps_zk::verify_client_proof_extract(&pp, &DUMMY_NOOP_PUB, &dummy_proof)
                 .expect("verify real dummy ClientPqProof");
         let base_slot = ClientSlotWitness::from_verified_extract(
             &pp,
@@ -1411,14 +1411,14 @@ mod tests {
             CircuitExt2::assert_eq(&mut tb, out.v_eval, exp_v);
             assert!(
                 out.pub_bindings.verify_against_pubs(&pubs),
-                "StageBPublicBindings (sponge PubWords + CCS fee) must verify against pubs!"
+                "FlockLnpsPublicBindings (sponge PubWords + CCS fee) must verify against pubs!"
             );
             tb.finish(n, Vec::new())
         };
 
         let honest = build(&proof_bytes, BuildMode::Honest);
         assert_eq!(honest.violations, 0);
-        let prepared = PreparedStageB::compile(&tables, honest);
+        let prepared = PreparedFlockLnps::compile(&tables, honest);
         eprintln!(
             "[Stage-A COMPLETE Statement Circuit N=64 (3-wave P2-GKR + Batched ProdTree + SC_A1/FoldAlg/GZ/L2 + FastBool + SC_V)] \
              dense_words={} ({:.2}M) dense_m={} blake3={} ternary64={} ext2_mul={} keccaks={}",
@@ -1440,7 +1440,7 @@ mod tests {
         bad_p2_bytes[64] ^= 1;
         let bad_p2 = build(&bad_p2_bytes, BuildMode::Lenient);
         assert!(bad_p2.violations > 0, "forged Poseidon2-GKR must violate circuit");
-        let bad_p2_prep = PreparedStageB::compile(&tables, bad_p2);
+        let bad_p2_prep = PreparedFlockLnps::compile(&tables, bad_p2);
         let (bad_p2_bundle, _) = prove_cpu(&tables, &bad_p2_prep);
         assert!(
             verify_cpu(&tables, &prepared, &bad_p2_bundle).is_err(),
@@ -1453,7 +1453,7 @@ mod tests {
         bad_v_bytes[last] ^= 1;
         let bad_v = build(&bad_v_bytes, BuildMode::Lenient);
         assert!(bad_v.violations > 0, "forged SC_V v_eval must violate circuit");
-        let bad_v_prep = PreparedStageB::compile(&tables, bad_v);
+        let bad_v_prep = PreparedFlockLnps::compile(&tables, bad_v);
         let (bad_v_bundle, _) = prove_cpu(&tables, &bad_v_prep);
         assert!(
             verify_cpu(&tables, &prepared, &bad_v_bundle).is_err(),
@@ -1469,10 +1469,10 @@ mod tests {
         use akita_params::{ChunkedWitnessCfg, OpeningScheduleSelection, schedule_row_digest};
         use akita_serialization::{AkitaSerialize, Compress};
         use akita_types::{Commitment, CommittedGroup, RingVec};
-        use fluxe_batch_statement::config::{
-            FluxeBaseField, FluxeFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
+        use lnps_batch_statement::config::{
+            AggBaseField, AggFp64Config, PINNED_SCHEDULE_ARTIFACT_BYTES,
         };
-        use fluxe_stage_a_prover::StageAProver;
+        use lnps_akita_agg::AkitaAggProver;
         use jolt_field::Zero;
 
         let n_slots = 65_536usize;
@@ -1481,12 +1481,12 @@ mod tests {
 
         let tables = PqTables::new();
         let wcrt = WeightCrtTable::new();
-        let prover = StageAProver::from_pinned_catalog(nv_g)
-            .expect("StageAProver::from_pinned_catalog(33)");
+        let prover = AkitaAggProver::from_pinned_catalog(nv_g)
+            .expect("AkitaAggProver::from_pinned_catalog(33)");
         let pp = ClientPublicParams::from_seed([0x77u8; 32]);
         let matrices = PublicMatrices::from_client_pp(&pp);
 
-        let catalog = TrustedScheduleCatalog::<FluxeFp64Config>::from_artifact_bytes(
+        let catalog = TrustedScheduleCatalog::<AggFp64Config>::from_artifact_bytes(
             PINNED_SCHEDULE_ARTIFACT_BYTES,
             ChunkedWitnessCfg::default_non_chunked(),
         )
@@ -1508,7 +1508,7 @@ mod tests {
                 .terminal_coefficients();
             let cg = CommittedGroup::new(
                 prof,
-                Commitment::new(RingVec::from_coeffs(vec![FluxeBaseField::zero(); n_coeffs])),
+                Commitment::new(RingVec::from_coeffs(vec![AggBaseField::zero(); n_coeffs])),
             )
             .expect("zero CommittedGroup");
             let mut out = Vec::new();
@@ -1602,7 +1602,7 @@ mod tests {
             t0.elapsed().as_secs_f64()
         );
 
-        let prepared = PreparedStageB::compile(&tables, trace);
+        let prepared = PreparedFlockLnps::compile(&tables, trace);
         let union =
             flock_core::union::UnionInstance::new(&prepared.registry, prepared.counts.clone());
         assert!(!union.has_element(), "Stage-B must be 100% TableClass::Boolean");
