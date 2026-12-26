@@ -14,6 +14,11 @@
 //! replicated here — so a protocol change cannot silently drift the gate
 //! from the verifier it transcribes.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::sync::Arc;
 
 use flock_core::{

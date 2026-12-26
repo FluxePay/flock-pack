@@ -6,7 +6,8 @@ license.workspace = true
 description = "Flock outer verifier circuit and typed boolean tables for LNPS-over-Akita batch aggregation"
 
 [features]
-default = []
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 gpu = ["flock-cuda-ffi/gpu"]
 cuda-e2e = ["gpu", "lnps-akita-agg/cuda"]
 
@@ -20,7 +21,7 @@ flock-cuda-ffi = { path = "../flock-cuda-ffi", optional = true }
 bincode.workspace = true
 blake3.workspace = true
 keccak = "0.1.6"
-mimalloc = "0.1"
+mimalloc = { workspace = true, optional = true }
 num-bigint = "0.4.8"
 rayon.workspace = true
 serde.workspace = true
@@ -34,7 +35,7 @@ lnps-zk = { git = "https://github.com/FluxePay/lnps-fold", branch = "main" }
 lnps-spend-circuit = { git = "https://github.com/FluxePay/lnps-fold", branch = "main" }
 akita-bit-test = { git = "https://github.com/FluxePay/lnps-akita-agg", branch = "main" }
 lnps-batch-statement = { git = "https://github.com/FluxePay/lnps-akita-agg", branch = "main" }
-lnps-akita-agg = { git = "https://github.com/FluxePay/lnps-akita-agg", branch = "main" }
+lnps-akita-agg = { git = "https://github.com/FluxePay/lnps-akita-agg", branch = "main", default-features = false }
 akita-algebra = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["parallel"] }
 akita-challenges = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["transcript-keccak"] }
 akita-config = { git = "https://github.com/LayerZero-Labs/akita", rev = "b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96", default-features = false, features = ["transcript-keccak"] }
@@ -49,6 +50,7 @@ jolt-transcript = { version = "=0.1.0", git = "https://github.com/a16z/jolt", re
 spongefish = { version = "0.8.0", default-features = false, features = ["keccak"] }
 
 [dev-dependencies]
+mimalloc = { workspace = true }
 
 [lints]
 workspace = true

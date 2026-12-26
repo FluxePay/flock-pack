@@ -1,3 +1,8 @@
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use ark04_bn254::Bn254;
 use flock_bn254::snarkpack::{trust, wire};
 use rand08::SeedableRng;

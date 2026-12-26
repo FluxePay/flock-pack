@@ -25,6 +25,11 @@
 //! Run:
 //!   cargo run --release --bin dump_sumcheck_prover_vectors -- cuda-ghash/sumcheck_prover_vectors.bin 14
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     env,
     fs::File,

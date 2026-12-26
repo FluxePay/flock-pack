@@ -12,6 +12,11 @@
 //!
 //! Run: cargo run --release --bin dump_zerocheck_full_vectors -- cuda-ghash/zerocheck_full_vectors.bin 15
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     env,
     fs::File,

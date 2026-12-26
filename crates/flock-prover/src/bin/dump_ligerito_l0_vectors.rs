@@ -15,6 +15,11 @@
 //! Run:  cargo run --release --bin dump_ligerito_l0_vectors -- \
 //!         cuda-ghash/ligerito_l0_vectors.bin 14 4 0 3 1 2 1 40 0
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     collections::HashSet,
     env,

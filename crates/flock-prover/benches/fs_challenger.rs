@@ -18,6 +18,11 @@
 //!
 //! Run: `cargo bench --bench fs_challenger`
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 use blake3::hash;

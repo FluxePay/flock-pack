@@ -6,6 +6,11 @@
 //! would compute a different root and every downstream test would be
 //! measuring the wrong thing.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::array::from_fn;
 
 use flock_core::{

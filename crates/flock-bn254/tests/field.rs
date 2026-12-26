@@ -1,3 +1,8 @@
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_bn254::{BASE_MODULUS, MulCircuit, SCALAR_MODULUS};
 use num_bigint::BigUint;
 

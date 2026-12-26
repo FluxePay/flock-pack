@@ -15,6 +15,11 @@
 //! six-leaf reference tower) and checks the root STANDALONE through
 //! `verify_root` — the consumer path, nothing prover-side trusted.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{env, time::Instant};
 
 use flock_prover::tower::{Tower, TowerConfig, TowerVk, verify_root_bytes};

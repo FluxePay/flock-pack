@@ -20,6 +20,11 @@
 //! Run:
 //!   cargo run --release --bin dump_introduce_glue_vectors -- cuda-ghash/introduce_glue_vectors.bin 12
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     env,
     fs::File,

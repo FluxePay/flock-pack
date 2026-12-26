@@ -8,6 +8,11 @@
 //! `AkitaAggProver::from_pinned_catalog(nv_g)` and runs `unpack_and_sanitize_proofs` ->
 //! `stream_pack_slots_cpu` -> `prove_witness` -> `AkitaAggVerifier::verify`.
 
+
+#[cfg(all(not(feature = "mimalloc"), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[path = "common/client_cache.rs"]
 mod client_cache;
 

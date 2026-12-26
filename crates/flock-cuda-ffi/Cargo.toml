@@ -16,6 +16,7 @@ gpu = []
 [dependencies]
 
 [dev-dependencies]
+mimalloc = { workspace = true }
 flock-core = { path = "../flock-core" }
 flock-prover = { path = "../flock-prover" }
 

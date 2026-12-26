@@ -40,6 +40,11 @@
 //! Run:
 //!   cargo run --release --bin dump_lincheck_vectors -- cuda-ghash/lincheck_vectors.bin 10 4 2 16
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     env,
     fs::File,

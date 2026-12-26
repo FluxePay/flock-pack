@@ -1,6 +1,11 @@
 //! Challenger Tier-1 (Hash+Gate streaming), Tier-2 (CRT attacks + Frobenius/exp_neg_x/6u+2),
 //! and Tier-3 (`Gt::multi_pow`/`multi_pow_batch`, `L >= 0` PIs boundary & rejection) probes.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use ark_bn254::{Bn254, Fq, Fq2, Fq6, Fq12, Fr, G1Affine, G2Affine};
 use ark_ec::{AffineRepr, CurveGroup, pairing::Pairing};
 use ark_ff::{AdditiveGroup, Field, PrimeField};

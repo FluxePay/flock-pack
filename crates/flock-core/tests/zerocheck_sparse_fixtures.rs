@@ -15,6 +15,11 @@
 //! nonzero poison pattern, so a slot the prover reads before writing changes
 //! the digest instead of reading a zero page or a stale equal value.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use flock_core::{

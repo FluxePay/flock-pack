@@ -9,6 +9,11 @@
 //!
 //! Run: `cargo bench --bench blake3_fast_vs_slim`  (ST: RAYON_NUM_THREADS=1)
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{array::from_fn, env::var, hint::black_box, time::Instant};
 
 use flock_core::test_rng::Rng;

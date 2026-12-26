@@ -2024,7 +2024,7 @@ mod sharing_tests {
 // Requested allocation bytes exclude allocator metadata and retained free pages.
 #[cfg(test)]
 pub(crate) mod cache_allocation {
-    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::alloc::{GlobalAlloc, Layout};
     use std::cell::Cell;
 
     #[derive(Clone, Copy, Default)]
@@ -2068,14 +2068,14 @@ pub(crate) mod cache_allocation {
     static ALLOCATOR: Allocator = Allocator;
     unsafe impl GlobalAlloc for Allocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let p = unsafe { System.alloc(layout) };
+            let p = unsafe { mimalloc::MiMalloc.alloc(layout) };
             if !p.is_null() {
                 record(layout.size(), 0);
             }
             p
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            let p = unsafe { System.alloc_zeroed(layout) };
+            let p = unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
             if !p.is_null() {
                 record(layout.size(), 0);
             }
@@ -2083,10 +2083,10 @@ pub(crate) mod cache_allocation {
         }
         unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
             record(0, layout.size());
-            unsafe { System.dealloc(p, layout) };
+            unsafe { mimalloc::MiMalloc.dealloc(p, layout) };
         }
         unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            let out = unsafe { System.realloc(p, layout, size) };
+            let out = unsafe { mimalloc::MiMalloc.realloc(p, layout, size) };
             if !out.is_null() {
                 record(size, layout.size());
             }

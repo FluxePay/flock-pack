@@ -12,6 +12,11 @@
 //! through `prove_fold`/`verify_fold` with the folded claim discharging
 //! identically — the merge-node operation.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_core::{
     challenger::FsChallenger,
     field::F128,

@@ -5,6 +5,11 @@
 //! Witnesses are generated directly as packed bytes to avoid allocating
 //! 3 × 512 MB of `&[bool]` at m=29.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 use flock_core::test_rng::Rng;

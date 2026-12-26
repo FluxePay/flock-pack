@@ -8,6 +8,11 @@
 //! verifier's own statements (`frobenius_statements`) lands with the
 //! assertion-export step, mirroring how sigma route B was pinned.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_core::{
     challenger::FsChallenger,
     field::F128,

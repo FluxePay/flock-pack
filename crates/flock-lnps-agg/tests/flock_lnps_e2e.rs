@@ -1,5 +1,10 @@
 //! End-to-end Stage-B CPU integration tests for the canonical Fluxe PQ aggregation pipeline.
 
+
+#[cfg(all(not(feature = "mimalloc"), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_lnps_agg::backend::{
     FlockLnpsCompiledShape, FlockLnpsProofBundle, FlockLnpsTiming, prove_cpu_with_shape,
     rebuild_verifier_circuit, verify_flock_lnps, verify_with_shape,

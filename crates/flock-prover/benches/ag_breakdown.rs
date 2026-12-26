@@ -7,6 +7,11 @@
 
 // The AG round-1 kernel (and the ag_skip prover entry points this bench
 // drives) are aarch64-only; on other arches the bench is a no-op stub.
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(not(target_arch = "aarch64"))]
 fn main() {
     eprintln!("ag_breakdown: aarch64-only bench (NEON AG round-1 kernel)");

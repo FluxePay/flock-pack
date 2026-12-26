@@ -18,6 +18,11 @@
 //!
 //! i.e. the SAME factored form with `eq_col` halved. If that holds, the L0
 //! rounds never need a 2^m basis array at all.
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_core::{field::F128, lincheck::build_eq_table};
 
 /// Materialized reference: W over the whole dense domain.

@@ -3,6 +3,11 @@
 //! - `eval_positions_from_lane_major` edge `unique_qs` (empty, single, `d8 = 256` vs `d8 = 257`, multiple `b0`, `log_inv_rate = 0..=3`) vs reference forward NTT.
 //! - `ScratchSlab` sequential reuse & concurrent Rayon allocations.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::collections::HashSet;
 
 use flock_core::{

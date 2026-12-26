@@ -13,6 +13,11 @@
 //!
 //! Run: `cargo bench --bench ntt`
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::time::Instant;
 
 use flock_core::test_rng::Rng;

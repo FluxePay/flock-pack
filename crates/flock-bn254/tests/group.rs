@@ -1,3 +1,8 @@
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use ark_bn254::{Config, Fq, Fq2, Fr, G1Affine, G2Affine, g2};
 use ark_ec::{AffineRepr, CurveConfig, CurveGroup, bn::BnConfig, short_weierstrass::SWCurveConfig};
 use ark_ff::{AdditiveGroup, Field, PrimeField};

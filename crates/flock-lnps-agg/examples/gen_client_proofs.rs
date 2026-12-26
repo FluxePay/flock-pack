@@ -16,6 +16,11 @@
 //! `(DUMMY_NOOP_PUB, prove_client_proof(SpendWitness::dummy_noop()))` with a per-index RNG seed.
 //! Every generated proof is checked with `verify_client_proof` before being written.
 
+
+#[cfg(all(not(feature = "mimalloc"), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[path = "common/client_cache.rs"]
 mod client_cache;
 

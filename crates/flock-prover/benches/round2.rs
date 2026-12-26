@@ -14,6 +14,11 @@
 //! expressed here as one useful run of 92 blocks followed by 36 dead ones.
 //! The dead region is left honestly zero, exactly as the prover guarantees.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::hint::black_box;
 use std::time::Instant;
 

@@ -15,6 +15,11 @@
 //!
 //!   AG_E2E_MS=30,32 cargo bench --bench ag_e2e_zerocheck
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(target_arch = "aarch64")]
 use aarch64_only::run;
 // The AG round-1 kernel (and the ag_skip prover entry points this bench

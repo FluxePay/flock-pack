@@ -8,6 +8,11 @@
 //! For each `c`, runs many independent grindings (each with a fresh 32-byte
 //! prefix) so the geometric noise in number of tries averages out.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     hint::black_box,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},

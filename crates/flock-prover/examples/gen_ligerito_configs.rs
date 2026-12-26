@@ -4,6 +4,11 @@
 //! Run `cargo run --release --example gen_ligerito_configs -- --help` for
 //! bounded target selection, output-directory selection, and read-only checks.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{fs, path::PathBuf, process::exit};
 
 use flock_prover::pcs::ligerito::{LigeritoProfile, LigeritoSecurityConfig};

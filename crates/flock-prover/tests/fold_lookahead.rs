@@ -10,6 +10,11 @@
 //! `f256_round1_lookahead_is_byte_identical` in flock-core; the historical
 //! byte anchors are the union m6 fixtures + the mixed-class pins.)
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     array::from_fn,
     sync::{Mutex, atomic::Ordering},

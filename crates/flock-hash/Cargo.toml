@@ -10,6 +10,7 @@ description = "Hash primitives used by Flock protocols."
 serde = { workspace = true }
 
 [dev-dependencies]
+mimalloc = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

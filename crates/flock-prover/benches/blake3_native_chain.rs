@@ -17,6 +17,11 @@
 //!
 //! Run: `cargo bench --bench blake3_native_chain`
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 use blake3::hash;

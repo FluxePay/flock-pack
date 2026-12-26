@@ -1,5 +1,10 @@
 //! End-to-end Stage-B GPU integration tests for the canonical Fluxe PQ aggregation pipeline.
 
+
+#[cfg(all(not(feature = "mimalloc"), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(not(feature = "cuda-e2e"))]
 #[test]
 fn test_stage_b_gpu_real_stage_a_prove_and_verify_n64() {

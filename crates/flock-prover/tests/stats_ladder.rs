@@ -11,6 +11,11 @@
 //! Default geometry is the m32 chain leaf's inner open: 2^25 packed words,
 //! slim rate 1/4, `initial_k = 6`, 56 committed lanes of 64. Knobs as in
 //! `virtual_b.rs` (`MICRO_RUNS`, `MICRO_M`, `MICRO_K`, `MICRO_LANES`).
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_core::challenger::FsChallenger;
 use flock_core::field::F128;
 use flock_core::merkle::HashKind;

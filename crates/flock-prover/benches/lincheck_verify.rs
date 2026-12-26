@@ -6,6 +6,11 @@
 //!   - `inner_product` for A and B consistency checks (the "× z_vec" pass — F128 muls)
 //!   - final `build_quirky_eq_table` + `inner_product` for the derived z-claim
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 use flock_core::test_rng::Rng;

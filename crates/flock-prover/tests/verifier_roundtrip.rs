@@ -4,6 +4,11 @@
 //! prove path; the verifier they call lives in `flock-core`. Moved here from
 //! `flock_core::verifier`'s in-crate test module when the crates were split.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::sync::OnceLock;
 
 use flock_core::test_rng::Rng;

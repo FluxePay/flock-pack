@@ -11,6 +11,11 @@
 //! schema words at columns >= 64, the wired circuit path, and the
 //! cross-class crossing. All small shapes — they run un-ignored.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{array::from_fn, sync::Arc};
 
 use flock_core::{

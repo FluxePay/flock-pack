@@ -1,5 +1,10 @@
 //! Multilinear polynomial primitives for binary extension fields.
 
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     mem::{MaybeUninit, forget},
     ops::{Add, Mul},

@@ -2,6 +2,11 @@
 //! probes across `L = 0, 1, 3, 5` (including empty-PI `L = 0`, tampered PI at index `0` and `L - 1`,
 //! and mismatched `L` bundle/statement rejection).
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use ark_bn254::{Fr, G1Affine, G2Affine};
 use ark_ec::{AffineRepr, CurveGroup};
 use ark_ff::{Field, PrimeField};

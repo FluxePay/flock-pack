@@ -12,6 +12,11 @@
 //!
 //! Run: cargo run --release --bin dump_transpose_induce_vectors -- out.bin 16 1 218
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     collections::HashSet,
     env,

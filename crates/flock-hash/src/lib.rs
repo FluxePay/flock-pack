@@ -3,6 +3,11 @@
 //! Each protocol component selects its hash independently. The default is BLAKE3 (the faster hash on this codebase's NEON
 //! multi-lane kernels); SHA-256 remains selectable per component.
 
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use serde::{Deserialize, Serialize};

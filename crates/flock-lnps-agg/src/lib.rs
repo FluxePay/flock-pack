@@ -1,6 +1,11 @@
 //! Stage-B typed boolean tables, Stage-A statement verifier, and `akita-verifier`
 //! circuit for `LNPS-over-Akita Flock outer aggregation`.
 
+
+#[cfg(all(any(feature = "mimalloc", test), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 pub(crate) mod akita_stage2_circuit;
 pub(crate) mod akita_verifier_circuit;
 pub mod backend;

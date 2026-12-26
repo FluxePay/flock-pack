@@ -25,6 +25,11 @@
 //! transcript would look perfectly healthy. Every case here asserts the verify
 //! accepted before touching the shape.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{env::var_os, sync::Arc};
 
 use flock_core::{

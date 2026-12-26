@@ -16,6 +16,11 @@
 //!
 //! Run: cargo run --release --quiet --bin dump_blake3_lincheck_matrices -- <out.bin>
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     env,
     fs::File,

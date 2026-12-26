@@ -6,6 +6,11 @@
 //! multi-MB suffix tensor is never streamed. Sweeps the split width `n_lo`.
 //! Best-of-N to isolate from pipeline thermal load. Honors RAYON_NUM_THREADS.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 use flock_core::test_rng::Rng;

@@ -16,6 +16,11 @@
 //!
 //! Plus an end-to-end `prove_packed` run for cross-check.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, mem::swap, time::Instant};
 
 use flock_core::test_rng::Rng;

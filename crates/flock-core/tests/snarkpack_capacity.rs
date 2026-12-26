@@ -1,4 +1,9 @@
 //! Bounded parameter/metadata audit. No witness, commitment, or proof allocation.
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_core::{
     challenger::FsChallenger,
     field::{F128, F256},

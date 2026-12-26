@@ -9,6 +9,11 @@
 //! n_blocks_log, gated on a Ligerito config existing for that m.
 #![cfg(feature = "gpu")]
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     ffi::{CString, c_char},
     fmt::Debug,

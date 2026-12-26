@@ -7,6 +7,11 @@
 //! and in any real prover). The naive variant only runs at m ≤ 20 — beyond
 //! that it's many seconds and uninformative.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 use flock_core::test_rng::Rng;

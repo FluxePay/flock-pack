@@ -10,6 +10,11 @@
 //! Run:   `cargo bench --bench field`
 //! On M-series, requires `.cargo/config.toml` so the `aes` feature is on.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]

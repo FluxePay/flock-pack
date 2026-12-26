@@ -89,6 +89,11 @@
 //! rate, query count, cap and PoW change). Full workspace suite green;
 //! digests stable across two print runs.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{array::from_fn, env::var_os};
 
 use ::sha2 as sha2_hash;

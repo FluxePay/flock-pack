@@ -19,6 +19,11 @@
 //! L0 folds blocks). Knobs: `MICRO_RUNS` (default 7 per arm), `MICRO_M` /
 //! `MICRO_K` / `MICRO_LANES` for the other shipped shapes — the envelope
 //! outer is `MICRO_M=29 MICRO_K=5 MICRO_LANES=24`.
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{env::var, sync::atomic::Ordering, time::Instant};
 
 use bincode::serialize;

@@ -1,3 +1,8 @@
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[macro_use]
 mod macros;
 

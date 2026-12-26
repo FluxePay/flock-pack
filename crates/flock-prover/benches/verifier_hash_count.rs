@@ -15,6 +15,11 @@
 //!   - SHA-256 PoW checks (1 compression each)
 //!   - BLAKE3 Fiat–Shamir absorption (bytes + squeezes, ≈ compressions)
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{array::from_fn, env::var, time::Instant};
 
 use flock_core::test_rng::Rng;

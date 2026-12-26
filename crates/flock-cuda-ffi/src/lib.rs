@@ -5,6 +5,11 @@
 //! `cuda-ghash/prove_ffi.cu` and the frozen union-circuit C ABI is defined by
 //! `cuda-ghash/union_ffi.h` (`union_ffi` module).
 
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(feature = "gpu")]
 pub mod union_ffi;
 

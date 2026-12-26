@@ -1,3 +1,8 @@
+
+#[cfg(all(not(feature = "mimalloc"), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_field::F128;
 use flock_lnps_agg::tables::{
     FP64_MODULUS, Fp64Ext2FoldTable, Fp64ModAddSubTable, Fp64PseudoMersenneMulTable,

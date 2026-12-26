@@ -10,6 +10,11 @@
 //! Informational — run with
 //! `cargo test -p flock-core --release --test assist_blocked -- --ignored --nocapture`.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 use flock_core::{

@@ -20,6 +20,11 @@
 //! BLAKE3 rather than SHA-256 on purpose: it is the settled hash for this
 //! work, so validating the SHA path would validate one we do not use.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{array::from_fn, iter::once, sync::Arc, time::Instant};
 
 use bincode::serialize;

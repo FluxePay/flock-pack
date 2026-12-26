@@ -21,6 +21,11 @@
 //!   CPU: `cargo run --release -p flock-lnps-agg --example e2e_pipeline -- [N] [--cpu] [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
 //!   GPU: `cargo run --release -p flock-lnps-agg --features cuda-e2e --example e2e_pipeline -- [N] --gpu [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
 
+
+#[cfg(all(not(feature = "mimalloc"), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use flock_lnps_agg::backend::{FlockLnpsCompiledShape, prove_cpu_with_shape, verify_with_shape};
 #[cfg(feature = "cuda-e2e")]
 use flock_lnps_agg::circuit::{

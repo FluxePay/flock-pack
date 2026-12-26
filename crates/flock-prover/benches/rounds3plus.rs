@@ -13,6 +13,11 @@
 //! Target from PROTOCOL_REFERENCE.md: ~49 ms single-thread for "Multilinear
 //! rounds 3..23" at m=29.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 use flock_core::test_rng::Rng;

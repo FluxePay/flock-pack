@@ -15,6 +15,11 @@
 //!
 //! Run:  `cargo bench --bench genus95_curve_code`
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     hint::black_box,
     time::{Duration, Instant},

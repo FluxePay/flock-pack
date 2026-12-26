@@ -2,6 +2,11 @@
 //!
 //! [`MerkleHash`] selects the hash implementation. [`HashKind`] supports runtime selection.
 
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{env::var, slice::from_ref};
 
 use flock_parallel::{all_core_install, all_core_num_threads};

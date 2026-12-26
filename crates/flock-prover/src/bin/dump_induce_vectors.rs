@@ -22,6 +22,11 @@
 //! Run:
 //!   cargo run --release --bin dump_induce_vectors -- cuda-ghash/induce_vectors.bin 10 2 8
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     collections::HashSet,
     env,

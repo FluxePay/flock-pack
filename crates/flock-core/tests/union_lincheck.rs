@@ -13,6 +13,11 @@
 //!    cross-checked against dense recomputations, plus tamper rejection
 //!    (corrupted round message / z_partial / comb-affecting declared count).
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::collections::BTreeSet;
 
 use aggregate::{Accumulator, prove_aggregate, verify_aggregate};

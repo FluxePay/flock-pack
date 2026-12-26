@@ -20,6 +20,11 @@
 //! byte-identity differentials against the direct jagged path lived in
 //! `tests/union_roundtrip.rs` on the harness binding.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     array::from_fn,
     env::var,

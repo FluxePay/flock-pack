@@ -15,6 +15,11 @@
 //!
 //! Run: `cargo bench --bench native_hash`
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{hint::black_box, time::Instant};
 
 use flock_hash::blake3_compress;

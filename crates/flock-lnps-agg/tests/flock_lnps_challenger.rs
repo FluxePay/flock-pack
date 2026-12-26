@@ -10,6 +10,11 @@
 //! 3. Wire version-tag mutation rejection on `AkitaAggPublicInputs::from_bytes`.
 //! 4. Missing `cuda` / `gpu` feature fail-hard verification (no silent CPU fallback).
 
+
+#[cfg(all(not(feature = "mimalloc"), not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use akita_types::AkitaVerifierSetup;
 use bincode::Options;
 use flock_core::pcs::Commitment;

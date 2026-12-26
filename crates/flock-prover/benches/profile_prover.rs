@@ -9,6 +9,11 @@
 //! `N_RUNS` defaults to 10. At m=29 single-thread each prove_fast is ~440 ms,
 //! so 10 runs = 4.4 sec, dominating the ~0.5 sec setup.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{array::from_fn, env::args, hint::black_box, time::Instant};
 
 use flock_core::test_rng::Rng;

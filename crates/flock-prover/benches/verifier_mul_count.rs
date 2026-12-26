@@ -19,6 +19,11 @@
 //! Counters are global and relaxed, so the standalone measurements run
 //! single-threaded and one at a time.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{array::from_fn, sync::Arc};
 
 use flock_core::{

@@ -951,6 +951,7 @@ dependencies = [
  "flock-multilinear",
  "flock-parallel",
  "flock-transcript",
+ "mimalloc",
  "rand_core 0.9.5",
  "rayon",
  "serde",
@@ -965,12 +966,14 @@ version = "0.1.0"
 dependencies = [
  "flock-core",
  "flock-prover",
+ "mimalloc",
 ]
 
 [[package]]
 name = "flock-field"
 version = "0.1.0"
 dependencies = [
+ "mimalloc",
  "serde",
 ]
 
@@ -978,6 +981,7 @@ dependencies = [
 name = "flock-hash"
 version = "0.1.0"
 dependencies = [
+ "mimalloc",
  "serde",
  "serde_json",
 ]
@@ -1029,6 +1033,7 @@ dependencies = [
  "blake3",
  "flock-hash",
  "flock-parallel",
+ "mimalloc",
  "rayon",
  "sha2",
 ]
@@ -1037,6 +1042,7 @@ dependencies = [
 name = "flock-multilinear"
 version = "0.1.0"
 dependencies = [
+ "mimalloc",
  "rayon",
 ]
 
@@ -1044,6 +1050,7 @@ dependencies = [
 name = "flock-parallel"
 version = "0.1.0"
 dependencies = [
+ "mimalloc",
  "rayon",
 ]
 
@@ -1059,6 +1066,7 @@ dependencies = [
  "flock-merkle",
  "flock-multilinear",
  "flock-transcript",
+ "mimalloc",
  "rayon",
  "serde",
  "sha2",
@@ -1071,6 +1079,7 @@ dependencies = [
  "blake3",
  "flock-field",
  "flock-hash",
+ "mimalloc",
  "rayon",
  "sha2",
 ]
@@ -1734,6 +1743,7 @@ dependencies = [
  "ark-std 0.4.0",
  "flock-cuda-ffi",
  "merlin",
+ "mimalloc",
  "num-bigint",
  "rand",
  "rand_chacha",

@@ -16,6 +16,11 @@
 //! Run:  cargo run --release --bin dump_ligerito_f256_vectors -- \
 //!         cuda-ghash/ligerito_f256_vectors.bin [m=22]
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     env,
     fs::File,

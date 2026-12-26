@@ -1,5 +1,10 @@
 //! Shared parallel execution resources.
 
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(target_os = "macos")]
 use std::env::var;
 use std::sync::{

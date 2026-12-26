@@ -36,6 +36,11 @@
 //! --ignored`. A DEBUG run needs `--test-threads=1` (the repo's known
 //! pre-existing rayon stack hazard in the Ligerito recursion).
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{array::from_fn, sync::Arc};
 
 use aggregate::{

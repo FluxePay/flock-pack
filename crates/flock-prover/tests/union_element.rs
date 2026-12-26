@@ -27,6 +27,11 @@
 //! are the closure of the standalone milestone's dummy-row gap, so each is
 //! checked in the profile where it is observable.
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     array::from_fn,
     env::var_os,

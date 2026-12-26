@@ -10,6 +10,11 @@
 //! delta isolates the kernel speedup. Expect ~1.0× below the guard (both iblock)
 //! and oblock's win above it (≈1.4–1.7× by m=28–29 at this k_log).
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{collections::HashSet, env::var, hint::black_box, sync::atomic::Ordering, time::Instant};
 
 use flock_core::test_rng::Rng;

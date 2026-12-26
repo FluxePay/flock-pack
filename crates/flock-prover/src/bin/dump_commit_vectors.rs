@@ -32,6 +32,11 @@
 //!   cargo run --release --bin dump_commit_vectors -- cuda-ghash/commit_vectors.bin
 //!   cargo run --release --bin dump_commit_vectors -- out.bin 24 1 5
 
+
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL_MIMALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::{
     env,
     fs::File,
