@@ -409,6 +409,88 @@ impl BooleanBuilder {
         sum
     }
 
+    /// Pure-CSA Karatsuba `n x n` (`n` power of 2, `n <= 64`) returning `(cols, offset)` such
+    /// that the weighted sum of `cols` equals `a * b + offset` with no intermediate ripple-carry
+    /// adders on recursive sub-products.
+    pub fn mul_karatsuba_csa(&mut self, a: &[Expr], b: &[Expr]) -> (Vec<Vec<Expr>>, u128) {
+        assert_eq!(a.len(), b.len());
+        let n = a.len();
+        assert!(n.is_power_of_two() && n <= 64);
+        if n <= 8 {
+            let mut cols = vec![Vec::new(); 2 * n];
+            for (i, ai) in a.iter().enumerate() {
+                for (j, bj) in b.iter().enumerate() {
+                    let p = self.and(ai, bj);
+                    if !p.is_empty() {
+                        cols[i + j].push(p);
+                    }
+                }
+            }
+            return (cols, 0);
+        }
+        let h = n / 2;
+        let (mut c0, off0) = self.mul_karatsuba_csa(&a[..h], &b[..h]);
+        self.csa_reduce_columns(&mut c0);
+        let (mut c2, off2) = self.mul_karatsuba_csa(&a[h..], &b[h..]);
+        self.csa_reduce_columns(&mut c2);
+        let aa = self.add_with_carry(&a[..h], &a[h..]);
+        let bb = self.add_with_carry(&b[..h], &b[h..]);
+        let (cz, off_z) = self.mul_karatsuba_csa(&aa[..h], &bb[..h]);
+
+        let one = self.one();
+        let mut cols = vec![Vec::new(); 2 * n + 1];
+        let mut raw_c0 = 0u128;
+        let mut raw_c2 = 0u128;
+        for (k, col) in c0.iter().enumerate() {
+            raw_c0 += (col.len() as u128) << k;
+            for bit in col {
+                if !bit.is_empty() {
+                    cols[k].push(bit.clone());
+                }
+                cols[h + k].push(self.xor(bit, &one));
+            }
+        }
+        for (k, col) in c2.iter().enumerate() {
+            raw_c2 += (col.len() as u128) << k;
+            for bit in col {
+                if !bit.is_empty() {
+                    cols[n + k].push(bit.clone());
+                }
+                cols[h + k].push(self.xor(bit, &one));
+            }
+        }
+        for (k, col) in cz.into_iter().enumerate() {
+            for bit in col {
+                if !bit.is_empty() {
+                    cols[h + k].push(bit);
+                }
+            }
+        }
+        let aah = &aa[h];
+        let bbh = &bb[h];
+        for k in 0..h {
+            let p1 = self.and(aah, &bb[k]);
+            if !p1.is_empty() {
+                cols[n + k].push(p1);
+            }
+            let p2 = self.and(bbh, &aa[k]);
+            if !p2.is_empty() {
+                cols[n + k].push(p2);
+            }
+        }
+        let p_top = self.and(aah, bbh);
+        if !p_top.is_empty() {
+            cols[h + n].push(p_top);
+        }
+        let total_off = off0
+            .checked_add(off2 << n)
+            .and_then(|v| v.checked_add(off_z << h))
+            .and_then(|v| v.checked_add((raw_c0 - off0) << h))
+            .and_then(|v| v.checked_add((raw_c2 - off2) << h))
+            .expect("mul_karatsuba_csa offset overflow");
+        (cols, total_off)
+    }
+
     /// Equal-power-of-2 Karatsuba multiplier (`n` a power of 2, `n >= 8`) returning `2*n` bits
     /// (or CSA columns when `final_ripple == false` via `mul_karatsuba_cols`).
     pub fn mul_karatsuba_pow2(&mut self, a: &[Expr], b: &[Expr]) -> Vec<Expr> {
@@ -1789,31 +1871,39 @@ impl Fp64PseudoMersenneMulTable {
         b.canonical_fp64(&a);
         b.canonical_fp64(&bb);
         b.canonical_fp64(&c);
-        b.canonical_fp64(&q);
 
-        // Compute 128-bit product a * b in CSA form (cols[0..129]), then add 59 * q
-        // (59 = 1 + 2 + 8 + 16 + 32) and enforce carry_out_128 == 0.
-        let mut cols = b.mul_karatsuba_cols(&a, &bb);
-        cols.resize(129, Vec::new());
+        // Compute `a * b + off` in pure-CSA form, add `59 * q` (`59 = 1 + 2 + 8 + 16 + 32`)
+        // and `K = 2^128 - off` so the 129-bit sum equals `2^128 + a * b + 59 * q`.
+        // Since `a, b < p` and `q < 2^64`, `a * b + 59 * q < 2^128`, so bit 128 must be 1,
+        // carry out of bit 128 must be 0, and `sum[0..128] == (q << 64) + c` implies
+        // `a * b = p * q + c` over Z (and therefore `q < p` automatically).
+        let (mut cols, off) = b.mul_karatsuba_csa(&a, &bb);
+        assert!(off > 0 && cols.len() == 129);
+        let one = b.one();
+        let k_const = off.wrapping_neg();
+        for bit in 0..128 {
+            if (k_const >> bit) & 1 != 0 {
+                cols[bit].push(one.clone());
+            }
+        }
         for shift in [0usize, 1, 3, 4, 5] {
             for (k, qk) in q.iter().enumerate() {
                 cols[k + shift].push(qk.clone());
             }
         }
         b.csa_reduce_columns(&mut cols);
-        let s0: Vec<Expr> = cols[..128]
+        let s0: Vec<Expr> = cols
             .iter()
             .map(|col| col.first().cloned().unwrap_or_default())
             .collect();
-        let s1: Vec<Expr> = cols[..128]
+        let s1: Vec<Expr> = cols
             .iter()
             .map(|col| col.get(1).cloned().unwrap_or_default())
             .collect();
         let sum = b.add_with_carry(&s0, &s1);
-        b.zero(sum[128].clone());
-        for term in &cols[128] {
-            b.zero(term.clone());
-        }
+        b.zero(sum[129].clone());
+        let chk128 = b.xor(&sum[128], &one);
+        b.zero(chk128);
         for i in 0..64 {
             let dc = b.xor(&sum[i], &c[i]);
             b.zero(dc);
@@ -2169,28 +2259,33 @@ impl Fp64Mul2Table {
         b.canonical_fp64(a);
         b.canonical_fp64(bb);
         b.canonical_fp64(c);
-        b.canonical_fp64(q);
-        let mut cols = b.mul_karatsuba_cols(a, bb);
-        cols.resize(129, Vec::new());
+        let (mut cols, off) = b.mul_karatsuba_csa(a, bb);
+        assert!(off > 0 && cols.len() == 129);
+        let one = b.one();
+        let k_const = off.wrapping_neg();
+        for bit in 0..128 {
+            if (k_const >> bit) & 1 != 0 {
+                cols[bit].push(one.clone());
+            }
+        }
         for shift in [0usize, 1, 3, 4, 5] {
             for (k, qk) in q.iter().enumerate() {
                 cols[k + shift].push(qk.clone());
             }
         }
         b.csa_reduce_columns(&mut cols);
-        let s0: Vec<Expr> = cols[..128]
+        let s0: Vec<Expr> = cols
             .iter()
             .map(|col| col.first().cloned().unwrap_or_default())
             .collect();
-        let s1: Vec<Expr> = cols[..128]
+        let s1: Vec<Expr> = cols
             .iter()
             .map(|col| col.get(1).cloned().unwrap_or_default())
             .collect();
         let sum = b.add_with_carry(&s0, &s1);
-        b.zero(sum[128].clone());
-        for term in &cols[128] {
-            b.zero(term.clone());
-        }
+        b.zero(sum[129].clone());
+        let chk128 = b.xor(&sum[128], &one);
+        b.zero(chk128);
         for i in 0..64 {
             let dc = b.xor(&sum[i], &c[i]);
             b.zero(dc);
@@ -3832,29 +3927,62 @@ impl Fp64Ext2MulTable {
             b.canonical_fp64(v);
         }
 
-        // 3-mul Karatsuba: p0 = a0*b0, p1 = a1*b1.
-        // Compute c0 check BEFORE p2 = (a0+a1)*(b0+b1) so `q0`/`c0` die before p2 starts,
-        // and materialize `sa`/`sb` so `a0,a1,b0,b1` die before p2's Karatsuba tree runs.
-        // This shrinks peak live registers from 12,032 -> ~1,260 (100% U16Smem, 0 global spill!).
-        let p0 = b.mul_karatsuba_pow2(&a0, &b0);
-        let p1 = b.mul_karatsuba_pow2(&a1, &b1);
+        // 3-mul pure-CSA Karatsuba: p0 = a0*b0, p1 = a1*b1 in 2-row CSA form.
+        // Cancel offsets once in each final mod-p reduction (`c0` against 2^130, `c1` against 2^131).
+        let (mut p0_cols, off0) = b.mul_karatsuba_csa(&a0, &b0);
+        b.csa_reduce_columns(&mut p0_cols);
+        let (mut p1_cols, off1) = b.mul_karatsuba_csa(&a1, &b1);
+        b.csa_reduce_columns(&mut p1_cols);
 
-        // c0: p0 + 2*p1 + 59*q0 == (q0 << 64) + c0
-        let mut cols0 = vec![Vec::new(); 130];
-        for i in 0..128 {
-            cols0[i].push(p0[i].clone());
-            cols0[i + 1].push(p1[i].clone());
+        // c0: S(p0_cols) + 2*S(p1_cols) + 59*q0 + (2^130 - (off0 + 2*off1))
+        //   == 2^130 + (a0*b0 + 2*a1*b1 + 59*q0) == 2^130 + (q0 << 64) + c0
+        // Since a0,a1,b0,b1 < p and q0 < 2^66, a0*b0 + 2*a1*b1 + 59*q0 < 2^130.
+        let off_c0 = off0
+            .checked_add(off1.checked_mul(2).expect("off1*2 overflow"))
+            .expect("off_c0 overflow");
+        assert!(off_c0 > 0);
+        let mut cols0 = vec![Vec::new(); 131];
+        for (k, col) in p0_cols.iter().enumerate() {
+            for bit in col {
+                if !bit.is_empty() {
+                    cols0[k].push(bit.clone());
+                }
+            }
         }
+        for (k, col) in p1_cols.iter().enumerate() {
+            for bit in col {
+                if !bit.is_empty() {
+                    cols0[k + 1].push(bit.clone());
+                }
+            }
+        }
+        // K0 = 2^130 - off_c0 = 3 * 2^128 + (2^128 - off_c0)
+        let k0_lo = off_c0.wrapping_neg();
+        for bit in 0..128 {
+            if (k0_lo >> bit) & 1 != 0 {
+                cols0[bit].push(one.clone());
+            }
+        }
+        cols0[128].push(one.clone());
+        cols0[129].push(one.clone());
         for shift in [0usize, 1, 3, 4, 5] {
             for (k, qk) in q0.iter().enumerate() {
                 cols0[k + shift].push(qk.clone());
             }
         }
         b.csa_reduce_columns(&mut cols0);
-        let s00: Vec<Expr> = cols0.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
-        let s01: Vec<Expr> = cols0.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
+        let s00: Vec<Expr> = cols0
+            .iter()
+            .map(|c| c.first().cloned().unwrap_or_default())
+            .collect();
+        let s01: Vec<Expr> = cols0
+            .iter()
+            .map(|c| c.get(1).cloned().unwrap_or_default())
+            .collect();
         let sum0 = b.add_with_carry(&s00, &s01);
-        b.zero(sum0[130].clone());
+        b.zero(sum0[131].clone());
+        let chk0_130 = b.xor(&sum0[130], &one);
+        b.zero(chk0_130);
         for i in 0..64 {
             let d = b.xor(&sum0[i], &c0[i]);
             b.zero(d);
@@ -3864,13 +3992,11 @@ impl Fp64Ext2MulTable {
             b.zero(d);
         }
 
-        // p2 = (a0+a1)*(b0+b1)
+        // p2 = (a0+a1)*(b0+b1) in pure-CSA form
         let sa = b.add_with_carry(&a0, &a1);
-        let sa = b.materialize(sa, 1);
         let sb = b.add_with_carry(&b0, &b1);
-        let sb = b.materialize(sb, 1);
-        let mut p2_cols = b.mul_karatsuba_cols(&sa[..64], &sb[..64]);
-        p2_cols.resize(130, Vec::new());
+        let (mut p2_cols, off2) = b.mul_karatsuba_csa(&sa[..64], &sb[..64]);
+        p2_cols.resize(131, Vec::new());
         for k in 0..64 {
             let t1 = b.and(&sa[64], &sb[k]);
             if !t1.is_empty() {
@@ -3886,29 +4012,89 @@ impl Fp64Ext2MulTable {
             p2_cols[128].push(t3);
         }
 
-        // c1: p2 + (~p0) + (~p1) + 2 + 59*q1 == 2*2^128 + (q1 << 64) + c1
-        let mut cols1 = vec![Vec::new(); 131];
+        // c1: S(p2_cols) + S(~p0_cols) + S(~p1_cols) + 59*q1 + (2^131 - OFF1)
+        //   == 2^131 + (a0*b1 + a1*b0 + 59*q1) == 2^131 + (q1 << 64) + c1
+        // where OFF1 = off2 + (raw_len(p0_cols) - off0) + (raw_len(p1_cols) - off1) < 2^131,
+        // and a0*b1 + a1*b0 + 59*q1 < 2^129 for all a0,a1,b0,b1 < p and q1 < 2^65.
+        let add_u192 = |x: (u64, u128), y: (u64, u128)| -> (u64, u128) {
+            let (lo, carry) = x.1.overflowing_add(y.1);
+            (x.0 + y.0 + (carry as u64), lo)
+        };
+        let sub_u192 = |x: (u64, u128), y: (u64, u128)| -> (u64, u128) {
+            let (lo, borrow) = x.1.overflowing_sub(y.1);
+            (x.0 - y.0 - (borrow as u64), lo)
+        };
+        let cols_weight = |cols: &[Vec<Expr>]| -> (u64, u128) {
+            let mut acc = (0u64, 0u128);
+            for (k, col) in cols.iter().enumerate() {
+                let len = col.len() as u128;
+                if len == 0 {
+                    continue;
+                }
+                if k < 128 {
+                    let lo = len << k;
+                    let hi = if k == 0 { 0u64 } else { (len >> (128 - k)) as u64 };
+                    acc = add_u192(acc, (hi, lo));
+                } else {
+                    acc = add_u192(acc, ((len as u64) << (k - 128), 0));
+                }
+            }
+            acc
+        };
+        let off_c1 = add_u192(
+            (0, off2),
+            add_u192(
+                sub_u192(cols_weight(&p0_cols), (0, off0)),
+                sub_u192(cols_weight(&p1_cols), (0, off1)),
+            ),
+        );
+        assert!(off_c1.0 < 8, "Fp64Ext2Mul c1 offset exceeds 2^131");
+        let k1 = sub_u192((8, 0), off_c1);
+
+        let mut cols1 = vec![Vec::new(); 132];
         for (k, col) in p2_cols.into_iter().enumerate() {
             cols1[k].extend(col);
         }
-        for i in 0..128 {
-            cols1[i].push(b.xor(&p0[i], &one));
-            cols1[i].push(b.xor(&p1[i], &one));
+        for (k, col) in p0_cols.iter().enumerate() {
+            for bit in col {
+                cols1[k].push(b.xor(bit, &one));
+            }
         }
-        cols1[1].push(one.clone());
+        for (k, col) in p1_cols.iter().enumerate() {
+            for bit in col {
+                cols1[k].push(b.xor(bit, &one));
+            }
+        }
+        for bit in 0..128 {
+            if (k1.1 >> bit) & 1 != 0 {
+                cols1[bit].push(one.clone());
+            }
+        }
+        for bit in 0..3 {
+            if (k1.0 >> bit) & 1 != 0 {
+                cols1[128 + bit].push(one.clone());
+            }
+        }
         for shift in [0usize, 1, 3, 4, 5] {
             for (k, qk) in q1.iter().enumerate() {
                 cols1[k + shift].push(qk.clone());
             }
         }
         b.csa_reduce_columns(&mut cols1);
-        let s10: Vec<Expr> = cols1.iter().map(|c| c.first().cloned().unwrap_or_default()).collect();
-        let s11: Vec<Expr> = cols1.iter().map(|c| c.get(1).cloned().unwrap_or_default()).collect();
+        let s10: Vec<Expr> = cols1
+            .iter()
+            .map(|c| c.first().cloned().unwrap_or_default())
+            .collect();
+        let s11: Vec<Expr> = cols1
+            .iter()
+            .map(|c| c.get(1).cloned().unwrap_or_default())
+            .collect();
         let sum1 = b.add_with_carry(&s10, &s11);
+        b.zero(sum1[132].clone());
+        let chk1_131 = b.xor(&sum1[131], &one);
+        b.zero(chk1_131);
         b.zero(sum1[130].clone());
-        b.zero(sum1[131].clone());
-        let chk129 = b.xor(&sum1[129], &one);
-        b.zero(chk129);
+        b.zero(sum1[129].clone());
         let chk128 = b.xor(&sum1[128], &q1[64]);
         b.zero(chk128);
         for i in 0..64 {
@@ -8550,6 +8736,183 @@ mod tests {
             // Tamper acc_next bit -> must reject!
             z_red[Fp64CrtReduceTable::ACC_NEXT_START * 128] ^= true;
             assert!(!red_tbl.table.satisfies(&z_red));
+        }
+    }
+
+    #[test]
+    fn test_pure_csa_karatsuba_fp64_mul_tables_soundness_and_layout() {
+        let mul1 = Fp64PseudoMersenneMulTable::new();
+        let mul2 = Fp64Mul2Table::new();
+        let ext2 = Fp64Ext2MulTable::new();
+        let slot = Fp64SlotDotTable::new();
+        let ext2_slot = Fp64Ext2SlotDotTable::new();
+
+        for (name, tbl, prog) in [
+            ("Fp64PseudoMersenneMul", &mul1.table, &mul1.program),
+            ("Fp64Mul2", &mul2.table, &mul2.program),
+            ("Fp64Ext2Mul", &ext2.table, &ext2.program),
+            ("Fp64SlotDot", &slot.table, &slot.program),
+            ("Fp64Ext2SlotDot", &ext2_slot.table, &ext2_slot.program),
+        ] {
+            let (compact, srcs) = match &prog.tape {
+                ProgramTape::Compact { sources, .. } => (true, sources.len()),
+                ProgramTape::Wide { sources, .. } => (false, sources.len()),
+            };
+            eprintln!(
+                "[LAYOUT] {name:22}: k_log={:2} gates={:6} used_cols={:4} regs={:5} in_regs={:5} in_u32s={:4} one_gate={:6} one_reg={:5} srcs={:7} compact={compact}",
+                tbl.r1cs.k_log,
+                tbl.gates.len(),
+                tbl.gates.len().div_ceil(128),
+                prog.num_regs,
+                prog.num_input_regs,
+                prog.num_input_regs.div_ceil(32),
+                tbl.one,
+                prog.input_regs[tbl.one],
+                srcs,
+            );
+            assert!(compact, "{name} must compile to Compact tape");
+        }
+
+        // Verify exact input_regs ranges for the 3 Fp64 mul tables.
+        let check_contig = |name: &str, prog: &GateProgram, base: usize, len: usize, reg0: u32| {
+            for i in 0..len {
+                assert_eq!(
+                    prog.input_regs[base + i],
+                    reg0 + i as u32,
+                    "{name}: non-contiguous input_reg at gate {}",
+                    base + i
+                );
+            }
+        };
+        check_contig("Fp64Mul.a", &mul1.program, 0, 64, 0);
+        check_contig("Fp64Mul.b", &mul1.program, 128, 64, 64);
+        check_contig("Fp64Mul.c", &mul1.program, 256, 64, 128);
+        check_contig("Fp64Mul.q", &mul1.program, Fp64PseudoMersenneMulTable::QUOTIENT_BIT, 64, 192);
+        assert_eq!(mul1.program.input_regs[mul1.table.one], 256);
+        assert_eq!(mul1.program.num_input_regs, 257);
+
+        check_contig("Fp64Mul2.a0", &mul2.program, 0, 64, 0);
+        check_contig("Fp64Mul2.b0", &mul2.program, 128, 64, 64);
+        check_contig("Fp64Mul2.a1", &mul2.program, 256, 64, 128);
+        check_contig("Fp64Mul2.b1", &mul2.program, 384, 64, 192);
+        check_contig("Fp64Mul2.c0", &mul2.program, 512, 64, 256);
+        check_contig("Fp64Mul2.c1", &mul2.program, 640, 64, 320);
+        check_contig("Fp64Mul2.q0", &mul2.program, Fp64Mul2Table::QUOTIENT0_BIT, 64, 384);
+        check_contig("Fp64Mul2.q1", &mul2.program, Fp64Mul2Table::QUOTIENT1_BIT, 64, 448);
+        assert_eq!(mul2.program.input_regs[mul2.table.one], 512);
+        assert_eq!(mul2.program.num_input_regs, 513);
+
+        check_contig("Fp64Ext2Mul.a0", &ext2.program, 0, 64, 0);
+        check_contig("Fp64Ext2Mul.a1", &ext2.program, 128, 64, 64);
+        check_contig("Fp64Ext2Mul.b0", &ext2.program, 256, 64, 128);
+        check_contig("Fp64Ext2Mul.b1", &ext2.program, 384, 64, 192);
+        check_contig("Fp64Ext2Mul.c0", &ext2.program, 512, 64, 256);
+        check_contig("Fp64Ext2Mul.c1", &ext2.program, 640, 64, 320);
+        check_contig("Fp64Ext2Mul.q0", &ext2.program, Fp64Ext2MulTable::Q0_BIT, 66, 384);
+        check_contig("Fp64Ext2Mul.q1", &ext2.program, Fp64Ext2MulTable::Q1_BIT, 65, 450);
+        assert_eq!(ext2.program.input_regs[ext2.table.one], 515);
+        assert_eq!(ext2.program.num_input_regs, 516);
+
+        let edge = [
+            0u64,
+            1,
+            2,
+            58,
+            59,
+            60,
+            (1u64 << 32) - 1,
+            1u64 << 32,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            FP64_MODULUS - 2,
+            FP64_MODULUS - 1,
+        ];
+        let mut seed = 0xDEAD_BEEF_CAFE_0123u64;
+        let mut next_fp64 = || {
+            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            (z ^ (z >> 31)) % FP64_MODULUS
+        };
+
+        // 1. Fp64PseudoMersenneMul completeness + tamper checks
+        for &a in &edge {
+            for &b in &edge {
+                let z = mul1.witness(a, b, None, None);
+                assert!(mul1.table.satisfies(&z), "Fp64Mul failed for a={a} b={b}");
+            }
+        }
+        for _ in 0..32 {
+            let a = next_fp64();
+            let b = next_fp64();
+            let (q, c) = Fp64PseudoMersenneMulTable::advice(a, b);
+            assert!(mul1.table.satisfies(&mul1.witness(a, b, None, None)));
+            assert!(!mul1.table.satisfies(&mul1.witness(a, b, Some(c ^ 1), None)));
+            assert!(!mul1.table.satisfies(&mul1.witness(a, b, None, Some(q ^ 1))));
+            assert!(!mul1.table.satisfies(&mul1.witness(a, b, None, Some(FP64_MODULUS))));
+            assert!(!mul1.table.satisfies(&mul1.witness(a, b, None, Some(u64::MAX))));
+        }
+        assert!(!mul1.table.satisfies(&mul1.witness(FP64_MODULUS, 1, Some(0), Some(1))));
+        assert!(!mul1.table.satisfies(&mul1.witness(1, FP64_MODULUS, Some(0), Some(1))));
+        assert!(!mul1.table.satisfies(&mul1.witness(FP64_MODULUS - 1, FP64_MODULUS - 1, Some(FP64_MODULUS), None)));
+
+        // 2. Fp64Mul2 completeness + tamper checks
+        let fill_mul2 = |a0: u64, b0: u64, a1: u64, b1: u64, q0_ov: Option<u64>, c1_ov: Option<u64>| -> Vec<bool> {
+            let (q0_adv, c0) = Fp64PseudoMersenneMulTable::advice(a0, b0);
+            let (q1, c1_adv) = Fp64PseudoMersenneMulTable::advice(a1, b1);
+            let q0 = q0_ov.unwrap_or(q0_adv);
+            let c1 = c1_ov.unwrap_or(c1_adv);
+            let mut z = vec![false; mul2.table.r1cs.k()];
+            for bit in 0..64 {
+                z[bit] = (a0 >> bit) & 1 != 0;
+                z[128 + bit] = (b0 >> bit) & 1 != 0;
+                z[256 + bit] = (a1 >> bit) & 1 != 0;
+                z[384 + bit] = (b1 >> bit) & 1 != 0;
+                z[512 + bit] = (c0 >> bit) & 1 != 0;
+                z[640 + bit] = (c1 >> bit) & 1 != 0;
+                z[Fp64Mul2Table::QUOTIENT0_BIT + bit] = (q0 >> bit) & 1 != 0;
+                z[Fp64Mul2Table::QUOTIENT1_BIT + bit] = (q1 >> bit) & 1 != 0;
+            }
+            mul2.table.fill(&mut z);
+            z
+        };
+        for &x in &edge {
+            assert!(mul2.table.satisfies(&fill_mul2(x, FP64_MODULUS - 1, FP64_MODULUS - 1, x, None, None)));
+        }
+        assert!(!mul2.table.satisfies(&fill_mul2(FP64_MODULUS - 1, FP64_MODULUS - 1, 3, 5, Some(u64::MAX), None)));
+        assert!(!mul2.table.satisfies(&fill_mul2(3, 5, 7, 11, None, Some(78))));
+
+        // 3. Fp64Ext2Mul completeness + tamper checks
+        for &a0 in &[0u64, 1, (1u64 << 63) - 1, FP64_MODULUS - 2, FP64_MODULUS - 1] {
+            for &a1 in &[0u64, 1, FP64_MODULUS - 1] {
+                for &b0 in &[0u64, 1, FP64_MODULUS - 1] {
+                    for &b1 in &[0u64, 1, FP64_MODULUS - 1] {
+                        let z = ext2.witness(a0, a1, b0, b1);
+                        assert!(
+                            ext2.table.satisfies(&z),
+                            "Fp64Ext2Mul failed for ({a0},{a1})*({b0},{b1})"
+                        );
+                    }
+                }
+            }
+        }
+        for _ in 0..32 {
+            let (a0, a1, b0, b1) = (next_fp64(), next_fp64(), next_fp64(), next_fp64());
+            let mut z = ext2.witness(a0, a1, b0, b1);
+            assert!(ext2.table.satisfies(&z));
+            for flip_bit in [
+                512,
+                640,
+                Fp64Ext2MulTable::Q0_BIT,
+                Fp64Ext2MulTable::Q0_BIT + 65,
+                Fp64Ext2MulTable::Q1_BIT,
+                Fp64Ext2MulTable::Q1_BIT + 64,
+            ] {
+                z[flip_bit] ^= true;
+                assert!(!ext2.table.satisfies(&z), "Fp64Ext2Mul accepted tamper at bit {flip_bit}");
+                z[flip_bit] ^= true;
+            }
         }
     }
 

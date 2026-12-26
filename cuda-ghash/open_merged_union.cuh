@@ -85,7 +85,7 @@ inline std::vector<F128> compute_moore_inverse_hd() {
         F128 x = bit_basis_hd(t);
         for (size_t j = 0; j < N; j++) {
             m[t * N + j] = x;
-            x = f128_mul_hd(x, x);
+            x = fast_affine::fa_mul_host(x, x);
         }
     }
     std::vector<F128> inv(N * N, F128{0, 0});
@@ -122,7 +122,7 @@ inline std::vector<F128> compute_sqrt_basis_hd() {
     std::vector<F128> t(128);
     for (size_t b = 0; b < 128; b++) {
         F128 x = bit_basis_hd(b);
-        for (int s = 0; s < 127; s++) x = f128_mul_hd(x, x);
+        for (int s = 0; s < 127; s++) x = fast_affine::fa_mul_host(x, x);
         t[b] = x;
     }
     return t;
@@ -290,7 +290,7 @@ inline std::vector<ScalarGroupHost> scalar_claim_groups_hd(
             auto eq_col = build_eq_table_hd(pt.data() + nu, k_cols);
             for (size_t c = 0; c < n_cols; c++) {
                 groups[g_idx].cols[c] = f128_add_hd(
-                    groups[g_idx].cols[c], f128_mul_hd(gamma, eq_col[c]));
+                    groups[g_idx].cols[c], fast_affine::fa_mul_host(gamma, eq_col[c]));
             }
         }
     }
@@ -1375,15 +1375,11 @@ __global__ void om_mp_fold_and_msg_kernel(
 // ---- Frobenius Assist Host Prover (runs over ~O(n_cols) blocks, <= ~2 ms) ----
 
 inline F128 eq_at_hd(const std::vector<F128>& a, const std::vector<F128>& b) {
+    // In characteristic 2, (1 + a_i)(1 + b_i) + a_i*b_i = 1 + a_i + b_i.
     F128 acc = f128_one();
     for (size_t i = 0; i < a.size(); i++) {
-        F128 ab = f128_mul_hd(a[i], b[i]);
-        F128 f = f128_add_hd(f128_one(), f128_add_hd(f128_add_hd(a[i], b[i]), F128{0, 0}));
-        // Wait: eq(a, b) = prod (1 + a_i + b_i) in char 2? NO! (1+a)(1+b) + a*b = 1 + a + b + 2ab = 1 + a + b!!
-        // YES! In char 2, (1+a)(1+b) + ab = 1 + a + b! Wait: verify!
-        // (1+a)(1+b) + ab = 1 + a + b + ab + ab = 1 + a + b!
-        (void)ab;
-        acc = f128_mul_hd(acc, f);
+        F128 f = f128_add_hd(f128_one(), f128_add_hd(a[i], b[i]));
+        acc = fast_affine::fa_mul_host(acc, f);
     }
     return acc;
 }
@@ -1398,7 +1394,9 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
     uint32_t round_grinding_bits,
     Blake3Challenger& ch,
     fast_affine::FastAffinePowState* pow_state,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const F128* precomputed_bound_weights = nullptr,
+    size_t precomputed_nb = 0)
 {
     uint32_t m = params.m;
     // Build sparse transitions[cd][s][2] = (idx_eq4, next_state)
@@ -1493,33 +1491,62 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
         merged.push_back(Spec{zr, w_bounds});
     };
 
+    // Exploit characteristic-2 Frobenius linearity:
+    //   sum_{y in bound_b} eq(z_col^{2^j}, y) == (sum_{y in bound_b} eq(z_col, y))^{2^j}.
+    // This builds `eq_col` at most once per RS claim (or zero times when precomputed
+    // bound sums are supplied) instead of up to 128 times per RS claim.
+    const bool use_precomp_w = (precomputed_bound_weights != nullptr && precomputed_nb == nb);
     for (size_t i = 0; i < rs_points.size(); i++) {
+        int last_nz = -1;
+        for (int j = 0; j < 128; j++) {
+            F128 c = rs_coeffs[i][(size_t)j];
+            if (c.lo != 0 || c.hi != 0) last_nz = j;
+        }
+        if (last_nz < 0) continue;
+
         std::vector<F128> zr(rs_points[i].first, rs_points[i].first + params.n);
-        std::vector<F128> zc(rs_points[i].second, rs_points[i].second + params.k);
-        for (size_t j = 0; j < 128; j++) {
-            F128 c = rs_coeffs[i][j];
+        std::vector<F128> s_cur(nb, F128{0, 0});
+        if (use_precomp_w) {
+            std::memcpy(s_cur.data(), precomputed_bound_weights + i * nb, nb * sizeof(F128));
+        } else {
+            auto eq_col = build_eq_table_hd(rs_points[i].second, params.k);
+            size_t y = 0;
+            for (size_t b = 0; b < nb; b++) {
+                F128 s{0, 0};
+                for (uint32_t r = 0; r < bounds[b].run; r++) s = f128_add_hd(s, eq_col[y++]);
+                s_cur[b] = s;
+            }
+        }
+
+        std::vector<F128> wb(nb, F128{0, 0});
+        for (int j = 0; j <= last_nz; j++) {
+            F128 c = rs_coeffs[i][(size_t)j];
             if (c.lo != 0 || c.hi != 0) {
-                auto eq_col = build_eq_table_hd(zc.data(), params.k);
-                std::vector<F128> wb(nb, F128{0, 0});
-                size_t y = 0;
                 for (size_t b = 0; b < nb; b++) {
-                    F128 s{0, 0};
-                    for (uint32_t r = 0; r < bounds[b].run; r++) s = f128_add_hd(s, eq_col[y++]);
-                    wb[b] = f128_mul_hd(c, s);
+                    wb[b] = fast_affine::fa_mul_host(c, s_cur[b]);
                 }
                 add_spec(zr, wb);
             }
-            for (auto& x : zr) x = f128_square_host(x);
-            for (auto& x : zc) x = f128_square_host(x);
+            if (j < last_nz) {
+                for (auto& x : zr) x = fast_affine::fa_mul_host(x, x);
+                for (auto& s : s_cur) s = fast_affine::fa_mul_host(s, s);
+            }
         }
     }
     for (size_t k = 0; k < groups.size(); k++) {
         std::vector<F128> wb(nb, F128{0, 0});
-        size_t y = 0;
-        for (size_t b = 0; b < nb; b++) {
-            F128 s{0, 0};
-            for (uint32_t r = 0; r < bounds[b].run; r++) s = f128_add_hd(s, groups[k].cols[y++]);
-            wb[b] = f128_mul_hd(group_coeffs[k], s);
+        if (use_precomp_w) {
+            const F128* src = precomputed_bound_weights + (rs_points.size() + k) * nb;
+            for (size_t b = 0; b < nb; b++) {
+                wb[b] = fast_affine::fa_mul_host(group_coeffs[k], src[b]);
+            }
+        } else {
+            size_t y = 0;
+            for (size_t b = 0; b < nb; b++) {
+                F128 s{0, 0};
+                for (uint32_t r = 0; r < bounds[b].run; r++) s = f128_add_hd(s, groups[k].cols[y++]);
+                wb[b] = fast_affine::fa_mul_host(group_coeffs[k], s);
+            }
         }
         add_spec(groups[k].z_row, wb);
     }
@@ -1739,7 +1766,10 @@ inline int prove_open_batch_merged_union_gpu(
     MergedOpenProofOut& out_proof,
     const fast_affine::FastAffineAlloc& alloc,
     fast_affine::FastAffinePowState* pow_state,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    const F128* d_l0_codeword = nullptr,
+    bool l0_codeword_lane_major = false,
+    uint32_t l0_codeword_live_lanes = 0)
 {
     out_proof = MergedOpenProofOut{};
     challenger.observe_label("flock-merged-open-v1");
@@ -1784,7 +1814,7 @@ inline int prove_open_batch_merged_union_gpu(
         auto eq_r_dp = build_eq_table_hd(r_dp.data(), 7);
         auto s_hat_u = tensor_algebra_transpose_hd(s_hat_v);
         F128 sc{0, 0};
-        for (size_t b = 0; b < 128; b++) sc = f128_add_hd(sc, f128_mul_hd(s_hat_u[b], eq_r_dp[b]));
+        for (size_t b = 0; b < 128; b++) sc = f128_add_hd(sc, fast_affine::fa_mul_host(s_hat_u[b], eq_r_dp[b]));
         rs_work[i].sumcheck_claim = sc;
         rs_work[i].eq_r_dp = std::move(eq_r_dp);
     }
@@ -1812,15 +1842,15 @@ inline int prove_open_batch_merged_union_gpu(
     F128 target{0, 0};
     std::vector<std::vector<F128>> coeffs(n_rs);
     for (size_t i = 0; i < n_rs; i++) {
-        target = f128_add_hd(target, f128_mul_hd(gammas[i], rs_work[i].sumcheck_claim));
+        target = f128_add_hd(target, fast_affine::fa_mul_host(gammas[i], rs_work[i].sumcheck_claim));
         std::vector<F128> scaled(128);
-        for (size_t b = 0; b < 128; b++) scaled[b] = f128_mul_hd(gammas[i], rs_work[i].eq_r_dp[b]);
+        for (size_t b = 0; b < 128; b++) scaled[b] = fast_affine::fa_mul_host(gammas[i], rs_work[i].eq_r_dp[b]);
         rs_work[i].table_16x256 = build_fold_byte_table_hd(scaled);
         rs_work[i].table_32x16 = build_fold_nibble_table_hd(scaled);
         coeffs[i] = linearized_coefficients_hd(rs_work[i].table_16x256.data(), moore_inv.data());
     }
     for (size_t i = 0; i < n_pd; i++) {
-        target = f128_add_hd(target, f128_mul_hd(gammas[n_rs + i], packed_direct[i].value));
+        target = f128_add_hd(target, fast_affine::fa_mul_host(gammas[n_rs + i], packed_direct[i].value));
     }
 
     auto pd_groups = scalar_claim_groups_hd(packed_direct, gammas.data() + n_rs, nu, params.k);
@@ -2035,8 +2065,8 @@ inline int prove_open_batch_merged_union_gpu(
                     F128 q1 = (2ull * j + 1ull < cur_len) ? hq_cur[2ull * j + 1ull] : F128{0, 0};
                     F128 w0 = (2ull * j < cur_len) ? hw_cur[2ull * j] : F128{0, 0};
                     F128 w1 = (2ull * j + 1ull < cur_len) ? hw_cur[2ull * j + 1ull] : F128{0, 0};
-                    hq_nxt[j] = f128_add_hd(q0, f128_mul_hd(r_cur, f128_add_hd(q0, q1)));
-                    hw_nxt[j] = f128_add_hd(w0, f128_mul_hd(r_cur, f128_add_hd(w0, w1)));
+                    hq_nxt[j] = f128_add_hd(q0, fast_affine::fa_mul_host(r_cur, f128_add_hd(q0, q1)));
+                    hw_nxt[j] = f128_add_hd(w0, fast_affine::fa_mul_host(r_cur, f128_add_hd(w0, w1)));
                 }
                 hq_cur = std::move(hq_nxt);
                 hw_cur = std::move(hw_nxt);
@@ -2055,8 +2085,8 @@ inline int prove_open_batch_merged_union_gpu(
                         F128 q1 = (2ull * p + 1ull < cur_len) ? hq_cur[2ull * p + 1ull] : F128{0, 0};
                         F128 w0 = hw_cur[2ull * p];
                         F128 w1 = (2ull * p + 1ull < cur_len) ? hw_cur[2ull * p + 1ull] : F128{0, 0};
-                        s1 = f128_add_hd(s1, f128_mul_hd(q1, w1));
-                        si = f128_add_hd(si, f128_mul_hd(f128_add_hd(q0, q1), f128_add_hd(w0, w1)));
+                        s1 = f128_add_hd(s1, fast_affine::fa_mul_host(q1, w1));
+                        si = f128_add_hd(si, fast_affine::fa_mul_host(f128_add_hd(q0, q1), f128_add_hd(w0, w1)));
                     }
                     g1_cur = s1;
                     gi_cur = si;
@@ -2127,6 +2157,8 @@ inline int prove_open_batch_merged_union_gpu(
         if (int rc = fast_affine::fa_build_eq_device(d_eq_lo.ptr, rho.data(), (int)lo_b, stream)) return rc;
         if (int rc = fast_affine::fa_build_eq_device(d_eq_hi.ptr, rho.data() + lo_b, (int)hi_b, stream)) return rc;
 
+        std::vector<F128> cached_bound_weights;
+        size_t cached_nb = 0;
         uint32_t total_dp_tasks = (uint32_t)(n_rs * 128ull + n_g);
         if (total_dp_tasks > 0 && area > 0) {
             struct DpBound { uint64_t tc, tn; uint32_t run; };
@@ -2138,6 +2170,7 @@ inline int prove_open_batch_merged_union_gpu(
                 else bounds.push_back(DpBound{tc, tn, 1u});
             }
             uint32_t nb = (uint32_t)bounds.size();
+            cached_nb = nb;
             std::vector<uint64_t> h_tc(nb), h_tn(nb);
             for (uint32_t b = 0; b < nb; b++) { h_tc[b] = bounds[b].tc; h_tn[b] = bounds[b].tn; }
 
@@ -2164,6 +2197,7 @@ inline int prove_open_batch_merged_union_gpu(
                     h_weights[row_id * nb + b] = s;
                 }
             }
+            cached_bound_weights = h_weights;
 
             // Build rho_pows[0..127] on host (128 * dense_log F128, < 0.05 ms)
             std::vector<F128> h_rho_pows(128ull * dense_log);
@@ -2254,7 +2288,7 @@ inline int prove_open_batch_merged_union_gpu(
             F128 p = f128_one();
             for (size_t i = 0; i < gpow.size(); i++) {
                 gpow[i] = p;
-                p = f128_mul_hd(p, gamma_mp);
+                p = fast_affine::fa_mul_host(p, gamma_mp);
             }
         }
 
@@ -2278,7 +2312,7 @@ inline int prove_open_batch_merged_union_gpu(
             for (size_t b = 0; b < 128; b++) {
                 F128 cur = bit_basis_hd(b);
                 for (size_t j = 0; j < 128; j++) {
-                    images[b] = f128_add_hd(images[b], f128_mul_hd(gpow[j], cur));
+                    images[b] = f128_add_hd(images[b], fast_affine::fa_mul_host(gpow[j], cur));
                     cur = frob_inv_hd(cur, sqrt_basis.data());
                 }
             }
@@ -2353,8 +2387,8 @@ inline int prove_open_batch_merged_union_gpu(
                 F128 c = f128_add_hd(f128_one(), rho[i]);
                 std::vector<F128> nxt(128);
                 for (size_t b = 0; b < 128; b++) {
-                    F128 applied = fold_one_slot_hd(f128_mul_hd(c, bit_basis_hd(b)), partner_tab.data());
-                    nxt[b] = f128_add_hd(applied, f128_mul_hd(r, images[b]));
+                    F128 applied = fold_one_slot_hd(fast_affine::fa_mul_host(c, bit_basis_hd(b)), partner_tab.data());
+                    nxt[b] = f128_add_hd(applied, fast_affine::fa_mul_host(r, images[b]));
                 }
                 images = std::move(nxt);
                 rebuild_partner_tab();
@@ -2363,7 +2397,7 @@ inline int prove_open_batch_merged_union_gpu(
                 }
             }
             if (n_g > 0) {
-                partner_scale_g = f128_mul_hd(partner_scale_g, f128_add_hd(f128_add_hd(f128_one(), rho[i]), r));
+                partner_scale_g = fast_affine::fa_mul_host(partner_scale_g, f128_add_hd(f128_add_hd(f128_one(), rho[i]), r));
             }
 
             uint32_t rem = dense_log - (i + 1u);
@@ -2419,7 +2453,7 @@ inline int prove_open_batch_merged_union_gpu(
                         for (uint64_t u = 0; u < nxt_len; u++) {
                             F128 x0 = ha_mp[2ull * u];
                             F128 x1 = (2ull * u + 1ull < cur_mp_len) ? ha_mp[2ull * u + 1ull] : F128{0, 0};
-                            na[u] = f128_add_hd(x0, f128_mul_hd(r, f128_add_hd(x0, x1)));
+                            na[u] = f128_add_hd(x0, fast_affine::fa_mul_host(r, f128_add_hd(x0, x1)));
                         }
                         ha_mp = std::move(na);
                     }
@@ -2428,7 +2462,7 @@ inline int prove_open_batch_merged_union_gpu(
                         for (uint64_t u = 0; u < nxt_len; u++) {
                             F128 x0 = hb_mp[2ull * u];
                             F128 x1 = (2ull * u + 1ull < cur_mp_len) ? hb_mp[2ull * u + 1ull] : F128{0, 0};
-                            nb_v[u] = f128_add_hd(x0, f128_mul_hd(r, f128_add_hd(x0, x1)));
+                            nb_v[u] = f128_add_hd(x0, fast_affine::fa_mul_host(r, f128_add_hd(x0, x1)));
                         }
                         hb_mp = std::move(nb_v);
                     }
@@ -2442,15 +2476,15 @@ inline int prove_open_batch_merged_union_gpu(
                             F128 a0 = ha_mp[u0], a1_v = (u1 < cur_mp_len) ? ha_mp[u1] : F128{0, 0};
                             F128 g0 = fold_one_slot_hd(eq0, partner_tab.data());
                             F128 g1 = fold_one_slot_hd(eq1, partner_tab.data());
-                            s1 = f128_add_hd(s1, f128_mul_hd(a1_v, g1));
-                            si = f128_add_hd(si, f128_mul_hd(f128_add_hd(a0, a1_v), f128_add_hd(g0, g1)));
+                            s1 = f128_add_hd(s1, fast_affine::fa_mul_host(a1_v, g1));
+                            si = f128_add_hd(si, fast_affine::fa_mul_host(f128_add_hd(a0, a1_v), f128_add_hd(g0, g1)));
                         }
                         if (n_g > 0) {
                             F128 b0 = hb_mp[u0], b1_v = (u1 < cur_mp_len) ? hb_mp[u1] : F128{0, 0};
-                            F128 e0 = f128_mul_hd(partner_scale_g, eq0);
-                            F128 e1 = f128_mul_hd(partner_scale_g, eq1);
-                            s1 = f128_add_hd(s1, f128_mul_hd(b1_v, e1));
-                            si = f128_add_hd(si, f128_mul_hd(f128_add_hd(b0, b1_v), f128_add_hd(e0, e1)));
+                            F128 e0 = fast_affine::fa_mul_host(partner_scale_g, eq0);
+                            F128 e1 = fast_affine::fa_mul_host(partner_scale_g, eq1);
+                            s1 = f128_add_hd(s1, fast_affine::fa_mul_host(b1_v, e1));
+                            si = f128_add_hd(si, fast_affine::fa_mul_host(f128_add_hd(b0, b1_v), f128_add_hd(e0, e1)));
                         }
                     }
                     g1_mp = s1;
@@ -2496,7 +2530,7 @@ inline int prove_open_batch_merged_union_gpu(
         if (n_rs > 0) {
             std::vector<F128> rho_cur = rho;
             for (size_t j = 0; j < 128; j++) {
-                g_at = f128_add_hd(g_at, f128_mul_hd(gpow[j], eq_at_hd(rho_cur, mp_point)));
+                g_at = f128_add_hd(g_at, fast_affine::fa_mul_host(gpow[j], eq_at_hd(rho_cur, mp_point)));
                 for (F128& x : rho_cur) {
                     x = frob_inv_hd(x, sqrt_basis.data());
                 }
@@ -2505,23 +2539,37 @@ inline int prove_open_batch_merged_union_gpu(
         F128 e_at = (n_g > 0) ? eq_at_hd(rho, mp_point) : F128{0, 0};
         for (size_t i = 0; i < n_rs; i++) {
             anchor_pts[i] = {x_outers[i].data() + 1, x_outers[i].data() + 1 + nu};
-            anchor_coeffs[i][0] = f128_mul_hd(gpow[128 * i], g_at);
+            anchor_coeffs[i][0] = fast_affine::fa_mul_host(gpow[128 * i], g_at);
         }
         std::vector<F128> anchor_g_coeffs(n_g);
         for (uint32_t k = 0; k < n_g; k++) {
-            anchor_g_coeffs[k] = f128_mul_hd(gpow[128 * n_rs + k], e_at);
+            anchor_g_coeffs[k] = fast_affine::fa_mul_host(gpow[128 * n_rs + k], e_at);
         }
 
         mp.anchor = prove_frobenius_assist_host(
             params, anchor_pts, anchor_coeffs, pd_groups, anchor_g_coeffs,
-            mp_point, grinding.mp_anchor_round_bits, ch_a, pow_state, stream);
+            mp_point, grinding.mp_anchor_round_bits, ch_a, pow_state, stream,
+            cached_bound_weights.empty() ? nullptr : cached_bound_weights.data(),
+            cached_nb);
     }
 
     // 5. fast_affine::prove_affine_l0 on parent challenger (gamma = 1, target = q_eval)
+    uint64_t lane_words_c0 = 1ull << pcs_cfg.initial_log_msg_cols;
+    uint32_t active_live_lanes = (q_len > 0)
+        ? (uint32_t)std::min<uint64_t>((q_len + lane_words_c0 - 1ull) >> pcs_cfg.initial_log_msg_cols, (uint64_t)live_lanes)
+        : 0u;
+    const bool use_retained_l0_cw = (d_l0_codeword != nullptr) &&
+                                    (!l0_codeword_lane_major || l0_codeword_live_lanes > 0u);
+    uint32_t l0_live_hint = (use_retained_l0_cw && l0_codeword_lane_major)
+                                ? l0_codeword_live_lanes
+                                : active_live_lanes;
     if (int rc = fast_affine::prove_affine_l0(
             pcs_cfg, challenger, d_q, d_l0_tree, rho.data(),
             f128_one(), q_eval, seeded_stats.empty() ? nullptr : seeded_stats.data(),
-            out_proof.inner, alloc, pow_state, stream, nullptr, live_lanes)) {
+            out_proof.inner, alloc, pow_state, stream,
+            use_retained_l0_cw ? d_l0_codeword : nullptr,
+            l0_live_hint,
+            use_retained_l0_cw && l0_codeword_lane_major)) {
         return rc;
     }
 

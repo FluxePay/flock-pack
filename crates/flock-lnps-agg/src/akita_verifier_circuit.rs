@@ -16,8 +16,9 @@ use crate::akita_stage2_circuit::{
 };
 use crate::circuit::{TraceBuilder, WireId};
 use crate::sponge_circuit::{
-    CachedSetupPages, CircuitExt2, KeccakSpongeCircuit, commitment_digest_circuit,
-    dot_dual_with_slot_dot, dot_public_setup_view_with_ext2_slot_dot, field_digest_circuit,
+    CachedSetupPages, CircuitExt2, KeccakSpongeCircuit, SetupMleBinding,
+    commitment_digest_circuit, dot_dual_with_slot_dot, dot_public_setup_view_with_ext2_slot_dot,
+    field_digest_circuit, flush_deferred_setup_dots_sumcheck, unpack_pair64,
     verify_akita_compressed_sumcheck_circuit, verify_akita_eq_factored_sumcheck_circuit,
 };
 use crate::tables::{FP64_MODULUS, WeightCrtTable, fp64_add, fp64_mul, fp64_sub};
@@ -732,20 +733,20 @@ fn decode_candidate_to_dense(
         pos_wires.push(pw);
     }
 
-    // 2. If b > 0, check pm2 complement indices via a `sk_bits`-level binary mux bracket lookup
-    //    on `Q[k] = P[k] + 256 * P[k+1]` (where `P = [0, pos[0]+1, ..., pos[a-1]+1, d+1]`),
-    //    proving `P[sk] <= p` and `p + 2 <= P[sk+1]` (exact `pos[sk-1] < p < pos[sk]`,
-    //    `~18` `Mul2`s per `pm2` index instead of `31` `Mul2`s + `31` `WordCheck`s!).
+    // 2. If b > 0, check pm2 complement indices via a `sk_bits`-level `Select256` binary mux
+    //    bracket lookup on packed `PairPack64(P[k], P[k+1])` pairs (where
+    //    `P = [0, pos[0]+1, ..., pos[a-1]+1, d+1]`), proving `P[sk] <= p` and `p + 2 <= P[sk+1]`
+    //    (exact `pos[sk-1] < p < pos[sk]`). `Select256` constrains every index bit to `{0, 1}`.
     let mut pm2_colex = zero_w;
     if b > 0 {
         let dm_a1_w = tb.pub_const(F128::new((d - a - 1) as u64, 0));
         let d_w = tb.pub_const(F128::new(d as u64, 0));
         let dp1_w = tb.pub_const(F128::new((d + 1) as u64, 0));
         let two_w = tb.pub_const(F128::new(2, 0));
-        let pow256_w = tb.pub_const(F128::new(256, 0));
         let a_w = tb.pub_const(F128::new(a as u64, 0));
 
-        // Build `P[0..=a+1]` and `Q[k] = P[k] + 256 * P[k + 1]` padded to `tree_len = (a+1).next_power_of_two()`.
+        // Build `P[0..=a+1]` and packed `q_pair[k] = PairPack64(P[k], P[k + 1])` padded to
+        // `tree_len = (a+1).next_power_of_two()`.
         let mut p_pad = Vec::with_capacity(a + 2);
         p_pad.push(zero_w);
         for &pw_a in &pos_wires[..a] {
@@ -753,31 +754,14 @@ fn decode_candidate_to_dense(
         }
         p_pad.push(dp1_w);
 
-        let mut p_pad_sh = Vec::with_capacity(a + 2);
-        p_pad_sh.push(zero_w);
-        let mut idx_sh = 1usize;
-        while idx_sh + 1 < p_pad.len() {
-            let (s0, s1) = tb.emit_mul_pair(p_pad[idx_sh], pow256_w, p_pad[idx_sh + 1], pow256_w);
-            p_pad_sh.push(s0);
-            p_pad_sh.push(s1);
-            idx_sh += 2;
-        }
-        if idx_sh < p_pad.len() {
-            p_pad_sh.push(tb.emit_mul(p_pad[idx_sh], pow256_w));
-        }
-
         let tree_len = (a + 1).next_power_of_two();
         let sk_bits = tree_len.ilog2() as usize;
-        let mut q_tbl = Vec::with_capacity(tree_len);
+        let mut q_pair = Vec::with_capacity(tree_len);
         for k in 0..=a {
-            q_tbl.push(tb.emit_add_sub(p_pad[k], p_pad_sh[k + 1], false));
+            q_pair.push(tb.emit_pair_pack(p_pad[k], p_pad[k + 1]));
         }
-        let q_last = *q_tbl.last().unwrap();
-        q_tbl.resize(tree_len, q_last);
-        // Precompute level-0 diffs `q_tbl[2*j + 1] - q_tbl[2*j]` ONCE across all `b` lookups!
-        let q_diff0: Vec<WireId> = (0..(tree_len / 2))
-            .map(|j| tb.emit_add_sub(q_tbl[2 * j + 1], q_tbl[2 * j], true))
-            .collect();
+        let q_last = *q_pair.last().unwrap();
+        q_pair.resize(tree_len, q_last);
 
         let mut u_wires = Vec::with_capacity(b);
         for i in 0..b {
@@ -799,97 +783,55 @@ fn decode_candidate_to_dense(
                 tb.emit_word_check(sk_w, a_w, 4);
             }
 
-            // Decompose `sk = p - u` into `sk_bits` boolean wires & check exact binary reconstruction.
-            let mut bits = Vec::with_capacity(sk_bits);
-            let mut one_m_bits = Vec::with_capacity(sk_bits);
-            for bit in 0..sk_bits {
-                let bv = ((skipped >> bit) & 1) as u64;
-                let bw = tb.new_wire(F128::new(bv, 0));
-                bits.push(bw);
-                one_m_bits.push(tb.emit_add_sub(one_w, bw, true));
-            }
-            let mut bi = 0usize;
-            while bi + 1 < sk_bits {
-                let (c0, c1) = tb.emit_mul_pair(bits[bi], one_m_bits[bi], bits[bi + 1], one_m_bits[bi + 1]);
-                tb.assert_eq_wires(c0, zero_w);
-                tb.assert_eq_wires(c1, zero_w);
-                bi += 2;
-            }
-            let odd_bit_pair = if bi < sk_bits {
-                Some((bits[bi], one_m_bits[bi]))
+            let q_sel = if sk_bits == 0 {
+                tb.assert_eq_wires(sk_w, zero_w);
+                q_pair[0]
             } else {
-                None
+                // Decompose `sk = p - u` into `sk_bits` bits; each bit is passed as `cond` to
+                // `Select256`, which enforces `bit in {0, 1}`.
+                let mut bits = Vec::with_capacity(sk_bits);
+                for bit in 0..sk_bits {
+                    let bv = ((skipped >> bit) & 1) as u64;
+                    bits.push(tb.new_wire(F128::new(bv, 0)));
+                }
+                let mut sk_recon = bits[sk_bits - 1];
+                for bit in (0..(sk_bits - 1)).rev() {
+                    let doubled = tb.emit_add_sub(sk_recon, sk_recon, false);
+                    sk_recon = tb.emit_add_sub(doubled, bits[bit], false);
+                }
+                tb.assert_eq_wires(sk_recon, sk_w);
+
+                // Binary mux tree over `q_pair[0..tree_len]` using 2-lane `Select256`.
+                let mut cur = q_pair.clone();
+                for &b_bit in &bits {
+                    let half = cur.len() / 2;
+                    let mut next = Vec::with_capacity(half);
+                    let mut k = 0usize;
+                    while k + 1 < half {
+                        let [s0, s1] = tb.emit_select256(
+                            b_bit,
+                            [cur[2 * k + 1], cur[2 * k + 3]],
+                            [cur[2 * k], cur[2 * k + 2]],
+                        );
+                        next.push(s0);
+                        next.push(s1);
+                        k += 2;
+                    }
+                    if k < half {
+                        let [s0, _] = tb.emit_select256(
+                            b_bit,
+                            [cur[2 * k + 1], zero_w],
+                            [cur[2 * k], zero_w],
+                        );
+                        next.push(s0);
+                    }
+                    cur = next;
+                }
+                debug_assert_eq!(cur.len(), 1);
+                cur[0]
             };
-            let mut sk_recon = bits[sk_bits - 1];
-            for bit in (0..(sk_bits - 1)).rev() {
-                let doubled = tb.emit_add_sub(sk_recon, sk_recon, false);
-                sk_recon = tb.emit_add_sub(doubled, bits[bit], false);
-            }
-            tb.assert_eq_wires(sk_recon, sk_w);
 
-            // Binary mux tree over `q_tbl[0..tree_len]` using `bits[0..sk_bits]` (2-way paired `Mul2`!).
-            let mut cur: Vec<WireId> = Vec::with_capacity(tree_len / 2);
-            let b0 = bits[0];
-            let mut j = 0usize;
-            while j + 1 < tree_len / 2 {
-                let (m0, m1) = tb.emit_mul_pair(b0, q_diff0[j], b0, q_diff0[j + 1]);
-                let (v0, v1) = tb.emit_add_sub_pair(q_tbl[2 * j], m0, false, q_tbl[2 * j + 2], m1, false);
-                cur.push(v0);
-                cur.push(v1);
-                j += 2;
-            }
-            if j < tree_len / 2 {
-                let m0 = tb.emit_mul(b0, q_diff0[j]);
-                cur.push(tb.emit_add_sub(q_tbl[2 * j], m0, false));
-            }
-            for &b_bit in &bits[1..(sk_bits - 1)] {
-                let half = cur.len() / 2;
-                let mut next = Vec::with_capacity(half);
-                let mut k = 0usize;
-                while k + 1 < half {
-                    let (d0, d1) = tb.emit_add_sub_pair(
-                        cur[2 * k + 1],
-                        cur[2 * k],
-                        true,
-                        cur[2 * k + 3],
-                        cur[2 * k + 2],
-                        true,
-                    );
-                    let (m0, m1) = tb.emit_mul_pair(b_bit, d0, b_bit, d1);
-                    let (v0, v1) =
-                        tb.emit_add_sub_pair(cur[2 * k], m0, false, cur[2 * k + 2], m1, false);
-                    next.push(v0);
-                    next.push(v1);
-                    k += 2;
-                }
-                if k < half {
-                    let d0 = tb.emit_add_sub(cur[2 * k + 1], cur[2 * k], true);
-                    let m0 = tb.emit_mul(b_bit, d0);
-                    next.push(tb.emit_add_sub(cur[2 * k], m0, false));
-                }
-                cur = next;
-            }
-            debug_assert_eq!(cur.len(), 2);
-            let last_diff = tb.emit_add_sub(cur[1], cur[0], true);
-            let last_b = bits[sk_bits - 1];
-
-            // Witness `(left_w, right_w) = (P[sk], P[sk+1])` and pair the final mux mul with
-            // either `right_w * 256` or the odd booleanity check!
-            let left_val = tb.wires[p_pad[skipped].0 as usize].val.lo;
-            let right_val = tb.wires[p_pad[skipped + 1].0 as usize].val.lo;
-            let left_w = tb.new_wire(F128::new(left_val, 0));
-            let right_w = tb.new_wire(F128::new(right_val, 0));
-            tb.emit_word_check(left_w, d_w, 4);
-            tb.emit_word_check(right_w, dp1_w, 4);
-
-            let (last_m, right_sh) = tb.emit_mul_pair(last_b, last_diff, right_w, pow256_w);
-            if let Some((ob, onb)) = odd_bit_pair {
-                let oc = tb.emit_mul(ob, onb);
-                tb.assert_eq_wires(oc, zero_w);
-            }
-            let (q_sel, q_recon) =
-                tb.emit_add_sub_pair(cur[0], last_m, false, left_w, right_sh, false);
-            tb.assert_eq_wires(q_sel, q_recon);
+            let (left_w, right_w) = unpack_pair64(tb, q_sel);
 
             // Bracket inequalities: `left_w <= p` (`p - left_w in [0, d]`) and
             // `p + 2 <= right_w` (`right_w - p - 2 in [0, d]`)!
@@ -1974,7 +1916,7 @@ fn verify_terminal_suffix_circuit(
     t_sent_wires: &[WireId],
     t_last_digest_wires: &[WireId; 4],
     scheduled: &TerminalFoldParams,
-) {
+) -> CircuitExt2 {
     let group = scheduled
         .response_shape
         .layout
@@ -2324,46 +2266,50 @@ fn verify_terminal_suffix_circuit(
             .map(|g| ctx.tb.pub_const(F128::new(g.to_canonical_u64(), 0)))
             .collect();
 
+    assert_eq!(d_a, 64, "terminal suffix circuit requires d_a == 64");
     let z_rings: Vec<&[WireId]> = z_fp64_wires.chunks_exact(d_a).collect();
-    let mut acc0 = vec![zero_w; d_a];
-    let mut acc1 = vec![zero_w; d_a];
-    for pos in 0..num_positions {
-        let start = pos * num_digits_inner;
-        let mut z_val = vec![zero_w; d_a];
-        for (digit, &gw) in inner_gadget_scalars.iter().enumerate() {
-            let zr = z_rings[start + digit];
-            for k in (0..d_a).step_by(2) {
-                let (p0, p1) = ctx.tb.emit_mul_pair(zr[k], gw, zr[k + 1], gw);
-                let (s0, s1) =
-                    ctx.tb
-                        .emit_add_sub_pair(z_val[k], p0, false, z_val[k + 1], p1, false);
-                z_val[k] = s0;
-                z_val[k + 1] = s1;
-            }
-        }
-        let c0w = mult.pos_coords[pos][0].c0;
-        let c1w = mult.pos_coords[pos][1].c0;
+    let mut z_native_polys = vec![[0u64; 64]; z_rings.len()];
+    for (col, zr) in z_rings.iter().enumerate() {
         for k in 0..d_a {
-            let (t0, t1) = ctx.tb.emit_mul_pair(z_val[k], c0w, z_val[k], c1w);
-            let (n0, n1) = ctx.tb.emit_add_sub_pair(acc0[k], t0, false, acc1[k], t1, false);
-            acc0[k] = n0;
-            acc1[k] = n1;
+            z_native_polys[col][k] = ctx.tb.wires[zr[k].0 as usize].val.lo;
         }
     }
-    // Apply `(X^16 - X^48)` mod `(X^{d_a} + 1)` to `acc1` ONCE after the `num_positions` loop
-    // (saves 65,408 `Fp64ModAddSub` rows!).
-    let mut reduced_z = acc0;
+
+    // Compute native `(acc0_nat, acc1_nat)` and `reduced_z_nat` on CPU so `e_last` and the folded
+    // quotient `Q_e'(X)` satisfy `sum_b c_b(X)*e_b(X) - (A_0(X) + (X^16 - X^48)*A_1(X)) == Q_e'(X)*(X^64 + 1)`.
+    // The polynomial identity is checked at `sz_alpha` directly from `z_evals`, avoiding all
+    // coefficient-wise `reduced_z` gates in-circuit.
+    let mut acc0_nat = [0u64; 64];
+    let mut acc1_nat = [0u64; 64];
+    for pos in 0..num_positions {
+        let start = pos * num_digits_inner;
+        let mut z_val = [0u64; 64];
+        for (digit, &gw) in inner_gadget_scalars.iter().enumerate() {
+            let g_nat = ctx.tb.wires[gw.0 as usize].val.lo;
+            let zr = &z_native_polys[start + digit];
+            for k in 0..d_a {
+                z_val[k] = fp64_add(z_val[k], fp64_mul(zr[k], g_nat));
+            }
+        }
+        let c0_nat = ctx.tb.wires[mult.pos_coords[pos][0].c0.0 as usize].val.lo;
+        let c1_nat = ctx.tb.wires[mult.pos_coords[pos][1].c0.0 as usize].val.lo;
+        for k in 0..d_a {
+            acc0_nat[k] = fp64_add(acc0_nat[k], fp64_mul(z_val[k], c0_nat));
+            acc1_nat[k] = fp64_add(acc1_nat[k], fp64_mul(z_val[k], c1_nat));
+        }
+    }
+    let mut reduced_z_nat = acc0_nat;
     for k in 0..d_a {
-        let t1 = acc1[k];
+        let t1 = acc1_nat[k];
         if k + 16 < d_a {
-            reduced_z[k + 16] = ctx.tb.emit_add_sub(reduced_z[k + 16], t1, false);
+            reduced_z_nat[k + 16] = fp64_add(reduced_z_nat[k + 16], t1);
         } else {
-            reduced_z[k + 16 - d_a] = ctx.tb.emit_add_sub(reduced_z[k + 16 - d_a], t1, true);
+            reduced_z_nat[k + 16 - d_a] = fp64_sub(reduced_z_nat[k + 16 - d_a], t1);
         }
         if k + 48 < d_a {
-            reduced_z[k + 48] = ctx.tb.emit_add_sub(reduced_z[k + 48], t1, true);
+            reduced_z_nat[k + 48] = fp64_sub(reduced_z_nat[k + 48], t1);
         } else {
-            reduced_z[k + 48 - d_a] = ctx.tb.emit_add_sub(reduced_z[k + 48 - d_a], t1, false);
+            reduced_z_nat[k + 48 - d_a] = fp64_add(reduced_z_nat[k + 48 - d_a], t1);
         }
     }
 
@@ -2395,7 +2341,8 @@ fn verify_terminal_suffix_circuit(
     let c_last_inv = c_last_dense.inverse().expect("last challenge unit");
 
     // Witness `e_last` (64 canonical < p wires), check `field_digest(e_last) == e_digest_arr`,
-    // and witness exact quotient `Q_e(X)` for `sum_b c_b * e_b - reduced_z == Q_e * (X^64 + 1)`.
+    // and witness exact folded quotient `Q_e'(X)` for
+    // `sum_b c_b * e_b - (A_0(X) + (X^16 - X^48) * A_1(X)) == Q_e'(X) * (X^64 + 1)`.
     let mut e_unred = [0u64; 128];
     for (b_idx, eb) in e_blocks.iter().enumerate() {
         let e_poly: [u64; 64] = std::array::from_fn(|k| ctx.tb.wires[eb[k].0 as usize].val.lo);
@@ -2406,14 +2353,16 @@ fn verify_terminal_suffix_circuit(
         AggBaseField::from_u64(fp64_sub(e_unred[k], neg))
     }));
     let reduced_z_ring = akita_algebra::CyclotomicRing::from_coefficients(std::array::from_fn(|k| {
-        AggBaseField::from_u64(ctx.tb.wires[reduced_z[k].0 as usize].val.lo)
+        AggBaseField::from_u64(reduced_z_nat[k])
     }));
     let e_last_ring = c_last_inv * (reduced_z_ring - e_partial_ring);
     let e_last_native: [u64; 64] =
         std::array::from_fn(|k| e_last_ring.coefficients()[k].to_canonical_u64());
     poly_mul_add_unred(&mut e_unred, chal_native_polys.last().unwrap(), &e_last_native);
     for k in 0..64 {
-        e_unred[k] = fp64_sub(e_unred[k], ctx.tb.wires[reduced_z[k].0 as usize].val.lo);
+        e_unred[k] = fp64_sub(e_unred[k], acc0_nat[k]);
+        e_unred[k + 16] = fp64_sub(e_unred[k + 16], acc1_nat[k]);
+        e_unred[k + 48] = fp64_add(e_unred[k + 48], acc1_nat[k]);
     }
     let q_e_coeffs: [u64; 63] = std::array::from_fn(|k| e_unred[64 + k]);
     debug_assert_eq!(e_unred[127], 0);
@@ -2446,7 +2395,11 @@ fn verify_terminal_suffix_circuit(
     let n_a = scheduled.inner.matrix.output_rank();
     let n_a_cols = scheduled.inner.matrix.input_width();
     assert_eq!(n_a_cols, z_rings.len());
-    let setup_a_wires = ctx.setup.get_slice(ctx.tb, 0, n_a * n_a_cols * d_a);
+    let setup_a_wires_opt = if ctx.setup.get_native_arc().is_some() {
+        None
+    } else {
+        Some(ctx.setup.get_slice(ctx.tb, 0, n_a * n_a_cols * d_a))
+    };
 
     let t_sent_rings: Vec<&[WireId]> = t_sent_wires.chunks_exact(d_a).collect();
     assert_eq!(t_sent_rings.len(), sent_chals.len() * n_a);
@@ -2462,19 +2415,17 @@ fn verify_terminal_suffix_circuit(
     );
     ctx.tb.profile("akita terminal: e_last+setup_a");
     t_term = std::time::Instant::now();
-    let mut z_native_polys = vec![[0u64; 64]; n_a_cols];
-    for (col, zr) in z_rings.iter().enumerate() {
-        for k in 0..d_a {
-            z_native_polys[col][k] = ctx.tb.wires[zr[k].0 as usize].val.lo;
-        }
-    }
 
     for row in 0..n_a {
         let mut az_unred = [0u64; 128];
         for col in 0..n_a_cols {
             let a_off = (row * n_a_cols + col) * d_a;
-            let a_poly: [u64; 64] =
-                std::array::from_fn(|k| ctx.tb.wires[setup_a_wires[a_off + k].0 as usize].val.lo);
+            let a_poly: [u64; 64] = if let Some(setup_arc) = ctx.setup.get_native_arc() {
+                std::array::from_fn(|k| setup_arc[a_off + k])
+            } else {
+                let sw = setup_a_wires_opt.as_ref().unwrap();
+                std::array::from_fn(|k| ctx.tb.wires[sw[a_off + k].0 as usize].val.lo)
+            };
             poly_mul_add_unred(&mut az_unred, &a_poly, &z_native_polys[col]);
         }
         let mut t_unred = [0u64; 128];
@@ -2560,11 +2511,11 @@ fn verify_terminal_suffix_circuit(
             &sz_pows[..64],
         );
 
-    // Batch ALL 64-coeff polynomial evaluations (`e_blocks`, `e_last`, `reduced_z`, `z_rings`,
+    // Batch ALL 64-coeff polynomial evaluations (`e_blocks`, `e_last`, `z_rings`,
     // `t_sent_rings`, `t_last_rings`) against the shared `sz_pows[..64]` into ONE
     // `dot_many_x_shared_weights_with_slot_dot` call (sharing `WeightCrt`, `Pack4x29`, and bias!).
     let mut all_rings_64: Vec<&[WireId]> = Vec::with_capacity(
-        e_blocks.len() + 2 + z_rings.len() + sent_chals.len() * n_a + n_a,
+        e_blocks.len() + 1 + z_rings.len() + sent_chals.len() * n_a + n_a,
     );
     let idx_e_start = all_rings_64.len();
     for eb in &e_blocks {
@@ -2572,8 +2523,6 @@ fn verify_terminal_suffix_circuit(
     }
     let idx_e_last = all_rings_64.len();
     all_rings_64.push(&e_last_wires);
-    let idx_red_z = all_rings_64.len();
-    all_rings_64.push(&reduced_z);
     let idx_z_start = all_rings_64.len();
     for zr in &z_rings {
         all_rings_64.push(zr);
@@ -2601,7 +2550,28 @@ fn verify_terminal_suffix_circuit(
         .map(|(d, _)| d)
         .collect();
 
-    // Verify `sum_b c_b(sz_alpha) * e_b(sz_alpha) == reduced_z(sz_alpha) + Q_e(sz_alpha) * (sz_alpha^{64} + 1)`.
+    let z_evals: Vec<CircuitExt2> = all_evals_64[idx_z_start..idx_z_start + z_rings.len()].to_vec();
+
+    // Evaluate `A_0(sz_alpha) + (sz_alpha^{16} - sz_alpha^{48}) * A_1(sz_alpha)` directly from
+    // `z_evals` and verify against `sum_b c_b(sz_alpha) * e_b(sz_alpha) - Q_e'(sz_alpha) * (sz_alpha^{64} + 1)`.
+    let mut a0_eval = ctx.zero();
+    let mut a1_eval = ctx.zero();
+    for pos in 0..num_positions {
+        let start = pos * num_digits_inner;
+        let mut zv_eval = ctx.zero();
+        for (digit, &gw) in inner_gadget_scalars.iter().enumerate() {
+            let term = CircuitExt2::mul_scalar(ctx.tb, z_evals[start + digit], gw);
+            zv_eval = ctx.add(zv_eval, term);
+        }
+        let t0 = CircuitExt2::mul_scalar(ctx.tb, zv_eval, mult.pos_coords[pos][0].c0);
+        let t1 = CircuitExt2::mul_scalar(ctx.tb, zv_eval, mult.pos_coords[pos][1].c0);
+        a0_eval = ctx.add(a0_eval, t0);
+        a1_eval = ctx.add(a1_eval, t1);
+    }
+    let wrap_factor = ctx.sub(sz_pows[16], sz_pows[48]);
+    let wrap_term = ctx.mul(wrap_factor, a1_eval);
+    let red_z_eval = ctx.add(a0_eval, wrap_term);
+
     let mut e_lhs_eval = ctx.zero();
     for b_idx in 0..e_blocks.len() {
         let ev = all_evals_64[idx_e_start + b_idx];
@@ -2613,13 +2583,10 @@ fn verify_terminal_suffix_circuit(
         let term = ctx.mul(*chal_evals.last().unwrap(), ev_last);
         e_lhs_eval = ctx.add(e_lhs_eval, term);
     }
-    let red_z_eval = all_evals_64[idx_red_z];
     let qe_eval = poly_eval_wires_ext2(ctx, &q_e_wires, &sz_pows[..63]);
     let qe_mod = ctx.mul(qe_eval, sz_mod_eval);
     let e_rhs_eval = ctx.add(red_z_eval, qe_mod);
     ctx.assert_eq(e_lhs_eval, e_rhs_eval);
-
-    let z_evals: Vec<CircuitExt2> = all_evals_64[idx_z_start..idx_z_start + z_rings.len()].to_vec();
 
     let dots = if let Some(setup_arc) = ctx.setup.get_native_arc() {
         let setup_seed = ctx.setup.setup_seed();
@@ -2649,7 +2616,7 @@ fn verify_terminal_suffix_circuit(
         )
     } else {
         let zeros = vec![ctx.zero(); n_a_cols];
-        let setup_a_slice = &setup_a_wires;
+        let setup_a_slice = setup_a_wires_opt.as_ref().unwrap();
         let cols: Vec<Vec<WireId>> = (0..n_a)
             .flat_map(|row| {
                 (0..d_a).map(move |k| {
@@ -2724,6 +2691,7 @@ fn verify_terminal_suffix_circuit(
     }
     eprintln!("[terminal] eof done wires={}", ctx.tb.wires.len());
     ctx.tb.profile("akita terminal: eof");
+    sz_alpha
 }
 
 // ---------------------------------------------------------------------------
@@ -3257,7 +3225,7 @@ fn verify_fold_level_circuit(
 }
 
 /// Top-level constrained verifier circuit for 1-group or multi-group `(G, V)` `AkitaVerifier::batched_verify_embedded`
-fn cached_setup_u64s(
+pub(crate) fn cached_setup_u64s(
     setup: &akita_types::AkitaVerifierSetup<AggBaseField>,
 ) -> std::sync::Arc<Vec<u64>> {
     use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
@@ -3289,7 +3257,7 @@ pub(crate) fn verify_akita_groups_proof_circuit(
     selection_bytes: &[u8],
     embedded_transcript: &[u8],
     root_groups: &[(&[u8], &[CircuitExt2], CircuitExt2)],
-) {
+) -> SetupMleBinding {
     assert!(!root_groups.is_empty(), "Akita verifier requires at least 1 root group");
     static PINNED_CATALOG: std::sync::OnceLock<TrustedScheduleCatalog<AggFp64Config>> =
         std::sync::OnceLock::new();
@@ -3340,12 +3308,11 @@ pub(crate) fn verify_akita_groups_proof_circuit(
         )
         .unwrap();
 
-    let _ = setup_seed_wires;
+    let setup_seed = setup.expanded().descriptor().setup_seed.seed;
     let setup_u64s = cached_setup_u64s(setup);
-    let mut setup_pages = CachedSetupPages::from_public_setup_with_seed(
-        setup.expanded().descriptor().setup_seed.seed,
-        setup_u64s,
-    );
+    tb.deferred_setup_native = Some((setup_seed, std::sync::Arc::clone(&setup_u64s)));
+    tb.deferred_setup_dots.clear();
+    let mut setup_pages = CachedSetupPages::from_public_setup_with_seed(setup_seed, setup_u64s);
     let mut ctx = AkitaCtx {
         tb,
         ks,
@@ -3567,7 +3534,7 @@ pub(crate) fn verify_akita_groups_proof_circuit(
     // 5. Terminal Suffix Fold (`level = schedule.recursive_folds.len() + 1`):
     let terminal_level = (schedule.recursive_folds.len() + 1) as u32;
     let t_dig = state.t_last_digest.expect("terminal fold requires t_last_digest");
-    verify_terminal_suffix_circuit(
+    let terminal_sz_alpha = verify_terminal_suffix_circuit(
         &mut ctx,
         terminal_level,
         &state.opening_point,
@@ -3577,6 +3544,11 @@ pub(crate) fn verify_akita_groups_proof_circuit(
         &schedule.terminal,
     );
     ctx.gcursor.finish();
+
+    // 6. Batched Freivalds + in-circuit sumcheck verifying all deferred `setup_exp.shared_matrix`
+    //    projections against a single native public MLE opening `SetupMleBinding`.
+    let tx_seed = ctx.ks.challenge_ext2(ctx.tb, 1)[0];
+    flush_deferred_setup_dots_sumcheck(ctx.tb, setup_seed_wires, tx_seed, terminal_sz_alpha)
 }
 
 #[cfg(test)]
@@ -3635,5 +3607,92 @@ mod tests {
         let (b_proof, _) = prove_cpu(&tables, &prepared);
         verify_cpu(&tables, &prepared, &b_proof)
             .expect("Stage-A + AkitaVerifier circuit must verify on CPU!");
+
+        // Verify `FlockLnpsCompiledShape` + native `SetupMleBinding` parity and adversarial tamper rejection.
+        let shape = crate::backend::FlockLnpsCompiledShape::compile_from_catalog(
+            &tables,
+            &pp,
+            &matrices,
+            &prover.verifier_setup,
+            n,
+        );
+        crate::backend::verify_with_shape(&tables, &shape, &st, &b_proof)
+            .expect("verify_with_shape must accept valid SetupMleBinding");
+
+        let valid_bindings = b_proof.pub_bindings.as_ref().expect("pub_bindings present");
+        let extracted = shape
+            .extract_public_values(&st, valid_bindings)
+            .expect("valid bindings extract");
+        assert_eq!(extracted, b_proof.public_values, "extracted public_values mismatch");
+
+        // 1. Missing `setup_mle_binding` -> REJECT
+        let mut missing_setup = valid_bindings.clone();
+        missing_setup.setup_mle_binding = None;
+        assert!(
+            shape.extract_public_values(&st, &missing_setup).is_err(),
+            "missing SetupMleBinding must be rejected"
+        );
+
+        // 2. Forged `setup_mle_binding.eval` -> REJECT
+        let mut forged_eval = valid_bindings.clone();
+        forged_eval.setup_mle_binding.as_mut().unwrap().eval.c0 ^= 1;
+        assert!(
+            shape.extract_public_values(&st, &forged_eval).is_err(),
+            "forged SetupMleBinding.eval must be rejected"
+        );
+
+        // 3. Forged `setup_mle_binding.point` -> REJECT
+        let mut forged_pt = valid_bindings.clone();
+        forged_pt.setup_mle_binding.as_mut().unwrap().point[0].c0 ^= 1;
+        assert!(
+            shape.extract_public_values(&st, &forged_pt).is_err(),
+            "forged SetupMleBinding.point must be rejected"
+        );
+
+        // 4. Truncated `setup_mle_binding.point` -> REJECT
+        let mut trunc_pt = valid_bindings.clone();
+        trunc_pt.setup_mle_binding.as_mut().unwrap().point.pop();
+        assert!(
+            shape.extract_public_values(&st, &trunc_pt).is_err(),
+            "truncated SetupMleBinding.point must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_stage_b_geometry_across_batch_sizes() {
+        let pp = ClientPublicParams::from_seed([0x42u8; 32]);
+        let matrices = PublicMatrices::from_client_pp(&pp);
+        let tables = PqTables::new();
+
+        for n in [64usize, 4_096, 65_536] {
+            let (nv_g, nv_v) = batch_nv_gv(n).unwrap();
+            let prover = AkitaAggProver::from_pinned_catalog(nv_g).unwrap();
+            let shape = crate::backend::FlockLnpsCompiledShape::compile_from_catalog(
+                &tables,
+                &pp,
+                &matrices,
+                &prover.verifier_setup,
+                n,
+            );
+            let g = &shape.geometry;
+            eprintln!(
+                "[GEOMETRY N={n:5} nv_G={nv_g} nv_V={nv_v}] dense_words={:9} ({:6.2}M) committed_words={:9} dense_m={:2} nu={:2}",
+                g.dense_words,
+                g.dense_words as f64 / 1e6,
+                g.committed_words,
+                g.dense_m,
+                shape.registry.nu(),
+            );
+            assert!(
+                g.dense_words < (1usize << 27),
+                "N={n}: dense_words {} must be < 2^27",
+                g.dense_words
+            );
+            assert!(
+                g.dense_m <= 34,
+                "N={n}: dense_m {} must be <= 34",
+                g.dense_m
+            );
+        }
     }
 }

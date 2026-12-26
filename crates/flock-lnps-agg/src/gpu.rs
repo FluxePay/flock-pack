@@ -1,13 +1,15 @@
 #![cfg(feature = "gpu")]
-//! Stage-B Blackwell (`sm_120`) GPU Prover Module (`flock-cuda-ffi` / `cuda-ghash`).
+//! Stage-B GPU Prover Module (`flock-cuda-ffi` / `cuda-ghash`).
 //!
-//! Compiles a [`PreparedFlockLnps`] union circuit into a `UnionGpuContext`, registers all
-//! `ProgramTape::Compact` boolean table `GateProgram`s for direct-to-`d_q` GPU witness
-//! packing (and native `Blake3Gpu` packing for `TableKind::Blake3`, failing hard if any live
-//! table is not GPU-packable), executes the full 5-phase GPU proving pipeline
-//! (`commit -> zerocheck -> lincheck -> wiring Product-GKR -> merged opening + affine Ligerito`),
-//! and deserializes the canonical bincode v1 `(R1csProofCircuitMerged, Commitment)` proof
-//! into a [`FlockLnpsProofBundle`] compatible with `verify_flock_lnps` / `verify_ligerito_union_circuit`.
+//! Compiles a [`PreparedFlockLnps`] union circuit into a `UnionGpuContext`, dispatches native
+//! compiled CUDA witness packers with on-GPU advice generation for `Blake3`, `KeccakF1600`,
+//! `Fp64PseudoMersenneMul`, `Fp64Mul2`, `Fp64Ext2Mul`, `Fp64SlotDot`, and `Fp64Ext2SlotDot`,
+//! and registers `ProgramTape::Compact` boolean table `GateProgram`s for all remaining live
+//! tables (failing hard if any live table is not GPU-packable), executes the full 5-phase GPU
+//! proving pipeline (`commit -> zerocheck -> lincheck -> wiring Product-GKR -> merged opening +
+//! affine Ligerito`), and deserializes the canonical bincode v1 `(R1csProofCircuitMerged, Commitment)`
+//! proof into a [`FlockLnpsProofBundle`] compatible with `verify_flock_lnps` /
+//! `verify_ligerito_union_circuit`.
 
 use std::time::Instant;
 
@@ -23,7 +25,10 @@ use flock_core::{
 };
 use flock_cuda_ffi::union_ffi::{
     FLOCK_MAX_LADDERS, FLOCK_MAX_STRATA, FLOCK_UNION_ABI_VERSION, FlockBlake3Input,
-    FlockCellSlotDesc, FlockCellSlotKind, FlockF128, FlockGpuPackMode, FlockGpuPackTableInput,
+    FlockCellSlotDesc, FlockCellSlotKind, FlockF128, FlockFp64Ext2MulInput,
+    FlockFp64Ext2SlotDotInput, FlockFp64Ext2SlotDotRow, FlockFp64Ext2SlotDotWChunk,
+    FlockFp64Ext2SlotDotXChunk, FlockFp64Mul2Input, FlockFp64MulInput, FlockFp64SlotDotChunk,
+    FlockFp64SlotDotInput, FlockFp64SlotDotRow, FlockGpuPackMode, FlockGpuPackTableInput,
     FlockGrindingConfig, FlockHashKind, FlockKeccakInput, FlockLiveInterval, FlockPackGate,
     FlockPackProgramDesc, FlockPaddingRun, FlockPcsConfig, FlockPcsProfileKind, FlockQInput,
     FlockTableDesc, FlockUnionCtxConfig, FlockWiringDesc, UnionGpuContext,
@@ -93,6 +98,20 @@ fn csr_from_sparse(m: &SparseBinaryMatrix) -> (Vec<u32>, Vec<u32>) {
     }
     assert_eq!(row_ptr.len(), m.num_rows + 1);
     (row_ptr, col_idx)
+}
+
+#[inline]
+fn is_native_gpu_pack_kind(kind: TableKind) -> bool {
+    matches!(
+        kind,
+        TableKind::Blake3
+            | TableKind::KeccakF1600
+            | TableKind::Fp64PseudoMersenneMul
+            | TableKind::Fp64Mul2
+            | TableKind::Fp64Ext2Mul
+            | TableKind::Fp64SlotDot
+            | TableKind::Fp64Ext2SlotDot
+    )
 }
 
 /// Build a [`UnionGpuContext`] for `prepared` and register all eligible `ProgramTape::Compact`
@@ -559,16 +578,13 @@ pub(crate) fn build_union_gpu_context_parts(
     let mut ctx = unsafe { UnionGpuContext::create(&ctx_cfg) }.map_err(|e| e.to_string())?;
 
     // Register one `FlockPackProgramDesc` per boolean table in `order` (= `dense_slots` order).
-    // `Blake3` uses `FlockGpuPackMode::Blake3Gpu`; `KeccakF1600` uses `FlockGpuPackMode::KeccakGpu`;
-    // empty tables use `Skip`; every other live table MUST be `ProgramTape::Compact` so all witness
-    // packing runs on GPU (no silent CPU `HostWords` fallback).
+    // Native CUDA-packed tables (`Blake3`, `KeccakF1600`, `Fp64PseudoMersenneMul`, `Fp64Mul2`,
+    // `Fp64Ext2Mul`, `Fp64SlotDot`, `Fp64Ext2SlotDot`) dispatch directly by `FlockGpuPackMode`
+    // without bytecode tape upload; empty tables use `Skip`; every other live table MUST be
+    // `ProgramTape::Compact` so all witness packing runs on GPU (zero silent CPU fallback).
     let mut pack_descs = Vec::with_capacity(nb);
     for (&kind, slot) in order.iter().zip(dense_slots.iter()) {
-        if kind != TableKind::Blake3
-            && kind != TableKind::KeccakF1600
-            && slot.n_t > 0
-            && slot.used_cols > 0
-        {
+        if !is_native_gpu_pack_kind(kind) && slot.n_t > 0 && slot.used_cols > 0 {
             let (prog, _, gates_len) = program_for_kind(tables, kind);
             if gates_len > 0 && prog.num_regs > 0 && prog.num_input_regs > 0 {
                 if let ProgramTape::Compact { gates, sources } = &prog.tape {
@@ -627,12 +643,59 @@ pub struct FlockLnpsGpuSession {
     ctx_create_ns: u128,
     b3_input_bufs: Vec<Vec<FlockBlake3Input>>,
     keccak_input_bufs: Vec<Vec<FlockKeccakInput>>,
+    fp64_mul_bufs: Vec<Vec<FlockFp64MulInput>>,
+    fp64_mul2_bufs: Vec<Vec<FlockFp64Mul2Input>>,
+    fp64_ext2_mul_bufs: Vec<Vec<FlockFp64Ext2MulInput>>,
+    slot_dot_row_bufs: Vec<Vec<FlockFp64SlotDotRow>>,
+    slot_dot_chunk_bufs: Vec<Vec<FlockFp64SlotDotChunk>>,
+    ext2_slot_dot_row_bufs: Vec<Vec<FlockFp64Ext2SlotDotRow>>,
+    ext2_slot_dot_wchunk_bufs: Vec<Vec<FlockFp64Ext2SlotDotWChunk>>,
+    ext2_slot_dot_xchunk_bufs: Vec<Vec<FlockFp64Ext2SlotDotXChunk>>,
     host_z_bufs: Vec<Vec<F128>>,
     host_a_bufs: Vec<Vec<F128>>,
     host_b_bufs: Vec<Vec<F128>>,
 }
 
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<FlockLnpsGpuSession>();
+};
+
 impl FlockLnpsGpuSession {
+    fn from_ctx(
+        ctx: UnionGpuContext,
+        order: [TableKind; crate::circuit::NUM_TABLE_KINDS],
+        counts: Vec<usize>,
+        dense_words: usize,
+        dense_slots: Vec<flock_core::union::BooleanDenseSlot>,
+        geometry: crate::circuit::GeometryReport,
+        ctx_create_ns: u128,
+    ) -> Self {
+        let nb = order.len();
+        Self {
+            ctx,
+            order,
+            counts,
+            dense_words,
+            dense_slots,
+            geometry,
+            ctx_create_ns,
+            b3_input_bufs: vec![Vec::new(); nb],
+            keccak_input_bufs: vec![Vec::new(); nb],
+            fp64_mul_bufs: vec![Vec::new(); nb],
+            fp64_mul2_bufs: vec![Vec::new(); nb],
+            fp64_ext2_mul_bufs: vec![Vec::new(); nb],
+            slot_dot_row_bufs: vec![Vec::new(); nb],
+            slot_dot_chunk_bufs: vec![Vec::new(); nb],
+            ext2_slot_dot_row_bufs: vec![Vec::new(); nb],
+            ext2_slot_dot_wchunk_bufs: vec![Vec::new(); nb],
+            ext2_slot_dot_xchunk_bufs: vec![Vec::new(); nb],
+            host_z_bufs: vec![Vec::new(); nb],
+            host_a_bufs: vec![Vec::new(); nb],
+            host_b_bufs: vec![Vec::new(); nb],
+        }
+    }
+
     /// One-time setup from a batch-invariant [`FlockLnpsCompiledShape`]: upload circuit wiring,
     /// CSR tables, and compact GPU `GateProgram`s to VRAM once per `(N, schedule)`.
     pub fn from_shape(
@@ -655,21 +718,15 @@ impl FlockLnpsGpuSession {
         let ctx_create_ns = ctx_t0.elapsed().as_nanos();
         let dense_words = union.dense_words();
         let dense_slots = union.boolean_dense_slots();
-        let nb = shape.order.len();
-        Ok(Self {
+        Ok(Self::from_ctx(
             ctx,
-            order: shape.order,
-            counts: shape.counts.clone(),
+            shape.order,
+            shape.counts.clone(),
             dense_words,
             dense_slots,
-            geometry: shape.geometry.clone(),
+            shape.geometry.clone(),
             ctx_create_ns,
-            b3_input_bufs: vec![Vec::new(); nb],
-            keccak_input_bufs: vec![Vec::new(); nb],
-            host_z_bufs: vec![Vec::new(); nb],
-            host_a_bufs: vec![Vec::new(); nb],
-            host_b_bufs: vec![Vec::new(); nb],
-        })
+        ))
     }
 
     /// One-time setup: upload circuit wiring, CSR tables, and compact GPU `GateProgram`s to VRAM.
@@ -681,21 +738,15 @@ impl FlockLnpsGpuSession {
         let ctx_create_ns = ctx_t0.elapsed().as_nanos();
         let dense_words = union.dense_words();
         let dense_slots = union.boolean_dense_slots();
-        let nb = prepared.order.len();
-        Ok(Self {
+        Ok(Self::from_ctx(
             ctx,
-            order: prepared.order,
-            counts: prepared.counts.clone(),
+            prepared.order,
+            prepared.counts.clone(),
             dense_words,
             dense_slots,
-            geometry: prepared.geometry.clone(),
+            prepared.geometry.clone(),
             ctx_create_ns,
-            b3_input_bufs: vec![Vec::new(); nb],
-            keccak_input_bufs: vec![Vec::new(); nb],
-            host_z_bufs: vec![Vec::new(); nb],
-            host_a_bufs: vec![Vec::new(); nb],
-            host_b_bufs: vec![Vec::new(); nb],
-        })
+        ))
     }
 
     pub fn ctx_create_ns(&self) -> u128 {
@@ -771,6 +822,8 @@ impl FlockLnpsGpuSession {
             let mut modes: Vec<FlockGpuPackMode> = vec![FlockGpuPackMode::Skip; nb];
             let mut gpu_offs: Vec<usize> = vec![0usize; nb];
             let mut gpu_lens: Vec<usize> = vec![0usize; nb];
+            let mut slot_dot_descs: Vec<Option<FlockFp64SlotDotInput>> = vec![None; nb];
+            let mut ext2_slot_dot_descs: Vec<Option<FlockFp64Ext2SlotDotInput>> = vec![None; nb];
             let mut total_in_u32s: usize = 0;
 
             for (t_idx, (&kind, slot)) in self.order.iter().zip(self.dense_slots.iter()).enumerate()
@@ -808,6 +861,158 @@ impl FlockLnpsGpuSession {
                             .map(|r| FlockKeccakInput { state: r.state_in }),
                     );
                     modes[t_idx] = FlockGpuPackMode::KeccakGpu;
+                    continue;
+                }
+
+                if kind == TableKind::Fp64PseudoMersenneMul {
+                    let buf = &mut self.fp64_mul_bufs[t_idx];
+                    buf.clear();
+                    buf.reserve(n_t);
+                    buf.par_extend(
+                        trace
+                            .mul_rows
+                            .par_iter()
+                            .map(|r| FlockFp64MulInput { a: r.a, b: r.b }),
+                    );
+                    modes[t_idx] = FlockGpuPackMode::Fp64MulGpu;
+                    continue;
+                }
+
+                if kind == TableKind::Fp64Mul2 {
+                    let buf = &mut self.fp64_mul2_bufs[t_idx];
+                    buf.clear();
+                    buf.reserve(n_t);
+                    buf.par_extend(trace.mul2_rows.par_iter().map(|r| FlockFp64Mul2Input {
+                        a0: r.a0,
+                        b0: r.b0,
+                        a1: r.a1,
+                        b1: r.b1,
+                    }));
+                    modes[t_idx] = FlockGpuPackMode::Fp64Mul2Gpu;
+                    continue;
+                }
+
+                if kind == TableKind::Fp64Ext2Mul {
+                    let buf = &mut self.fp64_ext2_mul_bufs[t_idx];
+                    buf.clear();
+                    buf.reserve(n_t);
+                    buf.par_extend(trace.ext2_mul_rows.par_iter().map(|r| {
+                        FlockFp64Ext2MulInput {
+                            a0: r.a0,
+                            a1: r.a1,
+                            b0: r.b0,
+                            b1: r.b1,
+                        }
+                    }));
+                    modes[t_idx] = FlockGpuPackMode::Fp64Ext2MulGpu;
+                    continue;
+                }
+
+                if kind == TableKind::Fp64SlotDot {
+                    let r_buf = &mut self.slot_dot_row_bufs[t_idx];
+                    let c_buf = &mut self.slot_dot_chunk_bufs[t_idx];
+                    c_buf.clear();
+                    c_buf.reserve(trace.slot_dot_chunks.len());
+                    for ch in &trace.slot_dot_chunks {
+                        c_buf.push(FlockFp64SlotDotChunk {
+                            w1: ch.w1,
+                            w2: ch.w2,
+                            bias: ch.bias,
+                            wgt_crt: core::array::from_fn(|r| {
+                                core::array::from_fn(|k| {
+                                    FlockF128::from_u128(ch.wgt_crt[r / 2][k][r % 2])
+                                })
+                            }),
+                            bias_crt: core::array::from_fn(|r| FlockF128::from_u128(ch.bias_crt[r])),
+                            wgt_mod29: core::array::from_fn(|k| {
+                                FlockF128::from_u128(ch.wgt_mod29[k])
+                            }),
+                            bias_mod29: FlockF128::from_u128(ch.bias_mod29),
+                        });
+                    }
+                    r_buf.clear();
+                    r_buf.reserve(n_t);
+                    r_buf.par_extend(trace.slot_dot_rows.par_iter().map(|r| FlockFp64SlotDotRow {
+                        w: r.w,
+                        acc_in: [r.acc_in[0][0], r.acc_in[0][1], r.acc_in[1][0], r.acc_in[1][1]],
+                        chunk: r.chunk,
+                        _pad0: 0,
+                    }));
+                    slot_dot_descs[t_idx] = Some(FlockFp64SlotDotInput {
+                        rows: r_buf.as_ptr(),
+                        num_rows: r_buf.len() as u64,
+                        chunks: c_buf.as_ptr(),
+                        num_chunks: c_buf.len() as u64,
+                    });
+                    modes[t_idx] = FlockGpuPackMode::Fp64SlotDotGpu;
+                    continue;
+                }
+
+                if kind == TableKind::Fp64Ext2SlotDot {
+                    let r_buf = &mut self.ext2_slot_dot_row_bufs[t_idx];
+                    let w_buf = &mut self.ext2_slot_dot_wchunk_bufs[t_idx];
+                    let x_buf = &mut self.ext2_slot_dot_xchunk_bufs[t_idx];
+
+                    let mut mat_bases = Vec::with_capacity(trace.ext2_slot_dot_mats.len());
+                    let mut total_wchunks = 0usize;
+                    for mat in &trace.ext2_slot_dot_mats {
+                        mat_bases.push(total_wchunks as u32);
+                        total_wchunks += mat.chunks.len();
+                    }
+                    w_buf.clear();
+                    w_buf.reserve(total_wchunks);
+                    for mat in &trace.ext2_slot_dot_mats {
+                        for ch in &mat.chunks {
+                            w_buf.push(FlockFp64Ext2SlotDotWChunk {
+                                w_crt_odd: core::array::from_fn(|r| {
+                                    core::array::from_fn(|j| {
+                                        FlockF128::from_u128(ch.w_crt_odd[r][j])
+                                    })
+                                }),
+                                w_mod16: core::array::from_fn(|r| {
+                                    core::array::from_fn(|g| FlockF128::from_u128(ch.w_mod16[r][g]))
+                                }),
+                                bw_odd: core::array::from_fn(|r| FlockF128::from_u128(ch.bw_odd[r])),
+                                bw_pow2: ch.bw_pow2,
+                            });
+                        }
+                    }
+                    x_buf.clear();
+                    x_buf.reserve(trace.ext2_slot_dot_x_chunks.len());
+                    x_buf.par_extend(trace.ext2_slot_dot_x_chunks.par_iter().map(|xc| {
+                        FlockFp64Ext2SlotDotXChunk {
+                            x_crt_odd: core::array::from_fn(|c| {
+                                core::array::from_fn(|j| FlockF128::from_u128(xc.x_crt_odd[c][j]))
+                            }),
+                            x_mod16: core::array::from_fn(|c| {
+                                core::array::from_fn(|g| FlockF128::from_u128(xc.x_mod16[c][g]))
+                            }),
+                            bx_odd: core::array::from_fn(|c| FlockF128::from_u128(xc.bx_odd[c])),
+                            bx_pow2: xc.bx_pow2,
+                            _pad0: 0,
+                        }
+                    }));
+                    r_buf.clear();
+                    r_buf.reserve(n_t);
+                    r_buf.par_extend(trace.ext2_slot_dot_rows.par_iter().map(|r| {
+                        FlockFp64Ext2SlotDotRow {
+                            acc_in_odd: core::array::from_fn(|l| {
+                                FlockF128::from_u128(r.acc_in_odd[l])
+                            }),
+                            acc_in_pow2: FlockF128::from_u128(r.acc_in_pow2),
+                            w_chunk_idx: mat_bases[r.mat_idx as usize] + r.chunk_idx,
+                            x_chunk_idx: r.x_chunk_idx,
+                        }
+                    }));
+                    ext2_slot_dot_descs[t_idx] = Some(FlockFp64Ext2SlotDotInput {
+                        rows: r_buf.as_ptr(),
+                        num_rows: r_buf.len() as u64,
+                        w_chunks: w_buf.as_ptr(),
+                        num_w_chunks: w_buf.len() as u64,
+                        x_chunks: x_buf.as_ptr(),
+                        num_x_chunks: x_buf.len() as u64,
+                    });
+                    modes[t_idx] = FlockGpuPackMode::Fp64Ext2SlotDotGpu;
                     continue;
                 }
 
@@ -913,6 +1118,68 @@ impl FlockLnpsGpuSession {
                             b_data: core::ptr::null(),
                         });
                     }
+                    FlockGpuPackMode::Fp64MulGpu => {
+                        let buf = &self.fp64_mul_bufs[t_idx];
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::Fp64MulGpu as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: buf.len() as u64,
+                            data: buf.as_ptr().cast(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                    }
+                    FlockGpuPackMode::Fp64Mul2Gpu => {
+                        let buf = &self.fp64_mul2_bufs[t_idx];
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::Fp64Mul2Gpu as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: buf.len() as u64,
+                            data: buf.as_ptr().cast(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                    }
+                    FlockGpuPackMode::Fp64Ext2MulGpu => {
+                        let buf = &self.fp64_ext2_mul_bufs[t_idx];
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::Fp64Ext2MulGpu as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: buf.len() as u64,
+                            data: buf.as_ptr().cast(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                    }
+                    FlockGpuPackMode::Fp64SlotDotGpu => {
+                        let desc = slot_dot_descs[t_idx].as_ref().expect("slot_dot desc");
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::Fp64SlotDotGpu as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: desc.num_rows,
+                            data: (desc as *const FlockFp64SlotDotInput).cast(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                    }
+                    FlockGpuPackMode::Fp64Ext2SlotDotGpu => {
+                        let desc = ext2_slot_dot_descs[t_idx]
+                            .as_ref()
+                            .expect("ext2_slot_dot desc");
+                        table_inputs.push(FlockGpuPackTableInput {
+                            mode: FlockGpuPackMode::Fp64Ext2SlotDotGpu as u32,
+                            _pad0: 0,
+                            dense_word_start: slot.dense_word_start as u64,
+                            len: desc.num_rows,
+                            data: (desc as *const FlockFp64Ext2SlotDotInput).cast(),
+                            a_data: core::ptr::null(),
+                            b_data: core::ptr::null(),
+                        });
+                    }
                     FlockGpuPackMode::HostWords => {
                         let z = &self.host_z_bufs[t_idx];
                         let a = &self.host_a_bufs[t_idx];
@@ -933,7 +1200,8 @@ impl FlockLnpsGpuSession {
 
             let prove_t0 = Instant::now();
             // SAFETY: All backing buffers (`h_pinned_pack` via `staging_base`, `b3_input_bufs`,
-            // `host_{z,a,b}_bufs`, `public_ffi`) remain alive and unmodified during `prove_gpu_pack`.
+            // `keccak_input_bufs`, `fp64_*_bufs`, `slot_dot_*`, `ext2_slot_dot_*`, `host_{z,a,b}_bufs`,
+            // `public_ffi`) remain alive and unmodified during `prove_gpu_pack`.
             let out = unsafe {
                 self.ctx
                     .prove_gpu_pack(&table_inputs, self.dense_words as u64, public_ffi)

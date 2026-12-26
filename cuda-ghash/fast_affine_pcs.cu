@@ -521,6 +521,32 @@ __global__ void fa_gather_rows_kernel(
     d_out[i] = d_cw[d_queries[q] * (uint64_t)row_len + c];
 }
 
+// Gather rows from retained lane-major L0 codeword d_cw[lane * n_leaves + pos],
+// zero-filling trailing dead lanes [live_lanes, row_len).
+__global__ void fa_gather_lane_major_rows_kernel(
+    const F128* __restrict__ d_cw_lane_major,
+    uint64_t n_leaves,
+    uint32_t live_lanes,
+    uint32_t row_len,
+    const uint64_t* __restrict__ d_queries,
+    uint32_t num_queries,
+    F128* __restrict__ d_out)
+{
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t total = (uint64_t)num_queries * (uint64_t)row_len;
+    if (i >= total) return;
+    uint32_t q = (uint32_t)(i / row_len);
+    uint32_t lane = (uint32_t)(i - (uint64_t)q * row_len);
+    if (lane < live_lanes) {
+        uint64_t pos = d_queries[q];
+        ulonglong2 v = __ldg(reinterpret_cast<const ulonglong2*>(
+            d_cw_lane_major + (uint64_t)lane * n_leaves + pos));
+        d_out[i] = F128{v.x, v.y};
+    } else {
+        d_out[i] = F128{0ull, 0ull};
+    }
+}
+
 // Gather arbitrary node indices from flat 32-byte Merkle tree.
 __global__ void fa_gather_tree_nodes_kernel(
     const uint8_t* __restrict__ d_tree,
@@ -954,7 +980,8 @@ __global__ void fa_materialize_tails_kernel(
     for (uint32_t e = threadIdx.x; e < init_elems; e += blockDim.x) {
         uint32_t lane = e >> 3;
         uint32_t col = e & 7u;
-        sm_a[e] = d_q[(uint64_t)lane * d + w0 + col];
+        ulonglong2 v = __ldg(reinterpret_cast<const ulonglong2*>(d_q + (uint64_t)lane * d + w0 + col));
+        sm_a[e] = F128{v.x, v.y};
     }
     __syncthreads();
 
@@ -1035,37 +1062,50 @@ __global__ void fa_materialize_chunks_kernel(
             uint32_t m = e >> 5;
             uint32_t col = e & 31u;
             const F128* x0 = d_q + (uint64_t)(2u * m) * d + col0;
+            ulonglong2 vx0 = __ldg(reinterpret_cast<const ulonglong2*>(x0 + col));
+            F128 x0v{vx0.x, vx0.y};
             if (2u * m + 1u >= n_in) {
-                sm_a[e] = x0[col];
+                sm_a[e] = x0v;
             } else {
                 const F128* x1 = d_q + (uint64_t)(2u * m + 1u) * d + col0;
+                ulonglong2 vx1 = __ldg(reinterpret_cast<const ulonglong2*>(x1 + col));
+                F128 x1v{vx1.x, vx1.y};
                 F128 res;
                 if (col == 0u) {
                     F128 t0{0ull, 0ull};
                     if (col0 != 0ull) {
                         uint64_t c_left = c - 1ull;
-                        F128 left = d_tails[c_left * total_tail_lanes + toff + (2u * m + 1u)];
+                        ulonglong2 vl = __ldg(reinterpret_cast<const ulonglong2*>(
+                            d_tails + c_left * total_tail_lanes + toff + (2u * m + 1u)));
+                        F128 left{vl.x, vl.y};
                         uint64_t fi = (1ull << tz0) - 1ull;
                         F128 fv;
                         if (fi < (uint64_t)COLS) {
-                            fv = x1[fi];
+                            ulonglong2 vfi = __ldg(reinterpret_cast<const ulonglong2*>(x1 + fi));
+                            fv = F128{vfi.x, vfi.y};
                         } else {
                             uint64_t c_far = ((col0 + fi) >> 5);
-                            fv = d_tails[c_far * total_tail_lanes + toff + (2u * m + 1u)];
+                            ulonglong2 vfar = __ldg(reinterpret_cast<const ulonglong2*>(
+                                d_tails + c_far * total_tail_lanes + toff + (2u * m + 1u)));
+                            fv = F128{vfar.x, vfar.y};
                         }
                         t0 = ghash_mul_karatsuba(rc.beta_p[tz0], f128_add(left, fv));
                     }
-                    res = f128_add(f128_add(x0[0], ghash_mul_karatsuba(rc.alpha, x1[0])), t0);
+                    res = f128_add(f128_add(x0v, ghash_mul_karatsuba(rc.alpha, x1v)), t0);
                 } else if ((col & 1u) == 1u) {
+                    ulonglong2 vp = __ldg(reinterpret_cast<const ulonglong2*>(x1 + col - 1u));
+                    F128 x1_prev{vp.x, vp.y};
                     res = f128_add(
-                        f128_add(x0[col], ghash_mul_karatsuba(rc.alpha_beta, x1[col])),
-                        ghash_mul_karatsuba(rc.beta, x1[col - 1u]));
+                        f128_add(x0v, ghash_mul_karatsuba(rc.alpha_beta, x1v)),
+                        ghash_mul_karatsuba(rc.beta, x1_prev));
                 } else {
                     uint32_t tz = (uint32_t)__ffs((int)col) - 1u;
                     uint32_t far_idx = col + (1u << tz) - 1u;
-                    F128 sum = f128_add(x1[col - 1u], x1[far_idx]);
+                    ulonglong2 vp = __ldg(reinterpret_cast<const ulonglong2*>(x1 + col - 1u));
+                    ulonglong2 vf = __ldg(reinterpret_cast<const ulonglong2*>(x1 + far_idx));
+                    F128 sum = f128_add(F128{vp.x, vp.y}, F128{vf.x, vf.y});
                     res = f128_add(
-                        f128_add(x0[col], ghash_mul_karatsuba(rc.alpha, x1[col])),
+                        f128_add(x0v, ghash_mul_karatsuba(rc.alpha, x1v)),
                         ghash_mul_karatsuba(rc.beta_p[tz], sum));
                 }
                 sm_a[e] = res;
@@ -1940,7 +1980,8 @@ int commit_lane_major_streaming(
     const FastAffineAlloc& alloc,
     cudaStream_t stream,
     bool skip_dead_lanes,
-    int live_lanes_hint)
+    int live_lanes_hint,
+    F128* d_out_lane_major_cw)
 {
     if (!d_q || !d_l0_tree) return (int)FLOCK_CUDA_ERR_NULL_PTR;
     if (num_lanes == 0 || num_lanes > 64 || log_inv_rate < 1) {
@@ -1960,11 +2001,19 @@ int commit_lane_major_streaming(
         if (rc != 0) return rc;
     }
 
-    // Automatic VRAM tiering: 8-lane tile (2 GiB @ k=24) on >=48 GiB GPUs,
-    // 4-lane tile (1 GiB @ k=24) on 32 GiB GPUs to stay safely <32 GiB.
-    size_t vram_free = 0, vram_total = 0;
-    cudaMemGetInfo(&vram_free, &vram_total);
-    uint32_t tile_lanes = (vram_total >= (48ull << 30)) ? 8u : 4u;
+    // When `d_out_lane_major_cw` is provided, encode directly into the retained
+    // lane-major buffer (zero transient tile allocation, always 8-lane absorb).
+    // Otherwise size the transient tile dynamically from free VRAM.
+    uint32_t tile_lanes = 8u;
+    if (!d_out_lane_major_cw) {
+        size_t vram_free = 0, vram_total = 0;
+        if (cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess) {
+            size_t tile8_bytes = 8ull * (size_t)n_leaves * sizeof(F128);
+            tile_lanes = (vram_free >= tile8_bytes + (4ull << 30)) ? 8u : 4u;
+        } else {
+            tile_lanes = 4u;
+        }
+    }
 
     uint32_t* d_cvs = reinterpret_cast<uint32_t*>(d_l0_tree);
 
@@ -1973,13 +2022,15 @@ int commit_lane_major_streaming(
     if (live > 0) {
         int rc = tw.init((int)k_code, alloc, stream);
         if (rc != 0) return rc;
-        uint32_t max_batch = std::min<uint32_t>(live, tile_lanes);
-        cudaError_t err = alloc.allocate(
-            (void**)&d_tile_cw,
-            (size_t)max_batch * (size_t)n_leaves * sizeof(F128));
-        if (err != cudaSuccess) {
-            tw.free(alloc);
-            return (err == cudaErrorMemoryAllocation) ? (int)FLOCK_CUDA_ERR_OOM : (int)FLOCK_CUDA_ERR_CUDA;
+        if (!d_out_lane_major_cw) {
+            uint32_t max_batch = std::min<uint32_t>(live, tile_lanes);
+            cudaError_t err = alloc.allocate(
+                (void**)&d_tile_cw,
+                (size_t)max_batch * (size_t)n_leaves * sizeof(F128));
+            if (err != cudaSuccess) {
+                tw.free(alloc);
+                return (err == cudaErrorMemoryAllocation) ? (int)FLOCK_CUDA_ERR_OOM : (int)FLOCK_CUDA_ERR_CUDA;
+            }
         }
     }
 
@@ -1993,9 +2044,12 @@ int commit_lane_major_streaming(
         bool is_first = (b == 0);
         bool is_last = (b + 1 == n_batches);
 
+        F128* batch_cw = d_out_lane_major_cw
+                             ? (d_out_lane_major_cw + (uint64_t)l0 * n_leaves)
+                             : d_tile_cw;
         if (batch_live > 0) {
             status = encode_lane_major_batch(
-                d_q + (uint64_t)l0 * D, d_tile_cw, tw.d_tw,
+                d_q + (uint64_t)l0 * D, batch_cw, tw.d_tw,
                 log_dim, log_inv_rate, batch_live, stream);
             if (status != 0) break;
         }
@@ -2003,7 +2057,7 @@ int commit_lane_major_streaming(
         const void* ptrs[8] = {nullptr, nullptr, nullptr, nullptr,
                                nullptr, nullptr, nullptr, nullptr};
         for (uint32_t k = 0; k < batch_live; k++) {
-            ptrs[k] = d_tile_cw + (uint64_t)k * n_leaves;
+            ptrs[k] = batch_cw + (uint64_t)k * n_leaves;
         }
         cudaError_t err = blake3_merkle::launch_absorb_lane_major_8(
             ptrs, (int)rem_lanes, is_first, is_last, d_cvs, n_leaves, stream);
@@ -2042,7 +2096,7 @@ int commit_lane_major_streaming(
 {
     return commit_lane_major_streaming(
         d_q, log_dim, log_inv_rate, num_lanes, cap_depth,
-        d_l0_tree, out, alloc, stream, skip_dead_lanes, 0);
+        d_l0_tree, out, alloc, stream, skip_dead_lanes, 0, nullptr);
 }
 
 int commit_lane_major_materialized(
@@ -2508,6 +2562,52 @@ int gather_codeword_rows_device(
     return 0;
 }
 
+int gather_lane_major_codeword_rows_device(
+    const F128* d_codeword_lane_major,
+    uint64_t n_leaves,
+    uint32_t live_lanes,
+    uint32_t row_len,
+    const uint64_t* queries,
+    size_t num_queries,
+    std::vector<F128>& out_rows_flat,
+    const FastAffineAlloc& alloc,
+    cudaStream_t stream)
+{
+    out_rows_flat.resize(num_queries * (size_t)row_len);
+    if (num_queries == 0 || row_len == 0) return 0;
+    if (live_lanes == 0) {
+        std::fill(out_rows_flat.begin(), out_rows_flat.end(), f128_zero());
+        return 0;
+    }
+    uint64_t* d_q = nullptr;
+    F128* d_out = nullptr;
+    FA_ALLOC(alloc, &d_q, num_queries * sizeof(uint64_t));
+    if (alloc.allocate((void**)&d_out, out_rows_flat.size() * sizeof(F128)) != cudaSuccess) {
+        alloc.free(d_q);
+        return (int)FLOCK_CUDA_ERR_OOM;
+    }
+    cudaError_t err = cudaMemcpyAsync(d_q, queries, num_queries * sizeof(uint64_t),
+                                      cudaMemcpyHostToDevice, stream);
+    if (err == cudaSuccess) {
+        uint64_t total = (uint64_t)num_queries * (uint64_t)row_len;
+        uint64_t blocks = (total + 255ull) / 256ull;
+        fa_gather_lane_major_rows_kernel<<<(unsigned)blocks, 256, 0, stream>>>(
+            d_codeword_lane_major, n_leaves, live_lanes, row_len, d_q, (uint32_t)num_queries, d_out);
+        err = cudaGetLastError();
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpyAsync(out_rows_flat.data(), d_out,
+                              out_rows_flat.size() * sizeof(F128),
+                              cudaMemcpyDeviceToHost, stream);
+    }
+    cudaError_t sync_err = cudaStreamSynchronize(stream);
+    alloc.free(d_q);
+    alloc.free(d_out);
+    FA_CK(err);
+    FA_CK(sync_err);
+    return 0;
+}
+
 int extract_capped_merkle_paths_device(
     const uint8_t* d_tree,
     uint64_t num_leaves,
@@ -2891,7 +2991,8 @@ int prove_affine_l0(
     FastAffinePowState* pow_state,
     cudaStream_t stream,
     const F128* d_l0_codeword,
-    uint32_t live_lanes_hint)
+    uint32_t live_lanes_hint,
+    bool l0_codeword_lane_major)
 {
     if (!d_q || !d_l0_tree || !point) return (int)FLOCK_CUDA_ERR_NULL_PTR;
 
@@ -3128,10 +3229,19 @@ int prove_affine_l0(
     }
 
     // Materialize folded L0 message d_f (d0 + k0) and L0 weight d_w (d0).
+    // Skipping trailing dead lanes `[live, lanes_0)` is bit-exact because zero odd lanes fold as x0.
     {
-        int rc = materialize_lanes_device(
-            d_q, d0, c0, lanes_0, k0, l0_gammas, p, d_f, alloc, stream);
-        if (rc != 0) { free_all(); return rc; }
+        int rc = 0;
+        if (live == 0u) {
+            if (cudaMemsetAsync(d_f, 0, (size_t)(d0 + k0) * sizeof(F128), stream) != cudaSuccess) {
+                free_all();
+                return (int)FLOCK_CUDA_ERR_CUDA;
+            }
+        } else {
+            rc = materialize_lanes_device(
+                d_q, d0, c0, live, k0, l0_gammas, p, d_f, alloc, stream);
+            if (rc != 0) { free_all(); return rc; }
+        }
 
         rc = fa_build_eq_device_alloc(d_w, point, (int)c0, alloc, stream);
         if (rc != 0) { free_all(); return rc; }
@@ -3259,6 +3369,10 @@ int prove_affine_l0(
             if (li == 0 && !d_l0_codeword) {
                 rc = eval_positions_from_lane_major_device(
                     d_q, c0, cfg.log_inv_rates[0], lanes_0, live,
+                    queries.data(), queries.size(), op.opened_rows_flat, alloc, stream);
+            } else if (li == 0 && l0_codeword_lane_major) {
+                rc = gather_lane_major_codeword_rows_device(
+                    d_l0_codeword, block_len_0, live, lanes_0,
                     queries.data(), queries.size(), op.opened_rows_flat, alloc, stream);
             } else {
                 const F128* src_cw = (li == 0) ? d_l0_codeword : d_prev_cw;
@@ -3443,6 +3557,10 @@ int prove_affine_l0(
             if (li == 0 && !d_l0_codeword) {
                 rc = eval_positions_from_lane_major_device(
                     d_q, c0, cfg.log_inv_rates[0], lanes_0, live,
+                    queries.data(), queries.size(), op.opened_rows_flat, alloc, stream);
+            } else if (li == 0 && l0_codeword_lane_major) {
+                rc = gather_lane_major_codeword_rows_device(
+                    d_l0_codeword, block_len_0, live, lanes_0,
                     queries.data(), queries.size(), op.opened_rows_flat, alloc, stream);
             } else {
                 const F128* src_cw = (li == 0) ? d_l0_codeword : d_prev_cw;

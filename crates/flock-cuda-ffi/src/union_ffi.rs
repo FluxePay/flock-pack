@@ -82,6 +82,16 @@ pub struct FlockF128 {
     pub hi: u64,
 }
 
+impl FlockF128 {
+    #[inline(always)]
+    pub const fn from_u128(v: u128) -> Self {
+        Self {
+            lo: v as u64,
+            hi: (v >> 64) as u64,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct FlockTableDesc {
@@ -423,10 +433,15 @@ pub enum FlockGpuPackMode {
     HostWords = 2,
     Blake3Gpu = 3,
     KeccakGpu = 4,
+    Fp64MulGpu = 5,
+    Fp64Mul2Gpu = 6,
+    Fp64Ext2MulGpu = 7,
+    Fp64SlotDotGpu = 8,
+    Fp64Ext2SlotDotGpu = 9,
 }
 
 /// Compact BLAKE3 compression input for [`FlockGpuPackMode::Blake3Gpu`]
-/// (112 bytes/row, 42x smaller PCIe H2D transfer than dense `(z, a, b)` words).
+/// (112 bytes/row).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlockBlake3Input {
@@ -438,11 +453,118 @@ pub struct FlockBlake3Input {
 }
 
 /// Compact Keccak-f[1600] permutation input for [`FlockGpuPackMode::KeccakGpu`]
-/// (200 bytes/row, 102x smaller PCIe H2D transfer than dense `(z, a, b)` words).
+/// (200 bytes/row).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlockKeccakInput {
     pub state: [u64; 25],
+}
+
+/// Compact `Fp64PseudoMersenneMul` input for [`FlockGpuPackMode::Fp64MulGpu`]
+/// (16 bytes/row; quotient and product advice computed on GPU).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlockFp64MulInput {
+    pub a: u64,
+    pub b: u64,
+}
+
+/// Compact 2-lane `Fp64Mul2` input for [`FlockGpuPackMode::Fp64Mul2Gpu`]
+/// (32 bytes/row; advice for both lanes computed on GPU).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlockFp64Mul2Input {
+    pub a0: u64,
+    pub b0: u64,
+    pub a1: u64,
+    pub b1: u64,
+}
+
+/// Compact `Fp64Ext2Mul` input for [`FlockGpuPackMode::Fp64Ext2MulGpu`]
+/// (32 bytes/row; product and quotient advice computed on GPU).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlockFp64Ext2MulInput {
+    pub a0: u64,
+    pub a1: u64,
+    pub b0: u64,
+    pub b1: u64,
+}
+
+/// Compact `Fp64SlotDot` row input (280 bytes/row).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlockFp64SlotDotRow {
+    pub w: [u64; 30],
+    pub acc_in: [u64; 4],
+    pub chunk: u32,
+    pub _pad0: u32,
+}
+
+/// Precomputed `Fp64SlotDot` chunk weights and CRT residues (3472 bytes/chunk).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlockFp64SlotDotChunk {
+    pub w1: [[u64; 2]; 30],
+    pub w2: [[u64; 2]; 30],
+    pub bias: [u64; 4],
+    pub wgt_crt: [[FlockF128; 30]; 4],
+    pub bias_crt: [FlockF128; 4],
+    pub wgt_mod29: [FlockF128; 30],
+    pub bias_mod29: FlockF128,
+}
+
+/// Descriptor passed via `FlockGpuPackTableInput::data` for [`FlockGpuPackMode::Fp64SlotDotGpu`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlockFp64SlotDotInput {
+    pub rows: *const FlockFp64SlotDotRow,
+    pub num_rows: u64,
+    pub chunks: *const FlockFp64SlotDotChunk,
+    pub num_chunks: u64,
+}
+
+/// Compact `Fp64Ext2SlotDot` row input (152 bytes/row; advice computed on GPU).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlockFp64Ext2SlotDotRow {
+    pub acc_in_odd: [FlockF128; 8],
+    pub acc_in_pow2: FlockF128,
+    pub w_chunk_idx: u32,
+    pub x_chunk_idx: u32,
+}
+
+/// Deduplicated public matrix chunk for `Fp64Ext2SlotDot` (2376 bytes/chunk).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlockFp64Ext2SlotDotWChunk {
+    pub w_crt_odd: [[FlockF128; 32]; 4],
+    pub w_mod16: [[FlockF128; 4]; 4],
+    pub bw_odd: [FlockF128; 4],
+    pub bw_pow2: u64,
+}
+
+/// Deduplicated witness x chunk for `Fp64Ext2SlotDot` (1192 bytes/chunk).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlockFp64Ext2SlotDotXChunk {
+    pub x_crt_odd: [[FlockF128; 32]; 2],
+    pub x_mod16: [[FlockF128; 4]; 2],
+    pub bx_odd: [FlockF128; 2],
+    pub bx_pow2: [u16; 2],
+    pub _pad0: u32,
+}
+
+/// Descriptor passed via `FlockGpuPackTableInput::data` for [`FlockGpuPackMode::Fp64Ext2SlotDotGpu`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FlockFp64Ext2SlotDotInput {
+    pub rows: *const FlockFp64Ext2SlotDotRow,
+    pub num_rows: u64,
+    pub w_chunks: *const FlockFp64Ext2SlotDotWChunk,
+    pub num_w_chunks: u64,
+    pub x_chunks: *const FlockFp64Ext2SlotDotXChunk,
+    pub num_x_chunks: u64,
 }
 
 #[repr(C)]
@@ -874,6 +996,39 @@ const _: () = {
     assert!(size_of::<FlockKeccakInput>() == 200);
     assert!(align_of::<FlockKeccakInput>() == 8);
     assert!(offset_of!(FlockKeccakInput, state) == 0);
+    assert!(size_of::<FlockFp64MulInput>() == 16);
+    assert!(align_of::<FlockFp64MulInput>() == 8);
+    assert!(offset_of!(FlockFp64MulInput, b) == 8);
+    assert!(size_of::<FlockFp64Mul2Input>() == 32);
+    assert!(align_of::<FlockFp64Mul2Input>() == 8);
+    assert!(offset_of!(FlockFp64Mul2Input, a1) == 16);
+    assert!(size_of::<FlockFp64Ext2MulInput>() == 32);
+    assert!(align_of::<FlockFp64Ext2MulInput>() == 8);
+    assert!(offset_of!(FlockFp64Ext2MulInput, b0) == 16);
+    assert!(size_of::<FlockFp64SlotDotRow>() == 280);
+    assert!(align_of::<FlockFp64SlotDotRow>() == 8);
+    assert!(offset_of!(FlockFp64SlotDotRow, acc_in) == 240);
+    assert!(offset_of!(FlockFp64SlotDotRow, chunk) == 272);
+    assert!(size_of::<FlockFp64SlotDotChunk>() == 3472);
+    assert!(align_of::<FlockFp64SlotDotChunk>() == 8);
+    assert!(offset_of!(FlockFp64SlotDotChunk, wgt_crt) == 992);
+    assert!(offset_of!(FlockFp64SlotDotChunk, wgt_mod29) == 2976);
+    assert!(offset_of!(FlockFp64SlotDotChunk, bias_mod29) == 3456);
+    assert!(size_of::<FlockFp64Ext2SlotDotRow>() == 152);
+    assert!(align_of::<FlockFp64Ext2SlotDotRow>() == 8);
+    assert!(offset_of!(FlockFp64Ext2SlotDotRow, acc_in_pow2) == 128);
+    assert!(offset_of!(FlockFp64Ext2SlotDotRow, w_chunk_idx) == 144);
+    assert!(offset_of!(FlockFp64Ext2SlotDotRow, x_chunk_idx) == 148);
+    assert!(size_of::<FlockFp64Ext2SlotDotWChunk>() == 2376);
+    assert!(align_of::<FlockFp64Ext2SlotDotWChunk>() == 8);
+    assert!(offset_of!(FlockFp64Ext2SlotDotWChunk, w_mod16) == 2048);
+    assert!(offset_of!(FlockFp64Ext2SlotDotWChunk, bw_odd) == 2304);
+    assert!(offset_of!(FlockFp64Ext2SlotDotWChunk, bw_pow2) == 2368);
+    assert!(size_of::<FlockFp64Ext2SlotDotXChunk>() == 1192);
+    assert!(align_of::<FlockFp64Ext2SlotDotXChunk>() == 8);
+    assert!(offset_of!(FlockFp64Ext2SlotDotXChunk, x_mod16) == 1024);
+    assert!(offset_of!(FlockFp64Ext2SlotDotXChunk, bx_odd) == 1152);
+    assert!(offset_of!(FlockFp64Ext2SlotDotXChunk, bx_pow2) == 1184);
     assert!(size_of::<FlockPaddingRun>() == 24);
     assert!(size_of::<FlockLiveInterval>() == 16);
     assert!(size_of::<FlockCellSlotDesc>() == 56);
@@ -886,6 +1041,8 @@ const _: () = {
     if size_of::<usize>() == 8 {
         assert!(size_of::<FlockPackProgramDesc>() == 48);
         assert!(size_of::<FlockGpuPackTableInput>() == 48);
+        assert!(size_of::<FlockFp64SlotDotInput>() == 32);
+        assert!(size_of::<FlockFp64Ext2SlotDotInput>() == 48);
         assert!(size_of::<FlockTableDesc>() == 152);
         assert!(size_of::<FlockWiringDesc>() == 128);
         assert!(size_of::<FlockQInput>() == 32);
@@ -965,6 +1122,11 @@ mod tests {
         assert_eq!(FlockGpuPackMode::HostWords as u32, 2);
         assert_eq!(FlockGpuPackMode::Blake3Gpu as u32, 3);
         assert_eq!(FlockGpuPackMode::KeccakGpu as u32, 4);
+        assert_eq!(FlockGpuPackMode::Fp64MulGpu as u32, 5);
+        assert_eq!(FlockGpuPackMode::Fp64Mul2Gpu as u32, 6);
+        assert_eq!(FlockGpuPackMode::Fp64Ext2MulGpu as u32, 7);
+        assert_eq!(FlockGpuPackMode::Fp64SlotDotGpu as u32, 8);
+        assert_eq!(FlockGpuPackMode::Fp64Ext2SlotDotGpu as u32, 9);
 
         assert_eq!(size_of::<FlockBlake3Input>(), 112);
         assert_eq!(align_of::<FlockBlake3Input>(), 8);

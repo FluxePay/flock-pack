@@ -2,15 +2,15 @@
 //!
 //!   One-time setup (EXCLUDED from per-batch E2E):
 //!     - Generate/load client proofs, public params, matrices, pinned Akita setup, PqTables
-//!     - Stage-A GPU context (`create_cuda_context`) + reusable pinned workspace (`PinnedBatchWorkspace`)
+//!     - Stage-A GPU context (`create_cuda_context`)
 //!     - Stage-B batch-invariant compiled circuit shape (`FlockLnpsCompiledShape::compile_from_catalog` or `--shape-cache`)
 //!     - Stage-B GPU session (`FlockLnpsGpuSession::from_shape`)
 //!
 //!   Pre-batch admission (timed separately, EXCLUDED from per-batch E2E):
-//!     - `sanitize`: verify/extract N client proofs (`unpack_and_sanitize_proofs`)
+//!     - `sanitize`: verify/extract N client proofs (`sanitize_to_compact_batch` on GPU / `unpack_and_sanitize_proofs` on CPU)
 //!
 //!   Per-batch E2E (the measured steady-state throughput metric):
-//!     - Stage A: `pack+D` + `prove` (`prove_slots_with_reused_buffers_cuda_with_hook` / `stream_pack_slots_cpu` + `prove_witness`)
+//!     - Stage A: `pack+D` + `prove` (`prove_compact_batch_cuda_with_hook` / `stream_pack_slots_cpu` + `prove_witness`)
 //!     - Stage B: `trace_build` (Half-1 overlapped concurrently with GPU Akita PCS -> Half-2 -> `prove_trace`, or sequential CPU)
 //!     - Total Per-Batch E2E = wall-clock time from Stage-A start to Stage-B proof ready!
 //!
@@ -18,8 +18,8 @@
 //!     - `verify_with_shape` (`flock_verify` + native public bindings; 0.000s circuit rebuild)
 //!
 //! Usage:
-//!   CPU: `cargo run --release -p flock-lnps-agg --example e2e_pipeline -- [N] [--cpu] [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
-//!   GPU: `cargo run --release -p flock-lnps-agg --features cuda-e2e --example e2e_pipeline -- [N] --gpu [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
+//!   CPU: `MIMALLOC_PURGE_DELAY=-1 cargo run --release -p flock-lnps-agg --example e2e_pipeline -- [N] [--cpu] [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
+//!   GPU: `MIMALLOC_PURGE_DELAY=-1 cargo run --release -p flock-lnps-agg --features cuda-e2e --example e2e_pipeline -- [N] --gpu [--iters K] [--shape-cache PATH] [--cache-sanitized PATH]`
 
 
 #[cfg(all(not(feature = "mimalloc"), not(target_arch = "wasm32")))]
@@ -191,6 +191,13 @@ fn run_pipeline(
     proofs_cache: Option<PathBuf>,
 ) {
     let (nv_g, nv_v) = batch_nv_gv(n).expect("supported batch size (64..=65536)");
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+        eprintln!(
+            "[note] MIMALLOC_PURGE_DELAY is unset; for steady-state multi-batch throughput, \
+             set MIMALLOC_PURGE_DELAY=-1 to avoid cross-batch allocator page-purge stalls."
+        );
+    }
     println!(
         "mode={} N={n} nv_G={nv_g} nv_V={nv_v} threads={} iters={iters}",
         if use_gpu { "GPU" } else { "CPU" },
@@ -220,47 +227,80 @@ fn run_pipeline(
     );
 
     // =========================================================================
-    // 2. Pre-batch admission (timed separately, EXCLUDED from per-batch E2E)
-    //    Retain `sanitized: Vec<ClientSlotWitness>` (~11.12 GiB at N=65,536)
-    //    and drop `raw` immediately.
-    // =========================================================================
-    let t_san = Instant::now();
-    let (sanitized, status) = prover
-        .unpack_and_sanitize_proofs(&pp, &matrices, &raw, &dummy_proof)
-        .expect("unpack_and_sanitize_proofs");
-    let t_sanitize = t_san.elapsed().as_secs_f64();
-    assert_eq!(status.replaced_count(), 0, "some real client proofs were rejected");
-    drop(raw);
-    let pubs: Vec<_> = sanitized.iter().map(|s| s.pub_inputs).collect();
-    let mut sanitized = Some(sanitized);
-    println!(
-        "[admission (excl. E2E)] sanitize(verify {n} ClientPqProof)={t_sanitize:.3}s (slots retained) | liveRSS {} MiB HWM {} MiB",
-        vm_rss_mib(),
-        vm_hwm_mib()
-    );
-
-    // =========================================================================
-    // 3. One-time backend contexts, reusable pinned workspace, & Stage-B shape
+    // 2. Stage-A GPU context (one-time) + Pre-batch admission (EXCLUDED from E2E)
+    //    GPU mode uses `sanitize_to_compact_batch` (~99.5 KiB/slot pinned compact
+    //    wire buffers, zero staging copies); CPU mode uses `unpack_and_sanitize_proofs`.
     // =========================================================================
     #[cfg(feature = "cuda-e2e")]
-    let mut gpu_stage_a_state = if use_gpu {
+    let gpu_stage_a_ctx = if use_gpu {
         let t_ctx = Instant::now();
         let cuda_ctx = prover
             .create_cuda_context(&[(nv_g, nv_v)])
             .expect("Stage-A create_cuda_context (zero silent fallback)");
         let t_ctx_s = t_ctx.elapsed().as_secs_f64();
-        let t_ws = Instant::now();
-        let pinned_ws = lnps_akita_agg::PinnedBatchWorkspace::alloc(n)
-            .expect("PinnedBatchWorkspace::alloc");
-        let t_ws_s = t_ws.elapsed().as_secs_f64();
         println!(
-            "[one-time setup] Stage-A GPU ctx={t_ctx_s:.3}s pinned_workspace={t_ws_s:.3}s | RSS {} MiB",
+            "[one-time setup] Stage-A GPU ctx={t_ctx_s:.3}s | RSS {} MiB",
             vm_hwm_mib()
         );
-        Some((cuda_ctx, pinned_ws))
+        Some(cuda_ctx)
     } else {
         None
     };
+
+    #[cfg(feature = "cuda-e2e")]
+    let (pubs, mut sanitized, mut compact_batch) = if use_gpu {
+        let t_san = Instant::now();
+        let (compact, status) = prover
+            .sanitize_to_compact_batch(&pp, &matrices, &raw, &dummy_proof)
+            .expect("sanitize_to_compact_batch");
+        let t_sanitize = t_san.elapsed().as_secs_f64();
+        assert_eq!(status.replaced_count(), 0, "some real client proofs were rejected");
+        drop(raw);
+        let pubs = compact.pubs.clone();
+        println!(
+            "[admission (excl. E2E)] sanitize_to_compact(verify {n} ClientPqProof)={t_sanitize:.3}s (compact pinned slots retained) | liveRSS {} MiB HWM {} MiB",
+            vm_rss_mib(),
+            vm_hwm_mib()
+        );
+        (pubs, None, Some(compact))
+    } else {
+        let t_san = Instant::now();
+        let (san, status) = prover
+            .unpack_and_sanitize_proofs(&pp, &matrices, &raw, &dummy_proof)
+            .expect("unpack_and_sanitize_proofs");
+        let t_sanitize = t_san.elapsed().as_secs_f64();
+        assert_eq!(status.replaced_count(), 0, "some real client proofs were rejected");
+        drop(raw);
+        let pubs: Vec<_> = san.iter().map(|s| s.pub_inputs).collect();
+        println!(
+            "[admission (excl. E2E)] sanitize(verify {n} ClientPqProof)={t_sanitize:.3}s (slots retained) | liveRSS {} MiB HWM {} MiB",
+            vm_rss_mib(),
+            vm_hwm_mib()
+        );
+        (pubs, Some(san), None)
+    };
+
+    #[cfg(not(feature = "cuda-e2e"))]
+    let (pubs, mut sanitized) = {
+        let t_san = Instant::now();
+        let (san, status) = prover
+            .unpack_and_sanitize_proofs(&pp, &matrices, &raw, &dummy_proof)
+            .expect("unpack_and_sanitize_proofs");
+        let t_sanitize = t_san.elapsed().as_secs_f64();
+        assert_eq!(status.replaced_count(), 0, "some real client proofs were rejected");
+        drop(raw);
+        let pubs: Vec<_> = san.iter().map(|s| s.pub_inputs).collect();
+        println!(
+            "[admission (excl. E2E)] sanitize(verify {n} ClientPqProof)={t_sanitize:.3}s (slots retained) | liveRSS {} MiB HWM {} MiB",
+            vm_rss_mib(),
+            vm_hwm_mib()
+        );
+        (pubs, Some(san))
+    };
+
+    // =========================================================================
+    // 3. One-time Stage-B compiled shape & Stage-B GPU session
+    // =========================================================================
 
     let compile_shape = || {
         let t_sh = Instant::now();
@@ -367,8 +407,8 @@ fn run_pipeline(
         ) = if use_gpu {
             #[cfg(feature = "cuda-e2e")]
             {
-                let (cuda_ctx, pinned_ws) = gpu_stage_a_state.as_mut().unwrap();
-                let slots_ref = sanitized.as_ref().unwrap();
+                let cuda_ctx = gpu_stage_a_ctx.as_ref().unwrap();
+                let compact_ref = compact_batch.as_ref().unwrap();
                 let pp_ref = &pp;
                 let matrices_ref = &matrices;
                 let pubs_ref = &pubs;
@@ -381,12 +421,11 @@ fn run_pipeline(
                         > = None;
 
                         let stage_a_res = prover
-                            .prove_slots_with_reused_buffers_cuda_with_hook(
+                            .prove_compact_batch_cuda_with_hook(
                                 cuda_ctx,
                                 pp_ref,
                                 matrices_ref,
-                                slots_ref,
-                                pinned_ws,
+                                compact_ref,
                                 |hook_data| {
                                     let stmt_tx = hook_data.statement_transcript.to_vec();
                                     let stmt_bytes = hook_data.statement_proof_bytes;
@@ -421,7 +460,7 @@ fn run_pipeline(
                                     part1_handle = Some(h);
                                 },
                             )
-                            .expect("Stage-A CUDA prove_slots_with_reused_buffers_cuda_with_hook");
+                            .expect("Stage-A CUDA prove_compact_batch_cuda_with_hook");
                         cuda_ctx
                             .release_stmt_scratch()
                             .expect("Stage-A release_stmt_scratch");
@@ -554,6 +593,8 @@ fn run_pipeline(
         drop(trace);
         if iter == iters {
             drop(sanitized.take());
+            #[cfg(feature = "cuda-e2e")]
+            drop(compact_batch.take());
         }
         let stage_b_proof_bytes =
             bincode::serialized_size(&(&bundle_b.proof, &bundle_b.commitment)).unwrap_or(0);

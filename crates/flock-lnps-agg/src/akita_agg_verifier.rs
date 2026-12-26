@@ -57,13 +57,14 @@ use crate::sponge_circuit::{
 };
 use crate::tables::{FP64_MODULUS, Fp64Ext2, WeightCrtTable};
 
-/// Bundled native Stage-B public bindings (`FoldSponge` `PubWord` wave + `SpendCcs` `fee`)
-/// carried alongside [`crate::backend::FlockLnpsProofBundle`] and verified natively against `pubs`
-/// in `< 2 ms` with zero extra Stage-B dense words.
+/// Bundled native Stage-B public bindings (`FoldSponge` `PubWord` wave, `SpendCcs` `fee`, and
+/// `SetupMleBinding` for `setup_exp.shared_matrix`) carried alongside
+/// [`crate::backend::FlockLnpsProofBundle`] and verified natively in `< 2 ms`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlockLnpsPublicBindings {
     pub sponge_pub_bindings: Vec<SpongePubWordBinding>,
     pub ccs_fee_binding: CcsFeeBinding,
+    pub setup_mle_binding: Option<crate::sponge_circuit::SetupMleBinding>,
 }
 
 impl FlockLnpsPublicBindings {
@@ -1269,6 +1270,7 @@ pub(crate) fn verify_stage_a_statement_circuit(
     let pub_bindings = FlockLnpsPublicBindings {
         sponge_pub_bindings: sponge_out.pub_bindings,
         ccs_fee_binding: ccs_out.fee_binding,
+        setup_mle_binding: None,
     };
 
     AkitaAggCircuitOutput {
@@ -1585,7 +1587,7 @@ mod tests {
             (&commit_g_bytes[..], out.g_point_lsb.as_slice(), out.g_negated_eval),
             (&commit_v_bytes[..], out.v_point_lsb.as_slice(), out.v_eval),
         ];
-        verify_akita_groups_proof_circuit(
+        let _setup_mle_binding = verify_akita_groups_proof_circuit(
             &mut tb,
             &mut ks,
             &wcrt,

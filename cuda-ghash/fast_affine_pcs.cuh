@@ -121,7 +121,8 @@ int commit_lane_major_streaming(
     const FastAffineAlloc& alloc,
     cudaStream_t stream,
     bool skip_dead_lanes,
-    int live_lanes_hint);
+    int live_lanes_hint,
+    F128* d_out_lane_major_cw = nullptr);
 
 // Materializes full interleaved L0 codeword d_out_codeword (n_leaves * num_lanes)
 // and builds d_l0_tree (reference / test helper; NOT used in m=36 production).
@@ -159,6 +160,19 @@ int eval_positions_from_lane_major_device(
 // Extracts rows from a materialized position-major SoA codeword.
 int gather_codeword_rows_device(
     const F128* d_codeword,
+    uint32_t row_len,
+    const uint64_t* queries,
+    size_t num_queries,
+    std::vector<F128>& out_rows_flat,
+    const FastAffineAlloc& alloc = {},
+    cudaStream_t stream = 0);
+
+// Extracts rows from a retained lane-major L0 codeword d_cw[lane * n_leaves + pos]
+// for lanes 0..live_lanes, zero-filling trailing lanes [live_lanes, row_len).
+int gather_lane_major_codeword_rows_device(
+    const F128* d_codeword_lane_major,
+    uint64_t n_leaves,
+    uint32_t live_lanes,
     uint32_t row_len,
     const uint64_t* queries,
     size_t num_queries,
@@ -221,7 +235,8 @@ int prove_affine_l0(
     FastAffinePowState* pow_state = nullptr,
     cudaStream_t stream = 0,
     const F128* d_l0_codeword = nullptr,
-    uint32_t live_lanes_hint = 0);
+    uint32_t live_lanes_hint = 0,
+    bool l0_codeword_lane_major = false);
 
 // ---- Bincode v1 Serialization (R1csProofCircuitMerged compatible) ---------
 void serialize_ligerito_proof_from_affine(

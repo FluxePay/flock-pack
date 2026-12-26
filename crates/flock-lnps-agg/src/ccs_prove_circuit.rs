@@ -6,7 +6,8 @@
 //! - Factored `eq_lo[0..64] ⊗ eq_hi[0..2048]` (`2,110` Ext2Muls instead of `131,072`!) and
 //!   `dot_public_matrix_with_ext2_slot_dot` on the 2 Merkle alignments (`s in {13, 45}`) so
 //!   `eval_spend_ccs_reg2_point_circuit` costs `< 6M` words instead of `200M+`!
-//! - 4-level Karatsuba negacyclic convolution (`256 -> 16`) for `A_1 * eq(r_c2_msb)` (`~3M` words!).
+//! - Witnessed polynomial multiplication checked via two independent Fiat-Shamir `Fp64Ext2`
+//!   Schwartz-Zippel evaluations (soundness error `<= (510 / p^2)^2 < 2^-238`).
 //! - Batch-invariant [`CcsFeeBinding`] public input verified natively in `< 0.5 ms` (`0` extra words).
 
 use flock_field::F128;
@@ -32,7 +33,8 @@ use crate::circuit::{BuildMode, TraceBuilder};
 use crate::fold_sponge_circuit::{SparseVClaim, alloc_public_ext2, bind_ext2_as_public};
 use crate::sponge_circuit::{
     CircuitExt2, KeccakSpongeCircuit, build_eq_table_circuit,
-    dot_public_matrix_with_ext2_slot_dot, eval_eq_circuit,
+    dot_public_matrix_with_ext2_slot_dot, eval_eq_circuit, ext2_add_nat, ext2_mul_nat,
+    ext2_sub_nat,
 };
 use crate::tables::{FP64_MODULUS, Fp64Ext2, WeightCrtTable};
 
@@ -973,190 +975,76 @@ fn eval_spend_ccs_reg2_point_circuit(
     (a0, a1, a2)
 }
 
-/// Recursive Toom-4 (`n >= 64`) + Karatsuba (`n <= 16` down to `n == 1`) polynomial multiplication
-/// over `CircuitExt2`: cuts `n = 256` from `20,736` Ext2Muls (`3.32M` words) to `3,969` Ext2Muls +
-/// `3,784` Mul2s (`1.23M` words)!
-fn karatsuba_poly_mul_circuit(
-    tb: &mut TraceBuilder<'_>,
-    a: &[CircuitExt2],
-    b: &[CircuitExt2],
-) -> Vec<CircuitExt2> {
-    use crate::sponge_circuit::fp64_pow_nat;
-    let n = a.len();
-    debug_assert_eq!(b.len(), n);
-    if n == 1 {
-        return vec![CircuitExt2::mul(tb, a[0], b[0])];
-    }
-    if n >= 64 && n % 4 == 0 {
-        let m = n / 4;
-        let (a0, a1, a2, a3) = (&a[0..m], &a[m..2 * m], &a[2 * m..3 * m], &a[3 * m..4 * m]);
-        let (b0, b1, b2, b3) = (&b[0..m], &b[m..2 * m], &b[2 * m..3 * m], &b[3 * m..4 * m]);
-
-        let eval_pts = |tb: &mut TraceBuilder<'_>,
-                        c0: &[CircuitExt2],
-                        c1: &[CircuitExt2],
-                        c2: &[CircuitExt2],
-                        c3: &[CircuitExt2]|
-         -> [Vec<CircuitExt2>; 5] {
-            let mut p1 = Vec::with_capacity(m);
-            let mut pm1 = Vec::with_capacity(m);
-            let mut p2 = Vec::with_capacity(m);
-            let mut pm2 = Vec::with_capacity(m);
-            let mut p3 = Vec::with_capacity(m);
-            for i in 0..m {
-                let p02 = CircuitExt2::add(tb, c0[i], c2[i]);
-                let p13 = CircuitExt2::add(tb, c1[i], c3[i]);
-                p1.push(CircuitExt2::add(tb, p02, p13));
-                pm1.push(CircuitExt2::sub(tb, p02, p13));
-
-                let c2_2 = CircuitExt2::add(tb, c2[i], c2[i]);
-                let c2_4 = CircuitExt2::add(tb, c2_2, c2_2);
-                let q02 = CircuitExt2::add(tb, c0[i], c2_4);
-                let c1_2 = CircuitExt2::add(tb, c1[i], c1[i]);
-                let c3_2 = CircuitExt2::add(tb, c3[i], c3[i]);
-                let c3_4 = CircuitExt2::add(tb, c3_2, c3_2);
-                let c3_8 = CircuitExt2::add(tb, c3_4, c3_4);
-                let q13 = CircuitExt2::add(tb, c1_2, c3_8);
-                p2.push(CircuitExt2::add(tb, q02, q13));
-                pm2.push(CircuitExt2::sub(tb, q02, q13));
-
-                // Horner at x = 3: `((3*c3 + c2)*3 + c1)*3 + c0`
-                let h3 = CircuitExt2::add(tb, c3_2, c3[i]);
-                let h2 = CircuitExt2::add(tb, h3, c2[i]);
-                let h2_2 = CircuitExt2::add(tb, h2, h2);
-                let h2_3 = CircuitExt2::add(tb, h2_2, h2);
-                let h1 = CircuitExt2::add(tb, h2_3, c1[i]);
-                let h1_2 = CircuitExt2::add(tb, h1, h1);
-                let h1_3 = CircuitExt2::add(tb, h1_2, h1);
-                p3.push(CircuitExt2::add(tb, h1_3, c0[i]));
-            }
-            [p1, pm1, p2, pm2, p3]
-        };
-
-        let [ap1, apm1, ap2, apm2, ap3] = eval_pts(tb, a0, a1, a2, a3);
-        let [bp1, bpm1, bp2, bpm2, bp3] = eval_pts(tb, b0, b1, b2, b3);
-
-        let y0 = karatsuba_poly_mul_circuit(tb, a0, b0);
-        let y_inf = karatsuba_poly_mul_circuit(tb, a3, b3);
-        let y1 = karatsuba_poly_mul_circuit(tb, &ap1, &bp1);
-        let ym1 = karatsuba_poly_mul_circuit(tb, &apm1, &bpm1);
-        let y2 = karatsuba_poly_mul_circuit(tb, &ap2, &bp2);
-        let ym2 = karatsuba_poly_mul_circuit(tb, &apm2, &bpm2);
-        let y3 = karatsuba_poly_mul_circuit(tb, &ap3, &bp3);
-
-        static TOOM4_INVS: std::sync::OnceLock<[u64; 6]> = std::sync::OnceLock::new();
-        let &[inv2, inv4, inv12, inv3, inv5, inv8] = TOOM4_INVS.get_or_init(|| {
-            [
-                fp64_pow_nat(2, FP64_MODULUS - 2),
-                fp64_pow_nat(4, FP64_MODULUS - 2),
-                fp64_pow_nat(12, FP64_MODULUS - 2),
-                fp64_pow_nat(3, FP64_MODULUS - 2),
-                fp64_pow_nat(5, FP64_MODULUS - 2),
-                fp64_pow_nat(8, FP64_MODULUS - 2),
-            ]
-        });
-        let inv2_w = tb.pub_const(F128::new(inv2, 0));
-        let inv4_w = tb.pub_const(F128::new(inv4, 0));
-        let inv12_w = tb.pub_const(F128::new(inv12, 0));
-        let inv3_w = tb.pub_const(F128::new(inv3, 0));
-        let inv5_w = tb.pub_const(F128::new(inv5, 0));
-        let inv8_w = tb.pub_const(F128::new(inv8, 0));
-        let c64_w = tb.pub_const(F128::new(64, 0));
-        let c81_w = tb.pub_const(F128::new(81, 0));
-        let c729_w = tb.pub_const(F128::new(729, 0));
-
-        let zero_c = CircuitExt2::zero(tb);
-        let mut out = vec![zero_c; 2 * n - 1];
-        let sub_len = 2 * m - 1;
-        for i in 0..sub_len {
-            let r0 = y0[i];
-            let r6 = y_inf[i];
-            let s1 = CircuitExt2::add(tb, y1[i], ym1[i]);
-            let d1 = CircuitExt2::sub(tb, y1[i], ym1[i]);
-            let s1_h = CircuitExt2::mul_scalar(tb, s1, inv2_w);
-            let t1 = CircuitExt2::mul_scalar(tb, d1, inv2_w); // r1 + r3 + r5
-            let r0_p_r6 = CircuitExt2::add(tb, r0, r6);
-            let e1 = CircuitExt2::sub(tb, s1_h, r0_p_r6); // r2 + r4
-
-            let s2 = CircuitExt2::add(tb, y2[i], ym2[i]);
-            let d2 = CircuitExt2::sub(tb, y2[i], ym2[i]);
-            let s2_h = CircuitExt2::mul_scalar(tb, s2, inv2_w);
-            let t2 = CircuitExt2::mul_scalar(tb, d2, inv4_w); // r1 + 4*r3 + 16*r5
-            let r6_64 = CircuitExt2::mul_scalar(tb, r6, c64_w);
-            let r0_64r6 = CircuitExt2::add(tb, r0, r6_64);
-            let e2 = CircuitExt2::sub(tb, s2_h, r0_64r6); // 4*r2 + 16*r4
-
-            let e1_2 = CircuitExt2::add(tb, e1, e1);
-            let e1_4 = CircuitExt2::add(tb, e1_2, e1_2);
-            let diff_e = CircuitExt2::sub(tb, e2, e1_4);
-            let r4 = CircuitExt2::mul_scalar(tb, diff_e, inv12_w);
-            let r2 = CircuitExt2::sub(tb, e1, r4);
-
-            // `o3 = y3 - (r0 + 9*r2 + 81*r4 + 729*r6)`
-            let r2_2 = CircuitExt2::add(tb, r2, r2);
-            let r2_4 = CircuitExt2::add(tb, r2_2, r2_2);
-            let r2_8 = CircuitExt2::add(tb, r2_4, r2_4);
-            let r2_9 = CircuitExt2::add(tb, r2_8, r2);
-            let r4_81 = CircuitExt2::mul_scalar(tb, r4, c81_w);
-            let r6_729 = CircuitExt2::mul_scalar(tb, r6, c729_w);
-            let ev_a = CircuitExt2::add(tb, r0, r2_9);
-            let ev_b = CircuitExt2::add(tb, r4_81, r6_729);
-            let ev3 = CircuitExt2::add(tb, ev_a, ev_b);
-            let o3 = CircuitExt2::sub(tb, y3[i], ev3);
-            let t3 = CircuitExt2::mul_scalar(tb, o3, inv3_w); // r1 + 9*r3 + 81*r5
-
-            let d21 = CircuitExt2::sub(tb, t2, t1);
-            let u1 = CircuitExt2::mul_scalar(tb, d21, inv3_w); // r3 + 5*r5
-            let d32 = CircuitExt2::sub(tb, t3, t2);
-            let u2 = CircuitExt2::mul_scalar(tb, d32, inv5_w); // r3 + 13*r5
-            let du = CircuitExt2::sub(tb, u2, u1);
-            let r5 = CircuitExt2::mul_scalar(tb, du, inv8_w);
-            let r5_2 = CircuitExt2::add(tb, r5, r5);
-            let r5_4 = CircuitExt2::add(tb, r5_2, r5_2);
-            let r5_5 = CircuitExt2::add(tb, r5_4, r5);
-            let r3 = CircuitExt2::sub(tb, u1, r5_5);
-            let r3_p_r5 = CircuitExt2::add(tb, r3, r5);
-            let r1 = CircuitExt2::sub(tb, t1, r3_p_r5);
-
-            let coeffs = [r0, r1, r2, r3, r4, r5, r6];
-            for (k, &ck) in coeffs.iter().enumerate() {
-                let dst = k * m + i;
-                out[dst] = CircuitExt2::add(tb, out[dst], ck);
-            }
+fn build_eq_table_nat(r_lsb: &[Fp64Ext2]) -> Vec<Fp64Ext2> {
+    let mut table = vec![Fp64Ext2::ONE];
+    for &ri in r_lsb {
+        let half = table.len();
+        let mut next = vec![Fp64Ext2::ZERO; half * 2];
+        for (j, &v) in table.iter().enumerate() {
+            let hi = ext2_mul_nat(v, ri);
+            let lo = ext2_sub_nat(v, hi);
+            next[j] = lo;
+            next[j + half] = hi;
         }
-        return out;
+        table = next;
     }
+    table
+}
 
-    let zero_c = CircuitExt2::zero(tb);
-    let mut out = vec![zero_c; 2 * n - 1];
-    let m = n / 2;
-    let (a0, a1) = a.split_at(m);
-    let (b0, b1) = b.split_at(m);
-    let a_sum: Vec<CircuitExt2> = (0..m).map(|i| CircuitExt2::add(tb, a0[i], a1[i])).collect();
-    let b_sum: Vec<CircuitExt2> = (0..m).map(|i| CircuitExt2::add(tb, b0[i], b1[i])).collect();
-    let z0 = karatsuba_poly_mul_circuit(tb, a0, b0);
-    let z2 = karatsuba_poly_mul_circuit(tb, a1, b1);
-    let z1_raw = karatsuba_poly_mul_circuit(tb, &a_sum, &b_sum);
-    for i in 0..z0.len() {
-        out[i] = CircuitExt2::add(tb, out[i], z0[i]);
-        let s02 = CircuitExt2::add(tb, z0[i], z2[i]);
-        let mid = CircuitExt2::sub(tb, z1_raw[i], s02);
-        out[i + m] = CircuitExt2::add(tb, out[i + m], mid);
-        out[i + 2 * m] = CircuitExt2::add(tb, out[i + 2 * m], z2[i]);
+fn eval_horner_ext2_circuit(
+    tb: &mut TraceBuilder<'_>,
+    coeffs: &[CircuitExt2],
+    z: CircuitExt2,
+) -> CircuitExt2 {
+    if coeffs.is_empty() {
+        return CircuitExt2::zero(tb);
     }
-    out
+    let mut acc = *coeffs.last().unwrap();
+    for &c in coeffs[..coeffs.len() - 1].iter().rev() {
+        let prod = CircuitExt2::mul(tb, acc, z);
+        acc = CircuitExt2::add(tb, prod, c);
+    }
+    acc
+}
+
+/// Evaluates `sum_{j=0}^{2^k - 1} eq(r_lsb, j) * z^j` (or its reversal when `reversed == true`)
+/// in `O(k)` multiplications using `z_pows2[b] = z^{2^b}`:
+/// - normal:   `prod_{b=0}^{k-1} (1 + r_b * (z^{2^b} - 1))`
+/// - reversed: `prod_{b=0}^{k-1} (z^{2^b} - r_b * (z^{2^b} - 1))`
+fn eval_eq_univariate_from_pows_circuit(
+    tb: &mut TraceBuilder<'_>,
+    r_lsb: &[CircuitExt2],
+    z_pows2: &[CircuitExt2],
+    reversed: bool,
+) -> CircuitExt2 {
+    debug_assert_eq!(r_lsb.len(), z_pows2.len());
+    let one_c = CircuitExt2::one(tb);
+    let mut acc = one_c;
+    for (&rb, &zp) in r_lsb.iter().zip(z_pows2.iter()) {
+        let diff = CircuitExt2::sub(tb, zp, one_c);
+        let scaled = CircuitExt2::mul(tb, rb, diff);
+        let factor = if reversed {
+            CircuitExt2::sub(tb, zp, scaled)
+        } else {
+            CircuitExt2::add(tb, one_c, scaled)
+        };
+        acc = CircuitExt2::mul(tb, acc, factor);
+    }
+    acc
 }
 
 /// Evaluate `sum_{r=0..2, i=0..256} eq_row_9[r*256 + i] * (A_1[r] * eq2_ring * eq2_coeff)[i]`
-/// in `O(1)` using `dot_public_matrix_with_ext2_slot_dot` + 4-level Karatsuba (`~4M` words total!).
+/// using `dot_public_matrix_with_ext2_slot_dot` and a witnessed negacyclic product checked at
+/// two independent Fiat-Shamir `Fp64Ext2` Schwartz-Zippel points (`err <= (510 / p^2)^2 < 2^-238`).
 fn eval_a1_pub_point_circuit(
     tb: &mut TraceBuilder<'_>,
     wcrt: &WeightCrtTable,
     a1: &[Rq256],
     r_row_lsb: &[CircuitExt2],
     eq2_ring: &[CircuitExt2],
-    eq2_coeff: &[CircuitExt2],
+    r_c2_coeff_msb: &[CircuitExt2],
 ) -> CircuitExt2 {
+    debug_assert_eq!(r_c2_coeff_msb.len(), 8);
     let eq_row_i = build_eq_table_circuit(tb, &r_row_lsb[0..8]); // 256
     let r_rank = r_row_lsb[8];
     let one_c = CircuitExt2::one(tb);
@@ -1173,7 +1061,7 @@ fn eval_a1_pub_point_circuit(
     }
     let a_comb = dot_public_matrix_with_ext2_slot_dot(tb, wcrt, eq2_ring, &cols);
 
-    // 2. Combine rank `r = 0, 1` BEFORE negacyclic convolution (`A_tot[j] = eq_r0 * a_comb[0, j] + eq_r1 * a_comb[1, j]`)!
+    // 2. Combine rank `r = 0, 1` before negacyclic convolution: `a_tot[j] = eq_r0 * a_comb[0, j] + eq_r1 * a_comb[1, j]`.
     let a_tot: Vec<CircuitExt2> = (0..RING_DIM_256)
         .map(|j| {
             let t0 = CircuitExt2::mul(tb, eq_r0, a_comb[j]);
@@ -1182,43 +1070,150 @@ fn eval_a1_pub_point_circuit(
         })
         .collect();
 
-    // 3. Negacyclic product `prod = A_tot * eq2_coeff mod (X^256 + 1)` via 4-level Karatsuba (`20,736` muls),
-    //    then dot with `eq_row_i` (`256` muls)!
-    let full = karatsuba_poly_mul_circuit(tb, &a_tot, eq2_coeff);
+    // 3. Witness `(rem[0..256], quot[0..255])` satisfying `a_tot(X) * eq2_coeff(X) == rem(X) + quot(X) * (X^256 + 1)`.
+    let r_c2_coeff_lsb: Vec<CircuitExt2> = r_c2_coeff_msb.iter().rev().copied().collect();
+    let r_coeff_nat: Vec<Fp64Ext2> = r_c2_coeff_lsb.iter().map(|c| c.val(tb)).collect();
+    let eq_coeff_nat = build_eq_table_nat(&r_coeff_nat);
+    let a_tot_nat: Vec<Fp64Ext2> = a_tot.iter().map(|c| c.val(tb)).collect();
+    let mut full_nat = vec![Fp64Ext2::ZERO; 2 * RING_DIM_256 - 1];
+    for i in 0..RING_DIM_256 {
+        let ai = a_tot_nat[i];
+        if ai == Fp64Ext2::ZERO {
+            continue;
+        }
+        for j in 0..RING_DIM_256 {
+            let prod = ext2_mul_nat(ai, eq_coeff_nat[j]);
+            full_nat[i + j] = ext2_add_nat(full_nat[i + j], prod);
+        }
+    }
+    let rem: Vec<CircuitExt2> = (0..RING_DIM_256)
+        .map(|i| {
+            let v = if i + RING_DIM_256 < full_nat.len() {
+                ext2_sub_nat(full_nat[i], full_nat[i + RING_DIM_256])
+            } else {
+                full_nat[i]
+            };
+            CircuitExt2::from_canonical_witness(tb, v)
+        })
+        .collect();
+    let quot: Vec<CircuitExt2> = (0..(RING_DIM_256 - 1))
+        .map(|i| CircuitExt2::from_canonical_witness(tb, full_nat[RING_DIM_256 + i]))
+        .collect();
+
+    // Bind `(a_tot, r_c2_coeff_lsb, rem, quot)` before squeezing two independent SZ evaluation points.
+    let mut sz_sponge =
+        KeccakSpongeCircuit::new_standalone_verifier(tb, b"FLOCK-LNPS-CCS-SZ-A1-256");
+    let mut absorb_words =
+        Vec::with_capacity((a_tot.len() + r_c2_coeff_lsb.len() + rem.len() + quot.len()) * 2);
+    for slice in [&a_tot[..], &r_c2_coeff_lsb[..], &rem[..], &quot[..]] {
+        for c in slice {
+            absorb_words.push(c.c0);
+            absorb_words.push(c.c1);
+        }
+    }
+    sz_sponge.absorb_u64_wires(tb, &absorb_words);
+    let sz_pts = sz_sponge.challenge_ext2(tb, 2);
+
+    for z in sz_pts {
+        let mut z_pows2 = Vec::with_capacity(8);
+        let mut cur = z;
+        for _ in 0..8 {
+            z_pows2.push(cur);
+            cur = CircuitExt2::mul(tb, cur, cur);
+        }
+        // `cur == z^256`
+        let z256_p1 = CircuitExt2::add(tb, cur, one_c);
+        let a_ev = eval_horner_ext2_circuit(tb, &a_tot, z);
+        let e_ev = eval_eq_univariate_from_pows_circuit(tb, &r_c2_coeff_lsb, &z_pows2, false);
+        let rem_ev = eval_horner_ext2_circuit(tb, &rem, z);
+        let quot_ev = eval_horner_ext2_circuit(tb, &quot, z);
+        let lhs = CircuitExt2::mul(tb, a_ev, e_ev);
+        let q_term = CircuitExt2::mul(tb, quot_ev, z256_p1);
+        let rhs = CircuitExt2::add(tb, rem_ev, q_term);
+        CircuitExt2::assert_eq(tb, lhs, rhs);
+    }
+
     let mut acc = CircuitExt2::zero(tb);
     for i in 0..RING_DIM_256 {
-        let coeff_i = if i + RING_DIM_256 < full.len() {
-            CircuitExt2::sub(tb, full[i], full[i + RING_DIM_256])
-        } else {
-            full[i]
-        };
-        let t = CircuitExt2::mul(tb, eq_row_i[i], coeff_i);
+        let t = CircuitExt2::mul(tb, eq_row_i[i], rem[i]);
         acc = CircuitExt2::add(tb, acc, t);
     }
     acc
 }
 
-/// Compute public `C_d(r_tg_lsb, r_tw_lsb)` (`64` Ext2s) using Karatsuba (`64 -> 16`, `2,304` muls)!
+/// Compute public `C_d(r_tg_lsb, r_tw_lsb)` (`64` `CircuitExt2`s) via witnessed quotient and
+/// two independent Fiat-Shamir `Fp64Ext2` Schwartz-Zippel checks on
+/// `rev_tg(X) * eq_tw(X) == X^63 * c_d(X) + (X^64 + 1) * q(X)` (`err <= (126 / p^2)^2 < 2^-242`).
 fn compute_s64_kernel_coeffs_circuit(
     tb: &mut TraceBuilder<'_>,
     r_tg_lsb: &[CircuitExt2],
     r_tw_lsb: &[CircuitExt2],
 ) -> [CircuitExt2; S64_DIM] {
-    let eq_tg = build_eq_table_circuit(tb, r_tg_lsb);
-    let eq_tw = build_eq_table_circuit(tb, r_tw_lsb);
-    // `c_d[k] = sum_{tw - tg == k} eq_tg[tg] * eq_tw[tw] - sum_{tw - tg == k - 64} eq_tg[tg] * eq_tw[tw]`
-    // Reverse `eq_tg`: `rev_tg[63 - tg] = eq_tg[tg]`, then `full = rev_tg * eq_tw` has
-    // `full[63 + k] = sum_{tw - tg == k} eq_tg[tg] * eq_tw[tw]` (`0 <= k < 64`) and
-    // `full[k - 1] = sum_{tw - tg == k - 64} eq_tg[tg] * eq_tw[tw]` (`1 <= k < 64`)!
-    let rev_tg: Vec<CircuitExt2> = eq_tg.iter().rev().copied().collect();
-    let full = karatsuba_poly_mul_circuit(tb, &rev_tg, &eq_tw);
-    std::array::from_fn(|k| {
-        if k == 0 {
-            full[S64_DIM - 1]
-        } else {
-            CircuitExt2::sub(tb, full[S64_DIM - 1 + k], full[k - 1])
+    debug_assert_eq!(r_tg_lsb.len(), 6);
+    debug_assert_eq!(r_tw_lsb.len(), 6);
+    let r_tg_nat: Vec<Fp64Ext2> = r_tg_lsb.iter().map(|c| c.val(tb)).collect();
+    let r_tw_nat: Vec<Fp64Ext2> = r_tw_lsb.iter().map(|c| c.val(tb)).collect();
+    let eq_tg_nat = build_eq_table_nat(&r_tg_nat);
+    let eq_tw_nat = build_eq_table_nat(&r_tw_nat);
+
+    let mut full_nat = vec![Fp64Ext2::ZERO; 2 * S64_DIM - 1];
+    for i in 0..S64_DIM {
+        let ri = eq_tg_nat[S64_DIM - 1 - i];
+        for j in 0..S64_DIM {
+            let prod = ext2_mul_nat(ri, eq_tw_nat[j]);
+            full_nat[i + j] = ext2_add_nat(full_nat[i + j], prod);
         }
-    })
+    }
+    let c_d: [CircuitExt2; S64_DIM] = std::array::from_fn(|k| {
+        let v = if k == 0 {
+            full_nat[S64_DIM - 1]
+        } else {
+            ext2_sub_nat(full_nat[S64_DIM - 1 + k], full_nat[k - 1])
+        };
+        CircuitExt2::from_canonical_witness(tb, v)
+    });
+    let q: Vec<CircuitExt2> = (0..(S64_DIM - 1))
+        .map(|j| CircuitExt2::from_canonical_witness(tb, full_nat[j]))
+        .collect();
+
+    let mut sz_sponge =
+        KeccakSpongeCircuit::new_standalone_verifier(tb, b"FLOCK-LNPS-CCS-SZ-S64-64");
+    let mut absorb_words = Vec::with_capacity((r_tg_lsb.len() + r_tw_lsb.len() + c_d.len() + q.len()) * 2);
+    for slice in [r_tg_lsb, r_tw_lsb, &c_d[..], &q[..]] {
+        for c in slice {
+            absorb_words.push(c.c0);
+            absorb_words.push(c.c1);
+        }
+    }
+    sz_sponge.absorb_u64_wires(tb, &absorb_words);
+    let sz_pts = sz_sponge.challenge_ext2(tb, 2);
+
+    let one_c = CircuitExt2::one(tb);
+    for z in sz_pts {
+        let mut z_pows2 = Vec::with_capacity(6);
+        let mut cur = z;
+        for _ in 0..6 {
+            z_pows2.push(cur);
+            cur = CircuitExt2::mul(tb, cur, cur);
+        }
+        // `cur == z^64`
+        let z64_p1 = CircuitExt2::add(tb, cur, one_c);
+        let mut z63 = z_pows2[0];
+        for &zp in &z_pows2[1..6] {
+            z63 = CircuitExt2::mul(tb, z63, zp);
+        }
+        let rev_tg_ev = eval_eq_univariate_from_pows_circuit(tb, r_tg_lsb, &z_pows2, true);
+        let eq_tw_ev = eval_eq_univariate_from_pows_circuit(tb, r_tw_lsb, &z_pows2, false);
+        let cd_ev = eval_horner_ext2_circuit(tb, &c_d, z);
+        let q_ev = eval_horner_ext2_circuit(tb, &q, z);
+        let lhs = CircuitExt2::mul(tb, rev_tg_ev, eq_tw_ev);
+        let cd_term = CircuitExt2::mul(tb, z63, cd_ev);
+        let q_term = CircuitExt2::mul(tb, z64_p1, q_ev);
+        let rhs = CircuitExt2::add(tb, cd_term, q_term);
+        CircuitExt2::assert_eq(tb, lhs, rhs);
+    }
+
+    c_d
 }
 
 #[derive(Clone, Copy)]
@@ -1508,14 +1503,13 @@ fn verify_ccs_and_q2_evals_circuit_inner(
     let (r_c2_pub_lsb, claim_a1_c2) = verify_deg2_dot_sc_circuit(tb, ks, proof_bytes, 15, claim_a1);
     let r_c2_pub_msb: Vec<CircuitExt2> = r_c2_pub_lsb.iter().rev().copied().collect();
     let eq_c2_ring = eq_table_msb_circuit(tb, &r_c2_pub_msb[0..7]);
-    let eq_c2_coeff = eq_table_msb_circuit(tb, &r_c2_pub_msb[7..15]);
     let a_pub_pt = eval_a1_pub_point_circuit(
         tb,
         wcrt,
         a1,
         &r_row_lsb,
         &eq_c2_ring,
-        &eq_c2_coeff,
+        &r_c2_pub_msb[7..15],
     );
 
     let eq_lo3 = build_eq_table_circuit(tb, &r_row_lsb[0..3]);

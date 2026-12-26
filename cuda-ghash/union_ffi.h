@@ -341,11 +341,16 @@ typedef struct FlockPackProgramDesc {
 } FlockPackProgramDesc;
 
 typedef enum FlockGpuPackMode {
-    FLOCK_PACK_SKIP       = 0,
-    FLOCK_PACK_GPU        = 1,
-    FLOCK_PACK_HOST_WORDS = 2,
-    FLOCK_PACK_BLAKE3_GPU = 3,
-    FLOCK_PACK_KECCAK_GPU = 4,
+    FLOCK_PACK_SKIP                 = 0,
+    FLOCK_PACK_GPU                  = 1,
+    FLOCK_PACK_HOST_WORDS           = 2,
+    FLOCK_PACK_BLAKE3_GPU           = 3,
+    FLOCK_PACK_KECCAK_GPU           = 4,
+    FLOCK_PACK_FP64_MUL_GPU         = 5,
+    FLOCK_PACK_FP64_MUL2_GPU        = 6,
+    FLOCK_PACK_FP64_EXT2_MUL_GPU    = 7,
+    FLOCK_PACK_FP64_SLOT_DOT_GPU    = 8,
+    FLOCK_PACK_FP64_EXT2_SLOT_DOT_GPU = 9,
 } FlockGpuPackMode;
 
 // Compact BLAKE3 compression input for FLOCK_PACK_BLAKE3_GPU (112 bytes/row).
@@ -363,21 +368,114 @@ typedef struct FlockKeccakInput {
     uint64_t state[25];
 } FlockKeccakInput;
 
+// Compact Fp64PseudoMersenneMul input for FLOCK_PACK_FP64_MUL_GPU (16 bytes/row).
+// Quotient and canonical product advice are computed on GPU.
+typedef struct FlockFp64MulInput {
+    uint64_t a;
+    uint64_t b;
+} FlockFp64MulInput;
+
+// Compact 2-lane Fp64Mul2 input for FLOCK_PACK_FP64_MUL2_GPU (32 bytes/row).
+// Quotient and canonical product advice for both lanes are computed on GPU.
+typedef struct FlockFp64Mul2Input {
+    uint64_t a0;
+    uint64_t b0;
+    uint64_t a1;
+    uint64_t b1;
+} FlockFp64Mul2Input;
+
+// Compact Fp64Ext2Mul input for FLOCK_PACK_FP64_EXT2_MUL_GPU (32 bytes/row).
+// Extension field product (c0, c1) and quotients (q0, q1) are computed on GPU.
+typedef struct FlockFp64Ext2MulInput {
+    uint64_t a0;
+    uint64_t a1;
+    uint64_t b0;
+    uint64_t b1;
+} FlockFp64Ext2MulInput;
+
+// Compact Fp64SlotDot row input (280 bytes/row).
+typedef struct FlockFp64SlotDotRow {
+    uint64_t w[30];
+    uint64_t acc_in[4]; // [acc_in[0][0], acc_in[0][1], acc_in[1][0], acc_in[1][1]]
+    uint32_t chunk;
+    uint32_t _pad0;
+} FlockFp64SlotDotRow;
+
+// Precomputed Fp64SlotDot chunk weights & CRT residues (3472 bytes/chunk).
+typedef struct FlockFp64SlotDotChunk {
+    uint64_t  w1[30][2];
+    uint64_t  w2[30][2];
+    uint64_t  bias[4];
+    FlockF128 wgt_crt[4][30]; // [r][k] for r in 0..4, k in 0..30
+    FlockF128 bias_crt[4];
+    FlockF128 wgt_mod29[30];
+    FlockF128 bias_mod29;
+} FlockFp64SlotDotChunk;
+
+// Descriptor passed via `FlockGpuPackTableInput::data` for FLOCK_PACK_FP64_SLOT_DOT_GPU.
+typedef struct FlockFp64SlotDotInput {
+    const FlockFp64SlotDotRow*   rows;
+    uint64_t                     num_rows;
+    const FlockFp64SlotDotChunk* chunks;
+    uint64_t                     num_chunks;
+} FlockFp64SlotDotInput;
+
+// Compact Fp64Ext2SlotDot row input (152 bytes/row).
+// Output CRT accumulators and quotient advice are computed on GPU.
+typedef struct FlockFp64Ext2SlotDotRow {
+    FlockF128 acc_in_odd[8];
+    FlockF128 acc_in_pow2;
+    uint32_t  w_chunk_idx; // flat index into w_chunks
+    uint32_t  x_chunk_idx; // index into x_chunks
+} FlockFp64Ext2SlotDotRow;
+
+// Deduplicated public matrix chunk for Fp64Ext2SlotDot (2376 bytes/chunk).
+typedef struct FlockFp64Ext2SlotDotWChunk {
+    FlockF128 w_crt_odd[4][32];
+    FlockF128 w_mod16[4][4];
+    FlockF128 bw_odd[4];
+    uint64_t  bw_pow2;
+} FlockFp64Ext2SlotDotWChunk;
+
+// Deduplicated witness x chunk for Fp64Ext2SlotDot (1192 bytes/chunk).
+typedef struct FlockFp64Ext2SlotDotXChunk {
+    FlockF128 x_crt_odd[2][32];
+    FlockF128 x_mod16[2][4];
+    FlockF128 bx_odd[2];
+    uint16_t  bx_pow2[2];
+    uint32_t  _pad0;
+} FlockFp64Ext2SlotDotXChunk;
+
+// Descriptor passed via `FlockGpuPackTableInput::data` for FLOCK_PACK_FP64_EXT2_SLOT_DOT_GPU.
+typedef struct FlockFp64Ext2SlotDotInput {
+    const FlockFp64Ext2SlotDotRow*    rows;
+    uint64_t                          num_rows;
+    const FlockFp64Ext2SlotDotWChunk* w_chunks;
+    uint64_t                          num_w_chunks;
+    const FlockFp64Ext2SlotDotXChunk* x_chunks;
+    uint64_t                          num_x_chunks;
+} FlockFp64Ext2SlotDotInput;
+
 typedef struct FlockGpuPackTableInput {
     uint32_t mode;
     uint32_t _pad0;
     uint64_t dense_word_start;
     // Meaning of `len` / `data` by mode:
-    //   FLOCK_PACK_SKIP:       unused (0 / NULL)
-    //   FLOCK_PACK_GPU:        `len` u32 input words (`n_t * input_u32s`), `data` = const uint32_t*
-    //   FLOCK_PACK_HOST_WORDS: `len` F128 words (`used_cols * n_t`), `data` = const FlockF128*
-    //   FLOCK_PACK_BLAKE3_GPU: `len` BLAKE3 rows (`n_t`), `data` = const FlockBlake3Input*
-    //   FLOCK_PACK_KECCAK_GPU: `len` Keccak-f[1600] rows (`n_t`), `data` = const FlockKeccakInput*
+    //   FLOCK_PACK_SKIP:                   unused (0 / NULL)
+    //   FLOCK_PACK_GPU:                    `len` u32 input words (`n_t * input_u32s`), `data` = const uint32_t*
+    //   FLOCK_PACK_HOST_WORDS:             `len` F128 words (`used_cols * n_t`), `data` = const FlockF128*
+    //   FLOCK_PACK_BLAKE3_GPU:             `len` rows (`n_t`), `data` = const FlockBlake3Input*
+    //   FLOCK_PACK_KECCAK_GPU:             `len` rows (`n_t`), `data` = const FlockKeccakInput*
+    //   FLOCK_PACK_FP64_MUL_GPU:           `len` rows (`n_t`), `data` = const FlockFp64MulInput*
+    //   FLOCK_PACK_FP64_MUL2_GPU:          `len` rows (`n_t`), `data` = const FlockFp64Mul2Input*
+    //   FLOCK_PACK_FP64_EXT2_MUL_GPU:      `len` rows (`n_t`), `data` = const FlockFp64Ext2MulInput*
+    //   FLOCK_PACK_FP64_SLOT_DOT_GPU:      `len` rows (`n_t`), `data` = const FlockFp64SlotDotInput* (1 descriptor)
+    //   FLOCK_PACK_FP64_EXT2_SLOT_DOT_GPU: `len` rows (`n_t`), `data` = const FlockFp64Ext2SlotDotInput* (1 descriptor)
     uint64_t len;
     const void* data;
     // Optional precomputed dense `(A_0 * z, B_0 * z)` for FLOCK_PACK_HOST_WORDS tables
     // (length `len` F128 words each, nullable). Eliminates sparse-matrix `eval_ab` in zerocheck.
-    // Unused (NULL) for FLOCK_PACK_GPU and FLOCK_PACK_BLAKE3_GPU (computed directly on GPU).
+    // Unused (NULL) for GPU-packed modes (computed directly on GPU).
     const void* a_data;
     const void* b_data;
 } FlockGpuPackTableInput;
@@ -435,6 +533,41 @@ static_assert(offsetof(FlockBlake3Input, flags) == 108, "FlockBlake3Input::flags
 static_assert(sizeof(FlockKeccakInput) == 200, "FlockKeccakInput size mismatch");
 static_assert(alignof(FlockKeccakInput) == 8, "FlockKeccakInput align mismatch");
 static_assert(offsetof(FlockKeccakInput, state) == 0, "FlockKeccakInput::state offset");
+static_assert(sizeof(FlockFp64MulInput) == 16, "FlockFp64MulInput size mismatch");
+static_assert(alignof(FlockFp64MulInput) == 8, "FlockFp64MulInput align mismatch");
+static_assert(offsetof(FlockFp64MulInput, b) == 8, "FlockFp64MulInput::b offset");
+static_assert(sizeof(FlockFp64Mul2Input) == 32, "FlockFp64Mul2Input size mismatch");
+static_assert(alignof(FlockFp64Mul2Input) == 8, "FlockFp64Mul2Input align mismatch");
+static_assert(offsetof(FlockFp64Mul2Input, a1) == 16, "FlockFp64Mul2Input::a1 offset");
+static_assert(sizeof(FlockFp64Ext2MulInput) == 32, "FlockFp64Ext2MulInput size mismatch");
+static_assert(alignof(FlockFp64Ext2MulInput) == 8, "FlockFp64Ext2MulInput align mismatch");
+static_assert(offsetof(FlockFp64Ext2MulInput, b0) == 16, "FlockFp64Ext2MulInput::b0 offset");
+static_assert(sizeof(FlockFp64SlotDotRow) == 280, "FlockFp64SlotDotRow size mismatch");
+static_assert(alignof(FlockFp64SlotDotRow) == 8, "FlockFp64SlotDotRow align mismatch");
+static_assert(offsetof(FlockFp64SlotDotRow, acc_in) == 240, "FlockFp64SlotDotRow::acc_in offset");
+static_assert(offsetof(FlockFp64SlotDotRow, chunk) == 272, "FlockFp64SlotDotRow::chunk offset");
+static_assert(sizeof(FlockFp64SlotDotChunk) == 3472, "FlockFp64SlotDotChunk size mismatch");
+static_assert(alignof(FlockFp64SlotDotChunk) == 8, "FlockFp64SlotDotChunk align mismatch");
+static_assert(offsetof(FlockFp64SlotDotChunk, wgt_crt) == 992, "FlockFp64SlotDotChunk::wgt_crt offset");
+static_assert(offsetof(FlockFp64SlotDotChunk, wgt_mod29) == 2976, "FlockFp64SlotDotChunk::wgt_mod29 offset");
+static_assert(offsetof(FlockFp64SlotDotChunk, bias_mod29) == 3456, "FlockFp64SlotDotChunk::bias_mod29 offset");
+static_assert(sizeof(void*) != 8 || sizeof(FlockFp64SlotDotInput) == 32, "FlockFp64SlotDotInput size mismatch");
+static_assert(sizeof(FlockFp64Ext2SlotDotRow) == 152, "FlockFp64Ext2SlotDotRow size mismatch");
+static_assert(alignof(FlockFp64Ext2SlotDotRow) == 8, "FlockFp64Ext2SlotDotRow align mismatch");
+static_assert(offsetof(FlockFp64Ext2SlotDotRow, acc_in_pow2) == 128, "FlockFp64Ext2SlotDotRow::acc_in_pow2 offset");
+static_assert(offsetof(FlockFp64Ext2SlotDotRow, w_chunk_idx) == 144, "FlockFp64Ext2SlotDotRow::w_chunk_idx offset");
+static_assert(offsetof(FlockFp64Ext2SlotDotRow, x_chunk_idx) == 148, "FlockFp64Ext2SlotDotRow::x_chunk_idx offset");
+static_assert(sizeof(FlockFp64Ext2SlotDotWChunk) == 2376, "FlockFp64Ext2SlotDotWChunk size mismatch");
+static_assert(alignof(FlockFp64Ext2SlotDotWChunk) == 8, "FlockFp64Ext2SlotDotWChunk align mismatch");
+static_assert(offsetof(FlockFp64Ext2SlotDotWChunk, w_mod16) == 2048, "FlockFp64Ext2SlotDotWChunk::w_mod16 offset");
+static_assert(offsetof(FlockFp64Ext2SlotDotWChunk, bw_odd) == 2304, "FlockFp64Ext2SlotDotWChunk::bw_odd offset");
+static_assert(offsetof(FlockFp64Ext2SlotDotWChunk, bw_pow2) == 2368, "FlockFp64Ext2SlotDotWChunk::bw_pow2 offset");
+static_assert(sizeof(FlockFp64Ext2SlotDotXChunk) == 1192, "FlockFp64Ext2SlotDotXChunk size mismatch");
+static_assert(alignof(FlockFp64Ext2SlotDotXChunk) == 8, "FlockFp64Ext2SlotDotXChunk align mismatch");
+static_assert(offsetof(FlockFp64Ext2SlotDotXChunk, x_mod16) == 1024, "FlockFp64Ext2SlotDotXChunk::x_mod16 offset");
+static_assert(offsetof(FlockFp64Ext2SlotDotXChunk, bx_odd) == 1152, "FlockFp64Ext2SlotDotXChunk::bx_odd offset");
+static_assert(offsetof(FlockFp64Ext2SlotDotXChunk, bx_pow2) == 1184, "FlockFp64Ext2SlotDotXChunk::bx_pow2 offset");
+static_assert(sizeof(void*) != 8 || sizeof(FlockFp64Ext2SlotDotInput) == 48, "FlockFp64Ext2SlotDotInput size mismatch");
 static_assert(sizeof(void*) != 8 || sizeof(FlockPackProgramDesc) == 48, "FlockPackProgramDesc size mismatch");
 static_assert(sizeof(void*) != 8 || sizeof(FlockGpuPackTableInput) == 48, "FlockGpuPackTableInput size mismatch");
 static_assert(sizeof(FlockF128) == 16, "FlockF128 size mismatch");

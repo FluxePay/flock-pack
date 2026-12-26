@@ -226,7 +226,7 @@ inline F128 mul_by_x_host(F128 v) {
 
 inline F128 f128_one() { return F128{1ull, 0ull}; }
 
-inline F128 f128_square_host(F128 x) { return f128_mul_hd(x, x); }
+inline F128 f128_square_host(F128 x) { return fast_affine::fa_mul_host(x, x); }
 
 // Note: reuse ::f128_inv_host(F128) from ntt_host.hpp to avoid overload ambiguity.
 
@@ -581,6 +581,73 @@ inline std::vector<IntervalU64> padding_useful_block_intervals(
         bit_cursor += r.n_blocks * block_bits;
     }
     return merge_intervals_u64(std::move(out));
+}
+
+// Compact device-side descriptor for a non-empty useful padding run.
+// Sorted strictly by [start_bit, end_bit); enables O(log R) evaluation of the
+// per-window medium-chunk count without allocating a 2^(m_bool - 13) byte table.
+struct alignas(16) PaddingRunDev {
+    uint64_t start_bit;
+    uint64_t end_bit;
+    uint64_t useful_bits; // clamped to <= (1ull << k_log), always > 0
+    uint32_t k_log;
+    uint32_t _pad;
+};
+
+static constexpr uint32_t ZC_PRUN_SMEM_MAX = 64u;
+
+inline std::vector<PaddingRunDev> build_padding_runs_dev_host(
+    const std::vector<PaddingRunSpec>& runs)
+{
+    std::vector<PaddingRunDev> out;
+    out.reserve(runs.size());
+    uint64_t cursor = 0ull;
+    for (const auto& r : runs) {
+        const uint64_t block_bits = (r.k_log < 63u) ? (1ull << r.k_log) : (1ull << 63);
+        const uint64_t total_bits = r.n_blocks * block_bits;
+        const uint64_t ub = std::min<uint64_t>(r.useful_bits_per_block, block_bits);
+        if (r.n_blocks > 0ull && ub > 0ull) {
+            out.push_back(PaddingRunDev{cursor, cursor + total_bits, ub, r.k_log, 0u});
+        }
+        cursor += total_bits;
+    }
+    return out;
+}
+
+// Evaluates the exact number of active 512-bit medium sub-windows (in 0..16)
+// inside the 8192-bit outer window `[x_outer << 13, (x_outer + 1) << 13)`.
+__host__ __device__ __forceinline__ uint8_t zc_eval_b_med_count(
+    const PaddingRunDev* __restrict__ runs,
+    uint32_t num_runs,
+    uint64_t x_outer)
+{
+    if (num_runs == 0u) return 0u;
+    const uint64_t w_start = x_outer << 13;
+    const uint64_t w_end = w_start + 8192ull;
+
+    // Binary search for the last run with start_bit < w_end.
+    uint32_t lo = 0u, hi = num_runs;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (runs[mid].start_bit < w_end) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0u) return 0u;
+    const PaddingRunDev r = runs[lo - 1u];
+    if (r.end_bit <= w_start) return 0u;
+
+    const uint64_t clip_end = (w_end < r.end_bit) ? w_end : r.end_bit;
+    const uint64_t rel_end = clip_end - r.start_bit;
+    const uint64_t b_last = (rel_end - 1ull) >> r.k_log;
+    const uint64_t blk_uend = r.start_bit + (b_last << r.k_log) + r.useful_bits;
+    if (blk_uend <= w_start) return 0u;
+
+    const uint64_t hi_bit = (w_end < blk_uend) ? w_end : blk_uend;
+    const uint64_t hi_in_win = hi_bit - w_start;
+    return (uint8_t)((hi_in_win + 511ull) >> 9);
 }
 
 inline void build_b_med_counts_host(
@@ -1113,8 +1180,8 @@ template <int W = 4>
 __global__ void zc_round1_ab_tile_kernel(
     const uint8_t* __restrict__ a_packed,
     const uint8_t* __restrict__ b_packed,
-    const uint8_t* __restrict__ d_b_med_counts,
-    uint64_t within_outer_mask,
+    const PaddingRunDev* __restrict__ d_padding_runs,
+    uint32_t num_padding_runs,
     const F128* __restrict__ d_eq_lo_scaled,
     const F128* __restrict__ d_eq_hi,
     uint32_t n_lo_bits,
@@ -1127,12 +1194,19 @@ __global__ void zc_round1_ab_tile_kernel(
 {
     __shared__ uint64_t s_t0[256 * 8];
     __shared__ F128 s_phi[256];
+    __shared__ PaddingRunDev s_pruns[ZC_PRUN_SMEM_MAX];
     __shared__ uint64_t s_scol[W * 16];
     alignas(16) __shared__ uint64_t s_wbuf[W * 128];
 
     for (int i = threadIdx.x; i < 256 * 8; i += blockDim.x) s_t0[i] = d_t0[i];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
+    if (num_padding_runs <= ZC_PRUN_SMEM_MAX) {
+        for (uint32_t i = threadIdx.x; i < num_padding_runs; i += blockDim.x) {
+            s_pruns[i] = d_padding_runs[i];
+        }
+    }
     __syncthreads();
+    const PaddingRunDev* pruns = (num_padding_runs <= ZC_PRUN_SMEM_MAX) ? s_pruns : d_padding_runs;
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -1148,7 +1222,7 @@ __global__ void zc_round1_ab_tile_kernel(
 
     for (uint64_t local_w = warp_id; local_w < num_wins; local_w += total_warps) {
         uint64_t x_outer = win_start + local_w;
-        uint8_t n_b_med = d_b_med_counts[x_outer & within_outer_mask];
+        uint8_t n_b_med = zc_eval_b_med_count(pruns, num_padding_runs, x_outer);
         if (n_b_med == 0) continue;
 
         F128 eq_o = ghash_mul_karatsuba(
@@ -1237,8 +1311,8 @@ __global__ void zc_round1_ab_dense_kernel(
     uint32_t n_cols_chunk,
     uint32_t nu,
     FastDivU64 wins_div,
-    const uint8_t* __restrict__ d_b_med_counts,
-    uint64_t within_outer_mask,
+    const PaddingRunDev* __restrict__ d_padding_runs,
+    uint32_t num_padding_runs,
     const F128* __restrict__ d_eq_lo_scaled,
     const F128* __restrict__ d_eq_hi,
     uint32_t n_lo_bits,
@@ -1249,12 +1323,19 @@ __global__ void zc_round1_ab_dense_kernel(
 {
     __shared__ uint64_t s_t0[256 * 8];
     __shared__ F128 s_phi[256];
+    __shared__ PaddingRunDev s_pruns[ZC_PRUN_SMEM_MAX];
     __shared__ uint64_t s_scol[W * 16];
     alignas(16) __shared__ uint64_t s_wbuf[W * 128];
 
     for (int i = threadIdx.x; i < 256 * 8; i += blockDim.x) s_t0[i] = d_t0[i];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
+    if (num_padding_runs <= ZC_PRUN_SMEM_MAX) {
+        for (uint32_t i = threadIdx.x; i < num_padding_runs; i += blockDim.x) {
+            s_pruns[i] = d_padding_runs[i];
+        }
+    }
     __syncthreads();
+    const PaddingRunDev* pruns = (num_padding_runs <= ZC_PRUN_SMEM_MAX) ? s_pruns : d_padding_runs;
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -1277,7 +1358,7 @@ __global__ void zc_round1_ab_dense_kernel(
         uint64_t row_base = rw * 64ull;
         uint64_t word_base = padded_word_start + (col << nu) + row_base;
         uint64_t x_outer = word_base >> 6;
-        uint8_t n_b_med = d_b_med_counts[x_outer & within_outer_mask];
+        uint8_t n_b_med = zc_eval_b_med_count(pruns, num_padding_runs, x_outer);
         if (n_b_med == 0) continue;
 
         F128 eq_o = ghash_mul_karatsuba(
@@ -1368,8 +1449,8 @@ __global__ void zc_round1_c_extract_kernel(
     uint32_t used_cols,
     uint32_t nu,
     FastDivU64 wins_div,
-    const uint8_t* __restrict__ d_b_med_counts,
-    uint64_t within_outer_mask,
+    const PaddingRunDev* __restrict__ d_padding_runs,
+    uint32_t num_padding_runs,
     const F128* __restrict__ d_eq_lo_scaled,
     const F128* __restrict__ d_eq_hi,
     uint32_t n_lo_bits,
@@ -1378,10 +1459,17 @@ __global__ void zc_round1_c_extract_kernel(
     F128* __restrict__ d_raw_c1)
 {
     __shared__ F128 s_phi[256];
+    __shared__ PaddingRunDev s_pruns[ZC_PRUN_SMEM_MAX];
     __shared__ uint64_t s_crows[W * 8];
     __shared__ F128 s_red[W * 128];
     for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
+    if (num_padding_runs <= ZC_PRUN_SMEM_MAX) {
+        for (uint32_t i = threadIdx.x; i < num_padding_runs; i += blockDim.x) {
+            s_pruns[i] = d_padding_runs[i];
+        }
+    }
     __syncthreads();
+    const PaddingRunDev* pruns = (num_padding_runs <= ZC_PRUN_SMEM_MAX) ? s_pruns : d_padding_runs;
 
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -1402,7 +1490,7 @@ __global__ void zc_round1_c_extract_kernel(
         uint64_t row_base = rw * 64ull;
         uint64_t word_base = padded_word_start + (col << nu) + row_base;
         uint64_t x_outer = word_base >> 6;
-        uint8_t n_b_med = d_b_med_counts[x_outer & within_outer_mask];
+        uint8_t n_b_med = zc_eval_b_med_count(pruns, num_padding_runs, x_outer);
         if (n_b_med == 0) continue;
 
         F128 eq_o = ghash_mul_karatsuba(
@@ -2589,7 +2677,9 @@ inline int prove_zerocheck_union_gpu(
     const F128* const* d_a_table_pre = nullptr,
     const F128* const* d_b_table_pre = nullptr,
     DevBuf<F128>* d_a_pre_owner = nullptr,
-    DevBuf<F128>* d_b_pre_owner = nullptr)
+    DevBuf<F128>* d_b_pre_owner = nullptr,
+    const PaddingRunDev* d_padding_runs_cached = nullptr,
+    uint32_t num_padding_runs_cached = 0u)
 {
     const uint32_t K_SKIP = 6;
     const uint32_t N_INNER = 7;
@@ -2653,10 +2743,24 @@ inline int prove_zerocheck_union_gpu(
     }
     out_claim.r_init = r;
 
-    // 2. Build b_med_counts & eq_outer for Round 1
-    uint64_t within_outer_mask = 0;
-    std::vector<uint8_t> b_med_counts;
-    build_b_med_counts_host(bool_padding_runs, m_bool, within_outer_mask, b_med_counts);
+    // 2. Prepare compact padding-run descriptors & eq_outer for Round 1.
+    //    When the caller caches `d_padding_runs_cached` in the persistent GPU context,
+    //    zero host allocation and zero per-batch HtoD upload occur.
+    const PaddingRunDev* d_pruns_ptr = d_padding_runs_cached;
+    uint32_t num_pruns = num_padding_runs_cached;
+    DevBuf<PaddingRunDev> d_pruns_tmp(alloc);
+    if (d_pruns_ptr == nullptr && !bool_padding_runs.empty()) {
+        auto h_pruns = build_padding_runs_dev_host(bool_padding_runs);
+        num_pruns = (uint32_t)h_pruns.size();
+        if (num_pruns > 0u) {
+            if (int rc = d_pruns_tmp.allocate(alloc, num_pruns)) return rc;
+            UNION_CUDA_TRY(cudaMemcpyAsync(
+                d_pruns_tmp.ptr, h_pruns.data(),
+                (size_t)num_pruns * sizeof(PaddingRunDev),
+                cudaMemcpyHostToDevice, stream));
+            d_pruns_ptr = d_pruns_tmp.ptr;
+        }
+    }
 
     uint32_t n_outer_vars = m_bool - (K_SKIP + N_INNER);
     size_t r1_hi_bits = 0, r1_lo_bits = 0;
@@ -2675,11 +2779,9 @@ inline int prove_zerocheck_union_gpu(
     }
 
     DevBuf<F128> d_eq_lo_r1(alloc), d_eq_hi_r1(alloc);
-    DevBuf<uint8_t> d_bmed(alloc);
     DevBuf<F128> d_raw_ab(alloc), d_raw_c0(alloc), d_raw_c1(alloc);
     if (int rc = d_eq_lo_r1.allocate(alloc, 1ull << r1_lo_bits)) return rc;
     if (int rc = d_eq_hi_r1.allocate(alloc, 1ull << r1_hi_bits)) return rc;
-    if (int rc = d_bmed.allocate(alloc, b_med_counts.size())) return rc;
     if (int rc = d_raw_ab.allocate(alloc, 64)) return rc;
     if (int rc = d_raw_c0.allocate(alloc, 64)) return rc;
     if (int rc = d_raw_c1.allocate(alloc, 64)) return rc;
@@ -2687,7 +2789,6 @@ inline int prove_zerocheck_union_gpu(
     UNION_CUDA_TRY(cudaMemsetAsync(d_raw_ab.ptr, 0, 64 * sizeof(F128), stream));
     UNION_CUDA_TRY(cudaMemsetAsync(d_raw_c0.ptr, 0, 64 * sizeof(F128), stream));
     UNION_CUDA_TRY(cudaMemsetAsync(d_raw_c1.ptr, 0, 64 * sizeof(F128), stream));
-    UNION_CUDA_TRY(cudaMemcpyAsync(d_bmed.ptr, b_med_counts.data(), b_med_counts.size(), cudaMemcpyHostToDevice, stream));
 
     if (int rc = fast_affine::fa_build_eq_device(d_eq_lo_r1.ptr, r.data() + K_SKIP + N_INNER, (int)r1_lo_bits, stream)) return rc;
     if (int rc = fast_affine::fa_build_eq_device(d_eq_hi_r1.ptr, r.data() + K_SKIP + N_INNER + r1_lo_bits, (int)r1_hi_bits, stream)) return rc;
@@ -2712,7 +2813,7 @@ inline int prove_zerocheck_union_gpu(
         if (grid == 0) grid = 1;
         zc_round1_c_extract_kernel<W><<<grid, W * 32, 0, stream>>>(
             d_q, t.dense_word_start, t.padded_word_start, t.n_t, t.used_cols, nu, wins_div,
-            d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
+            d_pruns_ptr, num_pruns, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
             zc_tabs.d_phi.ptr, d_raw_c0.ptr, d_raw_c1.ptr);
     }
 
@@ -2807,7 +2908,7 @@ inline int prove_zerocheck_union_gpu(
                 zc_round1_ab_dense_kernel<W><<<grid, W * 32, 0, stream>>>(
                     d_a_table_pre[ti], d_b_table_pre[ti], 0ull, t.padded_word_start,
                     t.n_t, 0u, t.used_cols, nu, wins_div,
-                    d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
+                    d_pruns_ptr, num_pruns, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
                     zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr, d_raw_ab.ptr);
             } else if (dense_ab_cached) {
                 if (!(use_pre_full && pre_full_ready != nullptr && pre_full_ready[ti] != 0u)) {
@@ -2823,7 +2924,7 @@ inline int prove_zerocheck_union_gpu(
                 zc_round1_ab_dense_kernel<W><<<grid, W * 32, 0, stream>>>(
                     a_dense_ptr, b_dense_ptr, t.dense_word_start, t.padded_word_start,
                     t.n_t, 0u, t.used_cols, nu, wins_div,
-                    d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
+                    d_pruns_ptr, num_pruns, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
                     zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr, d_raw_ab.ptr);
             } else {
                 uint32_t chunk_cols = (uint32_t)std::max<uint64_t>(1ull, tile_words / t.n_t);
@@ -2839,7 +2940,7 @@ inline int prove_zerocheck_union_gpu(
                     zc_round1_ab_dense_kernel<W><<<grid, W * 32, 0, stream>>>(
                         a_dense_ptr, b_dense_ptr, 0ull, t.padded_word_start,
                         t.n_t, c0, n_cc, nu, wins_div,
-                        d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
+                        d_pruns_ptr, num_pruns, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
                         zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr, d_raw_ab.ptr);
                 }
             }
@@ -2869,7 +2970,7 @@ inline int prove_zerocheck_union_gpu(
             zc_round1_ab_tile_kernel<W><<<grid, W * 32, 0, stream>>>(
                 reinterpret_cast<const uint8_t*>(d_a_tile.ptr),
                 reinterpret_cast<const uint8_t*>(d_b_tile.ptr),
-                d_bmed.ptr, within_outer_mask, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
+                d_pruns_ptr, num_pruns, d_eq_lo_r1.ptr, d_eq_hi_r1.ptr, (uint32_t)r1_lo_bits,
                 zc_tabs.d_t0.ptr, zc_tabs.d_f8mul.ptr, zc_tabs.d_phi.ptr,
                 win_start, num_wins, d_raw_ab.ptr);
         }
@@ -2883,7 +2984,7 @@ inline int prove_zerocheck_union_gpu(
 
     d_eq_lo_r1.reset();
     d_eq_hi_r1.reset();
-    d_bmed.reset();
+    d_pruns_tmp.reset();
     d_raw_ab.reset();
     d_raw_c0.reset();
     d_raw_c1.reset();

@@ -349,6 +349,19 @@ impl FlockLnpsCompiledShape {
                     .into(),
             ));
         }
+        // 1b. Native Stage-B verifier `SetupMleBinding` check against `setup_exp.shared_matrix`.
+        let setup_mle = bindings.setup_mle_binding.as_ref().ok_or_else(|| {
+            FlockLnpsVerifyError::MalformedStatement(
+                "Stage-B public bindings missing required SetupMleBinding".into(),
+            )
+        })?;
+        let setup_u64s = crate::akita_verifier_circuit::cached_setup_u64s(st.verifier_setup);
+        if !setup_mle.verify_against_setup(&setup_u64s) {
+            return Err(FlockLnpsVerifyError::MalformedStatement(
+                "Stage-B native SetupMleBinding evaluation failed against verifier setup matrix"
+                    .into(),
+            ));
+        }
         // 2. Native `digests` <-> `pubs` + MLE check.
         pa.digests_check
             .verify_native(st.pubs, st.digests)
@@ -456,6 +469,11 @@ impl FlockLnpsCompiledShape {
                 dyn_vals.push(F128::new(c.to_canonical_u64(), 0));
             }
         }
+        // 9. Batched `setup_exp.shared_matrix` MLE opening `(point, eval)`
+        for &x in &setup_mle.point {
+            push_ext2(&mut dyn_vals, x);
+        }
+        push_ext2(&mut dyn_vals, setup_mle.eval);
 
         if dyn_vals.len() != self.pub_input_indices.len() {
             return Err(FlockLnpsVerifyError::MalformedStatement(format!(

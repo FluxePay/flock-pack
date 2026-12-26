@@ -437,6 +437,111 @@ __device__ __forceinline__ void gkr_block_reduce4_atomic(
     }
 }
 
+// Single-block warp-cooperative 4-accumulator reduction writing directly to `d_res4`
+// (no `cudaMemsetAsync` and no global `atomicXor`). Requires `blockDim.x == 256`.
+__device__ __forceinline__ void gkr_block_reduce4_direct(
+    const F256& ol, const F256& il, const F256& oor, const F256& ir,
+    F128* __restrict__ d_res4)
+{
+    __shared__ F128 s_w[4][8];
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    F128 r0 = gkr_warp_xor_reduce(f256_reduce(ol));
+    F128 r1 = gkr_warp_xor_reduce(f256_reduce(il));
+    F128 r2 = gkr_warp_xor_reduce(f256_reduce(oor));
+    F128 r3 = gkr_warp_xor_reduce(f256_reduce(ir));
+    if (lane == 0) {
+        s_w[0][wid] = r0;
+        s_w[1][wid] = r1;
+        s_w[2][wid] = r2;
+        s_w[3][wid] = r3;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        F128 a0 = (lane < 8) ? s_w[0][lane] : F128{0, 0};
+        F128 a1 = (lane < 8) ? s_w[1][lane] : F128{0, 0};
+        F128 a2 = (lane < 8) ? s_w[2][lane] : F128{0, 0};
+        F128 a3 = (lane < 8) ? s_w[3][lane] : F128{0, 0};
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            a0.lo ^= __shfl_xor_sync(0xffffffffu, a0.lo, off);
+            a0.hi ^= __shfl_xor_sync(0xffffffffu, a0.hi, off);
+            a1.lo ^= __shfl_xor_sync(0xffffffffu, a1.lo, off);
+            a1.hi ^= __shfl_xor_sync(0xffffffffu, a1.hi, off);
+            a2.lo ^= __shfl_xor_sync(0xffffffffu, a2.lo, off);
+            a2.hi ^= __shfl_xor_sync(0xffffffffu, a2.hi, off);
+            a3.lo ^= __shfl_xor_sync(0xffffffffu, a3.lo, off);
+            a3.hi ^= __shfl_xor_sync(0xffffffffu, a3.hi, off);
+        }
+        if (lane == 0) {
+            d_res4[0] = a0;
+            d_res4[1] = a1;
+            d_res4[2] = a2;
+            d_res4[3] = a3;
+        }
+    }
+}
+
+// By-value small eq-table point (up to 16 variables -> <= 256 lo + <= 256 hi entries in SMEM).
+struct GkrSmallEqPt {
+    F128 pt[16];
+};
+
+__device__ __forceinline__ void gkr_build_eq_smem_256(
+    const GkrSmallEqPt& eq_pt,
+    uint32_t n_lo,
+    uint32_t n_hi,
+    F128* __restrict__ s_eq_lo,
+    F128* __restrict__ s_eq_hi)
+{
+    if (threadIdx.x == 0) {
+        s_eq_lo[0] = F128{1ull, 0ull};
+        s_eq_hi[0] = F128{1ull, 0ull};
+    }
+    __syncthreads();
+    for (uint32_t j = 0u; j < n_lo; ++j) {
+        uint32_t half = 1u << j;
+        F128 r = eq_pt.pt[j];
+        F128 rp1 = F128{r.lo ^ 1ull, r.hi};
+        if (threadIdx.x < half) {
+            F128 v = s_eq_lo[threadIdx.x];
+            s_eq_lo[threadIdx.x] = ghash_mul_karatsuba(v, rp1);
+            s_eq_lo[threadIdx.x + half] = ghash_mul_karatsuba(v, r);
+        }
+        __syncthreads();
+    }
+    for (uint32_t j = 0u; j < n_hi; ++j) {
+        uint32_t half = 1u << j;
+        F128 r = eq_pt.pt[n_lo + j];
+        F128 rp1 = F128{r.lo ^ 1ull, r.hi};
+        if (threadIdx.x < half) {
+            F128 v = s_eq_hi[threadIdx.x];
+            s_eq_hi[threadIdx.x] = ghash_mul_karatsuba(v, rp1);
+            s_eq_hi[threadIdx.x + half] = ghash_mul_karatsuba(v, r);
+        }
+        __syncthreads();
+    }
+}
+
+// Binary search for group `g` in `[0, cur_ng)` with `work_offs[g] <= idx < work_offs[g + 1]`.
+// Handles arbitrarily many consecutive zero-work groups cleanly.
+__device__ __forceinline__ uint32_t gkr_find_group_bsearch(
+    const uint64_t* __restrict__ work_offs,
+    uint32_t cur_ng,
+    uint64_t idx)
+{
+    uint32_t lo = 0u, hi = cur_ng;
+    while (lo + 1u < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (work_offs[mid] <= idx) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 // Fused leaf-to-V_{mu-1} kernel (high-bit group pairing: g in 0..ng/2 combines q=g and q=g+ng/2).
 // Uses precomputed O(1) block-to-(group, row-slice) schedule (0 binary searches, full SM saturation).
 template <int Tag = 0>
@@ -724,6 +829,365 @@ __global__ void gkr_gv_fold4_and_next_msg_kernel(
     }
 }
 
+// Single-block warp-cooperative message kernel for single-group small rounds (`cur_ng == 1`).
+// Builds `s_eq_lo` and `s_eq_hi` on-chip from `eq_pt` (zero metadata upload, zero memset, zero atomics).
+template <int Tag = 0>
+__global__ void gkr_gv_msg_single_group_small_kernel(
+    const F128* __restrict__ v0_buf,
+    const F128* __restrict__ v1_buf,
+    const F128* __restrict__ v2_buf,
+    const F128* __restrict__ v3_buf,
+    uint64_t l02,
+    uint64_t l13,
+    uint64_t lp,
+    GkrSmallEqPt eq_pt,
+    uint32_t n_lo,
+    uint32_t n_hi,
+    F128* __restrict__ d_res4)
+{
+    __shared__ F128 s_eq_lo[256];
+    __shared__ F128 s_eq_hi[256];
+    gkr_build_eq_smem_256(eq_pt, n_lo, n_hi, s_eq_lo, s_eq_hi);
+
+    const uint64_t lo_mask = (1ull << n_lo) - 1ull;
+    F256 ol{}, il{}, oor{}, ir{};
+    for (uint64_t p = (uint64_t)threadIdx.x; p < lp; p += 256ull) {
+        uint64_t r0 = 2ull * p, r1 = r0 + 1ull;
+        F128 ew = ghash_mul_karatsuba(s_eq_lo[p & lo_mask], s_eq_hi[p >> n_lo]);
+
+        F128 a0 = (r0 < l02) ? gkr_ldg_f128(v0_buf + r0) : F128{1, 0};
+        F128 a1 = (r1 < l02) ? gkr_ldg_f128(v0_buf + r1) : F128{1, 0};
+        F128 c0 = (r0 < l02) ? gkr_ldg_f128(v2_buf + r0) : F128{1, 0};
+        F128 c1 = (r1 < l02) ? gkr_ldg_f128(v2_buf + r1) : F128{1, 0};
+
+        F128 b0 = (r0 < l13) ? gkr_ldg_f128(v1_buf + r0) : F128{1, 0};
+        F128 b1 = (r1 < l13) ? gkr_ldg_f128(v1_buf + r1) : F128{1, 0};
+        F128 d0 = (r0 < l13) ? gkr_ldg_f128(v3_buf + r0) : F128{1, 0};
+        F128 d1 = (r1 < l13) ? gkr_ldg_f128(v3_buf + r1) : F128{1, 0};
+
+        f256_xor(ol, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(a1, b1)));
+        f256_xor(il, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(f128_add(a0, a1), f128_add(b0, b1))));
+        f256_xor(oor, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(c1, d1)));
+        f256_xor(ir, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(f128_add(c0, c1), f128_add(d0, d1))));
+    }
+    gkr_block_reduce4_direct(ol, il, oor, ir, d_res4);
+}
+
+// Single-block fused fold4 + optional next-round message kernel for single-group small rounds (`cur_ng == 1`).
+template <bool EmitMsg>
+__global__ void gkr_gv_fold4_single_group_small_kernel(
+    const F128* __restrict__ in0,
+    const F128* __restrict__ in1,
+    const F128* __restrict__ in2,
+    const F128* __restrict__ in3,
+    uint64_t il02,
+    uint64_t il13,
+    F128 rho,
+    F128* __restrict__ out0,
+    F128* __restrict__ out1,
+    F128* __restrict__ out2,
+    F128* __restrict__ out3,
+    uint64_t lp_next,
+    GkrSmallEqPt eq_pt,
+    uint32_t n_lo,
+    uint32_t n_hi,
+    F128* __restrict__ d_res4)
+{
+    const uint64_t ml02 = (il02 + 1ull) >> 1;
+    const uint64_t ml13 = (il13 + 1ull) >> 1;
+
+    if constexpr (EmitMsg) {
+        __shared__ F128 s_eq_lo[256];
+        __shared__ F128 s_eq_hi[256];
+        gkr_build_eq_smem_256(eq_pt, n_lo, n_hi, s_eq_lo, s_eq_hi);
+
+        const uint64_t lo_mask = (1ull << n_lo) - 1ull;
+        F256 ol{}, il{}, oor{}, ir{};
+
+        for (uint64_t p = (uint64_t)threadIdx.x; p < lp_next; p += 256ull) {
+            uint64_t r0 = 2ull * p;
+            uint64_t r1 = r0 + 1ull;
+
+            F128 a0{1, 0}, c0{1, 0}, a1{1, 0}, c1{1, 0};
+            if (r0 < ml02) {
+                uint64_t u0 = 2ull * r0, u1 = u0 + 1ull;
+                F128 x0 = gkr_ldg_f128(in0 + u0);
+                F128 x1 = (u1 < il02) ? gkr_ldg_f128(in0 + u1) : F128{1, 0};
+                a0 = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+                out0[r0] = a0;
+
+                F128 y0 = gkr_ldg_f128(in2 + u0);
+                F128 y1 = (u1 < il02) ? gkr_ldg_f128(in2 + u1) : F128{1, 0};
+                c0 = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+                out2[r0] = c0;
+            }
+            if (r1 < ml02) {
+                uint64_t u0 = 2ull * r1, u1 = u0 + 1ull;
+                F128 x0 = gkr_ldg_f128(in0 + u0);
+                F128 x1 = (u1 < il02) ? gkr_ldg_f128(in0 + u1) : F128{1, 0};
+                a1 = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+                out0[r1] = a1;
+
+                F128 y0 = gkr_ldg_f128(in2 + u0);
+                F128 y1 = (u1 < il02) ? gkr_ldg_f128(in2 + u1) : F128{1, 0};
+                c1 = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+                out2[r1] = c1;
+            }
+
+            F128 b0{1, 0}, d0{1, 0}, b1{1, 0}, d1{1, 0};
+            if (r0 < ml13) {
+                uint64_t u0 = 2ull * r0, u1 = u0 + 1ull;
+                F128 x0 = gkr_ldg_f128(in1 + u0);
+                F128 x1 = (u1 < il13) ? gkr_ldg_f128(in1 + u1) : F128{1, 0};
+                b0 = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+                out1[r0] = b0;
+
+                F128 y0 = gkr_ldg_f128(in3 + u0);
+                F128 y1 = (u1 < il13) ? gkr_ldg_f128(in3 + u1) : F128{1, 0};
+                d0 = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+                out3[r0] = d0;
+            }
+            if (r1 < ml13) {
+                uint64_t u0 = 2ull * r1, u1 = u0 + 1ull;
+                F128 x0 = gkr_ldg_f128(in1 + u0);
+                F128 x1 = (u1 < il13) ? gkr_ldg_f128(in1 + u1) : F128{1, 0};
+                b1 = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+                out1[r1] = b1;
+
+                F128 y0 = gkr_ldg_f128(in3 + u0);
+                F128 y1 = (u1 < il13) ? gkr_ldg_f128(in3 + u1) : F128{1, 0};
+                d1 = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+                out3[r1] = d1;
+            }
+
+            F128 ew = ghash_mul_karatsuba(s_eq_lo[p & lo_mask], s_eq_hi[p >> n_lo]);
+            f256_xor(ol, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(a1, b1)));
+            f256_xor(il, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(f128_add(a0, a1), f128_add(b0, b1))));
+            f256_xor(oor, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(c1, d1)));
+            f256_xor(ir, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(f128_add(c0, c1), f128_add(d0, d1))));
+        }
+        gkr_block_reduce4_direct(ol, il, oor, ir, d_res4);
+    } else {
+        const uint64_t max_ml = (ml02 > ml13) ? ml02 : ml13;
+        for (uint64_t r = (uint64_t)threadIdx.x; r < max_ml; r += 256ull) {
+            uint64_t u0 = 2ull * r, u1 = u0 + 1ull;
+            if (r < ml02) {
+                F128 x0 = gkr_ldg_f128(in0 + u0);
+                F128 x1 = (u1 < il02) ? gkr_ldg_f128(in0 + u1) : F128{1, 0};
+                out0[r] = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+
+                F128 y0 = gkr_ldg_f128(in2 + u0);
+                F128 y1 = (u1 < il02) ? gkr_ldg_f128(in2 + u1) : F128{1, 0};
+                out2[r] = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+            }
+            if (r < ml13) {
+                F128 x0 = gkr_ldg_f128(in1 + u0);
+                F128 x1 = (u1 < il13) ? gkr_ldg_f128(in1 + u1) : F128{1, 0};
+                out1[r] = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+
+                F128 y0 = gkr_ldg_f128(in3 + u0);
+                F128 y1 = (u1 < il13) ? gkr_ldg_f128(in3 + u1) : F128{1, 0};
+                out3[r] = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+            }
+        }
+    }
+}
+
+// Single-block warp-cooperative message kernel for small multi-group rounds (`cur_ng > 1`).
+// Avoids sparse multi-block launches, `cudaMemsetAsync`, and global `atomicXor`.
+template <int Tag = 0>
+__global__ void gkr_gv_msg_coop_single_block_kernel(
+    const F128* __restrict__ v0_buf,
+    const F128* __restrict__ v1_buf,
+    const F128* __restrict__ v2_buf,
+    const F128* __restrict__ v3_buf,
+    const uint64_t* __restrict__ v02_lens, const uint64_t* __restrict__ v02_offs,
+    const uint64_t* __restrict__ v13_lens, const uint64_t* __restrict__ v13_offs,
+    const uint64_t* __restrict__ work_offs,
+    uint32_t cur_ng,
+    uint64_t total_pairs,
+    uint64_t pr,
+    const F128* __restrict__ d_eq_lo,
+    const F128* __restrict__ d_eq_hi,
+    uint32_t n_lo_bits,
+    F128* __restrict__ d_res4)
+{
+    const uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
+    F256 ol{}, il{}, oor{}, ir{};
+
+    for (uint64_t idx = (uint64_t)threadIdx.x; idx < total_pairs; idx += 256ull) {
+        uint32_t g = gkr_find_group_bsearch(work_offs, cur_ng, idx);
+        uint64_t p = idx - work_offs[g];
+        uint64_t l02 = v02_lens[g];
+        uint64_t o02 = v02_offs[g];
+        uint64_t l13 = v13_lens[g];
+        uint64_t o13 = v13_offs[g];
+        uint64_t r0 = 2ull * p, r1 = r0 + 1ull;
+        uint64_t x = (uint64_t)g * pr + p;
+        F128 ew = ghash_mul_karatsuba(gkr_ldg_f128(d_eq_lo + (x & lo_mask)),
+                                      gkr_ldg_f128(d_eq_hi + (x >> n_lo_bits)));
+
+        F128 a0 = (r0 < l02) ? gkr_ldg_f128(v0_buf + o02 + r0) : F128{1, 0};
+        F128 a1 = (r1 < l02) ? gkr_ldg_f128(v0_buf + o02 + r1) : F128{1, 0};
+        F128 c0 = (r0 < l02) ? gkr_ldg_f128(v2_buf + o02 + r0) : F128{1, 0};
+        F128 c1 = (r1 < l02) ? gkr_ldg_f128(v2_buf + o02 + r1) : F128{1, 0};
+
+        F128 b0 = (r0 < l13) ? gkr_ldg_f128(v1_buf + o13 + r0) : F128{1, 0};
+        F128 b1 = (r1 < l13) ? gkr_ldg_f128(v1_buf + o13 + r1) : F128{1, 0};
+        F128 d0 = (r0 < l13) ? gkr_ldg_f128(v3_buf + o13 + r0) : F128{1, 0};
+        F128 d1 = (r1 < l13) ? gkr_ldg_f128(v3_buf + o13 + r1) : F128{1, 0};
+
+        f256_xor(ol, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(a1, b1)));
+        f256_xor(il, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(f128_add(a0, a1), f128_add(b0, b1))));
+        f256_xor(oor, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(c1, d1)));
+        f256_xor(ir, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(f128_add(c0, c1), f128_add(d0, d1))));
+    }
+    gkr_block_reduce4_direct(ol, il, oor, ir, d_res4);
+}
+
+// Single-block warp-cooperative fused fold4 + optional next-round message kernel for small multi-group rounds.
+template <bool EmitMsg>
+__global__ void gkr_gv_fold4_coop_single_block_kernel(
+    const F128* __restrict__ in0,
+    const F128* __restrict__ in1,
+    const F128* __restrict__ in2,
+    const F128* __restrict__ in3,
+    const uint64_t* __restrict__ in_lens02, const uint64_t* __restrict__ in_offs02,
+    const uint64_t* __restrict__ in_lens13, const uint64_t* __restrict__ in_offs13,
+    const uint64_t* __restrict__ out_offs02,
+    const uint64_t* __restrict__ out_offs13,
+    const uint64_t* __restrict__ work_offs,
+    uint32_t cur_ng,
+    uint64_t total_work,
+    F128 rho,
+    F128* __restrict__ out0,
+    F128* __restrict__ out1,
+    F128* __restrict__ out2,
+    F128* __restrict__ out3,
+    uint64_t pr_next,
+    const F128* __restrict__ d_eq_lo,
+    const F128* __restrict__ d_eq_hi,
+    uint32_t n_lo_bits,
+    F128* __restrict__ d_res4)
+{
+    if constexpr (EmitMsg) {
+        const uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
+        F256 ol{}, il{}, oor{}, ir{};
+
+        for (uint64_t idx = (uint64_t)threadIdx.x; idx < total_work; idx += 256ull) {
+            uint32_t g = gkr_find_group_bsearch(work_offs, cur_ng, idx);
+            uint64_t p = idx - work_offs[g];
+            uint64_t il02 = in_lens02[g];
+            uint64_t io02 = in_offs02[g];
+            uint64_t oo02 = out_offs02[g];
+            uint64_t ml02 = (il02 + 1ull) >> 1;
+
+            uint64_t il13 = in_lens13[g];
+            uint64_t io13 = in_offs13[g];
+            uint64_t oo13 = out_offs13[g];
+            uint64_t ml13 = (il13 + 1ull) >> 1;
+
+            uint64_t r0 = 2ull * p;
+            uint64_t r1 = r0 + 1ull;
+
+            F128 a0{1, 0}, c0{1, 0}, a1{1, 0}, c1{1, 0};
+            if (r0 < ml02) {
+                uint64_t u0 = 2ull * r0, u1 = u0 + 1ull;
+                F128 x0 = gkr_ldg_f128(in0 + io02 + u0);
+                F128 x1 = (u1 < il02) ? gkr_ldg_f128(in0 + io02 + u1) : F128{1, 0};
+                a0 = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+                out0[oo02 + r0] = a0;
+
+                F128 y0 = gkr_ldg_f128(in2 + io02 + u0);
+                F128 y1 = (u1 < il02) ? gkr_ldg_f128(in2 + io02 + u1) : F128{1, 0};
+                c0 = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+                out2[oo02 + r0] = c0;
+            }
+            if (r1 < ml02) {
+                uint64_t u0 = 2ull * r1, u1 = u0 + 1ull;
+                F128 x0 = gkr_ldg_f128(in0 + io02 + u0);
+                F128 x1 = (u1 < il02) ? gkr_ldg_f128(in0 + io02 + u1) : F128{1, 0};
+                a1 = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+                out0[oo02 + r1] = a1;
+
+                F128 y0 = gkr_ldg_f128(in2 + io02 + u0);
+                F128 y1 = (u1 < il02) ? gkr_ldg_f128(in2 + io02 + u1) : F128{1, 0};
+                c1 = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+                out2[oo02 + r1] = c1;
+            }
+
+            F128 b0{1, 0}, d0{1, 0}, b1{1, 0}, d1{1, 0};
+            if (r0 < ml13) {
+                uint64_t u0 = 2ull * r0, u1 = u0 + 1ull;
+                F128 x0 = gkr_ldg_f128(in1 + io13 + u0);
+                F128 x1 = (u1 < il13) ? gkr_ldg_f128(in1 + io13 + u1) : F128{1, 0};
+                b0 = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+                out1[oo13 + r0] = b0;
+
+                F128 y0 = gkr_ldg_f128(in3 + io13 + u0);
+                F128 y1 = (u1 < il13) ? gkr_ldg_f128(in3 + io13 + u1) : F128{1, 0};
+                d0 = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+                out3[oo13 + r0] = d0;
+            }
+            if (r1 < ml13) {
+                uint64_t u0 = 2ull * r1, u1 = u0 + 1ull;
+                F128 x0 = gkr_ldg_f128(in1 + io13 + u0);
+                F128 x1 = (u1 < il13) ? gkr_ldg_f128(in1 + io13 + u1) : F128{1, 0};
+                b1 = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+                out1[oo13 + r1] = b1;
+
+                F128 y0 = gkr_ldg_f128(in3 + io13 + u0);
+                F128 y1 = (u1 < il13) ? gkr_ldg_f128(in3 + io13 + u1) : F128{1, 0};
+                d1 = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+                out3[oo13 + r1] = d1;
+            }
+
+            uint64_t x = (uint64_t)g * pr_next + p;
+            F128 ew = ghash_mul_karatsuba(gkr_ldg_f128(d_eq_lo + (x & lo_mask)),
+                                          gkr_ldg_f128(d_eq_hi + (x >> n_lo_bits)));
+            f256_xor(ol, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(a1, b1)));
+            f256_xor(il, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(f128_add(a0, a1), f128_add(b0, b1))));
+            f256_xor(oor, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(c1, d1)));
+            f256_xor(ir, mul_unreduced_karatsuba(ew, ghash_mul_karatsuba(f128_add(c0, c1), f128_add(d0, d1))));
+        }
+        gkr_block_reduce4_direct(ol, il, oor, ir, d_res4);
+    } else {
+        for (uint64_t idx = (uint64_t)threadIdx.x; idx < total_work; idx += 256ull) {
+            uint32_t g = gkr_find_group_bsearch(work_offs, cur_ng, idx);
+            uint64_t r = idx - work_offs[g];
+            uint64_t il02 = in_lens02[g];
+            uint64_t io02 = in_offs02[g];
+            uint64_t oo02 = out_offs02[g];
+            uint64_t ml02 = (il02 + 1ull) >> 1;
+
+            uint64_t il13 = in_lens13[g];
+            uint64_t io13 = in_offs13[g];
+            uint64_t oo13 = out_offs13[g];
+            uint64_t ml13 = (il13 + 1ull) >> 1;
+
+            uint64_t u0 = 2ull * r, u1 = u0 + 1ull;
+            if (r < ml02) {
+                F128 x0 = gkr_ldg_f128(in0 + io02 + u0);
+                F128 x1 = (u1 < il02) ? gkr_ldg_f128(in0 + io02 + u1) : F128{1, 0};
+                out0[oo02 + r] = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+
+                F128 y0 = gkr_ldg_f128(in2 + io02 + u0);
+                F128 y1 = (u1 < il02) ? gkr_ldg_f128(in2 + io02 + u1) : F128{1, 0};
+                out2[oo02 + r] = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+            }
+            if (r < ml13) {
+                F128 x0 = gkr_ldg_f128(in1 + io13 + u0);
+                F128 x1 = (u1 < il13) ? gkr_ldg_f128(in1 + io13 + u1) : F128{1, 0};
+                out1[oo13 + r] = f128_add(x0, ghash_mul_karatsuba(rho, f128_add(x0, x1)));
+
+                F128 y0 = gkr_ldg_f128(in3 + io13 + u0);
+                F128 y1 = (u1 < il13) ? gkr_ldg_f128(in3 + io13 + u1) : F128{1, 0};
+                out3[oo13 + r] = f128_add(y0, ghash_mul_karatsuba(rho, f128_add(y0, y1)));
+            }
+        }
+    }
+}
+
 // Streaming Round 0 message for last layer k = mu - 1 (computed directly from d_q + d_sigma!)
 // Uses O(1) block schedule, preloaded GkrSlotDevice, ghash_mul_u32, and x1 = x0 ^ 1 linearity.
 template <int Tag = 0>
@@ -972,12 +1436,12 @@ inline F128 range_eq_sum_hd(
     uint64_t ba = a / bsz, ra = a % bsz;
     uint64_t bb = b / bsz, rb = b % bsz;
     if (ba == bb) {
-        return f128_mul_hd(hi[ba], f128_add_hd(plo[rb], plo[ra]));
+        return fast_affine::fa_mul_host(hi[ba], f128_add_hd(plo[rb], plo[ra]));
     }
-    F128 acc = f128_mul_hd(hi[ba], f128_add_hd(lo_tot, plo[ra]));
-    acc = f128_add_hd(acc, f128_mul_hd(f128_add_hd(phi[bb], phi[ba + 1]), lo_tot));
+    F128 acc = fast_affine::fa_mul_host(hi[ba], f128_add_hd(lo_tot, plo[ra]));
+    acc = f128_add_hd(acc, fast_affine::fa_mul_host(f128_add_hd(phi[bb], phi[ba + 1]), lo_tot));
     if (rb > 0) {
-        acc = f128_add_hd(acc, f128_mul_hd(hi[bb], plo[rb]));
+        acc = f128_add_hd(acc, fast_affine::fa_mul_host(hi[bb], plo[rb]));
     }
     return acc;
 }
@@ -988,10 +1452,10 @@ inline F128 gkr_eq_prefix_sum_hd(const F128* p, size_t len, uint64_t n) {
     F128 run = f128_one();
     for (int j = (int)len - 1; j >= 0; j--) {
         if ((n >> j) & 1ull) {
-            acc = f128_add_hd(acc, f128_mul_hd(run, f128_add_hd(f128_one(), p[j])));
-            run = f128_mul_hd(run, p[j]);
+            acc = f128_add_hd(acc, fast_affine::fa_mul_host(run, f128_add_hd(f128_one(), p[j])));
+            run = fast_affine::fa_mul_host(run, p[j]);
         } else {
-            run = f128_mul_hd(run, f128_add_hd(f128_one(), p[j]));
+            run = fast_affine::fa_mul_host(run, f128_add_hd(f128_one(), p[j]));
         }
     }
     return acc;
@@ -1000,26 +1464,26 @@ inline F128 gkr_eq_prefix_sum_hd(const F128* p, size_t len, uint64_t n) {
 inline F128 gkr_eq_prefix_id_sum_hd(const F128* p, size_t nv, uint64_t n, const F128* basis) {
     if (nv < 64 && n >= (1ull << nv)) {
         F128 acc{0, 0};
-        for (size_t j = 0; j < nv; j++) acc = f128_add_hd(acc, f128_mul_hd(basis[j], p[j]));
+        for (size_t j = 0; j < nv; j++) acc = f128_add_hd(acc, fast_affine::fa_mul_host(basis[j], p[j]));
         return acc;
     }
     F128 acc{0, 0};
     F128 run = f128_one();
     for (int t = (int)nv - 1; t >= 0; t--) {
         if ((n >> t) & 1ull) {
-            F128 cube = f128_mul_hd(run, f128_add_hd(f128_one(), p[t]));
+            F128 cube = fast_affine::fa_mul_host(run, f128_add_hd(f128_one(), p[t]));
             F128 idsum{0, 0};
             for (int j = 0; j < (int)nv; j++) {
                 if (j > t) {
                     if ((n >> j) & 1ull) idsum = f128_add_hd(idsum, basis[j]);
                 } else if (j < t) {
-                    idsum = f128_add_hd(idsum, f128_mul_hd(basis[j], p[j]));
+                    idsum = f128_add_hd(idsum, fast_affine::fa_mul_host(basis[j], p[j]));
                 }
             }
-            acc = f128_add_hd(acc, f128_mul_hd(cube, idsum));
-            run = f128_mul_hd(run, p[t]);
+            acc = f128_add_hd(acc, fast_affine::fa_mul_host(cube, idsum));
+            run = fast_affine::fa_mul_host(run, p[t]);
         } else {
-            run = f128_mul_hd(run, f128_add_hd(f128_one(), p[t]));
+            run = fast_affine::fa_mul_host(run, f128_add_hd(f128_one(), p[t]));
         }
     }
     return acc;
@@ -1140,19 +1604,19 @@ inline std::pair<F128, F128> compute_gvec_message_host(
             tail_mass = f128_add_hd(tail_mass, range_eq_sum_hd(eq_lo, eq_hi, plo, phi, g * pr + lp, (g + 1) * pr));
             for (uint64_t p = 0; p < lp; p++) {
                 uint64_t x = g * pr + p;
-                F128 ew = f128_mul_hd(eq_lo[x & lo_mask], eq_hi[x >> n_lo]);
+                F128 ew = fast_affine::fa_mul_host(eq_lo[x & lo_mask], eq_hi[x >> n_lo]);
                 F128 a0 = vs[0].load(g, 2 * p), a1 = vs[0].load(g, 2 * p + 1);
                 F128 b0 = vs[1].load(g, 2 * p), b1 = vs[1].load(g, 2 * p + 1);
                 F128 c0 = vs[2].load(g, 2 * p), c1 = vs[2].load(g, 2 * p + 1);
                 F128 d0 = vs[3].load(g, 2 * p), d1 = vs[3].load(g, 2 * p + 1);
-                ol = f128_add_hd(ol, f128_mul_hd(ew, f128_mul_hd(a1, b1)));
-                il = f128_add_hd(il, f128_mul_hd(ew, f128_mul_hd(f128_add_hd(a0, a1), f128_add_hd(b0, b1))));
-                oor = f128_add_hd(oor, f128_mul_hd(ew, f128_mul_hd(c1, d1)));
-                ir = f128_add_hd(ir, f128_mul_hd(ew, f128_mul_hd(f128_add_hd(c0, c1), f128_add_hd(d0, d1))));
+                ol = f128_add_hd(ol, fast_affine::fa_mul_host(ew, fast_affine::fa_mul_host(a1, b1)));
+                il = f128_add_hd(il, fast_affine::fa_mul_host(ew, fast_affine::fa_mul_host(f128_add_hd(a0, a1), f128_add_hd(b0, b1))));
+                oor = f128_add_hd(oor, fast_affine::fa_mul_host(ew, fast_affine::fa_mul_host(c1, d1)));
+                ir = f128_add_hd(ir, fast_affine::fa_mul_host(ew, fast_affine::fa_mul_host(f128_add_hd(c0, c1), f128_add_hd(d0, d1))));
             }
         }
-        return {f128_add_hd(f128_add_hd(ol, f128_mul_hd(lambda, oor)), f128_mul_hd(one_plus_lam, tail_mass)),
-                f128_add_hd(il, f128_mul_hd(lambda, ir))};
+        return {f128_add_hd(f128_add_hd(ol, fast_affine::fa_mul_host(lambda, oor)), fast_affine::fa_mul_host(one_plus_lam, tail_mass)),
+                f128_add_hd(il, fast_affine::fa_mul_host(lambda, ir))};
     } else {
         uint64_t lo_mask = (1ull << n_lo) - 1ull;
         F128 ol{0, 0}, il{0, 0}, oor{0, 0}, ir{0, 0};
@@ -1161,14 +1625,14 @@ inline std::pair<F128, F128> compute_gvec_message_host(
             F128 b0 = vs[1].val0(2 * x), b1 = vs[1].val0(2 * x + 1);
             F128 c0 = vs[2].val0(2 * x), c1 = vs[2].val0(2 * x + 1);
             F128 d0 = vs[3].val0(2 * x), d1 = vs[3].val0(2 * x + 1);
-            F128 ew = f128_mul_hd(eq_lo[x & lo_mask], eq_hi[x >> n_lo]);
-            ol = f128_add_hd(ol, f128_mul_hd(ew, f128_mul_hd(a1, b1)));
-            il = f128_add_hd(il, f128_mul_hd(ew, f128_mul_hd(f128_add_hd(a0, a1), f128_add_hd(b0, b1))));
-            oor = f128_add_hd(oor, f128_mul_hd(ew, f128_mul_hd(c1, d1)));
-            ir = f128_add_hd(ir, f128_mul_hd(ew, f128_mul_hd(f128_add_hd(c0, c1), f128_add_hd(d0, d1))));
+            F128 ew = fast_affine::fa_mul_host(eq_lo[x & lo_mask], eq_hi[x >> n_lo]);
+            ol = f128_add_hd(ol, fast_affine::fa_mul_host(ew, fast_affine::fa_mul_host(a1, b1)));
+            il = f128_add_hd(il, fast_affine::fa_mul_host(ew, fast_affine::fa_mul_host(f128_add_hd(a0, a1), f128_add_hd(b0, b1))));
+            oor = f128_add_hd(oor, fast_affine::fa_mul_host(ew, fast_affine::fa_mul_host(c1, d1)));
+            ir = f128_add_hd(ir, fast_affine::fa_mul_host(ew, fast_affine::fa_mul_host(f128_add_hd(c0, c1), f128_add_hd(d0, d1))));
         }
-        return {f128_add_hd(ol, f128_mul_hd(lambda, oor)),
-                f128_add_hd(il, f128_mul_hd(lambda, ir))};
+        return {f128_add_hd(ol, fast_affine::fa_mul_host(lambda, oor)),
+                f128_add_hd(il, fast_affine::fa_mul_host(lambda, ir))};
     }
 }
 
@@ -1187,7 +1651,7 @@ inline GVecHost fold_gvec_host(const GVecHost& v, F128 rho) {
             uint64_t ooff = out.offsets[g];
             for (uint64_t p = 0; p < ol; p++) {
                 F128 a = v.load(g, 2 * p), b = v.load(g, 2 * p + 1);
-                out.buf[ooff + p] = f128_add_hd(a, f128_mul_hd(rho, f128_add_hd(a, b)));
+                out.buf[ooff + p] = f128_add_hd(a, fast_affine::fa_mul_host(rho, f128_add_hd(a, b)));
             }
         }
     } else {
@@ -1200,7 +1664,7 @@ inline GVecHost fold_gvec_host(const GVecHost& v, F128 rho) {
                 out.lens[j] = 0;
             } else {
                 F128 a = v.val0(2 * j), b = v.val0(2 * j + 1);
-                out.buf.push_back(f128_add_hd(a, f128_mul_hd(rho, f128_add_hd(a, b))));
+                out.buf.push_back(f128_add_hd(a, fast_affine::fa_mul_host(rho, f128_add_hd(a, b))));
                 out.lens[j] = 1;
             }
         }
@@ -1212,7 +1676,13 @@ inline GVecHost fold_gvec_host(const GVecHost& v, F128 rho) {
 
 // ---- Reusable Packed Metadata Staging + Ping-Pong GKR Helpers --------------
 
-static constexpr uint64_t GKR_HOST_CUTOFF = 65536ull;
+// Keep Product-GKR reductions on GPU down to <= 1024 active elements so large
+// layers never stall on multi-megabyte DtoH transfers + CPU loops; below 1024
+// elements (<= 64 KiB total), the remaining rounds finish on host in microseconds.
+static constexpr uint64_t GKR_HOST_CUTOFF = 1024ull;
+// Below this pair/item threshold, dispatch a single 256-thread warp-cooperative
+// block writing directly to `d_res4` (avoiding memset, atomics, and tiny grids).
+static constexpr uint64_t GKR_SINGLE_BLOCK_MAX_PAIRS = 4096ull;
 
 struct GkrMetaScratch {
     DevBuf<uint8_t> d_buf;
@@ -1868,45 +2338,79 @@ inline int prove_wiring_union_gpu(
                         on_host = true;
                     } else {
                         uint64_t pr = state.rows / 2ull;
-                        size_t n_lo = 0;
+                        uint32_t cur_ng = (uint32_t)state.lens02.size();
+                        const F128* eq_pt_ptr = (i + 1u < k) ? (r_pt.data() + i + 1u) : nullptr;
+                        size_t eq_pt_len = (i + 1u < k) ? (k - i - 1u) : 0u;
                         F128 tail_mass{0, 0};
-                        uint64_t total_pairs = 0;
-                        prepare_msg_eq_and_tasks(
-                            state.lens02, state.lens13, pr,
-                            (i + 1u < k) ? (r_pt.data() + i + 1u) : nullptr,
-                            (i + 1u < k) ? (k - i - 1u) : 0u,
-                            n_lo, tail_mass, total_pairs, tmp_tasks);
-
                         F128 res4[4]{};
-                        if (total_pairs > 0) {
-                            uint32_t cur_ng = (uint32_t)state.lens02.size();
-                            size_t off_l02 = 0, off_o02 = 0, off_l13 = 0, off_o13 = 0;
-                            size_t off_eq_lo = 0, off_eq_hi = 0, off_tasks = 0;
-                            meta.begin_pack();
-                            if (int rc = meta.push_slice(state.lens02.data(), cur_ng, off_l02)) return rc;
-                            if (int rc = meta.push_slice(state.offs02.data(), cur_ng + 1, off_o02)) return rc;
-                            if (int rc = meta.push_slice(state.lens13.data(), cur_ng, off_l13)) return rc;
-                            if (int rc = meta.push_slice(state.offs13.data(), cur_ng + 1, off_o13)) return rc;
-                            if (int rc = meta.push_slice(eq_lo_h.data(), eq_lo_h.size(), off_eq_lo)) return rc;
-                            if (int rc = meta.push_slice(eq_hi_h.data(), eq_hi_h.size(), off_eq_hi)) return rc;
-                            if (int rc = meta.push_slice(tmp_tasks.data(), tmp_tasks.size(), off_tasks)) return rc;
-                            if (int rc = meta.upload(stream)) return rc;
-                            UNION_CUDA_TRY(cudaMemsetAsync(meta.d_res4.ptr, 0, 4 * sizeof(F128), stream));
 
-                            gkr_gv_message_rows_kernel<0><<<(unsigned)tmp_tasks.size(), 256, 0, stream>>>(
-                                state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
-                                meta.dev_ptr<uint64_t>(off_l02), meta.dev_ptr<uint64_t>(off_o02),
-                                meta.dev_ptr<uint64_t>(off_l13), meta.dev_ptr<uint64_t>(off_o13),
-                                meta.dev_ptr<GkrBlockTask>(off_tasks), pr,
-                                meta.dev_ptr<F128>(off_eq_lo), meta.dev_ptr<F128>(off_eq_hi),
-                                (uint32_t)n_lo, meta.d_res4.ptr);
-                            UNION_CUDA_TRY(cudaMemcpyAsync(meta.h_res4, meta.d_res4.ptr, 4 * sizeof(F128), cudaMemcpyDeviceToHost, stream));
-                            UNION_CUDA_TRY(cudaStreamSynchronize(stream));
-                            for (int m = 0; m < 4; m++) res4[m] = meta.h_res4[m];
+                        uint64_t sg_lp = (cur_ng == 1u)
+                            ? std::min<uint64_t>((std::max(state.lens02[0], state.lens13[0]) + 1ull) >> 1, pr)
+                            : 0ull;
+                        if (cur_ng == 1u && eq_pt_len <= 16u && sg_lp <= GKR_SINGLE_BLOCK_MAX_PAIRS) {
+                            tail_mass = f128_add_hd(f128_one(), gkr_eq_prefix_sum_hd(eq_pt_ptr, eq_pt_len, sg_lp));
+                            if (sg_lp > 0ull) {
+                                GkrSmallEqPt eq_small{};
+                                for (size_t j = 0; j < eq_pt_len; ++j) eq_small.pt[j] = eq_pt_ptr[j];
+                                uint32_t n_lo_s = (uint32_t)(eq_pt_len >> 1);
+                                uint32_t n_hi_s = (uint32_t)(eq_pt_len - n_lo_s);
+                                gkr_gv_msg_single_group_small_kernel<0><<<1, 256, 0, stream>>>(
+                                    state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
+                                    state.lens02[0], state.lens13[0], sg_lp,
+                                    eq_small, n_lo_s, n_hi_s, meta.d_res4.ptr);
+                                UNION_CUDA_TRY(cudaMemcpyAsync(meta.h_res4, meta.d_res4.ptr, 4 * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                                UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                                for (int m = 0; m < 4; m++) res4[m] = meta.h_res4[m];
+                            }
+                        } else {
+                            size_t n_lo = 0;
+                            uint64_t total_pairs = 0;
+                            prepare_msg_eq_and_tasks(
+                                state.lens02, state.lens13, pr, eq_pt_ptr, eq_pt_len,
+                                n_lo, tail_mass, total_pairs, tmp_tasks);
+                            if (total_pairs > 0) {
+                                size_t off_l02 = 0, off_o02 = 0, off_l13 = 0, off_o13 = 0;
+                                size_t off_eq_lo = 0, off_eq_hi = 0;
+                                meta.begin_pack();
+                                if (int rc = meta.push_slice(state.lens02.data(), cur_ng, off_l02)) return rc;
+                                if (int rc = meta.push_slice(state.offs02.data(), cur_ng + 1, off_o02)) return rc;
+                                if (int rc = meta.push_slice(state.lens13.data(), cur_ng, off_l13)) return rc;
+                                if (int rc = meta.push_slice(state.offs13.data(), cur_ng + 1, off_o13)) return rc;
+                                if (int rc = meta.push_slice(eq_lo_h.data(), eq_lo_h.size(), off_eq_lo)) return rc;
+                                if (int rc = meta.push_slice(eq_hi_h.data(), eq_hi_h.size(), off_eq_hi)) return rc;
+                                if (cur_ng > 1u && total_pairs <= GKR_SINGLE_BLOCK_MAX_PAIRS) {
+                                    auto work_offs = prefix_offsets_u64(pair_cnts_h);
+                                    size_t off_wo = 0;
+                                    if (int rc = meta.push_slice(work_offs.data(), cur_ng + 1, off_wo)) return rc;
+                                    if (int rc = meta.upload(stream)) return rc;
+                                    gkr_gv_msg_coop_single_block_kernel<0><<<1, 256, 0, stream>>>(
+                                        state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
+                                        meta.dev_ptr<uint64_t>(off_l02), meta.dev_ptr<uint64_t>(off_o02),
+                                        meta.dev_ptr<uint64_t>(off_l13), meta.dev_ptr<uint64_t>(off_o13),
+                                        meta.dev_ptr<uint64_t>(off_wo), cur_ng, total_pairs, pr,
+                                        meta.dev_ptr<F128>(off_eq_lo), meta.dev_ptr<F128>(off_eq_hi),
+                                        (uint32_t)n_lo, meta.d_res4.ptr);
+                                } else {
+                                    size_t off_tasks = 0;
+                                    if (int rc = meta.push_slice(tmp_tasks.data(), tmp_tasks.size(), off_tasks)) return rc;
+                                    if (int rc = meta.upload(stream)) return rc;
+                                    UNION_CUDA_TRY(cudaMemsetAsync(meta.d_res4.ptr, 0, 4 * sizeof(F128), stream));
+                                    gkr_gv_message_rows_kernel<0><<<(unsigned)tmp_tasks.size(), 256, 0, stream>>>(
+                                        state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
+                                        meta.dev_ptr<uint64_t>(off_l02), meta.dev_ptr<uint64_t>(off_o02),
+                                        meta.dev_ptr<uint64_t>(off_l13), meta.dev_ptr<uint64_t>(off_o13),
+                                        meta.dev_ptr<GkrBlockTask>(off_tasks), pr,
+                                        meta.dev_ptr<F128>(off_eq_lo), meta.dev_ptr<F128>(off_eq_hi),
+                                        (uint32_t)n_lo, meta.d_res4.ptr);
+                                }
+                                UNION_CUDA_TRY(cudaMemcpyAsync(meta.h_res4, meta.d_res4.ptr, 4 * sizeof(F128), cudaMemcpyDeviceToHost, stream));
+                                UNION_CUDA_TRY(cudaStreamSynchronize(stream));
+                                for (int m = 0; m < 4; m++) res4[m] = meta.h_res4[m];
+                            }
                         }
-                        prefetched_msg.first = f128_add_hd(f128_add_hd(res4[0], f128_mul_hd(lambda, res4[2])),
-                                                           f128_mul_hd(one_plus_lam, tail_mass));
-                        prefetched_msg.second = f128_add_hd(res4[1], f128_mul_hd(lambda, res4[3]));
+                        prefetched_msg.first = f128_add_hd(f128_add_hd(res4[0], fast_affine::fa_mul_host(lambda, res4[2])),
+                                                           fast_affine::fa_mul_host(one_plus_lam, tail_mass));
+                        prefetched_msg.second = f128_add_hd(res4[1], fast_affine::fa_mul_host(lambda, res4[3]));
                         have_prefetched_msg = true;
                     }
                 }
@@ -1947,45 +2451,78 @@ inline int prove_wiring_union_gpu(
                     bool fuse_next = (i + 1u < k) && (nxt.rows >= 2ull) && (nxt.max_tot() > GKR_HOST_CUTOFF);
                     if (fuse_next) {
                         uint64_t pr_next = nxt.rows / 2ull;
-                        size_t n_lo = 0;
+                        const F128* eq_pt_nxt = (i + 2u < k) ? (r_pt.data() + i + 2u) : nullptr;
+                        size_t eq_pt_len_nxt = (i + 2u < k) ? (k - i - 2u) : 0u;
                         F128 tail_mass_nxt{0, 0};
-                        uint64_t total_pairs_nxt = 0;
-                        prepare_msg_eq_and_tasks(
-                            nxt.lens02, nxt.lens13, pr_next,
-                            (i + 2u < k) ? (r_pt.data() + i + 2u) : nullptr,
-                            (i + 2u < k) ? (k - i - 2u) : 0u,
-                            n_lo, tail_mass_nxt, total_pairs_nxt, tmp_tasks);
 
-                        size_t off_il02 = 0, off_io02 = 0, off_il13 = 0, off_io13 = 0;
-                        size_t off_oo02 = 0, off_oo13 = 0, off_eq_lo = 0, off_eq_hi = 0, off_tasks = 0;
-                        meta.begin_pack();
-                        if (int rc = meta.push_slice(state.lens02.data(), cur_ng, off_il02)) return rc;
-                        if (int rc = meta.push_slice(state.offs02.data(), cur_ng + 1, off_io02)) return rc;
-                        if (int rc = meta.push_slice(state.lens13.data(), cur_ng, off_il13)) return rc;
-                        if (int rc = meta.push_slice(state.offs13.data(), cur_ng + 1, off_io13)) return rc;
-                        if (int rc = meta.push_slice(nxt.offs02.data(), cur_ng + 1, off_oo02)) return rc;
-                        if (int rc = meta.push_slice(nxt.offs13.data(), cur_ng + 1, off_oo13)) return rc;
-                        if (int rc = meta.push_slice(eq_lo_h.data(), eq_lo_h.size(), off_eq_lo)) return rc;
-                        if (int rc = meta.push_slice(eq_hi_h.data(), eq_hi_h.size(), off_eq_hi)) return rc;
-                        if (int rc = meta.push_slice(tmp_tasks.data(), tmp_tasks.size(), off_tasks)) return rc;
-                        if (int rc = meta.upload(stream)) return rc;
-                        UNION_CUDA_TRY(cudaMemsetAsync(meta.d_res4.ptr, 0, 4 * sizeof(F128), stream));
+                        uint64_t sg_lp_nxt = (cur_ng == 1u)
+                            ? std::min<uint64_t>((std::max(nxt.lens02[0], nxt.lens13[0]) + 1ull) >> 1, pr_next)
+                            : 0ull;
+                        if (cur_ng == 1u && eq_pt_len_nxt <= 16u && sg_lp_nxt <= GKR_SINGLE_BLOCK_MAX_PAIRS) {
+                            tail_mass_nxt = f128_add_hd(f128_one(), gkr_eq_prefix_sum_hd(eq_pt_nxt, eq_pt_len_nxt, sg_lp_nxt));
+                            GkrSmallEqPt eq_small{};
+                            for (size_t j = 0; j < eq_pt_len_nxt; ++j) eq_small.pt[j] = eq_pt_nxt[j];
+                            uint32_t n_lo_s = (uint32_t)(eq_pt_len_nxt >> 1);
+                            uint32_t n_hi_s = (uint32_t)(eq_pt_len_nxt - n_lo_s);
+                            gkr_gv_fold4_single_group_small_kernel<true><<<1, 256, 0, stream>>>(
+                                state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
+                                state.lens02[0], state.lens13[0], rho,
+                                dst_ptrs[0], dst_ptrs[1], dst_ptrs[2], dst_ptrs[3],
+                                sg_lp_nxt, eq_small, n_lo_s, n_hi_s, meta.d_res4.ptr);
+                        } else {
+                            size_t n_lo = 0;
+                            uint64_t total_pairs_nxt = 0;
+                            prepare_msg_eq_and_tasks(
+                                nxt.lens02, nxt.lens13, pr_next, eq_pt_nxt, eq_pt_len_nxt,
+                                n_lo, tail_mass_nxt, total_pairs_nxt, tmp_tasks);
 
-                        gkr_gv_fold4_and_next_msg_kernel<true><<<(unsigned)tmp_tasks.size(), 256, 0, stream>>>(
-                            state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
-                            meta.dev_ptr<uint64_t>(off_il02), meta.dev_ptr<uint64_t>(off_io02),
-                            meta.dev_ptr<uint64_t>(off_il13), meta.dev_ptr<uint64_t>(off_io13),
-                            meta.dev_ptr<uint64_t>(off_oo02), meta.dev_ptr<uint64_t>(off_oo13),
-                            meta.dev_ptr<GkrBlockTask>(off_tasks), rho,
-                            dst_ptrs[0], dst_ptrs[1], dst_ptrs[2], dst_ptrs[3],
-                            pr_next, meta.dev_ptr<F128>(off_eq_lo), meta.dev_ptr<F128>(off_eq_hi),
-                            (uint32_t)n_lo, meta.d_res4.ptr);
+                            size_t off_il02 = 0, off_io02 = 0, off_il13 = 0, off_io13 = 0;
+                            size_t off_oo02 = 0, off_oo13 = 0, off_eq_lo = 0, off_eq_hi = 0;
+                            meta.begin_pack();
+                            if (int rc = meta.push_slice(state.lens02.data(), cur_ng, off_il02)) return rc;
+                            if (int rc = meta.push_slice(state.offs02.data(), cur_ng + 1, off_io02)) return rc;
+                            if (int rc = meta.push_slice(state.lens13.data(), cur_ng, off_il13)) return rc;
+                            if (int rc = meta.push_slice(state.offs13.data(), cur_ng + 1, off_io13)) return rc;
+                            if (int rc = meta.push_slice(nxt.offs02.data(), cur_ng + 1, off_oo02)) return rc;
+                            if (int rc = meta.push_slice(nxt.offs13.data(), cur_ng + 1, off_oo13)) return rc;
+                            if (int rc = meta.push_slice(eq_lo_h.data(), eq_lo_h.size(), off_eq_lo)) return rc;
+                            if (int rc = meta.push_slice(eq_hi_h.data(), eq_hi_h.size(), off_eq_hi)) return rc;
+                            if (cur_ng > 1u && total_pairs_nxt <= GKR_SINGLE_BLOCK_MAX_PAIRS) {
+                                auto work_offs = prefix_offsets_u64(pair_cnts_h);
+                                size_t off_wo = 0;
+                                if (int rc = meta.push_slice(work_offs.data(), cur_ng + 1, off_wo)) return rc;
+                                if (int rc = meta.upload(stream)) return rc;
+                                gkr_gv_fold4_coop_single_block_kernel<true><<<1, 256, 0, stream>>>(
+                                    state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
+                                    meta.dev_ptr<uint64_t>(off_il02), meta.dev_ptr<uint64_t>(off_io02),
+                                    meta.dev_ptr<uint64_t>(off_il13), meta.dev_ptr<uint64_t>(off_io13),
+                                    meta.dev_ptr<uint64_t>(off_oo02), meta.dev_ptr<uint64_t>(off_oo13),
+                                    meta.dev_ptr<uint64_t>(off_wo), cur_ng, total_pairs_nxt, rho,
+                                    dst_ptrs[0], dst_ptrs[1], dst_ptrs[2], dst_ptrs[3],
+                                    pr_next, meta.dev_ptr<F128>(off_eq_lo), meta.dev_ptr<F128>(off_eq_hi),
+                                    (uint32_t)n_lo, meta.d_res4.ptr);
+                            } else {
+                                size_t off_tasks = 0;
+                                if (int rc = meta.push_slice(tmp_tasks.data(), tmp_tasks.size(), off_tasks)) return rc;
+                                if (int rc = meta.upload(stream)) return rc;
+                                UNION_CUDA_TRY(cudaMemsetAsync(meta.d_res4.ptr, 0, 4 * sizeof(F128), stream));
+                                gkr_gv_fold4_and_next_msg_kernel<true><<<(unsigned)tmp_tasks.size(), 256, 0, stream>>>(
+                                    state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
+                                    meta.dev_ptr<uint64_t>(off_il02), meta.dev_ptr<uint64_t>(off_io02),
+                                    meta.dev_ptr<uint64_t>(off_il13), meta.dev_ptr<uint64_t>(off_io13),
+                                    meta.dev_ptr<uint64_t>(off_oo02), meta.dev_ptr<uint64_t>(off_oo13),
+                                    meta.dev_ptr<GkrBlockTask>(off_tasks), rho,
+                                    dst_ptrs[0], dst_ptrs[1], dst_ptrs[2], dst_ptrs[3],
+                                    pr_next, meta.dev_ptr<F128>(off_eq_lo), meta.dev_ptr<F128>(off_eq_hi),
+                                    (uint32_t)n_lo, meta.d_res4.ptr);
+                            }
+                        }
                         UNION_CUDA_TRY(cudaMemcpyAsync(meta.h_res4, meta.d_res4.ptr, 4 * sizeof(F128), cudaMemcpyDeviceToHost, stream));
                         UNION_CUDA_TRY(cudaStreamSynchronize(stream));
 
-                        prefetched_msg.first = f128_add_hd(f128_add_hd(meta.h_res4[0], f128_mul_hd(lambda, meta.h_res4[2])),
-                                                           f128_mul_hd(one_plus_lam, tail_mass_nxt));
-                        prefetched_msg.second = f128_add_hd(meta.h_res4[1], f128_mul_hd(lambda, meta.h_res4[3]));
+                        prefetched_msg.first = f128_add_hd(f128_add_hd(meta.h_res4[0], fast_affine::fa_mul_host(lambda, meta.h_res4[2])),
+                                                           fast_affine::fa_mul_host(one_plus_lam, tail_mass_nxt));
+                        prefetched_msg.second = f128_add_hd(meta.h_res4[1], fast_affine::fa_mul_host(lambda, meta.h_res4[3]));
                         have_prefetched_msg = true;
 
                         if (active_buf == -1) {
@@ -1996,33 +2533,57 @@ inline int prove_wiring_union_gpu(
                         active_buf = dst_buf;
                     } else {
                         if (nxt.max_tot() > 0) {
-                            std::vector<uint64_t> max_cnts(cur_ng);
-                            uint64_t tot_max = 0;
-                            for (uint32_t g = 0; g < cur_ng; g++) {
-                                max_cnts[g] = std::max(nxt.lens02[g], nxt.lens13[g]);
-                                tot_max += max_cnts[g];
+                            if (cur_ng == 1u && nxt.max_tot() <= GKR_SINGLE_BLOCK_MAX_PAIRS) {
+                                GkrSmallEqPt unused_eq{};
+                                gkr_gv_fold4_single_group_small_kernel<false><<<1, 256, 0, stream>>>(
+                                    state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
+                                    state.lens02[0], state.lens13[0], rho,
+                                    dst_ptrs[0], dst_ptrs[1], dst_ptrs[2], dst_ptrs[3],
+                                    0ull, unused_eq, 0u, 0u, nullptr);
+                            } else {
+                                std::vector<uint64_t> max_cnts(cur_ng);
+                                uint64_t tot_max = 0;
+                                for (uint32_t g = 0; g < cur_ng; g++) {
+                                    max_cnts[g] = std::max(nxt.lens02[g], nxt.lens13[g]);
+                                    tot_max += max_cnts[g];
+                                }
+                                size_t off_il02 = 0, off_io02 = 0, off_il13 = 0, off_io13 = 0;
+                                size_t off_oo02 = 0, off_oo13 = 0;
+                                meta.begin_pack();
+                                if (int rc = meta.push_slice(state.lens02.data(), cur_ng, off_il02)) return rc;
+                                if (int rc = meta.push_slice(state.offs02.data(), cur_ng + 1, off_io02)) return rc;
+                                if (int rc = meta.push_slice(state.lens13.data(), cur_ng, off_il13)) return rc;
+                                if (int rc = meta.push_slice(state.offs13.data(), cur_ng + 1, off_io13)) return rc;
+                                if (int rc = meta.push_slice(nxt.offs02.data(), cur_ng + 1, off_oo02)) return rc;
+                                if (int rc = meta.push_slice(nxt.offs13.data(), cur_ng + 1, off_oo13)) return rc;
+                                if (cur_ng > 1u && tot_max <= GKR_SINGLE_BLOCK_MAX_PAIRS) {
+                                    auto work_offs = prefix_offsets_u64(max_cnts);
+                                    size_t off_wo = 0;
+                                    if (int rc = meta.push_slice(work_offs.data(), cur_ng + 1, off_wo)) return rc;
+                                    if (int rc = meta.upload(stream)) return rc;
+                                    gkr_gv_fold4_coop_single_block_kernel<false><<<1, 256, 0, stream>>>(
+                                        state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
+                                        meta.dev_ptr<uint64_t>(off_il02), meta.dev_ptr<uint64_t>(off_io02),
+                                        meta.dev_ptr<uint64_t>(off_il13), meta.dev_ptr<uint64_t>(off_io13),
+                                        meta.dev_ptr<uint64_t>(off_oo02), meta.dev_ptr<uint64_t>(off_oo13),
+                                        meta.dev_ptr<uint64_t>(off_wo), cur_ng, tot_max, rho,
+                                        dst_ptrs[0], dst_ptrs[1], dst_ptrs[2], dst_ptrs[3],
+                                        0ull, nullptr, nullptr, 0u, nullptr);
+                                } else {
+                                    build_gkr_block_schedule(max_cnts.data(), cur_ng, tot_max, 4096ull, tmp_tasks);
+                                    size_t off_tasks = 0;
+                                    if (int rc = meta.push_slice(tmp_tasks.data(), tmp_tasks.size(), off_tasks)) return rc;
+                                    if (int rc = meta.upload(stream)) return rc;
+                                    gkr_gv_fold4_and_next_msg_kernel<false><<<(unsigned)tmp_tasks.size(), 256, 0, stream>>>(
+                                        state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
+                                        meta.dev_ptr<uint64_t>(off_il02), meta.dev_ptr<uint64_t>(off_io02),
+                                        meta.dev_ptr<uint64_t>(off_il13), meta.dev_ptr<uint64_t>(off_io13),
+                                        meta.dev_ptr<uint64_t>(off_oo02), meta.dev_ptr<uint64_t>(off_oo13),
+                                        meta.dev_ptr<GkrBlockTask>(off_tasks), rho,
+                                        dst_ptrs[0], dst_ptrs[1], dst_ptrs[2], dst_ptrs[3],
+                                        0ull, nullptr, nullptr, 0u, nullptr);
+                                }
                             }
-                            build_gkr_block_schedule(max_cnts.data(), cur_ng, tot_max, 4096ull, tmp_tasks);
-                            size_t off_il02 = 0, off_io02 = 0, off_il13 = 0, off_io13 = 0;
-                            size_t off_oo02 = 0, off_oo13 = 0, off_tasks = 0;
-                            meta.begin_pack();
-                            if (int rc = meta.push_slice(state.lens02.data(), cur_ng, off_il02)) return rc;
-                            if (int rc = meta.push_slice(state.offs02.data(), cur_ng + 1, off_io02)) return rc;
-                            if (int rc = meta.push_slice(state.lens13.data(), cur_ng, off_il13)) return rc;
-                            if (int rc = meta.push_slice(state.offs13.data(), cur_ng + 1, off_io13)) return rc;
-                            if (int rc = meta.push_slice(nxt.offs02.data(), cur_ng + 1, off_oo02)) return rc;
-                            if (int rc = meta.push_slice(nxt.offs13.data(), cur_ng + 1, off_oo13)) return rc;
-                            if (int rc = meta.push_slice(tmp_tasks.data(), tmp_tasks.size(), off_tasks)) return rc;
-                            if (int rc = meta.upload(stream)) return rc;
-
-                            gkr_gv_fold4_and_next_msg_kernel<false><<<(unsigned)tmp_tasks.size(), 256, 0, stream>>>(
-                                state.ptr[0], state.ptr[1], state.ptr[2], state.ptr[3],
-                                meta.dev_ptr<uint64_t>(off_il02), meta.dev_ptr<uint64_t>(off_io02),
-                                meta.dev_ptr<uint64_t>(off_il13), meta.dev_ptr<uint64_t>(off_io13),
-                                meta.dev_ptr<uint64_t>(off_oo02), meta.dev_ptr<uint64_t>(off_oo13),
-                                meta.dev_ptr<GkrBlockTask>(off_tasks), rho,
-                                dst_ptrs[0], dst_ptrs[1], dst_ptrs[2], dst_ptrs[3],
-                                0ull, nullptr, nullptr, 0u, nullptr);
                         }
                         state = std::move(nxt);
                         active_buf = dst_buf;

@@ -965,6 +965,8 @@ pub(crate) struct TraceBuilder<'a> {
     pub(crate) ext2_slot_dot_x_chunks: Vec<Ext2SlotDotXChunkPrecomp>,
     pub(crate) crt_reduce_rows: Vec<CrtReduceRowData>,
     pub(crate) ext2_mul_rows: Vec<Ext2MulRowData>,
+    pub(crate) deferred_setup_native: Option<([u8; 32], std::sync::Arc<Vec<u64>>)>,
+    pub(crate) deferred_setup_dots: Vec<crate::sponge_circuit::DeferredSetupDot>,
     pub(crate) terminal_equations: usize,
 }
 
@@ -1034,6 +1036,8 @@ impl<'a> TraceBuilder<'a> {
             ext2_slot_dot_mats: Vec::new(),
             ext2_slot_dot_x_chunks: Vec::new(),
             crt_reduce_rows: Vec::new(),
+            deferred_setup_native: None,
+            deferred_setup_dots: Vec::new(),
             terminal_equations: 0,
         }
     }
@@ -2653,9 +2657,9 @@ fn build_flock_lnps_part1_inner(
             tb.is_shared_const.reserve(10_500_000);
             tb.public_values.reserve(3_500_000);
             tb.fixed_public.reserve(3_500_000);
-            tb.ext2_slot_dot_rows.reserve(45_000);
-            tb.small_crt_chunk_rows.reserve(6_000);
-            tb.crt_reduce_rows.reserve(6_000);
+            tb.ext2_slot_dot_rows.reserve(4_000);
+            tb.small_crt_chunk_rows.reserve(1_000);
+            tb.crt_reduce_rows.reserve(1_000);
             tb.fast_bool_ternary64_rows.reserve(220_000);
             tb.blake3_rows.reserve(120_000);
             tb.ext2_mul_rows.reserve(700_000);
@@ -2776,7 +2780,7 @@ fn build_flock_lnps_part2_inner(
             part1.out.v_eval,
         ),
     ];
-    verify_akita_groups_proof_circuit(
+    let setup_mle_binding = verify_akita_groups_proof_circuit(
         &mut part1.tb,
         &mut part1.ks,
         wcrt,
@@ -2796,6 +2800,7 @@ fn build_flock_lnps_part2_inner(
 
     part1.tb.profile("Stage-A 2-group (G, V) Akita PCS tail");
     let mut trace = part1.tb.finish(part1.n_slots, Vec::new());
+    part1.out.pub_bindings.setup_mle_binding = Some(setup_mle_binding);
     trace.pub_bindings = Some(part1.out.pub_bindings);
     trace
 }
