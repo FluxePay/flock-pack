@@ -396,16 +396,17 @@ struct FlockUnionGpuContext {
     ContextDeviceArena arena;
     fast_affine::FastAffineAlloc alloc{};
     fast_affine::FastAffinePowState pow_state;
-    static constexpr int PACK_STREAMS = 4;
+    static constexpr int PACK_STREAMS = 10;
+    static constexpr int GATE_PACK_STREAMS = 4;
     cudaStream_t stream = nullptr;
     cudaStream_t copy_stream = nullptr;
-    cudaStream_t pack_streams[PACK_STREAMS] = {nullptr, nullptr, nullptr, nullptr};
+    cudaStream_t pack_streams[PACK_STREAMS]{};
     cudaEvent_t chunk_done[2] = {nullptr, nullptr};
     cudaEvent_t upload_done = nullptr;
     cudaEvent_t pub_upload_done = nullptr;
     cudaEvent_t pack_ready_ev = nullptr;
-    cudaEvent_t smem_done_ev[PACK_STREAMS] = {nullptr, nullptr, nullptr, nullptr};
-    cudaEvent_t pack_done_ev[PACK_STREAMS] = {nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t smem_done_ev[PACK_STREAMS]{};
+    cudaEvent_t pack_done_ev[PACK_STREAMS]{};
     FlockF128* h_pinned_q[2] = {nullptr, nullptr};
     uint64_t pinned_q_cap = 0;
     uint8_t* h_pinned_pack = nullptr;
@@ -475,6 +476,10 @@ struct FlockUnionGpuContext {
         flock_union::DevBuf<flock_union::PackedGate16> gates;
         flock_union::DevBuf<uint16_t> sources;
         flock_union::DevBuf<uint16_t> in_to_reg;
+        flock_union::DevBuf<flock_union::GpuPackSubblockDesc> subblocks;
+        flock_union::DevBuf<uint16_t> sb_in_words;
+        flock_union::DevBuf<uint16_t> sb_in_map;
+        flock_union::DevBuf<uint32_t> zero_quarters;
     };
     std::vector<PackProgramBufs> pack_prog_bufs;
     std::vector<flock_union::GpuPackProgramDev> pack_progs;
@@ -610,8 +615,16 @@ int32_t flock_cuda_union_ctx_create(
         write_err(err_buf, err_buf_len, "CUDA stream/event creation failed");
         return FLOCK_CUDA_ERR_CUDA;
     }
+    int low_prio = 0, high_prio = 0;
+    const bool has_stream_prio =
+        (cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio) == cudaSuccess && high_prio < low_prio);
     for (int s = 0; s < FlockUnionGpuContext::PACK_STREAMS; ++s) {
-        if (cudaStreamCreateWithFlags(&ctx->pack_streams[s], cudaStreamNonBlocking) != cudaSuccess ||
+        // Give the low-SM native stream (`pack_streams[4]`) high priority so short-grid
+        // kernels overlap immediately alongside SM-saturating packers without tail overhang.
+        cudaError_t se = (s == 4 && has_stream_prio)
+            ? cudaStreamCreateWithPriority(&ctx->pack_streams[s], cudaStreamNonBlocking, high_prio)
+            : cudaStreamCreateWithFlags(&ctx->pack_streams[s], cudaStreamNonBlocking);
+        if (se != cudaSuccess ||
             cudaEventCreateWithFlags(&ctx->smem_done_ev[s], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&ctx->pack_done_ev[s], cudaEventDisableTiming) != cudaSuccess) {
             flock_cuda_union_ctx_free(ctx);
@@ -632,34 +645,39 @@ int32_t flock_cuda_union_ctx_create(
             }
             cudaGetLastError();
         };
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, false, false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, false, true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, true,  false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, true,  true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, false, false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, false, true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, true,  false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, true,  true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  false, false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  false, true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  true,  false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  true,  true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<1u, false, false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<1u, false, true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<1u, true,  false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<1u, true,  true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<2u, false, false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<2u, false, true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<2u, true,  false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<2u, true,  true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<4u, false, false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<4u, false, true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<4u, true,  false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<4u, true,  true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<8u, false, false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<8u, false, true>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<8u, true,  false>));
-        set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<8u, true,  true>));
+        auto set_optin_all = [&](auto sb_tag) {
+            constexpr bool SB = decltype(sb_tag)::value;
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, false, false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, false, true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, true,  false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint32_t, true,  true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, false, false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, false, true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, true,  false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint16_t, true,  true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  false, false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  false, true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  true,  false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_bitslice_warp_kernel<uint8_t,  true,  true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<1u, false, false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<1u, false, true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<1u, true,  false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<1u, true,  true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<2u, false, false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<2u, false, true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<2u, true,  false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<2u, true,  true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<4u, false, false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<4u, false, true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<4u, true,  false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<4u, true,  true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<8u, false, false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<8u, false, true,  SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<8u, true,  false, SB>));
+            set_optin(reinterpret_cast<const void*>(flock_union::gpu_pack_coop_warp_kernel<8u, true,  true,  SB>));
+        };
+        set_optin_all(std::integral_constant<bool, false>{});
+        set_optin_all(std::integral_constant<bool, true>{});
     }
     if (ctx->pow_state.init() != 0) {
         flock_cuda_union_ctx_free(ctx);
@@ -1503,10 +1521,15 @@ int32_t flock_cuda_union_ctx_register_pack_programs(
     std::vector<std::vector<flock_union::PackedGate16>> h_packed_all(num_programs);
     std::vector<std::vector<uint16_t>> h_sources_all(num_programs);
     std::vector<std::vector<uint16_t>> h_in_to_reg_all(num_programs);
+    std::vector<std::vector<flock_union::GpuPackSubblockDesc>> h_subblocks_all(num_programs);
+    std::vector<std::vector<uint16_t>> h_sb_in_words_all(num_programs);
+    std::vector<std::vector<uint16_t>> h_sb_in_map_all(num_programs);
+    std::vector<std::vector<uint32_t>> h_zero_quarters_all(num_programs);
     for (uint32_t t = 0; t < num_programs; ++t) {
         const auto& p = programs[t];
         auto& dev = ctx->pack_progs[t];
         auto& bufs = ctx->pack_prog_bufs[t];
+        dev = flock_union::GpuPackProgramDev{};
         dev.dense_word_start = p.dense_word_start;
         dev.n_t = p.n_t;
         dev.real_used_words = p.real_used_words;
@@ -1514,7 +1537,6 @@ int32_t flock_cuda_union_ctx_register_pack_programs(
         dev.sources_len = p.sources_len;
         dev.num_regs = p.num_regs;
         dev.input_u32s = p.input_u32s;
-        dev.d_in_to_reg = nullptr;
         dev.enabled = false;
         if (p.gates_len == 0 || p.n_t == 0 || p.real_used_words == 0 || !p.gates || p.num_regs == 0) {
             continue;
@@ -1549,97 +1571,184 @@ int32_t flock_cuda_union_ctx_register_pack_programs(
             return FLOCK_CUDA_ERR_NULL_PTR;
         }
 
-        // For spilling tables (U32Hybrid / U16Hybrid / U8Hybrid), remap register indices by
-        // descending access frequency so the hottest registers reside in 0-latency SMEM
-        // (`0..smem_regs-1`) while keeping `sink_reg = num_regs - 1` fixed.
-        const uint64_t remap_spill_budget =
-            (ctx->vram_total >= (48ull << 30)) ? (768ull << 20) : (128ull << 20);
-        const flock_union::GpackLaunchPlan plan_ab = flock_union::choose_gpu_pack_plan(
-            p.n_t, p.num_regs, ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes, true, remap_spill_budget);
-        const bool do_remap = flock_union::is_hybrid_gpack_mode(plan_ab.mode) && (p.num_regs > 2u);
+        // First try exact static-liveness subblock partitioning with per-subblock local
+        // frequency-sorted register compaction and sparse live-in input tables.
         const uint16_t* src_upload_ptr = p.sources;
-        if (do_remap) {
-            const uint32_t sink_reg = p.num_regs - 1u;
-            std::vector<uint64_t> acc_counts(p.num_regs, 0ull);
-            for (uint32_t i = 0u; i < p.gates_len; ++i) {
-                const FlockPackGate& g = p.gates[i];
-                const uint32_t src_off = h_packed[i].src_off;
-                if (g.tag == flock_union::GPACK_TAG_INPUT) {
-                    if (g.gate_dst < p.num_regs) acc_counts[g.gate_dst] += 1ull;
-                } else if (g.tag == flock_union::GPACK_TAG_LINEAR) {
-                    for (uint32_t k = 0u; k < (uint32_t)g.len0; ++k) {
-                        uint16_t s = p.sources[src_off + k];
-                        if (s < p.num_regs) acc_counts[s] += 1ull;
-                    }
-                    if (g.expr0_dst < sink_reg) acc_counts[g.expr0_dst] += 1ull;
-                    if (g.gate_dst < sink_reg && g.gate_dst != g.expr0_dst) acc_counts[g.gate_dst] += 1ull;
-                } else if (g.tag == flock_union::GPACK_TAG_PRODUCT) {
-                    const uint32_t tot = (uint32_t)g.len0 + (uint32_t)g.len1;
-                    for (uint32_t k = 0u; k < tot; ++k) {
-                        uint16_t s = p.sources[src_off + k];
-                        if (s < p.num_regs) acc_counts[s] += 1ull;
-                    }
-                    if (g.expr0_dst < sink_reg) acc_counts[g.expr0_dst] += 1ull;
-                    if (g.expr1_dst < sink_reg) acc_counts[g.expr1_dst] += 1ull;
-                    if (g.gate_dst < sink_reg) acc_counts[g.gate_dst] += 1ull;
-                } else {
-                    for (uint32_t k = 0u; k < (uint32_t)g.len0; ++k) {
-                        uint16_t s = p.sources[src_off + k];
-                        if (s < p.num_regs) acc_counts[s] += 1ull;
-                    }
-                    if (g.expr0_dst < sink_reg) acc_counts[g.expr0_dst] += 1ull;
-                }
+        flock_union::GpuPackSubblockBuild sb_build = flock_union::build_gpu_pack_subblocks(
+            p.gates, p.gates_len, p.sources, p.sources_len,
+            p.num_regs, p.input_u32s, p.n_t, p.real_used_words, ctx->sm_count);
+        if (sb_build.use_subblocks) {
+            h_packed = std::move(sb_build.packed_gates);
+            if (p.sources_len > 0u) {
+                h_sources_all[t] = std::move(sb_build.remapped_sources);
+                src_upload_ptr = h_sources_all[t].data();
             }
-            std::vector<uint32_t> order(sink_reg);
-            for (uint32_t r = 0u; r < sink_reg; ++r) order[r] = r;
-            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-                if (acc_counts[a] != acc_counts[b]) return acc_counts[a] > acc_counts[b];
-                return a < b;
-            });
-            std::vector<uint16_t> old_to_new(p.num_regs);
-            for (uint32_t new_r = 0u; new_r < sink_reg; ++new_r) {
-                old_to_new[order[new_r]] = (uint16_t)new_r;
-            }
-            old_to_new[sink_reg] = (uint16_t)sink_reg;
+            h_subblocks_all[t] = std::move(sb_build.subblocks);
+            h_sb_in_words_all[t] = std::move(sb_build.sb_in_words);
+            h_sb_in_map_all[t] = std::move(sb_build.sb_in_map);
+            h_zero_quarters_all[t] = std::move(sb_build.zero_quarters);
 
-            for (uint32_t i = 0u; i < p.gates_len; ++i) {
-                const FlockPackGate& g = p.gates[i];
-                const uint32_t e0 = (g.expr0_dst < p.num_regs) ? old_to_new[g.expr0_dst] : g.expr0_dst;
-                const uint32_t e1 = (g.expr1_dst < p.num_regs) ? old_to_new[g.expr1_dst] : g.expr1_dst;
-                const uint32_t gd = (g.gate_dst < p.num_regs) ? old_to_new[g.gate_dst] : g.gate_dst;
-                h_packed[i].expr_dsts = e0 | (e1 << 16);
-                h_packed[i].gate_dst = gd;
+            dev.num_subblocks = (uint32_t)h_subblocks_all[t].size();
+            dev.max_sb_regs = sb_build.max_sb_regs;
+            dev.max_sb_hot_regs = sb_build.max_sb_hot_regs;
+            dev.max_sb_gates = sb_build.max_sb_gates;
+            dev.num_zero_quarters = (uint32_t)h_zero_quarters_all[t].size();
+
+            if (bufs.subblocks.allocate(ctx->alloc, dev.num_subblocks) != 0) {
+                ctx->pack_progs.clear();
+                ctx->pack_prog_bufs.clear();
+                write_err(err_buf, err_buf_len, "GPU OOM allocating pack program subblocks");
+                return FLOCK_CUDA_ERR_OOM;
             }
-            if (p.sources_len > 0) {
-                auto& h_src = h_sources_all[t];
-                h_src.resize(p.sources_len);
-                for (uint32_t k = 0u; k < p.sources_len; ++k) {
-                    uint16_t s = p.sources[k];
-                    h_src[k] = (s < p.num_regs) ? old_to_new[s] : s;
-                }
-                src_upload_ptr = h_src.data();
+            if (cudaMemcpyAsync(bufs.subblocks.ptr, h_subblocks_all[t].data(),
+                                (size_t)dev.num_subblocks * sizeof(flock_union::GpuPackSubblockDesc),
+                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+                ctx->pack_progs.clear();
+                ctx->pack_prog_bufs.clear();
+                write_err(err_buf, err_buf_len, "cudaMemcpyAsync failed uploading pack program subblocks");
+                return FLOCK_CUDA_ERR_CUDA;
             }
-            const uint32_t init_in = std::min<uint32_t>(p.input_u32s * 32u, p.num_regs);
-            if (init_in > 0u) {
-                auto& h_in = h_in_to_reg_all[t];
-                h_in.resize(init_in);
-                for (uint32_t r = 0u; r < init_in; ++r) {
-                    h_in[r] = old_to_new[r];
-                }
-                if (bufs.in_to_reg.allocate(ctx->alloc, init_in) != 0) {
+            dev.d_subblocks = bufs.subblocks.ptr;
+
+            if (!h_sb_in_words_all[t].empty()) {
+                if (bufs.sb_in_words.allocate(ctx->alloc, h_sb_in_words_all[t].size()) != 0 ||
+                    bufs.sb_in_map.allocate(ctx->alloc, h_sb_in_map_all[t].size()) != 0) {
                     ctx->pack_progs.clear();
                     ctx->pack_prog_bufs.clear();
-                    write_err(err_buf, err_buf_len, "GPU OOM allocating pack program in_to_reg");
+                    write_err(err_buf, err_buf_len, "GPU OOM allocating pack program subblock input maps");
                     return FLOCK_CUDA_ERR_OOM;
                 }
-                if (cudaMemcpyAsync(bufs.in_to_reg.ptr, h_in.data(), (size_t)init_in * sizeof(uint16_t),
+                if (cudaMemcpyAsync(bufs.sb_in_words.ptr, h_sb_in_words_all[t].data(),
+                                    h_sb_in_words_all[t].size() * sizeof(uint16_t),
+                                    cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+                    cudaMemcpyAsync(bufs.sb_in_map.ptr, h_sb_in_map_all[t].data(),
+                                    h_sb_in_map_all[t].size() * sizeof(uint16_t),
                                     cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
                     ctx->pack_progs.clear();
                     ctx->pack_prog_bufs.clear();
-                    write_err(err_buf, err_buf_len, "cudaMemcpyAsync failed uploading pack program in_to_reg");
+                    write_err(err_buf, err_buf_len, "cudaMemcpyAsync failed uploading pack program subblock input maps");
                     return FLOCK_CUDA_ERR_CUDA;
                 }
-                dev.d_in_to_reg = bufs.in_to_reg.ptr;
+                dev.d_sb_in_words = bufs.sb_in_words.ptr;
+                dev.d_sb_in_map = bufs.sb_in_map.ptr;
+            }
+            if (!h_zero_quarters_all[t].empty()) {
+                if (bufs.zero_quarters.allocate(ctx->alloc, h_zero_quarters_all[t].size()) != 0) {
+                    ctx->pack_progs.clear();
+                    ctx->pack_prog_bufs.clear();
+                    write_err(err_buf, err_buf_len, "GPU OOM allocating pack program zero_quarters");
+                    return FLOCK_CUDA_ERR_OOM;
+                }
+                if (cudaMemcpyAsync(bufs.zero_quarters.ptr, h_zero_quarters_all[t].data(),
+                                    h_zero_quarters_all[t].size() * sizeof(uint32_t),
+                                    cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+                    ctx->pack_progs.clear();
+                    ctx->pack_prog_bufs.clear();
+                    write_err(err_buf, err_buf_len, "cudaMemcpyAsync failed uploading pack program zero_quarters");
+                    return FLOCK_CUDA_ERR_CUDA;
+                }
+                dev.d_zero_quarters = bufs.zero_quarters.ptr;
+            }
+        } else {
+            // Whole-program path: count hot registers (`acc_counts >= 2`) for adaptive
+            // multi-warp hybrid planning, and frequency-remap registers if hybrid.
+            const uint32_t sink_reg = p.num_regs - 1u;
+            std::vector<uint64_t> acc_counts(p.num_regs, 0ull);
+            if (p.num_regs > 2u) {
+                for (uint32_t i = 0u; i < p.gates_len; ++i) {
+                    const FlockPackGate& g = p.gates[i];
+                    const uint32_t src_off = h_packed[i].src_off;
+                    if (g.tag == flock_union::GPACK_TAG_INPUT) {
+                        if (g.gate_dst < p.num_regs) acc_counts[g.gate_dst] += 1ull;
+                    } else if (g.tag == flock_union::GPACK_TAG_LINEAR) {
+                        for (uint32_t k = 0u; k < (uint32_t)g.len0; ++k) {
+                            uint16_t s = p.sources[src_off + k];
+                            if (s < p.num_regs) acc_counts[s] += 1ull;
+                        }
+                        if (g.expr0_dst < sink_reg) acc_counts[g.expr0_dst] += 1ull;
+                        if (g.gate_dst < sink_reg && g.gate_dst != g.expr0_dst) acc_counts[g.gate_dst] += 1ull;
+                    } else if (g.tag == flock_union::GPACK_TAG_PRODUCT) {
+                        const uint32_t tot = (uint32_t)g.len0 + (uint32_t)g.len1;
+                        for (uint32_t k = 0u; k < tot; ++k) {
+                            uint16_t s = p.sources[src_off + k];
+                            if (s < p.num_regs) acc_counts[s] += 1ull;
+                        }
+                        if (g.expr0_dst < sink_reg) acc_counts[g.expr0_dst] += 1ull;
+                        if (g.expr1_dst < sink_reg) acc_counts[g.expr1_dst] += 1ull;
+                        if (g.gate_dst < sink_reg) acc_counts[g.gate_dst] += 1ull;
+                    } else {
+                        for (uint32_t k = 0u; k < (uint32_t)g.len0; ++k) {
+                            uint16_t s = p.sources[src_off + k];
+                            if (s < p.num_regs) acc_counts[s] += 1ull;
+                        }
+                        if (g.expr0_dst < sink_reg) acc_counts[g.expr0_dst] += 1ull;
+                    }
+                }
+                uint32_t hot = 0u;
+                for (uint32_t r = 0u; r < sink_reg; ++r) {
+                    if (acc_counts[r] >= 2ull) hot += 1u;
+                }
+                dev.hot_regs = hot;
+            }
+
+            const uint64_t remap_spill_budget =
+                (ctx->vram_total >= (48ull << 30)) ? (768ull << 20) : (128ull << 20);
+            const flock_union::GpackLaunchPlan plan_ab = flock_union::choose_gpu_pack_plan(
+                p.n_t, p.num_regs, ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes, true,
+                remap_spill_budget, 0u, dev.hot_regs);
+            const bool do_remap = flock_union::is_hybrid_gpack_mode(plan_ab.mode) && (p.num_regs > 2u);
+            if (do_remap) {
+                std::vector<uint32_t> order(sink_reg);
+                for (uint32_t r = 0u; r < sink_reg; ++r) order[r] = r;
+                std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                    if (acc_counts[a] != acc_counts[b]) return acc_counts[a] > acc_counts[b];
+                    return a < b;
+                });
+                std::vector<uint16_t> old_to_new(p.num_regs);
+                for (uint32_t new_r = 0u; new_r < sink_reg; ++new_r) {
+                    old_to_new[order[new_r]] = (uint16_t)new_r;
+                }
+                old_to_new[sink_reg] = (uint16_t)sink_reg;
+
+                for (uint32_t i = 0u; i < p.gates_len; ++i) {
+                    const FlockPackGate& g = p.gates[i];
+                    const uint32_t e0 = (g.expr0_dst < p.num_regs) ? old_to_new[g.expr0_dst] : g.expr0_dst;
+                    const uint32_t e1 = (g.expr1_dst < p.num_regs) ? old_to_new[g.expr1_dst] : g.expr1_dst;
+                    const uint32_t gd = (g.gate_dst < p.num_regs) ? old_to_new[g.gate_dst] : g.gate_dst;
+                    h_packed[i].expr_dsts = e0 | (e1 << 16);
+                    h_packed[i].gate_dst = gd;
+                }
+                if (p.sources_len > 0) {
+                    auto& h_src = h_sources_all[t];
+                    h_src.resize(p.sources_len);
+                    for (uint32_t k = 0u; k < p.sources_len; ++k) {
+                        uint16_t s = p.sources[k];
+                        h_src[k] = (s < p.num_regs) ? old_to_new[s] : s;
+                    }
+                    src_upload_ptr = h_src.data();
+                }
+                const uint32_t init_in = std::min<uint32_t>(p.input_u32s * 32u, p.num_regs);
+                if (init_in > 0u) {
+                    auto& h_in = h_in_to_reg_all[t];
+                    h_in.resize(init_in);
+                    for (uint32_t r = 0u; r < init_in; ++r) {
+                        h_in[r] = old_to_new[r];
+                    }
+                    if (bufs.in_to_reg.allocate(ctx->alloc, init_in) != 0) {
+                        ctx->pack_progs.clear();
+                        ctx->pack_prog_bufs.clear();
+                        write_err(err_buf, err_buf_len, "GPU OOM allocating pack program in_to_reg");
+                        return FLOCK_CUDA_ERR_OOM;
+                    }
+                    if (cudaMemcpyAsync(bufs.in_to_reg.ptr, h_in.data(), (size_t)init_in * sizeof(uint16_t),
+                                        cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+                        ctx->pack_progs.clear();
+                        ctx->pack_prog_bufs.clear();
+                        write_err(err_buf, err_buf_len, "cudaMemcpyAsync failed uploading pack program in_to_reg");
+                        return FLOCK_CUDA_ERR_CUDA;
+                    }
+                    dev.d_in_to_reg = bufs.in_to_reg.ptr;
+                }
             }
         }
 
@@ -1839,8 +1948,10 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
     if (int rc = d_q.allocate(ctx->alloc, total_q_alloc)) {
         return fail_with(rc, "GPU OOM allocating d_q");
     }
+    bool copy_stream_used = false;
     if (total_q_alloc > q_len) {
-        if (cudaMemsetAsync(d_q.ptr + q_len, 0, (total_q_alloc - q_len) * sizeof(F128), ctx->stream) != cudaSuccess) {
+        copy_stream_used = true;
+        if (cudaMemsetAsync(d_q.ptr + q_len, 0, (total_q_alloc - q_len) * sizeof(F128), ctx->copy_stream) != cudaSuccess) {
             return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemsetAsync failed on d_q tail");
         }
     }
@@ -1957,8 +2068,8 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             total_in_u32s += (ti.len + 3ull) & ~3ull;
             const uint64_t plan_budget =
                 (ctx->vram_total >= (48ull << 30)) ? (768ull << 20) : (128ull << 20);
-            const flock_union::GpackLaunchPlan est_plan = flock_union::choose_gpu_pack_plan(
-                prog.n_t, prog.num_regs, ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes,
+            const flock_union::GpackLaunchPlan est_plan = flock_union::choose_gpu_pack_plan_for_prog(
+                prog, ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes,
                 precompute_full_ab, plan_budget);
             const uint64_t conc = (uint64_t)std::max(ctx->sm_count, 32) *
                 (uint64_t)std::max<uint32_t>(1u, std::min<uint32_t>(4u, est_plan.target_bps));
@@ -1966,8 +2077,13 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                 ? (((uint64_t)est_plan.total_tiles + conc - 1ull) / conc)
                 : 1ull;
             const uint64_t k_par = (uint64_t)std::max<uint32_t>(1u, est_plan.coop_k);
+            const uint64_t eff_gates = (prog.num_subblocks > 0u)
+                ? (uint64_t)prog.max_sb_gates : (uint64_t)prog.gates_len;
+            const uint64_t eff_sources = (prog.num_subblocks > 0u)
+                ? (((uint64_t)prog.sources_len + (uint64_t)prog.num_subblocks - 1ull) / (uint64_t)prog.num_subblocks)
+                : (uint64_t)prog.sources_len;
             const uint64_t per_wave_work =
-                (uint64_t)prog.gates_len + ((uint64_t)prog.sources_len + k_par - 1ull) / k_par;
+                eff_gates + (eff_sources + k_par - 1ull) / k_par;
             gpu_jobs.push_back(GpuPackJob{t, per_wave_work * waves});
         } else if (ti.mode == FLOCK_PACK_BLAKE3_GPU) {
             const auto& tbl = ctx->tables[t];
@@ -2227,22 +2343,19 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         flock_union::DevBuf<uint32_t> d_pack_in_all(ctx->alloc);
         flock_union::DevBuf<uint32_t> d_reg_spill_all(ctx->alloc);
 
-        // 1. Two-wave SMEM-first, L2-aware multi-stream scheduling across PACK_STREAMS:
-        //    - Wave 1 (SMEM + dedicated 0-SMEM Blake3Gpu / KeccakF1600Gpu): ALL 100%-SMEM tables
-        //      (`U32Smem`/`U16Smem`/`U8Smem`) LPT-schedule across all `pack_streams[0..NS-1]` and
-        //      finish BEFORE any `98.8 KiB` `Hybrid` kernel launches, eliminating SMEM-starvation
-        //      queue stalls (where small SMEM kernels sat blocked behind full-SM Hybrid blocks).
-        //    - Wave 2 (Hybrid): Saturating Hybrid tables (`grid >= sm_count/2`, e.g. Fp64SlotDot,
-        //      Fp64Ext2Mul, FastBoolTernary64, Fp64Mul2, Fp64PseudoMersenneMul) serialize on
-        //      stream 0 for exclusive L2 residency and a single shared spill buffer; non-saturating
-        //      Hybrid tables LPT-schedule across streams 1..NS-1 (or 0..NS-1 if stream 0 is empty).
-        constexpr int NS = FlockUnionGpuContext::PACK_STREAMS;
+        // 1. Concurrent multi-stream scheduling across `GATE_PACK_STREAMS` (`pack_streams[0..3]`)
+        //    for GateProgram tables + dedicated native streams (`pack_streams[4..7]` and `ctx->stream`)
+        //    for native Fp64/BLAKE3/Keccak packers. All tables write strictly disjoint slices of
+        //    `d_q` / `d_a` / `d_b` and use independent staging/spill buffers.
+        constexpr int NS = FlockUnionGpuContext::GATE_PACK_STREAMS;
+        constexpr int TOTAL_PACK_NS = FlockUnionGpuContext::PACK_STREAMS;
+        bool pack_stream_used[TOTAL_PACK_NS] = {};
         std::vector<uint32_t> smem_stream_jobs[NS];
-        uint64_t smem_stream_load[NS] = {0, 0, 0, 0};
+        uint64_t smem_stream_load[NS] = {};
         std::vector<uint32_t> hybrid_stream_jobs[NS];
-        uint64_t hybrid_stream_load[NS] = {0, 0, 0, 0};
-        uint64_t stream_spill_u32s[NS] = {0, 0, 0, 0};
-        uint64_t stream_spill_off[NS] = {0, 0, 0, 0};
+        uint64_t hybrid_stream_load[NS] = {};
+        uint64_t stream_spill_u32s[NS] = {};
+        uint64_t stream_spill_off[NS] = {};
         const uint64_t primary_spill_budget =
             (ctx->vram_total >= (48ull << 30)) ? (768ull << 20) : (128ull << 20);
         const uint64_t aux_spill_budget = 128ull << 20;
@@ -2250,13 +2363,11 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
 
         std::vector<GpuPackJob> nonsat_hybrid_jobs;
         nonsat_hybrid_jobs.reserve(gpu_jobs.size());
-        // Keep stream 0 free for heavy U8Hybrid (e.g. Fp64Ext2SlotDot, 157 blks) so small-grid
-        // C32Smem tables (e.g. Fp64SlotDot, 19 blks) launch immediately on streams 1..NS-1!
         const bool has_sat_hybrid = std::any_of(gpu_jobs.begin(), gpu_jobs.end(), [&](const GpuPackJob& j) {
             const bool t_write_ab = precompute_full_ab || (use_table_pre && d_a_table_pre[j.t] != nullptr);
-            const flock_union::GpackLaunchPlan p = flock_union::choose_gpu_pack_plan(
-                ctx->pack_progs[j.t].n_t, ctx->pack_progs[j.t].num_regs,
-                ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes, t_write_ab, primary_spill_budget);
+            const flock_union::GpackLaunchPlan p = flock_union::choose_gpu_pack_plan_for_prog(
+                ctx->pack_progs[j.t], ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes,
+                t_write_ab, primary_spill_budget);
             return flock_union::is_hybrid_gpack_mode(p.mode) && p.grid >= sat_grid_thresh;
         });
         const int smem_s_start = (has_sat_hybrid && NS > 1) ? 1 : 0;
@@ -2272,9 +2383,8 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         smem_sat_jobs.reserve(gpu_jobs.size());
         for (const auto& j : gpu_jobs) {
             const bool t_write_ab = precompute_full_ab || (use_table_pre && d_a_table_pre[j.t] != nullptr);
-            const flock_union::GpackLaunchPlan plan0 = flock_union::choose_gpu_pack_plan(
-                ctx->pack_progs[j.t].n_t,
-                ctx->pack_progs[j.t].num_regs,
+            const flock_union::GpackLaunchPlan plan0 = flock_union::choose_gpu_pack_plan_for_prog(
+                ctx->pack_progs[j.t],
                 ctx->max_smem_optin,
                 ctx->sm_count,
                 ctx->l2_bytes,
@@ -2298,8 +2408,6 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                 nonsat_hybrid_jobs.push_back(j);
             }
         }
-        // Schedule low-SM high-latency SMEM tables (e.g. Fp64SlotDot 19 blks 255ms, SlotCrtLift 70 blks)
-        // at the FRONT of streams 1..NS-1 so they co-execute immediately alongside stream 0's U8Hybrid!
         std::sort(smem_low_grid_jobs.begin(), smem_low_grid_jobs.end(),
                   [](const SmemJobInfo& a, const SmemJobInfo& b) { return a.per_blk_work > b.per_blk_work; });
         for (const auto& sj : smem_low_grid_jobs) {
@@ -2328,14 +2436,13 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             hybrid_stream_load[best_s] += j.work;
             const bool t_write_ab = precompute_full_ab || (use_table_pre && d_a_table_pre[j.t] != nullptr);
             const uint64_t budget = (best_s == 0) ? primary_spill_budget : aux_spill_budget;
-            uint64_t need = flock_union::compute_gpu_pack_scratch_u32s(
-                ctx->pack_progs[j.t].n_t,
-                ctx->pack_progs[j.t].num_regs,
+            uint64_t need = flock_union::choose_gpu_pack_plan_for_prog(
+                ctx->pack_progs[j.t],
                 ctx->max_smem_optin,
                 ctx->sm_count,
                 ctx->l2_bytes,
                 t_write_ab,
-                budget);
+                budget).total_scratch_u32s;
             if (need > stream_spill_u32s[best_s]) stream_spill_u32s[best_s] = need;
         }
         uint64_t total_spill_u32s = 0ull;
@@ -2374,7 +2481,439 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             }
             gpack_prof_recs.clear();
         };
+        auto sync_and_cleanup_on_err = [&]() {
+            for (int s = 0; s < TOTAL_PACK_NS; ++s) {
+                if (pack_stream_used[s]) cudaStreamSynchronize(ctx->pack_streams[s]);
+            }
+            cudaStreamSynchronize(ctx->copy_stream);
+            cudaStreamSynchronize(ctx->stream);
+            destroy_prof_events();
+        };
 
+        // 2a. Launch heaviest native direct-to-dense GPU packers FIRST across dedicated
+        //     streams so the critical path (`Fp64Ext2Mul`) and low-SM straggler (`Fp64SlotDot`)
+        //     begin at t=0ms while CPU stages remaining native & GateProgram inputs:
+        //       ctx->stream:     Fp64Ext2Mul (launched first)
+        //       pack_streams[4]: Fp64SlotDot (high-priority stream, overlaps inside Fp64Ext2Mul)
+        //       pack_streams[5]: Fp64Mul2
+        //       pack_streams[6]: Fp64PseudoMersenneMul (independent from Fp64Mul2)
+        //       pack_streams[7]: Fp64Ext2SlotDot
+        //       pack_streams[8]: BLAKE3
+        //       pack_streams[9]: KeccakF1600
+        auto resolve_ab_slots = [&](uint32_t t, uint64_t dense_word_start, F128*& a_slot, F128*& b_slot) {
+            a_slot = nullptr;
+            b_slot = nullptr;
+            if (precompute_full_ab) {
+                a_slot = d_a_pre.ptr + dense_word_start;
+                b_slot = d_b_pre.ptr + dense_word_start;
+            } else if (use_table_pre && d_a_table_pre[t] && d_b_table_pre[t]) {
+                a_slot = const_cast<F128*>(d_a_table_pre[t]);
+                b_slot = const_cast<F128*>(d_b_table_pre[t]);
+            }
+        };
+        auto begin_native_prof = [&](uint32_t t, uint8_t kind, uint64_t n_t, uint32_t used_cols,
+                                     int s_idx, cudaStream_t strm) -> GpackProfRecord* {
+            if (!gpack_profile) return nullptr;
+            GpackProfRecord r{};
+            r.t = t;
+            r.stream_idx = s_idx;
+            r.kind = kind;
+            r.n_t = (uint32_t)n_t;
+            r.gates_len = used_cols * 128u;
+            r.num_regs = 0;
+            cudaEventCreate(&r.ev_start);
+            cudaEventCreate(&r.ev_stop);
+            gpack_prof_recs.push_back(r);
+            GpackProfRecord* prec = &gpack_prof_recs.back();
+            cudaEventRecord(prec->ev_start, strm);
+            return prec;
+        };
+
+        // High-priority Stream 4: Fp64SlotDot (tiny host copy <0.1ms; grabs few SMs at t=0ms)
+        if (total_fp64_sd_rows > 0) {
+            constexpr int S_SD = 4;
+            cudaStream_t strm = ctx->pack_streams[S_SD];
+            if (int rc = ctx->fp64_sd_rows_buf.ensure(ctx->alloc, total_fp64_sd_rows)) {
+                sync_and_cleanup_on_err();
+                return fail_with(rc, "OOM allocating Fp64SlotDot row staging");
+            }
+            if (int rc = ctx->fp64_sd_chunks_buf.ensure(ctx->alloc, total_fp64_sd_chunks)) {
+                sync_and_cleanup_on_err();
+                return fail_with(rc, "OOM allocating Fp64SlotDot chunk staging");
+            }
+            for (const auto& sj : fp64_sd_jobs) {
+                const auto* desc = reinterpret_cast<const FlockFp64SlotDotInput*>(table_inputs[sj.t].data);
+                for (uint64_t r = 0; r < sj.n_t; ++r) {
+                    if (desc->rows[r].chunk >= desc->num_chunks) {
+                        sync_and_cleanup_on_err();
+                        return fail_with(FLOCK_CUDA_ERR_INVALID_ARG,
+                                         "FLOCK_PACK_FP64_SLOT_DOT_GPU chunk index out of bounds");
+                    }
+                }
+                std::memcpy(ctx->fp64_sd_rows_buf.h_pinned + sj.row_off, desc->rows,
+                            (size_t)sj.n_t * sizeof(FlockFp64SlotDotRow));
+                std::memcpy(ctx->fp64_sd_chunks_buf.h_pinned + sj.chunk_off, desc->chunks,
+                            (size_t)sj.num_chunks * sizeof(FlockFp64SlotDotChunk));
+            }
+            pack_stream_used[S_SD] = true;
+            if (cudaMemcpyAsync(ctx->fp64_sd_rows_buf.d_buf.ptr, ctx->fp64_sd_rows_buf.h_pinned,
+                                (size_t)total_fp64_sd_rows * sizeof(FlockFp64SlotDotRow),
+                                cudaMemcpyHostToDevice, strm) != cudaSuccess ||
+                cudaMemcpyAsync(ctx->fp64_sd_chunks_buf.d_buf.ptr, ctx->fp64_sd_chunks_buf.h_pinned,
+                                (size_t)total_fp64_sd_chunks * sizeof(FlockFp64SlotDotChunk),
+                                cudaMemcpyHostToDevice, strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64SlotDot inputs");
+            }
+            for (const auto& sj : fp64_sd_jobs) {
+                F128* a_slot = nullptr;
+                F128* b_slot = nullptr;
+                resolve_ab_slots(sj.t, sj.dense_word_start, a_slot, b_slot);
+                GpackProfRecord* prec = begin_native_prof(sj.t, 6u, sj.n_t, sj.used_cols, S_SD, strm);
+                cudaError_t le = launch_fp64_slot_dot_gpu_pack_dense(
+                    ctx->fp64_sd_rows_buf.d_buf.ptr + sj.row_off,
+                    ctx->fp64_sd_chunks_buf.d_buf.ptr + sj.chunk_off,
+                    sj.n_t,
+                    d_q.ptr + sj.dense_word_start,
+                    a_slot,
+                    b_slot,
+                    strm);
+                if (prec) cudaEventRecord(prec->ev_stop, strm);
+                if (le != cudaSuccess) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
+                }
+                if (precompute_full_ab) pre_full_ready[sj.t] = 1u;
+            }
+            if (cudaEventRecord(ctx->pack_done_ev[S_SD], strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaEventRecord failed on sd stream");
+            }
+        }
+
+        // Primary compute stream (`ctx->stream`): Fp64Ext2Mul (launched immediately at t~0ms)
+        if (total_fp64_ext2_mul_rows > 0) {
+            if (int rc = ctx->fp64_ext2_mul_buf.ensure(ctx->alloc, total_fp64_ext2_mul_rows)) {
+                sync_and_cleanup_on_err();
+                return fail_with(rc, "OOM allocating Fp64Ext2Mul staging");
+            }
+            for (const auto& mj : fp64_ext2_mul_jobs) {
+                std::memcpy(ctx->fp64_ext2_mul_buf.h_pinned + mj.in_off, table_inputs[mj.t].data,
+                            (size_t)mj.n_t * sizeof(FlockFp64Ext2MulInput));
+            }
+            if (cudaMemcpyAsync(ctx->fp64_ext2_mul_buf.d_buf.ptr, ctx->fp64_ext2_mul_buf.h_pinned,
+                                (size_t)total_fp64_ext2_mul_rows * sizeof(FlockFp64Ext2MulInput),
+                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64Ext2Mul inputs");
+            }
+            for (const auto& mj : fp64_ext2_mul_jobs) {
+                F128* a_slot = nullptr;
+                F128* b_slot = nullptr;
+                resolve_ab_slots(mj.t, mj.dense_word_start, a_slot, b_slot);
+                GpackProfRecord* prec = begin_native_prof(mj.t, 5u, mj.n_t, mj.used_cols, -1, ctx->stream);
+                cudaError_t le = launch_fp64_ext2_mul_gpu_pack_dense(
+                    ctx->fp64_ext2_mul_buf.d_buf.ptr + mj.in_off,
+                    mj.n_t, mj.used_cols,
+                    d_q.ptr + mj.dense_word_start, a_slot, b_slot, ctx->stream);
+                if (prec) cudaEventRecord(prec->ev_stop, ctx->stream);
+                if (le != cudaSuccess) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
+                }
+                if (precompute_full_ab) pre_full_ready[mj.t] = 1u;
+            }
+        }
+
+        // Stream 5: Fp64Mul2 (dedicated stream)
+        if (total_fp64_mul2_rows > 0) {
+            constexpr int S_MUL2 = 5;
+            cudaStream_t strm = ctx->pack_streams[S_MUL2];
+            if (int rc = ctx->fp64_mul2_buf.ensure(ctx->alloc, total_fp64_mul2_rows)) {
+                sync_and_cleanup_on_err();
+                return fail_with(rc, "OOM allocating Fp64Mul2 staging");
+            }
+            for (const auto& mj : fp64_mul2_jobs) {
+                std::memcpy(ctx->fp64_mul2_buf.h_pinned + mj.in_off, table_inputs[mj.t].data,
+                            (size_t)mj.n_t * sizeof(FlockFp64Mul2Input));
+            }
+            pack_stream_used[S_MUL2] = true;
+            if (cudaMemcpyAsync(ctx->fp64_mul2_buf.d_buf.ptr, ctx->fp64_mul2_buf.h_pinned,
+                                (size_t)total_fp64_mul2_rows * sizeof(FlockFp64Mul2Input),
+                                cudaMemcpyHostToDevice, strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64Mul2 inputs");
+            }
+            for (const auto& mj : fp64_mul2_jobs) {
+                F128* a_slot = nullptr;
+                F128* b_slot = nullptr;
+                resolve_ab_slots(mj.t, mj.dense_word_start, a_slot, b_slot);
+                GpackProfRecord* prec = begin_native_prof(mj.t, 4u, mj.n_t, mj.used_cols, S_MUL2, strm);
+                cudaError_t le = launch_fp64_mul2_gpu_pack_dense(
+                    ctx->fp64_mul2_buf.d_buf.ptr + mj.in_off,
+                    mj.n_t, mj.used_cols,
+                    d_q.ptr + mj.dense_word_start, a_slot, b_slot, strm);
+                if (prec) cudaEventRecord(prec->ev_stop, strm);
+                if (le != cudaSuccess) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
+                }
+                if (precompute_full_ab) pre_full_ready[mj.t] = 1u;
+            }
+            if (cudaEventRecord(ctx->pack_done_ev[S_MUL2], strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaEventRecord failed on fp64_mul2 stream");
+            }
+        }
+
+        // Stream 6: Fp64PseudoMersenneMul (dedicated stream, concurrent with Fp64Mul2)
+        if (total_fp64_mul_rows > 0) {
+            constexpr int S_MUL = 6;
+            cudaStream_t strm = ctx->pack_streams[S_MUL];
+            if (int rc = ctx->fp64_mul_buf.ensure(ctx->alloc, total_fp64_mul_rows)) {
+                sync_and_cleanup_on_err();
+                return fail_with(rc, "OOM allocating Fp64Mul staging");
+            }
+            for (const auto& mj : fp64_mul_jobs) {
+                std::memcpy(ctx->fp64_mul_buf.h_pinned + mj.in_off, table_inputs[mj.t].data,
+                            (size_t)mj.n_t * sizeof(FlockFp64MulInput));
+            }
+            pack_stream_used[S_MUL] = true;
+            if (cudaMemcpyAsync(ctx->fp64_mul_buf.d_buf.ptr, ctx->fp64_mul_buf.h_pinned,
+                                (size_t)total_fp64_mul_rows * sizeof(FlockFp64MulInput),
+                                cudaMemcpyHostToDevice, strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64Mul inputs");
+            }
+            for (const auto& mj : fp64_mul_jobs) {
+                F128* a_slot = nullptr;
+                F128* b_slot = nullptr;
+                resolve_ab_slots(mj.t, mj.dense_word_start, a_slot, b_slot);
+                GpackProfRecord* prec = begin_native_prof(mj.t, 3u, mj.n_t, mj.used_cols, S_MUL, strm);
+                cudaError_t le = launch_fp64_mul_gpu_pack_dense(
+                    ctx->fp64_mul_buf.d_buf.ptr + mj.in_off,
+                    mj.n_t, mj.used_cols,
+                    d_q.ptr + mj.dense_word_start, a_slot, b_slot, strm);
+                if (prec) cudaEventRecord(prec->ev_stop, strm);
+                if (le != cudaSuccess) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
+                }
+                if (precompute_full_ab) pre_full_ready[mj.t] = 1u;
+            }
+            if (cudaEventRecord(ctx->pack_done_ev[S_MUL], strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaEventRecord failed on fp64_mul stream");
+            }
+        }
+
+        // Stream 7: Fp64Ext2SlotDot
+        if (total_fp64_e2sd_rows > 0) {
+            constexpr int S_E2SD = 7;
+            cudaStream_t strm = ctx->pack_streams[S_E2SD];
+            if (int rc = ctx->fp64_e2sd_rows_buf.ensure(ctx->alloc, total_fp64_e2sd_rows)) {
+                sync_and_cleanup_on_err();
+                return fail_with(rc, "OOM allocating Fp64Ext2SlotDot row staging");
+            }
+            if (int rc = ctx->fp64_e2sd_wchunks_buf.ensure(ctx->alloc, total_fp64_e2sd_wchunks)) {
+                sync_and_cleanup_on_err();
+                return fail_with(rc, "OOM allocating Fp64Ext2SlotDot w_chunk staging");
+            }
+            if (int rc = ctx->fp64_e2sd_xchunks_buf.ensure(ctx->alloc, total_fp64_e2sd_xchunks)) {
+                sync_and_cleanup_on_err();
+                return fail_with(rc, "OOM allocating Fp64Ext2SlotDot x_chunk staging");
+            }
+            for (const auto& ej : fp64_e2sd_jobs) {
+                const auto* desc = reinterpret_cast<const FlockFp64Ext2SlotDotInput*>(table_inputs[ej.t].data);
+                for (uint64_t r = 0; r < ej.n_t; ++r) {
+                    if (desc->rows[r].w_chunk_idx >= desc->num_w_chunks ||
+                        desc->rows[r].x_chunk_idx >= desc->num_x_chunks) {
+                        sync_and_cleanup_on_err();
+                        return fail_with(FLOCK_CUDA_ERR_INVALID_ARG,
+                                         "FLOCK_PACK_FP64_EXT2_SLOT_DOT_GPU chunk index out of bounds");
+                    }
+                }
+                std::memcpy(ctx->fp64_e2sd_rows_buf.h_pinned + ej.row_off, desc->rows,
+                            (size_t)ej.n_t * sizeof(FlockFp64Ext2SlotDotRow));
+                std::memcpy(ctx->fp64_e2sd_wchunks_buf.h_pinned + ej.wchunk_off, desc->w_chunks,
+                            (size_t)ej.num_wchunks * sizeof(FlockFp64Ext2SlotDotWChunk));
+                std::memcpy(ctx->fp64_e2sd_xchunks_buf.h_pinned + ej.xchunk_off, desc->x_chunks,
+                            (size_t)ej.num_xchunks * sizeof(FlockFp64Ext2SlotDotXChunk));
+            }
+            pack_stream_used[S_E2SD] = true;
+            if (cudaMemcpyAsync(ctx->fp64_e2sd_rows_buf.d_buf.ptr, ctx->fp64_e2sd_rows_buf.h_pinned,
+                                (size_t)total_fp64_e2sd_rows * sizeof(FlockFp64Ext2SlotDotRow),
+                                cudaMemcpyHostToDevice, strm) != cudaSuccess ||
+                cudaMemcpyAsync(ctx->fp64_e2sd_wchunks_buf.d_buf.ptr, ctx->fp64_e2sd_wchunks_buf.h_pinned,
+                                (size_t)total_fp64_e2sd_wchunks * sizeof(FlockFp64Ext2SlotDotWChunk),
+                                cudaMemcpyHostToDevice, strm) != cudaSuccess ||
+                cudaMemcpyAsync(ctx->fp64_e2sd_xchunks_buf.d_buf.ptr, ctx->fp64_e2sd_xchunks_buf.h_pinned,
+                                (size_t)total_fp64_e2sd_xchunks * sizeof(FlockFp64Ext2SlotDotXChunk),
+                                cudaMemcpyHostToDevice, strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64Ext2SlotDot inputs");
+            }
+            for (const auto& ej : fp64_e2sd_jobs) {
+                F128* a_slot = nullptr;
+                F128* b_slot = nullptr;
+                resolve_ab_slots(ej.t, ej.dense_word_start, a_slot, b_slot);
+                GpackProfRecord* prec = begin_native_prof(ej.t, 7u, ej.n_t, ej.used_cols, S_E2SD, strm);
+                cudaError_t le = launch_fp64_ext2_slot_dot_gpu_pack_dense(
+                    ctx->fp64_e2sd_rows_buf.d_buf.ptr + ej.row_off,
+                    ctx->fp64_e2sd_wchunks_buf.d_buf.ptr + ej.wchunk_off,
+                    ctx->fp64_e2sd_xchunks_buf.d_buf.ptr + ej.xchunk_off,
+                    ej.n_t,
+                    d_q.ptr + ej.dense_word_start,
+                    a_slot,
+                    b_slot,
+                    strm);
+                if (prec) cudaEventRecord(prec->ev_stop, strm);
+                if (le != cudaSuccess) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
+                }
+                if (precompute_full_ab) pre_full_ready[ej.t] = 1u;
+            }
+            if (cudaEventRecord(ctx->pack_done_ev[S_E2SD], strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaEventRecord failed on e2sd stream");
+            }
+        }
+
+        // Stream 8: BLAKE3
+        if (total_b3_rows > 0) {
+            constexpr int S_B3 = 8;
+            cudaStream_t strm = ctx->pack_streams[S_B3];
+            if (ctx->pinned_b3_cap < total_b3_rows) {
+                if (ctx->h_pinned_b3) {
+                    cudaFreeHost(ctx->h_pinned_b3);
+                    ctx->h_pinned_b3 = nullptr;
+                    ctx->pinned_b3_cap = 0;
+                }
+                if (cudaHostAlloc(&ctx->h_pinned_b3,
+                                  (size_t)total_b3_rows * sizeof(FlockBlake3Input),
+                                  cudaHostAllocWriteCombined) != cudaSuccess) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_OOM, "cudaHostAlloc failed for h_pinned_b3");
+                }
+                ctx->pinned_b3_cap = total_b3_rows;
+            }
+            if (ctx->d_b3_in_cap < total_b3_rows) {
+                ctx->d_b3_in.reset();
+                ctx->d_b3_in_cap = 0;
+                if (int rc = ctx->d_b3_in.allocate(ctx->alloc, total_b3_rows)) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(rc, "GPU OOM allocating d_b3_in");
+                }
+                ctx->d_b3_in_cap = total_b3_rows;
+            }
+            for (const auto& bj : b3_jobs) {
+                const auto& ti = table_inputs[bj.t];
+                std::memcpy(ctx->h_pinned_b3 + bj.in_off,
+                            ti.data,
+                            (size_t)bj.n_t * sizeof(FlockBlake3Input));
+            }
+            pack_stream_used[S_B3] = true;
+            if (cudaMemcpyAsync(ctx->d_b3_in.ptr, ctx->h_pinned_b3,
+                                (size_t)total_b3_rows * sizeof(FlockBlake3Input),
+                                cudaMemcpyHostToDevice, strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading pinned BLAKE3 inputs");
+            }
+            for (const auto& bj : b3_jobs) {
+                F128* a_slot = nullptr;
+                F128* b_slot = nullptr;
+                resolve_ab_slots(bj.t, bj.dense_word_start, a_slot, b_slot);
+                GpackProfRecord* prec = begin_native_prof(bj.t, 1u, bj.n_t, bj.used_cols, S_B3, strm);
+                cudaError_t le = launch_blake3_gpu_pack_dense(
+                    ctx->d_b3_in.ptr + bj.in_off,
+                    bj.n_t,
+                    bj.used_cols,
+                    d_q.ptr + bj.dense_word_start,
+                    a_slot,
+                    b_slot,
+                    strm);
+                if (prec) cudaEventRecord(prec->ev_stop, strm);
+                if (le != cudaSuccess) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
+                }
+                if (precompute_full_ab) pre_full_ready[bj.t] = 1u;
+            }
+            if (cudaEventRecord(ctx->pack_done_ev[S_B3], strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaEventRecord failed on b3 stream");
+            }
+        }
+
+        // Stream 9: KeccakF1600
+        if (total_kec_rows > 0) {
+            constexpr int S_KEC = 9;
+            cudaStream_t strm = ctx->pack_streams[S_KEC];
+            if (ctx->pinned_keccak_cap < total_kec_rows) {
+                if (ctx->h_pinned_keccak) {
+                    cudaFreeHost(ctx->h_pinned_keccak);
+                    ctx->h_pinned_keccak = nullptr;
+                    ctx->pinned_keccak_cap = 0;
+                }
+                if (cudaHostAlloc(&ctx->h_pinned_keccak,
+                                  (size_t)total_kec_rows * sizeof(FlockKeccakInput),
+                                  cudaHostAllocWriteCombined) != cudaSuccess) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_OOM, "cudaHostAlloc failed for h_pinned_keccak");
+                }
+                ctx->pinned_keccak_cap = total_kec_rows;
+            }
+            if (ctx->d_keccak_in_cap < total_kec_rows) {
+                ctx->d_keccak_in.reset();
+                ctx->d_keccak_in_cap = 0;
+                if (int rc = ctx->d_keccak_in.allocate(ctx->alloc, total_kec_rows)) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(rc, "GPU OOM allocating d_keccak_in");
+                }
+                ctx->d_keccak_in_cap = total_kec_rows;
+            }
+            for (const auto& kj : kec_jobs) {
+                const auto& ti = table_inputs[kj.t];
+                std::memcpy(ctx->h_pinned_keccak + kj.in_off,
+                            ti.data,
+                            (size_t)kj.n_t * sizeof(FlockKeccakInput));
+            }
+            pack_stream_used[S_KEC] = true;
+            if (cudaMemcpyAsync(ctx->d_keccak_in.ptr, ctx->h_pinned_keccak,
+                                (size_t)total_kec_rows * sizeof(FlockKeccakInput),
+                                cudaMemcpyHostToDevice, strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading pinned Keccak inputs");
+            }
+            for (const auto& kj : kec_jobs) {
+                F128* a_slot = nullptr;
+                F128* b_slot = nullptr;
+                resolve_ab_slots(kj.t, kj.dense_word_start, a_slot, b_slot);
+                GpackProfRecord* prec = begin_native_prof(kj.t, 2u, kj.n_t, kj.used_cols, S_KEC, strm);
+                cudaError_t le = launch_keccak_gpu_pack_dense(
+                    ctx->d_keccak_in.ptr + kj.in_off,
+                    kj.n_t,
+                    kj.used_cols,
+                    d_q.ptr + kj.dense_word_start,
+                    a_slot,
+                    b_slot,
+                    strm);
+                if (prec) cudaEventRecord(prec->ev_stop, strm);
+                if (le != cudaSuccess) {
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
+                }
+                if (precompute_full_ab) pre_full_ready[kj.t] = 1u;
+            }
+            if (cudaEventRecord(ctx->pack_done_ev[S_KEC], strm) != cudaSuccess) {
+                sync_and_cleanup_on_err();
+                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaEventRecord failed on keccak stream");
+            }
+        }
+
+        // 2b. Stage and launch GateProgram streams (`pack_streams[0..NS-1]`) overlapped
+        //     with all active native packers.
         std::vector<const void*> gpu_pinned_src(num_tables, nullptr);
         if (total_in_u32s > 0) {
             const size_t need_bytes = (size_t)total_in_u32s * sizeof(uint32_t);
@@ -2401,6 +2940,7 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                         ctx->pinned_pack_bytes = 0;
                     }
                     if (cudaHostAlloc(&ctx->h_pinned_pack, need_bytes, cudaHostAllocDefault) != cudaSuccess) {
+                        sync_and_cleanup_on_err();
                         return fail_with(FLOCK_CUDA_ERR_OOM, "cudaHostAlloc failed for h_pinned_pack");
                     }
                     ctx->pinned_pack_bytes = need_bytes;
@@ -2413,34 +2953,29 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                 }
             }
             if (int rc = d_pack_in_all.allocate(ctx->alloc, total_in_u32s)) {
+                sync_and_cleanup_on_err();
                 return fail_with(rc, "GPU OOM allocating d_pack_in_all");
             }
         }
         if (total_spill_u32s > 0) {
             if (int rc = d_reg_spill_all.allocate(ctx->alloc, total_spill_u32s)) {
+                sync_and_cleanup_on_err();
                 return fail_with(rc, "GPU OOM allocating d_reg_spill_all");
             }
         }
 
-        // Helper to upload inputs & launch a single GateProgram job on `pack_streams[s]`.
         auto launch_gate_job = [&](int s, uint32_t t, uint32_t* spill_ptr, uint64_t spill_u32s) -> int32_t {
             const auto& prog = ctx->pack_progs[t];
             const auto& ti = table_inputs[t];
             uint32_t* d_in_t = d_pack_in_all.ptr + gpu_in_off[t];
             if (cudaMemcpyAsync(d_in_t, gpu_pinned_src[t], (size_t)ti.len * sizeof(uint32_t),
                                 cudaMemcpyHostToDevice, ctx->pack_streams[s]) != cudaSuccess) {
-                destroy_prof_events();
+                sync_and_cleanup_on_err();
                 return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading table pack inputs");
             }
             F128* a_slot = nullptr;
             F128* b_slot = nullptr;
-            if (precompute_full_ab) {
-                a_slot = d_a_pre.ptr + prog.dense_word_start;
-                b_slot = d_b_pre.ptr + prog.dense_word_start;
-            } else if (use_table_pre && d_a_table_pre[t] && d_b_table_pre[t]) {
-                a_slot = const_cast<F128*>(d_a_table_pre[t]);
-                b_slot = const_cast<F128*>(d_b_table_pre[t]);
-            }
+            resolve_ab_slots(t, prog.dense_word_start, a_slot, b_slot);
             GpackProfRecord* prec = nullptr;
             if (gpack_profile) {
                 const uint64_t avail_b = (spill_u32s > 0)
@@ -2452,9 +2987,9 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                 r.kind = 0u;
                 r.n_t = prog.n_t;
                 r.gates_len = prog.gates_len;
-                r.num_regs = prog.num_regs;
-                r.plan = flock_union::choose_gpu_pack_plan(
-                    prog.n_t, prog.num_regs, ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes,
+                r.num_regs = (prog.num_subblocks > 0u) ? prog.max_sb_regs : prog.num_regs;
+                r.plan = flock_union::choose_gpu_pack_plan_for_prog(
+                    prog, ctx->max_smem_optin, ctx->sm_count, ctx->l2_bytes,
                     (a_slot != nullptr && b_slot != nullptr), avail_b);
                 cudaEventCreate(&r.ev_start);
                 cudaEventCreate(&r.ev_stop);
@@ -2478,7 +3013,7 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                 cudaEventRecord(prec->ev_stop, ctx->pack_streams[s]);
             }
             if (le != cudaSuccess) {
-                destroy_prof_events();
+                sync_and_cleanup_on_err();
                 return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
             }
             if (precompute_full_ab) {
@@ -2487,426 +3022,13 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             return FLOCK_CUDA_OK;
         };
 
-        // 2a. Launch dedicated 0-SMEM direct-to-dense GPU kernels (KeccakF1600Gpu first so its
-        //     tiny 0.2ms grid never sits behind Blake3Gpu/SMEM waves, then Blake3Gpu) on ctx->stream.
-        if (total_kec_rows > 0) {
-            if (ctx->pinned_keccak_cap < total_kec_rows) {
-                if (ctx->h_pinned_keccak) {
-                    cudaFreeHost(ctx->h_pinned_keccak);
-                    ctx->h_pinned_keccak = nullptr;
-                    ctx->pinned_keccak_cap = 0;
-                }
-                if (cudaHostAlloc(&ctx->h_pinned_keccak,
-                                  (size_t)total_kec_rows * sizeof(FlockKeccakInput),
-                                  cudaHostAllocWriteCombined) != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_OOM, "cudaHostAlloc failed for h_pinned_keccak");
-                }
-                ctx->pinned_keccak_cap = total_kec_rows;
-            }
-            if (ctx->d_keccak_in_cap < total_kec_rows) {
-                ctx->d_keccak_in.reset();
-                ctx->d_keccak_in_cap = 0;
-                if (int rc = ctx->d_keccak_in.allocate(ctx->alloc, total_kec_rows)) {
-                    destroy_prof_events();
-                    return fail_with(rc, "GPU OOM allocating d_keccak_in");
-                }
-                ctx->d_keccak_in_cap = total_kec_rows;
-            }
-            for (const auto& kj : kec_jobs) {
-                const auto& ti = table_inputs[kj.t];
-                std::memcpy(ctx->h_pinned_keccak + kj.in_off,
-                            ti.data,
-                            (size_t)kj.n_t * sizeof(FlockKeccakInput));
-            }
-            if (cudaMemcpyAsync(ctx->d_keccak_in.ptr, ctx->h_pinned_keccak,
-                                (size_t)total_kec_rows * sizeof(FlockKeccakInput),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-                destroy_prof_events();
-                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading pinned Keccak inputs");
-            }
-            for (const auto& kj : kec_jobs) {
-                F128* a_slot = nullptr;
-                F128* b_slot = nullptr;
-                if (precompute_full_ab) {
-                    a_slot = d_a_pre.ptr + kj.dense_word_start;
-                    b_slot = d_b_pre.ptr + kj.dense_word_start;
-                } else if (use_table_pre && d_a_table_pre[kj.t] && d_b_table_pre[kj.t]) {
-                    a_slot = const_cast<F128*>(d_a_table_pre[kj.t]);
-                    b_slot = const_cast<F128*>(d_b_table_pre[kj.t]);
-                }
-                GpackProfRecord* prec = nullptr;
-                if (gpack_profile) {
-                    GpackProfRecord r{};
-                    r.t = kj.t;
-                    r.stream_idx = -1;
-                    r.kind = 2u;
-                    r.n_t = (uint32_t)kj.n_t;
-                    r.gates_len = kj.used_cols * 128u;
-                    r.num_regs = 0;
-                    cudaEventCreate(&r.ev_start);
-                    cudaEventCreate(&r.ev_stop);
-                    gpack_prof_recs.push_back(r);
-                    prec = &gpack_prof_recs.back();
-                    cudaEventRecord(prec->ev_start, ctx->stream);
-                }
-                cudaError_t le = launch_keccak_gpu_pack_dense(
-                    ctx->d_keccak_in.ptr + kj.in_off,
-                    kj.n_t,
-                    kj.used_cols,
-                    d_q.ptr + kj.dense_word_start,
-                    a_slot,
-                    b_slot,
-                    ctx->stream);
-                if (prec) {
-                    cudaEventRecord(prec->ev_stop, ctx->stream);
-                }
-                if (le != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
-                }
-                if (precompute_full_ab) {
-                    pre_full_ready[kj.t] = 1u;
-                }
-            }
-        }
-
-        if (total_b3_rows > 0) {
-            if (ctx->pinned_b3_cap < total_b3_rows) {
-                if (ctx->h_pinned_b3) {
-                    cudaFreeHost(ctx->h_pinned_b3);
-                    ctx->h_pinned_b3 = nullptr;
-                    ctx->pinned_b3_cap = 0;
-                }
-                if (cudaHostAlloc(&ctx->h_pinned_b3,
-                                  (size_t)total_b3_rows * sizeof(FlockBlake3Input),
-                                  cudaHostAllocWriteCombined) != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_OOM, "cudaHostAlloc failed for h_pinned_b3");
-                }
-                ctx->pinned_b3_cap = total_b3_rows;
-            }
-            if (ctx->d_b3_in_cap < total_b3_rows) {
-                ctx->d_b3_in.reset();
-                ctx->d_b3_in_cap = 0;
-                if (int rc = ctx->d_b3_in.allocate(ctx->alloc, total_b3_rows)) {
-                    destroy_prof_events();
-                    return fail_with(rc, "GPU OOM allocating d_b3_in");
-                }
-                ctx->d_b3_in_cap = total_b3_rows;
-            }
-            for (const auto& bj : b3_jobs) {
-                const auto& ti = table_inputs[bj.t];
-                std::memcpy(ctx->h_pinned_b3 + bj.in_off,
-                            ti.data,
-                            (size_t)bj.n_t * sizeof(FlockBlake3Input));
-            }
-            if (cudaMemcpyAsync(ctx->d_b3_in.ptr, ctx->h_pinned_b3,
-                                (size_t)total_b3_rows * sizeof(FlockBlake3Input),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-                destroy_prof_events();
-                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading pinned BLAKE3 inputs");
-            }
-            for (const auto& bj : b3_jobs) {
-                F128* a_slot = nullptr;
-                F128* b_slot = nullptr;
-                if (precompute_full_ab) {
-                    a_slot = d_a_pre.ptr + bj.dense_word_start;
-                    b_slot = d_b_pre.ptr + bj.dense_word_start;
-                } else if (use_table_pre && d_a_table_pre[bj.t] && d_b_table_pre[bj.t]) {
-                    a_slot = const_cast<F128*>(d_a_table_pre[bj.t]);
-                    b_slot = const_cast<F128*>(d_b_table_pre[bj.t]);
-                }
-                GpackProfRecord* prec = nullptr;
-                if (gpack_profile) {
-                    GpackProfRecord r{};
-                    r.t = bj.t;
-                    r.stream_idx = -1;
-                    r.kind = 1u;
-                    r.n_t = (uint32_t)bj.n_t;
-                    r.gates_len = bj.used_cols * 128u;
-                    r.num_regs = 0;
-                    cudaEventCreate(&r.ev_start);
-                    cudaEventCreate(&r.ev_stop);
-                    gpack_prof_recs.push_back(r);
-                    prec = &gpack_prof_recs.back();
-                    cudaEventRecord(prec->ev_start, ctx->stream);
-                }
-                cudaError_t le = launch_blake3_gpu_pack_dense(
-                    ctx->d_b3_in.ptr + bj.in_off,
-                    bj.n_t,
-                    bj.used_cols,
-                    d_q.ptr + bj.dense_word_start,
-                    a_slot,
-                    b_slot,
-                    ctx->stream);
-                if (prec) {
-                    cudaEventRecord(prec->ev_stop, ctx->stream);
-                }
-                if (le != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
-                }
-                if (precompute_full_ab) {
-                    pre_full_ready[bj.t] = 1u;
-                }
-            }
-        }
-
-        // 2a-fp64. Launch native 0-SMEM Fp64 direct-to-dense GPU packers on ctx->stream.
-        auto resolve_ab_slots = [&](uint32_t t, uint64_t dense_word_start, F128*& a_slot, F128*& b_slot) {
-            a_slot = nullptr;
-            b_slot = nullptr;
-            if (precompute_full_ab) {
-                a_slot = d_a_pre.ptr + dense_word_start;
-                b_slot = d_b_pre.ptr + dense_word_start;
-            } else if (use_table_pre && d_a_table_pre[t] && d_b_table_pre[t]) {
-                a_slot = const_cast<F128*>(d_a_table_pre[t]);
-                b_slot = const_cast<F128*>(d_b_table_pre[t]);
-            }
-        };
-        auto begin_native_prof = [&](uint32_t t, uint8_t kind, uint64_t n_t, uint32_t used_cols) -> GpackProfRecord* {
-            if (!gpack_profile) return nullptr;
-            GpackProfRecord r{};
-            r.t = t;
-            r.stream_idx = -1;
-            r.kind = kind;
-            r.n_t = (uint32_t)n_t;
-            r.gates_len = used_cols * 128u;
-            r.num_regs = 0;
-            cudaEventCreate(&r.ev_start);
-            cudaEventCreate(&r.ev_stop);
-            gpack_prof_recs.push_back(r);
-            GpackProfRecord* prec = &gpack_prof_recs.back();
-            cudaEventRecord(prec->ev_start, ctx->stream);
-            return prec;
-        };
-
-        if (total_fp64_e2sd_rows > 0) {
-            if (int rc = ctx->fp64_e2sd_rows_buf.ensure(ctx->alloc, total_fp64_e2sd_rows)) {
-                destroy_prof_events();
-                return fail_with(rc, "OOM allocating Fp64Ext2SlotDot row staging");
-            }
-            if (int rc = ctx->fp64_e2sd_wchunks_buf.ensure(ctx->alloc, total_fp64_e2sd_wchunks)) {
-                destroy_prof_events();
-                return fail_with(rc, "OOM allocating Fp64Ext2SlotDot w_chunk staging");
-            }
-            if (int rc = ctx->fp64_e2sd_xchunks_buf.ensure(ctx->alloc, total_fp64_e2sd_xchunks)) {
-                destroy_prof_events();
-                return fail_with(rc, "OOM allocating Fp64Ext2SlotDot x_chunk staging");
-            }
-            for (const auto& ej : fp64_e2sd_jobs) {
-                const auto* desc = reinterpret_cast<const FlockFp64Ext2SlotDotInput*>(table_inputs[ej.t].data);
-                for (uint64_t r = 0; r < ej.n_t; ++r) {
-                    if (desc->rows[r].w_chunk_idx >= desc->num_w_chunks ||
-                        desc->rows[r].x_chunk_idx >= desc->num_x_chunks) {
-                        destroy_prof_events();
-                        return fail_with(FLOCK_CUDA_ERR_INVALID_ARG,
-                                         "FLOCK_PACK_FP64_EXT2_SLOT_DOT_GPU chunk index out of bounds");
-                    }
-                }
-                std::memcpy(ctx->fp64_e2sd_rows_buf.h_pinned + ej.row_off, desc->rows,
-                            (size_t)ej.n_t * sizeof(FlockFp64Ext2SlotDotRow));
-                std::memcpy(ctx->fp64_e2sd_wchunks_buf.h_pinned + ej.wchunk_off, desc->w_chunks,
-                            (size_t)ej.num_wchunks * sizeof(FlockFp64Ext2SlotDotWChunk));
-                std::memcpy(ctx->fp64_e2sd_xchunks_buf.h_pinned + ej.xchunk_off, desc->x_chunks,
-                            (size_t)ej.num_xchunks * sizeof(FlockFp64Ext2SlotDotXChunk));
-            }
-            if (cudaMemcpyAsync(ctx->fp64_e2sd_rows_buf.d_buf.ptr, ctx->fp64_e2sd_rows_buf.h_pinned,
-                                (size_t)total_fp64_e2sd_rows * sizeof(FlockFp64Ext2SlotDotRow),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-                cudaMemcpyAsync(ctx->fp64_e2sd_wchunks_buf.d_buf.ptr, ctx->fp64_e2sd_wchunks_buf.h_pinned,
-                                (size_t)total_fp64_e2sd_wchunks * sizeof(FlockFp64Ext2SlotDotWChunk),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-                cudaMemcpyAsync(ctx->fp64_e2sd_xchunks_buf.d_buf.ptr, ctx->fp64_e2sd_xchunks_buf.h_pinned,
-                                (size_t)total_fp64_e2sd_xchunks * sizeof(FlockFp64Ext2SlotDotXChunk),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-                destroy_prof_events();
-                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64Ext2SlotDot inputs");
-            }
-            for (const auto& ej : fp64_e2sd_jobs) {
-                F128* a_slot = nullptr;
-                F128* b_slot = nullptr;
-                resolve_ab_slots(ej.t, ej.dense_word_start, a_slot, b_slot);
-                GpackProfRecord* prec = begin_native_prof(ej.t, 7u, ej.n_t, ej.used_cols);
-                cudaError_t le = launch_fp64_ext2_slot_dot_gpu_pack_dense(
-                    ctx->fp64_e2sd_rows_buf.d_buf.ptr + ej.row_off,
-                    ctx->fp64_e2sd_wchunks_buf.d_buf.ptr + ej.wchunk_off,
-                    ctx->fp64_e2sd_xchunks_buf.d_buf.ptr + ej.xchunk_off,
-                    ej.n_t,
-                    d_q.ptr + ej.dense_word_start,
-                    a_slot,
-                    b_slot,
-                    ctx->stream);
-                if (prec) cudaEventRecord(prec->ev_stop, ctx->stream);
-                if (le != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
-                }
-                if (precompute_full_ab) pre_full_ready[ej.t] = 1u;
-            }
-        }
-
-        if (total_fp64_sd_rows > 0) {
-            if (int rc = ctx->fp64_sd_rows_buf.ensure(ctx->alloc, total_fp64_sd_rows)) {
-                destroy_prof_events();
-                return fail_with(rc, "OOM allocating Fp64SlotDot row staging");
-            }
-            if (int rc = ctx->fp64_sd_chunks_buf.ensure(ctx->alloc, total_fp64_sd_chunks)) {
-                destroy_prof_events();
-                return fail_with(rc, "OOM allocating Fp64SlotDot chunk staging");
-            }
-            for (const auto& sj : fp64_sd_jobs) {
-                const auto* desc = reinterpret_cast<const FlockFp64SlotDotInput*>(table_inputs[sj.t].data);
-                for (uint64_t r = 0; r < sj.n_t; ++r) {
-                    if (desc->rows[r].chunk >= desc->num_chunks) {
-                        destroy_prof_events();
-                        return fail_with(FLOCK_CUDA_ERR_INVALID_ARG,
-                                         "FLOCK_PACK_FP64_SLOT_DOT_GPU chunk index out of bounds");
-                    }
-                }
-                std::memcpy(ctx->fp64_sd_rows_buf.h_pinned + sj.row_off, desc->rows,
-                            (size_t)sj.n_t * sizeof(FlockFp64SlotDotRow));
-                std::memcpy(ctx->fp64_sd_chunks_buf.h_pinned + sj.chunk_off, desc->chunks,
-                            (size_t)sj.num_chunks * sizeof(FlockFp64SlotDotChunk));
-            }
-            if (cudaMemcpyAsync(ctx->fp64_sd_rows_buf.d_buf.ptr, ctx->fp64_sd_rows_buf.h_pinned,
-                                (size_t)total_fp64_sd_rows * sizeof(FlockFp64SlotDotRow),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-                cudaMemcpyAsync(ctx->fp64_sd_chunks_buf.d_buf.ptr, ctx->fp64_sd_chunks_buf.h_pinned,
-                                (size_t)total_fp64_sd_chunks * sizeof(FlockFp64SlotDotChunk),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-                destroy_prof_events();
-                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64SlotDot inputs");
-            }
-            for (const auto& sj : fp64_sd_jobs) {
-                F128* a_slot = nullptr;
-                F128* b_slot = nullptr;
-                resolve_ab_slots(sj.t, sj.dense_word_start, a_slot, b_slot);
-                GpackProfRecord* prec = begin_native_prof(sj.t, 6u, sj.n_t, sj.used_cols);
-                cudaError_t le = launch_fp64_slot_dot_gpu_pack_dense(
-                    ctx->fp64_sd_rows_buf.d_buf.ptr + sj.row_off,
-                    ctx->fp64_sd_chunks_buf.d_buf.ptr + sj.chunk_off,
-                    sj.n_t,
-                    d_q.ptr + sj.dense_word_start,
-                    a_slot,
-                    b_slot,
-                    ctx->stream);
-                if (prec) cudaEventRecord(prec->ev_stop, ctx->stream);
-                if (le != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
-                }
-                if (precompute_full_ab) pre_full_ready[sj.t] = 1u;
-            }
-        }
-
-        if (total_fp64_ext2_mul_rows > 0) {
-            if (int rc = ctx->fp64_ext2_mul_buf.ensure(ctx->alloc, total_fp64_ext2_mul_rows)) {
-                destroy_prof_events();
-                return fail_with(rc, "OOM allocating Fp64Ext2Mul staging");
-            }
-            for (const auto& mj : fp64_ext2_mul_jobs) {
-                std::memcpy(ctx->fp64_ext2_mul_buf.h_pinned + mj.in_off, table_inputs[mj.t].data,
-                            (size_t)mj.n_t * sizeof(FlockFp64Ext2MulInput));
-            }
-            if (cudaMemcpyAsync(ctx->fp64_ext2_mul_buf.d_buf.ptr, ctx->fp64_ext2_mul_buf.h_pinned,
-                                (size_t)total_fp64_ext2_mul_rows * sizeof(FlockFp64Ext2MulInput),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-                destroy_prof_events();
-                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64Ext2Mul inputs");
-            }
-            for (const auto& mj : fp64_ext2_mul_jobs) {
-                F128* a_slot = nullptr;
-                F128* b_slot = nullptr;
-                resolve_ab_slots(mj.t, mj.dense_word_start, a_slot, b_slot);
-                GpackProfRecord* prec = begin_native_prof(mj.t, 5u, mj.n_t, mj.used_cols);
-                cudaError_t le = launch_fp64_ext2_mul_gpu_pack_dense(
-                    ctx->fp64_ext2_mul_buf.d_buf.ptr + mj.in_off,
-                    mj.n_t, mj.used_cols,
-                    d_q.ptr + mj.dense_word_start, a_slot, b_slot, ctx->stream);
-                if (prec) cudaEventRecord(prec->ev_stop, ctx->stream);
-                if (le != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
-                }
-                if (precompute_full_ab) pre_full_ready[mj.t] = 1u;
-            }
-        }
-
-        if (total_fp64_mul2_rows > 0) {
-            if (int rc = ctx->fp64_mul2_buf.ensure(ctx->alloc, total_fp64_mul2_rows)) {
-                destroy_prof_events();
-                return fail_with(rc, "OOM allocating Fp64Mul2 staging");
-            }
-            for (const auto& mj : fp64_mul2_jobs) {
-                std::memcpy(ctx->fp64_mul2_buf.h_pinned + mj.in_off, table_inputs[mj.t].data,
-                            (size_t)mj.n_t * sizeof(FlockFp64Mul2Input));
-            }
-            if (cudaMemcpyAsync(ctx->fp64_mul2_buf.d_buf.ptr, ctx->fp64_mul2_buf.h_pinned,
-                                (size_t)total_fp64_mul2_rows * sizeof(FlockFp64Mul2Input),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-                destroy_prof_events();
-                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64Mul2 inputs");
-            }
-            for (const auto& mj : fp64_mul2_jobs) {
-                F128* a_slot = nullptr;
-                F128* b_slot = nullptr;
-                resolve_ab_slots(mj.t, mj.dense_word_start, a_slot, b_slot);
-                GpackProfRecord* prec = begin_native_prof(mj.t, 4u, mj.n_t, mj.used_cols);
-                cudaError_t le = launch_fp64_mul2_gpu_pack_dense(
-                    ctx->fp64_mul2_buf.d_buf.ptr + mj.in_off,
-                    mj.n_t, mj.used_cols,
-                    d_q.ptr + mj.dense_word_start, a_slot, b_slot, ctx->stream);
-                if (prec) cudaEventRecord(prec->ev_stop, ctx->stream);
-                if (le != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
-                }
-                if (precompute_full_ab) pre_full_ready[mj.t] = 1u;
-            }
-        }
-
-        if (total_fp64_mul_rows > 0) {
-            if (int rc = ctx->fp64_mul_buf.ensure(ctx->alloc, total_fp64_mul_rows)) {
-                destroy_prof_events();
-                return fail_with(rc, "OOM allocating Fp64Mul staging");
-            }
-            for (const auto& mj : fp64_mul_jobs) {
-                std::memcpy(ctx->fp64_mul_buf.h_pinned + mj.in_off, table_inputs[mj.t].data,
-                            (size_t)mj.n_t * sizeof(FlockFp64MulInput));
-            }
-            if (cudaMemcpyAsync(ctx->fp64_mul_buf.d_buf.ptr, ctx->fp64_mul_buf.h_pinned,
-                                (size_t)total_fp64_mul_rows * sizeof(FlockFp64MulInput),
-                                cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess) {
-                destroy_prof_events();
-                return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading Fp64Mul inputs");
-            }
-            for (const auto& mj : fp64_mul_jobs) {
-                F128* a_slot = nullptr;
-                F128* b_slot = nullptr;
-                resolve_ab_slots(mj.t, mj.dense_word_start, a_slot, b_slot);
-                GpackProfRecord* prec = begin_native_prof(mj.t, 3u, mj.n_t, mj.used_cols);
-                cudaError_t le = launch_fp64_mul_gpu_pack_dense(
-                    ctx->fp64_mul_buf.d_buf.ptr + mj.in_off,
-                    mj.n_t, mj.used_cols,
-                    d_q.ptr + mj.dense_word_start, a_slot, b_slot, ctx->stream);
-                if (prec) cudaEventRecord(prec->ev_stop, ctx->stream);
-                if (le != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_CUDA, cudaGetErrorString(le));
-                }
-                if (precompute_full_ab) pre_full_ready[mj.t] = 1u;
-            }
-        }
-
-        // 2b. Concurrent launch: run U8Hybrid (stream 0) side-by-side with 100%-SMEM streams 1..NS-1.
         for (int s = 0; s < NS; ++s) {
             if (!hybrid_stream_jobs[s].empty()) {
                 uint32_t* spill_ptr = (stream_spill_u32s[s] > 0)
                     ? (d_reg_spill_all.ptr + stream_spill_off[s])
                     : nullptr;
                 for (uint32_t t : hybrid_stream_jobs[s]) {
+                    pack_stream_used[s] = true;
                     if (int rc = launch_gate_job(s, t, spill_ptr, stream_spill_u32s[s])) {
                         return rc;
                     }
@@ -2914,27 +3036,29 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             }
             if (!smem_stream_jobs[s].empty()) {
                 for (uint32_t t : smem_stream_jobs[s]) {
+                    pack_stream_used[s] = true;
                     if (int rc = launch_gate_job(s, t, nullptr, 0ull)) {
                         return rc;
                     }
                 }
             }
-            if (!smem_stream_jobs[s].empty() || !hybrid_stream_jobs[s].empty()) {
+            if (pack_stream_used[s]) {
                 if (cudaEventRecord(ctx->pack_done_ev[s], ctx->pack_streams[s]) != cudaSuccess) {
-                    destroy_prof_events();
-                    return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaEventRecord failed on pack_stream");
+                    sync_and_cleanup_on_err();
+                    return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaEventRecord failed on gate pack_stream");
                 }
             }
         }
 
         // 3. Upload HOST_WORDS tables (z, and precomputed a, b) on copy_stream overlapped with GPU pack.
-        bool any_host_upload = false;
+        bool any_host_upload = copy_stream_used;
         for (uint32_t t = 0; t < num_tables; ++t) {
             const auto& ti = table_inputs[t];
             if (ti.mode != FLOCK_PACK_HOST_WORDS || ti.len == 0) continue;
             any_host_upload = true;
             if (cudaMemcpyAsync(d_q.ptr + ti.dense_word_start, ti.data, (size_t)ti.len * sizeof(F128),
                                 cudaMemcpyHostToDevice, ctx->copy_stream) != cudaSuccess) {
+                sync_and_cleanup_on_err();
                 return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading host table z words");
             }
             if (ti.a_data && ti.b_data) {
@@ -2943,6 +3067,7 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                                         cudaMemcpyHostToDevice, ctx->copy_stream) != cudaSuccess ||
                         cudaMemcpyAsync(d_b_pre.ptr + ti.dense_word_start, ti.b_data, (size_t)ti.len * sizeof(F128),
                                         cudaMemcpyHostToDevice, ctx->copy_stream) != cudaSuccess) {
+                        sync_and_cleanup_on_err();
                         return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading host table a/b words");
                     }
                     pre_full_ready[t] = 1u;
@@ -2951,6 +3076,7 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                                         cudaMemcpyHostToDevice, ctx->copy_stream) != cudaSuccess ||
                         cudaMemcpyAsync(const_cast<F128*>(d_b_table_pre[t]), ti.b_data, (size_t)ti.len * sizeof(F128),
                                         cudaMemcpyHostToDevice, ctx->copy_stream) != cudaSuccess) {
+                        sync_and_cleanup_on_err();
                         return fail_with(FLOCK_CUDA_ERR_CUDA, "cudaMemcpyAsync failed uploading compact host a/b words");
                     }
                 }
@@ -2959,13 +3085,14 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
         if (any_host_upload) {
             if (cudaEventRecord(ctx->upload_done, ctx->copy_stream) != cudaSuccess ||
                 cudaStreamWaitEvent(ctx->stream, ctx->upload_done, 0) != cudaSuccess) {
+                sync_and_cleanup_on_err();
                 return fail_with(FLOCK_CUDA_ERR_CUDA, "failed to sync host table uploads into compute stream");
             }
         }
-        for (int s = 0; s < NS; ++s) {
-            if (smem_stream_jobs[s].empty() && hybrid_stream_jobs[s].empty()) continue;
+        for (int s = 0; s < TOTAL_PACK_NS; ++s) {
+            if (!pack_stream_used[s]) continue;
             if (cudaStreamWaitEvent(ctx->stream, ctx->pack_done_ev[s], 0) != cudaSuccess) {
-                destroy_prof_events();
+                sync_and_cleanup_on_err();
                 return fail_with(FLOCK_CUDA_ERR_CUDA, "failed to sync pack_stream into compute stream");
             }
         }
@@ -2975,7 +3102,7 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
             total_fp64_mul_rows > 0 || total_fp64_mul2_rows > 0 || total_fp64_ext2_mul_rows > 0 ||
             total_fp64_sd_rows > 0 || total_fp64_e2sd_rows > 0 || any_host_upload) {
             if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
-                destroy_prof_events();
+                sync_and_cleanup_on_err();
                 return fail_with(FLOCK_CUDA_ERR_CUDA, "CUDA sync failed after multi-stream GPU pack");
             }
         }
@@ -2991,32 +3118,33 @@ int32_t flock_cuda_prove_union_circuit_gpu_pack(
                 }
                 sum_ms += (double)ms;
                 if (rec.kind == 1u) {
-                    std::fprintf(stderr, "  t=%02u s=b3 mode=Blake3Gpu        n_t=%7u kernel_ms=%7.2f\n",
-                                 rec.t, rec.n_t, (double)ms);
+                    std::fprintf(stderr, "  t=%02u s=%2d mode=Blake3Gpu        n_t=%7u kernel_ms=%7.2f\n",
+                                 rec.t, rec.stream_idx, rec.n_t, (double)ms);
                 } else if (rec.kind == 2u) {
-                    std::fprintf(stderr, "  t=%02u s=kc mode=KeccakGpu        n_t=%7u kernel_ms=%7.2f\n",
-                                 rec.t, rec.n_t, (double)ms);
+                    std::fprintf(stderr, "  t=%02u s=%2d mode=KeccakGpu        n_t=%7u kernel_ms=%7.2f\n",
+                                 rec.t, rec.stream_idx, rec.n_t, (double)ms);
                 } else if (rec.kind == 3u) {
-                    std::fprintf(stderr, "  t=%02u s=fm mode=Fp64MulGpu       n_t=%7u kernel_ms=%7.2f\n",
-                                 rec.t, rec.n_t, (double)ms);
+                    std::fprintf(stderr, "  t=%02u s=%2d mode=Fp64MulGpu       n_t=%7u kernel_ms=%7.2f\n",
+                                 rec.t, rec.stream_idx, rec.n_t, (double)ms);
                 } else if (rec.kind == 4u) {
-                    std::fprintf(stderr, "  t=%02u s=f2 mode=Fp64Mul2Gpu      n_t=%7u kernel_ms=%7.2f\n",
-                                 rec.t, rec.n_t, (double)ms);
+                    std::fprintf(stderr, "  t=%02u s=%2d mode=Fp64Mul2Gpu      n_t=%7u kernel_ms=%7.2f\n",
+                                 rec.t, rec.stream_idx, rec.n_t, (double)ms);
                 } else if (rec.kind == 5u) {
-                    std::fprintf(stderr, "  t=%02u s=fe mode=Fp64Ext2MulGpu   n_t=%7u kernel_ms=%7.2f\n",
-                                 rec.t, rec.n_t, (double)ms);
+                    std::fprintf(stderr, "  t=%02u s=%2d mode=Fp64Ext2MulGpu   n_t=%7u kernel_ms=%7.2f\n",
+                                 rec.t, rec.stream_idx, rec.n_t, (double)ms);
                 } else if (rec.kind == 6u) {
-                    std::fprintf(stderr, "  t=%02u s=sd mode=Fp64SlotDotGpu   n_t=%7u kernel_ms=%7.2f\n",
-                                 rec.t, rec.n_t, (double)ms);
+                    std::fprintf(stderr, "  t=%02u s=%2d mode=Fp64SlotDotGpu   n_t=%7u kernel_ms=%7.2f\n",
+                                 rec.t, rec.stream_idx, rec.n_t, (double)ms);
                 } else if (rec.kind == 7u) {
-                    std::fprintf(stderr, "  t=%02u s=e2 mode=Fp64Ext2SlotDot  n_t=%7u kernel_ms=%7.2f\n",
-                                 rec.t, rec.n_t, (double)ms);
+                    std::fprintf(stderr, "  t=%02u s=%2d mode=Fp64Ext2SlotDot  n_t=%7u kernel_ms=%7.2f\n",
+                                 rec.t, rec.stream_idx, rec.n_t, (double)ms);
                 } else {
                     const double spill_mib =
                         (double)rec.plan.total_scratch_u32s * 4.0 / (1024.0 * 1024.0);
                     std::fprintf(stderr,
-                                 "  t=%02u s=%d  mode=%-9s n_t=%7u gates=%6u regs=%5u smem_r=%5u cold_r=%5u grid=%4u/%-4u spill=%6.1fMiB kernel_ms=%7.2f\n",
+                                 "  t=%02u s=%2d mode=%-9s sb=%3u bps=%u n_t=%7u gates=%6u regs=%5u smem_r=%5u cold_r=%5u grid=%4u/%-4u spill=%6.1fMiB kernel_ms=%7.2f\n",
                                  rec.t, rec.stream_idx, flock_union::gpack_mode_name(rec.plan.mode),
+                                 rec.plan.num_subblocks, rec.plan.target_bps,
                                  rec.n_t, rec.gates_len, rec.num_regs,
                                  rec.plan.smem_regs, rec.plan.cold_regs,
                                  rec.plan.grid, rec.plan.total_tiles,

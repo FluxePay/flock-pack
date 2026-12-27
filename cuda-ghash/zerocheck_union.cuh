@@ -1172,12 +1172,55 @@ __global__ void zc_scale_f128_kernel(F128* __restrict__ data, F128 scalar, uint6
     if (i < n) data[i] = ghash_mul_karatsuba(data[i], scalar);
 }
 
+// Warp-shuffle F2-linear phi_8 lookup (0 SMEM, 0 bank conflicts).
+// Lanes 0..15 hold d_phi[lane]; lanes 16..31 hold d_phi[(lane - 16) << 4].
+__device__ __forceinline__ F128 zc_phi8_shfl_load(const F128* __restrict__ d_phi, int lane) {
+    uint32_t idx = (lane < 16) ? (uint32_t)lane : ((uint32_t)(lane - 16) << 4);
+    ulonglong2 v = __ldg(reinterpret_cast<const ulonglong2*>(d_phi) + idx);
+    return F128{v.x, v.y};
+}
+
+__device__ __forceinline__ F128 zc_phi8_shfl(F128 my_phi, uint32_t idx) {
+    uint32_t lo_src = idx & 15u;
+    uint32_t hi_src = 16u + ((idx >> 4) & 15u);
+    u64 lo = __shfl_sync(0xffffffffu, my_phi.lo, lo_src)
+           ^ __shfl_sync(0xffffffffu, my_phi.lo, hi_src);
+    u64 hi = __shfl_sync(0xffffffffu, my_phi.hi, lo_src)
+           ^ __shfl_sync(0xffffffffu, my_phi.hi, hi_src);
+    return F128{lo, hi};
+}
+
+// Parity-split warp-shuffle phi_8 lookup for C-side extraction (1 shuffle per mask):
+// Lanes 0..15 hold d_phi[spread_even(lane)] (bits 0,2,4,6);
+// lanes 16..31 hold d_phi[spread_odd(lane - 16)] (bits 1,3,5,7).
+__device__ __forceinline__ F128 zc_phi8_parity_load(const F128* __restrict__ d_phi, int lane) {
+    uint32_t n = (uint32_t)(lane & 15);
+    uint32_t spread = (n & 1u) | ((n & 2u) << 1) | ((n & 4u) << 2) | ((n & 8u) << 3);
+    uint32_t idx = (lane < 16) ? spread : (spread << 1);
+    ulonglong2 v = __ldg(reinterpret_cast<const ulonglong2*>(d_phi) + idx);
+    return F128{v.x, v.y};
+}
+
+__device__ __forceinline__ F128 zc_phi8_parity_even(F128 my_phi, uint32_t byte_val) {
+    uint32_t src = (byte_val & 1u) | ((byte_val >> 1) & 2u)
+                 | ((byte_val >> 2) & 4u) | ((byte_val >> 3) & 8u);
+    return F128{__shfl_sync(0xffffffffu, my_phi.lo, src),
+                __shfl_sync(0xffffffffu, my_phi.hi, src)};
+}
+
+__device__ __forceinline__ F128 zc_phi8_parity_odd(F128 my_phi, uint32_t byte_val) {
+    uint32_t src = 16u + (((byte_val >> 1) & 1u) | ((byte_val >> 2) & 2u)
+                        | ((byte_val >> 3) & 4u) | ((byte_val >> 4) & 8u));
+    return F128{__shfl_sync(0xffffffffu, my_phi.lo, src),
+                __shfl_sync(0xffffffffu, my_phi.hi, src)};
+}
+
 // Processes a tile of `(a_tile, b_tile)` spanning outer windows `[win_start, win_start + num_wins)`.
 // One warp handles 1 outer window (64 words = 16 b_med chunks x 64 bytes), 32 lanes handle
 // output lanes `{lane, lane + 32}`.
 // Accumulates into `d_raw_ab[64]`.
 template <int W = 4>
-__global__ void zc_round1_ab_tile_kernel(
+__global__ void __launch_bounds__(W * 32, 7) zc_round1_ab_tile_kernel(
     const uint8_t* __restrict__ a_packed,
     const uint8_t* __restrict__ b_packed,
     const PaddingRunDev* __restrict__ d_padding_runs,
@@ -1185,93 +1228,97 @@ __global__ void zc_round1_ab_tile_kernel(
     const F128* __restrict__ d_eq_lo_scaled,
     const F128* __restrict__ d_eq_hi,
     uint32_t n_lo_bits,
-    const uint64_t* __restrict__ d_t0,    // 256 * 8 u64
+    const uint64_t* __restrict__ d_t0,    // 256 * 8 u64 (16 KiB, L1-resident via __ldg)
     const uint8_t* __restrict__ /*d_f8mul*/,  // unused: register clmad GF(2^8) mul
-    const F128* __restrict__ d_phi,       // 256 F128
+    const F128* __restrict__ d_phi,       // 256 F128 (warp-shuffled via F2-linearity)
     uint64_t win_start,
     uint64_t num_wins,
     F128* __restrict__ d_raw_ab)
 {
-    __shared__ uint64_t s_t0[256 * 8];
-    __shared__ F128 s_phi[256];
     __shared__ PaddingRunDev s_pruns[ZC_PRUN_SMEM_MAX];
-    __shared__ uint64_t s_scol[W * 16];
     alignas(16) __shared__ uint64_t s_wbuf[W * 128];
 
-    for (int i = threadIdx.x; i < 256 * 8; i += blockDim.x) s_t0[i] = d_t0[i];
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
     if (num_padding_runs <= ZC_PRUN_SMEM_MAX) {
-        for (uint32_t i = threadIdx.x; i < num_padding_runs; i += blockDim.x) {
-            s_pruns[i] = d_padding_runs[i];
+        const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(d_padding_runs);
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(s_pruns);
+        const uint32_t n_u32 = num_padding_runs * (uint32_t)(sizeof(PaddingRunDev) / sizeof(uint32_t));
+        for (uint32_t i = threadIdx.x; i < n_u32; i += blockDim.x) {
+            dst_u32[i] = __ldg(&src_u32[i]);
         }
     }
     __syncthreads();
     const PaddingRunDev* pruns = (num_padding_runs <= ZC_PRUN_SMEM_MAX) ? s_pruns : d_padding_runs;
 
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    uint64_t* scol = s_scol + wid * 16;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
     uint64_t* wbuf = s_wbuf + wid * 128;
+    const uint8_t* wbuf_u8 = reinterpret_cast<const uint8_t*>(wbuf);
+    const F128 my_phi = zc_phi8_shfl_load(d_phi, lane);
+    const ulonglong2* eq_lo_u2 = reinterpret_cast<const ulonglong2*>(d_eq_lo_scaled);
+    const ulonglong2* eq_hi_u2 = reinterpret_cast<const ulonglong2*>(d_eq_hi);
 
-    uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
-    int wlo = lane >> 3, whi = wlo + 4, sh = (lane & 7) * 8;
     F128 pab0{0, 0}, pab1{0, 0};
 
-    uint64_t total_warps = (uint64_t)gridDim.x * W;
-    uint64_t warp_id = (uint64_t)blockIdx.x * W + wid;
+    const uint64_t total_warps = (uint64_t)gridDim.x * W;
+    const uint64_t warp_id = (uint64_t)blockIdx.x * W + wid;
 
     for (uint64_t local_w = warp_id; local_w < num_wins; local_w += total_warps) {
         uint64_t x_outer = win_start + local_w;
         uint8_t n_b_med = zc_eval_b_med_count(pruns, num_padding_runs, x_outer);
         if (n_b_med == 0) continue;
 
-        F128 eq_o = ghash_mul_karatsuba(
-            d_eq_lo_scaled[x_outer & lo_mask],
-            d_eq_hi[x_outer >> n_lo_bits]);
-
         F128 chunk0{0, 0}, chunk1{0, 0};
         uint64_t win_byte_base = local_w * 1024ull;
 
         for (int j = (int)n_b_med - 1; j >= 0; j--) {
             uint64_t base = win_byte_base + (uint64_t)j * 64ull;
+            uint64_t my_scol = 0ull;
             if (lane < 16) {
                 const uint8_t* ptr = (lane < 8) ? a_packed : b_packed;
-                scol[lane] = *(const uint64_t*)(ptr + base + (lane & 7) * 8);
+                my_scol = __ldcs(reinterpret_cast<const uint64_t*>(ptr + base) + (lane & 7));
             }
-            __syncwarp();
 
-#pragma unroll
+            #pragma unroll 1
             for (int r = 0; r < 4; r++) {
-                int bld = lane + 32 * r; // 0..127 -> 2 matrices * 8 k * 8 wcol
-                int cl = bld / 16;
-                int win = bld - cl * 16;
+                int bld = lane + 32 * r;
+                int cl = bld >> 4;
+                int win = bld & 15;
                 int wt = win >> 3;
                 int wcol = win & 7;
-                uint64_t src = scol[wt * 8 + cl];
-                uint64_t word = 0;
+                uint64_t src = __shfl_sync(0xffffffffu, my_scol, (wt << 3) | cl);
+                uint64_t word = 0ull;
+                if (src != 0ull) {
 #pragma unroll
-                for (int b = 0; b < 8; b++) {
-                    word ^= s_t0[((src >> (8 * b)) & 0xffu) * 8 + (wcol ^ b)];
+                    for (int b = 0; b < 8; b++) {
+                        uint32_t val = (uint32_t)((src >> (8 * b)) & 0xffu);
+                        if (val != 0u) {
+                            word ^= __ldg(&d_t0[(val << 3) + (wcol ^ b)]);
+                        }
+                    }
                 }
-                wbuf[cl * 16 + win] = word;
+                wbuf[bld] = word;
             }
             __syncwarp();
 
             uint64_t acc0 = 0, acc1 = 0;
 #pragma unroll
             for (int k = 0; k < 8; k++) {
-                const uint64_t* wc = wbuf + k * 16;
-                uint64_t aL = (wc[wlo] >> sh) & 0xffull;
-                uint64_t aH = (wc[whi] >> sh) & 0xffull;
-                uint64_t bL = (wc[8 + wlo] >> sh) & 0xffull;
-                uint64_t bH = (wc[8 + whi] >> sh) & 0xffull;
+                const uint8_t* wcb = wbuf_u8 + k * 128;
+                uint64_t aL = (uint64_t)wcb[lane];
+                uint64_t aH = (uint64_t)wcb[32 + lane];
+                uint64_t bL = (uint64_t)wcb[64 + lane];
+                uint64_t bH = (uint64_t)wcb[96 + lane];
                 acc0 = clmad_lo(aL << k, bL, acc0);
                 acc1 = clmad_lo(aH << k, bH, acc1);
             }
-            chunk0 = f128_add(zc_mul_gamma(chunk0), s_phi[zc_gf8_reduce_u22((uint32_t)acc0)]);
-            chunk1 = f128_add(zc_mul_gamma(chunk1), s_phi[zc_gf8_reduce_u22((uint32_t)acc1)]);
             __syncwarp();
+            chunk0 = f128_add(zc_mul_gamma(chunk0), zc_phi8_shfl(my_phi, zc_gf8_reduce_u22((uint32_t)acc0)));
+            chunk1 = f128_add(zc_mul_gamma(chunk1), zc_phi8_shfl(my_phi, zc_gf8_reduce_u22((uint32_t)acc1)));
         }
+        uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
+        ulonglong2 elo = __ldg(&eq_lo_u2[x_outer & lo_mask]);
+        ulonglong2 ehi = __ldg(&eq_hi_u2[x_outer >> n_lo_bits]);
+        F128 eq_o = ghash_mul_karatsuba(F128{elo.x, elo.y}, F128{ehi.x, ehi.y});
         pab0 = f128_add(pab0, ghash_mul_karatsuba(eq_o, chunk0));
         pab1 = f128_add(pab1, ghash_mul_karatsuba(eq_o, chunk1));
     }
@@ -1300,8 +1347,10 @@ __global__ void zc_round1_ab_tile_kernel(
 // Compact dense-table Round 1 AB kernel: mirrors `zc_round1_c_extract_kernel`,
 // reading `(d_a_dense, d_b_dense)` directly for columns `[c0, c0 + n_cols_chunk)`
 // with zero dead padded windows.
+// Uses L1-resident __ldg for d_t0 (16 KiB), warp-shuffle F2-linear phi_8, register-shuffled
+// streaming witness loads, and bank-conflict-free byte LDS on s_wbuf (6 KiB SMEM/block).
 template <int W = 4>
-__global__ void zc_round1_ab_dense_kernel(
+__global__ void __launch_bounds__(W * 32, 7) zc_round1_ab_dense_kernel(
     const F128* __restrict__ d_a_dense,
     const F128* __restrict__ d_b_dense,
     uint64_t dense_base,
@@ -1321,99 +1370,103 @@ __global__ void zc_round1_ab_dense_kernel(
     const F128* __restrict__ d_phi,
     F128* __restrict__ d_raw_ab)
 {
-    __shared__ uint64_t s_t0[256 * 8];
-    __shared__ F128 s_phi[256];
     __shared__ PaddingRunDev s_pruns[ZC_PRUN_SMEM_MAX];
-    __shared__ uint64_t s_scol[W * 16];
     alignas(16) __shared__ uint64_t s_wbuf[W * 128];
 
-    for (int i = threadIdx.x; i < 256 * 8; i += blockDim.x) s_t0[i] = d_t0[i];
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
     if (num_padding_runs <= ZC_PRUN_SMEM_MAX) {
-        for (uint32_t i = threadIdx.x; i < num_padding_runs; i += blockDim.x) {
-            s_pruns[i] = d_padding_runs[i];
+        const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(d_padding_runs);
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(s_pruns);
+        const uint32_t n_u32 = num_padding_runs * (uint32_t)(sizeof(PaddingRunDev) / sizeof(uint32_t));
+        for (uint32_t i = threadIdx.x; i < n_u32; i += blockDim.x) {
+            dst_u32[i] = __ldg(&src_u32[i]);
         }
     }
     __syncthreads();
     const PaddingRunDev* pruns = (num_padding_runs <= ZC_PRUN_SMEM_MAX) ? s_pruns : d_padding_runs;
 
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    uint64_t* scol = s_scol + wid * 16;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
     uint64_t* wbuf = s_wbuf + wid * 128;
+    const uint8_t* wbuf_u8 = reinterpret_cast<const uint8_t*>(wbuf);
+    const F128 my_phi = zc_phi8_shfl_load(d_phi, lane);
+    const uint64_t* a_u64 = reinterpret_cast<const uint64_t*>(d_a_dense);
+    const uint64_t* b_u64 = reinterpret_cast<const uint64_t*>(d_b_dense);
+    const ulonglong2* eq_lo_u2 = reinterpret_cast<const ulonglong2*>(d_eq_lo_scaled);
+    const ulonglong2* eq_hi_u2 = reinterpret_cast<const ulonglong2*>(d_eq_hi);
 
-    uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
-    int wlo = lane >> 3, whi = wlo + 4, sh = (lane & 7) * 8;
     F128 pab0{0, 0}, pab1{0, 0};
 
-    uint64_t wins_per_col = wins_div.d;
-    uint64_t total_col_wins = (uint64_t)n_cols_chunk * wins_per_col;
-    uint64_t total_warps = (uint64_t)gridDim.x * W;
-    uint64_t warp_id = (uint64_t)blockIdx.x * W + wid;
+    const uint64_t wins_per_col = wins_div.d;
+    const uint64_t total_col_wins = (uint64_t)n_cols_chunk * wins_per_col;
+    const uint64_t total_warps = (uint64_t)gridDim.x * W;
+    const uint64_t warp_id = (uint64_t)blockIdx.x * W + wid;
 
     for (uint64_t idx = warp_id; idx < total_col_wins; idx += total_warps) {
         uint64_t c_rel = wins_div.div(idx);
         uint64_t rw = idx - c_rel * wins_per_col;
         uint64_t col = (uint64_t)c0 + c_rel;
         uint64_t row_base = rw * 64ull;
-        uint64_t word_base = padded_word_start + (col << nu) + row_base;
-        uint64_t x_outer = word_base >> 6;
+        uint64_t x_outer = (padded_word_start + (col << nu) + row_base) >> 6;
         uint8_t n_b_med = zc_eval_b_med_count(pruns, num_padding_runs, x_outer);
         if (n_b_med == 0) continue;
 
-        F128 eq_o = ghash_mul_karatsuba(
-            d_eq_lo_scaled[x_outer & lo_mask],
-            d_eq_hi[x_outer >> n_lo_bits]);
-
         F128 chunk0{0, 0}, chunk1{0, 0};
-        uint64_t q_base = dense_base + c_rel * n_t + row_base;
+        uint64_t q_base_u64 = (dense_base + c_rel * n_t + row_base) << 1;
+        uint32_t valid_words = (row_base < n_t)
+            ? (uint32_t)((n_t - row_base < 64ull) ? (n_t - row_base) : 64ull)
+            : 0u;
 
         for (int j = (int)n_b_med - 1; j >= 0; j--) {
-            uint64_t w_off = (uint64_t)j * 4ull;
+            uint64_t my_scol = 0ull;
             if (lane < 16) {
-                uint64_t w_idx = w_off + (uint64_t)((lane & 7) >> 1);
-                if (row_base + w_idx < n_t) {
-                    const F128* src_p = (lane < 8) ? d_a_dense : d_b_dense;
-                    F128 w = src_p[q_base + w_idx];
-                    scol[lane] = (lane & 1) ? w.hi : w.lo;
-                } else {
-                    scol[lane] = 0ull;
+                uint32_t w_idx = ((uint32_t)j << 2) + (uint32_t)((lane & 7) >> 1);
+                if (w_idx < valid_words) {
+                    const uint64_t* src_u64 = (lane < 8) ? a_u64 : b_u64;
+                    my_scol = __ldcs(&src_u64[q_base_u64 + ((uint32_t)j << 3) + (uint32_t)(lane & 7)]);
                 }
             }
-            __syncwarp();
 
-#pragma unroll
+            #pragma unroll 1
             for (int r = 0; r < 4; r++) {
                 int bld = lane + 32 * r;
-                int cl = bld / 16;
-                int win = bld - cl * 16;
+                int cl = bld >> 4;
+                int win = bld & 15;
                 int wt = win >> 3;
                 int wcol = win & 7;
-                uint64_t src = scol[wt * 8 + cl];
-                uint64_t word = 0;
+                uint64_t src = __shfl_sync(0xffffffffu, my_scol, (wt << 3) | cl);
+                uint64_t word = 0ull;
+                if (src != 0ull) {
 #pragma unroll
-                for (int b = 0; b < 8; b++) {
-                    word ^= s_t0[((src >> (8 * b)) & 0xffu) * 8 + (wcol ^ b)];
+                    for (int b = 0; b < 8; b++) {
+                        uint32_t val = (uint32_t)((src >> (8 * b)) & 0xffu);
+                        if (val != 0u) {
+                            word ^= __ldg(&d_t0[(val << 3) + (wcol ^ b)]);
+                        }
+                    }
                 }
-                wbuf[cl * 16 + win] = word;
+                wbuf[bld] = word;
             }
             __syncwarp();
 
             uint64_t acc0 = 0, acc1 = 0;
 #pragma unroll
             for (int k = 0; k < 8; k++) {
-                const uint64_t* wc = wbuf + k * 16;
-                uint64_t aL = (wc[wlo] >> sh) & 0xffull;
-                uint64_t aH = (wc[whi] >> sh) & 0xffull;
-                uint64_t bL = (wc[8 + wlo] >> sh) & 0xffull;
-                uint64_t bH = (wc[8 + whi] >> sh) & 0xffull;
+                const uint8_t* wcb = wbuf_u8 + k * 128;
+                uint64_t aL = (uint64_t)wcb[lane];
+                uint64_t aH = (uint64_t)wcb[32 + lane];
+                uint64_t bL = (uint64_t)wcb[64 + lane];
+                uint64_t bH = (uint64_t)wcb[96 + lane];
                 acc0 = clmad_lo(aL << k, bL, acc0);
                 acc1 = clmad_lo(aH << k, bH, acc1);
             }
-            chunk0 = f128_add(zc_mul_gamma(chunk0), s_phi[zc_gf8_reduce_u22((uint32_t)acc0)]);
-            chunk1 = f128_add(zc_mul_gamma(chunk1), s_phi[zc_gf8_reduce_u22((uint32_t)acc1)]);
             __syncwarp();
+            chunk0 = f128_add(zc_mul_gamma(chunk0), zc_phi8_shfl(my_phi, zc_gf8_reduce_u22((uint32_t)acc0)));
+            chunk1 = f128_add(zc_mul_gamma(chunk1), zc_phi8_shfl(my_phi, zc_gf8_reduce_u22((uint32_t)acc1)));
         }
+        uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
+        ulonglong2 elo = __ldg(&eq_lo_u2[x_outer & lo_mask]);
+        ulonglong2 ehi = __ldg(&eq_hi_u2[x_outer >> n_lo_bits]);
+        F128 eq_o = ghash_mul_karatsuba(F128{elo.x, elo.y}, F128{ehi.x, ehi.y});
         pab0 = f128_add(pab0, ghash_mul_karatsuba(eq_o, chunk0));
         pab1 = f128_add(pab1, ghash_mul_karatsuba(eq_o, chunk1));
     }
@@ -1441,7 +1494,7 @@ __global__ void zc_round1_ab_dense_kernel(
 // Processes C-side two-bank extract directly from `d_q` using `BooleanDenseSlotDev`.
 // One warp per `(slot s, used_col c, row_outer)` window `[x_outer]`, 32 lanes handle `{lane, lane + 32}`.
 template <int W = 4>
-__global__ void zc_round1_c_extract_kernel(
+__global__ void __launch_bounds__(W * 32, 6) zc_round1_c_extract_kernel(
     const F128* __restrict__ d_q,
     uint64_t dense_word_start,
     uint64_t padded_word_start,
@@ -1458,28 +1511,31 @@ __global__ void zc_round1_c_extract_kernel(
     F128* __restrict__ d_raw_c0,
     F128* __restrict__ d_raw_c1)
 {
-    __shared__ F128 s_phi[256];
     __shared__ PaddingRunDev s_pruns[ZC_PRUN_SMEM_MAX];
-    __shared__ uint64_t s_crows[W * 8];
     __shared__ F128 s_red[W * 128];
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) s_phi[i] = d_phi[i];
     if (num_padding_runs <= ZC_PRUN_SMEM_MAX) {
-        for (uint32_t i = threadIdx.x; i < num_padding_runs; i += blockDim.x) {
-            s_pruns[i] = d_padding_runs[i];
+        const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(d_padding_runs);
+        uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(s_pruns);
+        const uint32_t n_u32 = num_padding_runs * (uint32_t)(sizeof(PaddingRunDev) / sizeof(uint32_t));
+        for (uint32_t i = threadIdx.x; i < n_u32; i += blockDim.x) {
+            dst_u32[i] = __ldg(&src_u32[i]);
         }
     }
     __syncthreads();
     const PaddingRunDev* pruns = (num_padding_runs <= ZC_PRUN_SMEM_MAX) ? s_pruns : d_padding_runs;
 
-    int wid = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    uint64_t* crows = s_crows + wid * 8;
-    uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const F128 my_phi = zc_phi8_parity_load(d_phi, lane);
+    const uint64_t* q_u64 = reinterpret_cast<const uint64_t*>(d_q);
+    const ulonglong2* eq_lo_u2 = reinterpret_cast<const ulonglong2*>(d_eq_lo_scaled);
+    const ulonglong2* eq_hi_u2 = reinterpret_cast<const ulonglong2*>(d_eq_hi);
+    const uint64_t lo_mask = (1ull << n_lo_bits) - 1ull;
 
-    uint64_t wins_per_col = wins_div.d;
-    uint64_t total_col_wins = (uint64_t)used_cols * wins_per_col;
-    uint64_t total_warps = (uint64_t)gridDim.x * W;
-    uint64_t warp_id = (uint64_t)blockIdx.x * W + wid;
+    const uint64_t wins_per_col = wins_div.d;
+    const uint64_t total_col_wins = (uint64_t)used_cols * wins_per_col;
+    const uint64_t total_warps = (uint64_t)gridDim.x * W;
+    const uint64_t warp_id = (uint64_t)blockIdx.x * W + wid;
 
     F128 pc0_a{0, 0}, pc0_b{0, 0};
     F128 pc1_a{0, 0}, pc1_b{0, 0};
@@ -1493,40 +1549,35 @@ __global__ void zc_round1_c_extract_kernel(
         uint8_t n_b_med = zc_eval_b_med_count(pruns, num_padding_runs, x_outer);
         if (n_b_med == 0) continue;
 
-        F128 eq_o = ghash_mul_karatsuba(
-            d_eq_lo_scaled[x_outer & lo_mask],
-            d_eq_hi[x_outer >> n_lo_bits]);
-
         F128 ch0_a{0, 0}, ch0_b{0, 0}, ch1_a{0, 0}, ch1_b{0, 0};
         uint64_t q_base = dense_word_start + col * n_t + row_base;
 
         for (int j = (int)n_b_med - 1; j >= 0; j--) {
             uint64_t w_off = (uint64_t)j * 4ull;
+            uint64_t my_crow = 0ull;
             if (lane < 8) {
                 uint64_t r = row_base + w_off + (uint64_t)(lane >> 1);
                 if (r < n_t) {
-                    F128 w = d_q[q_base + w_off + (uint64_t)(lane >> 1)];
-                    crows[lane] = (lane & 1) ? w.hi : w.lo;
-                } else {
-                    crows[lane] = 0ull;
+                    my_crow = __ldcs(&q_u64[((q_base + w_off) << 1) + (uint64_t)lane]);
                 }
             }
-            __syncwarp();
 
-            // bit_transpose_64bytes: lane `l` gets bit `l` from rows k=0..7
-            uint8_t byte_a = 0, byte_b = 0;
-#pragma unroll
+            // bit_transpose_64bytes: lane `l` gets bit `l` from rows k=0..7 via warp shuffle
+            uint32_t byte_a = 0u, byte_b = 0u;
+#pragma unroll 1
             for (int k = 0; k < 8; k++) {
-                uint64_t rk = crows[k];
-                byte_a |= (uint8_t)(((rk >> lane) & 1ull) << k);
-                byte_b |= (uint8_t)(((rk >> (lane + 32)) & 1ull) << k);
+                uint64_t rk = __shfl_sync(0xffffffffu, my_crow, k);
+                byte_a |= (uint32_t)(((rk >> lane) & 1ull) << k);
+                byte_b |= (uint32_t)(((rk >> (lane + 32)) & 1ull) << k);
             }
-            ch0_a = f128_add(zc_mul_gamma(ch0_a), s_phi[byte_a & 0x55u]);
-            ch0_b = f128_add(zc_mul_gamma(ch0_b), s_phi[byte_b & 0x55u]);
-            ch1_a = f128_add(zc_mul_gamma(ch1_a), s_phi[byte_a & 0xaau]);
-            ch1_b = f128_add(zc_mul_gamma(ch1_b), s_phi[byte_b & 0xaau]);
-            __syncwarp();
+            ch0_a = f128_add(zc_mul_gamma(ch0_a), zc_phi8_parity_even(my_phi, byte_a));
+            ch0_b = f128_add(zc_mul_gamma(ch0_b), zc_phi8_parity_even(my_phi, byte_b));
+            ch1_a = f128_add(zc_mul_gamma(ch1_a), zc_phi8_parity_odd(my_phi, byte_a));
+            ch1_b = f128_add(zc_mul_gamma(ch1_b), zc_phi8_parity_odd(my_phi, byte_b));
         }
+        ulonglong2 elo = __ldg(&eq_lo_u2[x_outer & lo_mask]);
+        ulonglong2 ehi = __ldg(&eq_hi_u2[x_outer >> n_lo_bits]);
+        F128 eq_o = ghash_mul_karatsuba(F128{elo.x, elo.y}, F128{ehi.x, ehi.y});
         pc0_a = f128_add(pc0_a, ghash_mul_karatsuba(eq_o, ch0_a));
         pc0_b = f128_add(pc0_b, ghash_mul_karatsuba(eq_o, ch0_b));
         pc1_a = f128_add(pc1_a, ghash_mul_karatsuba(eq_o, ch1_a));

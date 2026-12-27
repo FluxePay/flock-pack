@@ -14,15 +14,28 @@
 #include <vector>
 
 #include "blake3_challenger.hpp"
+#include "fp64_ext2_slot_dot_witness.cuh"
+#include "fp64_mul_witness.cuh"
+#include "fp64_slot_dot_witness.cuh"
+#include "gpu_pack.cuh"
 #include "keccak_witness.cuh"
 #include "union_ffi.h"
 
 namespace {
 
-static constexpr uint8_t GPACK_TAG_INPUT   = 0u;
-static constexpr uint8_t GPACK_TAG_LINEAR  = 1u;
-static constexpr uint8_t GPACK_TAG_PRODUCT = 2u;
-static constexpr uint8_t GPACK_TAG_ZERO    = 3u;
+using flock_union::GPACK_QSRC_CAP;
+using flock_union::GPACK_TAG_INPUT;
+using flock_union::GPACK_TAG_LINEAR;
+using flock_union::GPACK_TAG_PRODUCT;
+using flock_union::GPACK_TAG_ZERO;
+using flock_union::GPACK_UNUSED_IN_REG;
+using flock_union::GpackLaunchPlan;
+using flock_union::GpackMode;
+using flock_union::GpuPackSubblockBuild;
+using flock_union::GpuPackSubblockDesc;
+using flock_union::PackedGate16;
+using flock_union::build_gpu_pack_subblocks;
+using flock_union::choose_gpu_pack_plan;
 
 struct F128Host {
     uint64_t lo = 0;
@@ -850,180 +863,1130 @@ void test_program_all_modes(uint32_t num_inputs, uint32_t num_regs, uint32_t num
     test_coop_group(std::integral_constant<uint32_t, 8u>{}, "c4");
 }
 
-// Mirror of `choose_gpu_pack_plan` from gpu_pack.cuh to verify Blackwell & 32 GiB mode selection.
-enum class PlanModeHost : uint8_t {
-    U32Smem, U16Smem, U8Smem, U32Hybrid, U16Hybrid, U8Hybrid,
-    C4Smem, C8Smem, C16Smem, C32Smem, C4Hybrid, C8Hybrid, C16Hybrid, C32Hybrid
-};
-
-struct PlanHost {
-    PlanModeHost mode;
-    uint32_t total_tiles;
-    uint32_t grid;
-    uint32_t smem_regs;
-    uint32_t cold_regs;
-    uint32_t target_bps;
-    uint64_t spill_bytes;
-};
-
-template <uint32_t G>
-bool build_coop_smem_host(PlanModeHost m, uint32_t n_t, uint32_t num_regs, size_t usable, size_t ab, PlanHost& out) {
-    constexpr uint32_t pstride = (G == 1u) ? 1u : (G + 1u);
-    constexpr size_t pbytes = 32ull * pstride * sizeof(uint32_t);
-    constexpr uint32_t rpt = G * 32u;
-    constexpr uint32_t sh = (G == 1u) ? 5u : (G == 2u ? 6u : (G == 4u ? 7u : 8u));
-    const size_t need = ab * pbytes + (size_t)num_regs * G * 4ull;
-    if (need > usable) return false;
-    const size_t aligned = (need + 255ull) & ~255ull;
-    const uint32_t bps = std::max<uint32_t>(1u, std::min<uint32_t>(8u, (uint32_t)(usable / std::max<size_t>(256ull, aligned))));
-    const uint32_t tiles = (n_t + rpt - 1u) >> sh;
-    out = PlanHost{m, tiles, tiles, num_regs, 0u, bps, 0ull};
-    return true;
-}
-
-template <uint32_t G>
-PlanHost build_coop_hybrid_host(PlanModeHost m, uint32_t n_t, uint32_t num_regs, size_t usable, size_t ab, uint32_t sms, uint32_t bps, uint64_t max_bytes) {
-    constexpr uint32_t pstride = (G == 1u) ? 1u : (G + 1u);
-    constexpr size_t pbytes = 32ull * pstride * sizeof(uint32_t);
-    constexpr uint32_t rpt = G * 32u;
-    constexpr uint32_t sh = (G == 1u) ? 5u : (G == 2u ? 6u : (G == 4u ? 7u : 8u));
-    const size_t base = ab * pbytes;
-    const uint32_t tiles = (n_t + rpt - 1u) >> sh;
-    const size_t budget = (bps > 1u) ? ((usable / (size_t)bps) & ~255ull) : usable;
-    uint32_t smem_r = (budget > base) ? (uint32_t)((budget - base) / (G * 4ull)) : 0u;
-    if (smem_r >= num_regs) smem_r = num_regs - 1u;
-    const uint32_t cold_r = num_regs - smem_r;
-    const uint64_t bpw = (uint64_t)cold_r * G * 4ull;
-    const uint32_t by_mem = (bpw > 0) ? (uint32_t)std::max<uint64_t>(1ull, max_bytes / bpw) : tiles;
-    const uint32_t grid = std::max<uint32_t>(1u, std::min<uint32_t>(tiles, std::min<uint32_t>(by_mem, sms * bps)));
-    return PlanHost{m, tiles, grid, smem_r, cold_r, bps, (uint64_t)grid * bpw};
-}
-
-PlanHost build_u8_hybrid_host(uint32_t n_t, uint32_t num_regs, size_t usable, size_t ab, uint32_t sms, uint32_t bps, uint64_t max_bytes) {
-    const size_t base = ab * 1152ull;
-    const uint32_t tiles = (n_t + 255u) >> 8;
-    const size_t budget = (bps >= 2u) ? (usable / 2ull) : usable;
-    uint32_t smem_r = (budget > base) ? (uint32_t)((budget - base) / 32ull) : 0u;
-    if (smem_r >= num_regs) smem_r = num_regs - 1u;
-    const uint32_t cold_r = num_regs - smem_r;
-    const uint64_t bpw = (uint64_t)cold_r * 32ull;
-    const uint32_t by_mem = (bpw > 0) ? (uint32_t)std::max<uint64_t>(1ull, max_bytes / bpw) : tiles;
-    const uint32_t grid = std::max<uint32_t>(1u, std::min<uint32_t>(tiles, std::min<uint32_t>(by_mem, sms * bps)));
-    return PlanHost{PlanModeHost::U8Hybrid, tiles, grid, smem_r, cold_r, bps, (uint64_t)grid * bpw};
-}
-
-PlanHost choose_plan_host(uint32_t n_t, uint32_t num_regs, int max_smem_optin, int sm_count, bool write_ab, uint64_t max_bytes) {
-    const size_t raw_smem = (max_smem_optin > 49152) ? (size_t)max_smem_optin : 49152ull;
-    const size_t usable = raw_smem - 1024ull;
-    const size_t ab = write_ab ? 3ull : 1ull;
-    const uint32_t sms = (uint32_t)std::max(sm_count, 32);
-    if (ab * 4224ull + (size_t)num_regs * 128ull <= usable) {
-        const size_t need = ab * 4224ull + (size_t)num_regs * 128ull;
-        const size_t aligned = (need + 255ull) & ~255ull;
-        const uint32_t bps = std::max<uint32_t>(1u, std::min<uint32_t>(8u, (uint32_t)(usable / std::max<size_t>(256ull, aligned))));
-        uint32_t t = (n_t + 1023u) >> 10;
-        return PlanHost{PlanModeHost::U32Smem, t, t, num_regs, 0, bps, 0};
-    }
-    if (num_regs > 1100u) {
-        const size_t need = ab * 2176ull + (size_t)num_regs * 64ull;
-        const uint32_t t = (n_t + 511u) >> 9;
-        if (need <= usable && t >= sms) {
-            const size_t aligned = (need + 255ull) & ~255ull;
-            const uint32_t bps = std::max<uint32_t>(1u, std::min<uint32_t>(8u, (uint32_t)(usable / std::max<size_t>(256ull, aligned))));
-            return PlanHost{PlanModeHost::U16Smem, t, t, num_regs, 0, bps, 0};
+// Exact host mirror of `gpu_pack_zero_quarters_kernel<true>`.
+void run_zero_quarters_sim(
+    const std::vector<uint32_t>& zero_quarters,
+    uint32_t n_t,
+    std::vector<F128Host>& out_q,
+    std::vector<F128Host>& out_a,
+    std::vector<F128Host>& out_b)
+{
+    uint32_t* q32 = reinterpret_cast<uint32_t*>(out_q.data());
+    uint32_t* a32 = reinterpret_cast<uint32_t*>(out_a.data());
+    uint32_t* b32 = reinterpret_cast<uint32_t*>(out_b.data());
+    for (uint32_t gq : zero_quarters) {
+        const uint32_t word = gq >> 2;
+        const uint32_t q = gq & 3u;
+        for (uint32_t row = 0; row < n_t; ++row) {
+            const size_t idx = (((size_t)word * n_t + row) << 2) | q;
+            q32[idx] = 0u;
+            a32[idx] = 0u;
+            b32[idx] = 0u;
         }
     }
-    {
-        const uint32_t tu8 = (n_t + 255u) >> 8;
-        if (num_regs > 4096u && tu8 >= (sms >> 1)) {
-            PlanHost pu8 = build_u8_hybrid_host(n_t, num_regs, usable, ab, sms, 1u, max_bytes);
-            if (pu8.grid >= std::min<uint32_t>(tu8, sms) && pu8.smem_regs >= 2048u) return pu8;
+}
+
+// Exact host mirror of `gpu_pack_bitslice_warp_kernel<PlaneT, HYBRID_REGS, true, true>`
+// including coalesced `g_lane` + `s_src[256]` quarter source prefetching, sparse live-in
+// input loading, and `atomicOr` partial boundary quarter merging.
+template <typename PlaneT, bool HYBRID_REGS>
+void run_gpu_pack_subblock_bitslice_sim(
+    const GpuPackSubblockBuild& build,
+    const std::vector<uint32_t>& inputs,
+    uint32_t n_t,
+    uint32_t real_used_words,
+    uint32_t gates_len,
+    uint32_t smem_regs,
+    uint32_t input_u32s,
+    uint32_t grid_dim,
+    std::vector<F128Host>& out_q,
+    std::vector<F128Host>& out_a,
+    std::vector<F128Host>& out_b)
+{
+    using Traits = PlaneTraitsHost<PlaneT>;
+    constexpr uint32_t BITS_PER_LANE   = Traits::BITS_PER_LANE;
+    constexpr uint32_t SHIFT_LANE      = Traits::SHIFT_LANE;
+    constexpr uint32_t ROWS_PER_TILE   = Traits::ROWS_PER_TILE;
+    constexpr uint32_t SHIFT_TILE      = Traits::SHIFT_TILE;
+    constexpr uint32_t LANES_PER_CHUNK = Traits::LANES_PER_CHUNK;
+    constexpr uint32_t PLANE_STRIDE    = Traits::PLANE_STRIDE;
+
+    out_q.assign((size_t)real_used_words * n_t, F128Host{0xDEADBEEFull, 0xCAFEBABEull});
+    out_a.assign((size_t)real_used_words * n_t, F128Host{0xDEADBEEFull, 0xCAFEBABEull});
+    out_b.assign((size_t)real_used_words * n_t, F128Host{0xDEADBEEFull, 0xCAFEBABEull});
+    run_zero_quarters_sim(build.zero_quarters, n_t, out_q, out_a, out_b);
+
+    const uint32_t row_tiles = (n_t + ROWS_PER_TILE - 1u) >> SHIFT_TILE;
+    const uint32_t num_subblocks = (uint32_t)build.subblocks.size();
+    const uint32_t total_items = row_tiles * num_subblocks;
+    const uint32_t cold_regs_stride = (build.max_sb_regs > smem_regs) ? (build.max_sb_regs - smem_regs) : 0u;
+    std::vector<PlaneT> g_regs_all(HYBRID_REGS ? (size_t)grid_dim * cold_regs_stride * 32u : 0u, (PlaneT)0xAA);
+
+    for (uint32_t blk = 0; blk < grid_dim; ++blk) {
+        std::vector<PlaneT> s_regs((size_t)smem_regs * 32u, (PlaneT)0x55);
+        PlaneT* g_regs = HYBRID_REGS ? (g_regs_all.data() + (size_t)blk * cold_regs_stride * 32u) : nullptr;
+        PlaneT s_planes_z[32][PLANE_STRIDE];
+        PlaneT s_planes_a[32][PLANE_STRIDE];
+        PlaneT s_planes_b[32][PLANE_STRIDE];
+        uint16_t s_src[GPACK_QSRC_CAP];
+
+        auto load_reg = [&](uint32_t r, uint32_t lane) -> PlaneT {
+            if (!HYBRID_REGS || r < smem_regs) return s_regs[(r << 5) | lane];
+            return g_regs[((size_t)(r - smem_regs) << 5) | lane];
+        };
+        auto store_reg = [&](uint32_t r, uint32_t lane, PlaneT v) {
+            if (!HYBRID_REGS || r < smem_regs) s_regs[(r << 5) | lane] = v;
+            else g_regs[((size_t)(r - smem_regs) << 5) | lane] = v;
+        };
+
+        for (uint32_t item = blk; item < total_items; item += grid_dim) {
+            const uint32_t tile = item % row_tiles;
+            const uint32_t sb = item / row_tiles;
+            const GpuPackSubblockDesc& desc = build.subblocks[sb];
+            const uint32_t sb_start = desc.gate_start;
+            const uint32_t sb_end = desc.gate_end;
+            const uint32_t sb_num_regs = desc.local_num_regs;
+            const uint32_t sink_reg = sb_num_regs - 1u;
+
+            const uint32_t tile_row_base = tile << SHIFT_TILE;
+            const uint32_t rows_rem = n_t - tile_row_base;
+            const uint32_t active_chunks = (rows_rem >= ROWS_PER_TILE) ? BITS_PER_LANE : ((rows_rem + 31u) >> 5);
+            const uint32_t active_lanes = (rows_rem >= ROWS_PER_TILE) ? 32u : ((rows_rem + BITS_PER_LANE - 1u) >> SHIFT_LANE);
+
+            PlaneT one_plane[32];
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                const uint32_t lane_row_base = tile_row_base + (lane << SHIFT_LANE);
+                const uint32_t lane_rows_rem = (lane_row_base < n_t) ? (n_t - lane_row_base) : 0u;
+                const uint32_t one_u32 = (lane_rows_rem >= BITS_PER_LANE)
+                    ? ((BITS_PER_LANE == 32u) ? 0xFFFFFFFFu : ((1u << BITS_PER_LANE) - 1u))
+                    : ((1u << lane_rows_rem) - 1u);
+                one_plane[lane] = (PlaneT)one_u32;
+            }
+
+            const uint32_t s_clear = std::min<uint32_t>(sb_num_regs, smem_regs);
+            for (uint32_t r = 0; r < s_clear; ++r)
+                for (uint32_t lane = 0; lane < 32u; ++lane) s_regs[(r << 5) | lane] = (PlaneT)0;
+            if (HYBRID_REGS && sb_num_regs > smem_regs) {
+                const uint32_t g_clear = sb_num_regs - smem_regs;
+                std::memset(g_regs, 0, (size_t)g_clear * 32u * sizeof(PlaneT));
+            }
+
+            for (uint32_t wi = 0; wi < desc.in_words_len; ++wi) {
+                const uint32_t orig_w = build.sb_in_words[desc.in_words_off + wi];
+                for (uint32_t c = 0; c < active_chunks; ++c) {
+                    uint32_t words[32];
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        const uint32_t row = tile_row_base + (c << 5) + lane;
+                        words[lane] = (row < n_t) ? inputs[(size_t)row * input_u32s + orig_w] : 0u;
+                    }
+                    warp_transpose_plane32(words);
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        std::memcpy(&s_planes_z[lane][c * LANES_PER_CHUNK], &words[lane], sizeof(uint32_t));
+                    }
+                }
+                const uint32_t map_base = desc.in_map_off + (wi << 5);
+                for (uint32_t b = 0; b < 32u; ++b) {
+                    const uint32_t dst_r = build.sb_in_map[map_base + b];
+                    if (dst_r != GPACK_UNUSED_IN_REG) {
+                        for (uint32_t lane = 0; lane < 32u; ++lane) {
+                            PlaneT val = (lane < active_lanes) ? s_planes_z[b][lane] : (PlaneT)0;
+                            store_reg(dst_r, lane, val);
+                        }
+                    }
+                }
+            }
+
+            const uint32_t q_first = sb_start >> 5;
+            const uint32_t q_last = (sb_end - 1u) >> 5;
+            for (uint32_t gq = q_first; gq <= q_last; ++gq) {
+                const uint32_t word = gq >> 2;
+                const uint32_t q = gq & 3u;
+                const uint32_t q_gate_base = gq << 5;
+                const size_t word_off = (size_t)word * n_t + tile_row_base;
+                uint32_t* dst_q = reinterpret_cast<uint32_t*>(out_q.data() + word_off);
+                uint32_t* dst_a = reinterpret_cast<uint32_t*>(out_a.data() + word_off);
+                uint32_t* dst_b = reinterpret_cast<uint32_t*>(out_b.data() + word_off);
+
+                const uint32_t j_first = (q_gate_base < sb_start) ? (sb_start - q_gate_base) : 0u;
+                const uint32_t j_end = std::min<uint32_t>(32u, sb_end - q_gate_base);
+                const uint32_t j_last = j_end - 1u;
+
+                PackedGate16 g_lane[32] = {};
+                for (uint32_t lane = 0; lane < 32u; ++lane) {
+                    const uint32_t gi = q_gate_base + lane;
+                    if (gi >= sb_start && gi < sb_end) g_lane[lane] = build.packed_gates[gi];
+                }
+                const uint32_t q_src_base = g_lane[j_first].src_off;
+                const uint32_t last_gx = g_lane[j_last].tag_lens;
+                const uint32_t last_tag = last_gx & 0xFFu;
+                const uint32_t last_cnt = (last_tag == GPACK_TAG_INPUT) ? 0u
+                    : ((last_tag == GPACK_TAG_PRODUCT)
+                        ? (((last_gx >> 8) & 0xFFu) + ((last_gx >> 16) & 0xFFu))
+                        : ((last_gx >> 8) & 0xFFu));
+                const uint32_t q_src_total = (g_lane[j_last].src_off + last_cnt) - q_src_base;
+                const uint32_t q_src_cached = std::min<uint32_t>(q_src_total, GPACK_QSRC_CAP);
+                for (uint32_t idx = 0; idx < q_src_cached; ++idx) {
+                    s_src[idx] = build.remapped_sources[q_src_base + idx];
+                }
+
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        PlaneT zp = 0, ap = 0, bp = 0;
+                        if (j >= j_first && j < j_end) {
+                            const PackedGate16& g = g_lane[j];
+                            const uint32_t tag = g.tag_lens & 0xFFu;
+                            const uint32_t len0 = (g.tag_lens >> 8) & 0xFFu;
+                            const uint32_t len1 = (g.tag_lens >> 16) & 0xFFu;
+                            const uint32_t expr0_dst = g.expr_dsts & 0xFFFFu;
+                            const uint32_t expr1_dst = g.expr_dsts >> 16;
+                            const uint32_t gate_dst = g.gate_dst;
+                            const uint32_t src_off = g.src_off;
+
+                            auto eval_xor = [&](uint32_t off, uint32_t len) -> PlaneT {
+                                if (len == 0u) return (PlaneT)0;
+                                uint32_t acc = 0u;
+                                const uint32_t rel = off - q_src_base;
+                                if (rel + len <= q_src_cached) {
+                                    for (uint32_t k = 0; k < len; ++k) acc ^= (uint32_t)load_reg(s_src[rel + k], lane);
+                                } else {
+                                    for (uint32_t k = 0; k < len; ++k) acc ^= (uint32_t)load_reg(build.remapped_sources[off + k], lane);
+                                }
+                                return (PlaneT)acc;
+                            };
+
+                            if (tag == GPACK_TAG_INPUT) {
+                                zp = load_reg(gate_dst, lane);
+                                ap = zp;
+                                bp = zp;
+                            } else if (tag == GPACK_TAG_LINEAR) {
+                                PlaneT x = eval_xor(src_off, len0);
+                                if (expr0_dst != sink_reg) store_reg(expr0_dst, lane, x);
+                                zp = (PlaneT)(x & one_plane[lane]);
+                                if (gate_dst != sink_reg && gate_dst != expr0_dst) store_reg(gate_dst, lane, zp);
+                                ap = x;
+                                bp = one_plane[lane];
+                            } else if (tag == GPACK_TAG_PRODUCT) {
+                                PlaneT x = eval_xor(src_off, len0);
+                                if (expr0_dst != sink_reg) store_reg(expr0_dst, lane, x);
+                                PlaneT y = eval_xor(src_off + len0, len1);
+                                if (expr1_dst != sink_reg) store_reg(expr1_dst, lane, y);
+                                zp = (PlaneT)(x & y);
+                                if (gate_dst != sink_reg) store_reg(gate_dst, lane, zp);
+                                ap = x;
+                                bp = y;
+                            } else {
+                                PlaneT x = eval_xor(src_off, len0);
+                                if (expr0_dst != sink_reg) store_reg(expr0_dst, lane, x);
+                                zp = 0;
+                                ap = one_plane[lane];
+                                bp = x;
+                            }
+                        }
+                        s_planes_z[j][lane] = zp;
+                        s_planes_a[j][lane] = ap;
+                        s_planes_b[j][lane] = bp;
+                    }
+                }
+
+                const bool is_partial =
+                    (gq == q_first && (sb_start & 31u) != 0u) ||
+                    (gq == q_last  && (sb_end & 31u) != 0u && sb_end < gates_len);
+
+                for (uint32_t c = 0; c < active_chunks; ++c) {
+                    uint32_t vz[32], va[32], vb[32];
+                    const uint32_t col_off = c * LANES_PER_CHUNK;
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        std::memcpy(&vz[lane], &s_planes_z[lane][col_off], sizeof(uint32_t));
+                        std::memcpy(&va[lane], &s_planes_a[lane][col_off], sizeof(uint32_t));
+                        std::memcpy(&vb[lane], &s_planes_b[lane][col_off], sizeof(uint32_t));
+                    }
+                    warp_transpose_plane32(vz);
+                    warp_transpose_plane32(va);
+                    warp_transpose_plane32(vb);
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        const uint32_t local_row = (c << 5) + lane;
+                        if (tile_row_base + local_row < n_t) {
+                            const uint32_t dst_idx = (local_row << 2) | q;
+                            if (is_partial) {
+                                if (vz[lane] != 0u) dst_q[dst_idx] |= vz[lane];
+                                if (va[lane] != 0u) dst_a[dst_idx] |= va[lane];
+                                if (vb[lane] != 0u) dst_b[dst_idx] |= vb[lane];
+                            } else {
+                                dst_q[dst_idx] = vz[lane];
+                                dst_a[dst_idx] = va[lane];
+                                dst_b[dst_idx] = vb[lane];
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    PlanHost cands[4];
-    bool ok[4] = {
-        build_coop_smem_host<8u>(PlanModeHost::C4Smem,  n_t, num_regs, usable, ab, cands[0]),
-        build_coop_smem_host<4u>(PlanModeHost::C8Smem,  n_t, num_regs, usable, ab, cands[1]),
-        build_coop_smem_host<2u>(PlanModeHost::C16Smem, n_t, num_regs, usable, ab, cands[2]),
-        build_coop_smem_host<1u>(PlanModeHost::C32Smem, n_t, num_regs, usable, ab, cands[3]),
+}
+
+// Exact host mirror of `gpu_pack_coop_warp_kernel<G, HYBRID_REGS, true, true>`
+// including adaptive-length cooperative shuffles, `g_lane` + `s_src[256]`, and `atomicOr`.
+template <uint32_t G, bool HYBRID_REGS>
+void run_gpu_pack_subblock_coop_sim(
+    const GpuPackSubblockBuild& build,
+    const std::vector<uint32_t>& inputs,
+    uint32_t n_t,
+    uint32_t real_used_words,
+    uint32_t gates_len,
+    uint32_t smem_regs,
+    uint32_t input_u32s,
+    uint32_t grid_dim,
+    std::vector<F128Host>& out_q,
+    std::vector<F128Host>& out_a,
+    std::vector<F128Host>& out_b)
+{
+    constexpr uint32_t SHIFT_G       = (G == 1u) ? 0u : (G == 2u ? 1u : (G == 4u ? 2u : 3u));
+    constexpr uint32_t K             = 32u / G;
+    constexpr uint32_t SHIFT_K       = 5u - SHIFT_G;
+    constexpr uint32_t ROWS_PER_TILE = G * 32u;
+    constexpr uint32_t SHIFT_TILE    = 5u + SHIFT_G;
+    constexpr uint32_t PLANE_STRIDE  = (G == 1u) ? 1u : (G + 1u);
+
+    out_q.assign((size_t)real_used_words * n_t, F128Host{0xDEADBEEFull, 0xCAFEBABEull});
+    out_a.assign((size_t)real_used_words * n_t, F128Host{0xDEADBEEFull, 0xCAFEBABEull});
+    out_b.assign((size_t)real_used_words * n_t, F128Host{0xDEADBEEFull, 0xCAFEBABEull});
+    run_zero_quarters_sim(build.zero_quarters, n_t, out_q, out_a, out_b);
+
+    const uint32_t row_tiles = (n_t + ROWS_PER_TILE - 1u) >> SHIFT_TILE;
+    const uint32_t num_subblocks = (uint32_t)build.subblocks.size();
+    const uint32_t total_items = row_tiles * num_subblocks;
+    const uint32_t cold_regs_stride = (build.max_sb_regs > smem_regs) ? (build.max_sb_regs - smem_regs) : 0u;
+    std::vector<uint32_t> g_regs_all(HYBRID_REGS ? (size_t)grid_dim * cold_regs_stride * G : 0u, 0xAAAAAAAAu);
+
+    for (uint32_t blk = 0; blk < grid_dim; ++blk) {
+        std::vector<uint32_t> s_regs((size_t)smem_regs * G, 0x55555555u);
+        uint32_t* g_regs = HYBRID_REGS ? (g_regs_all.data() + (size_t)blk * cold_regs_stride * G) : nullptr;
+        uint32_t s_planes_z[32][PLANE_STRIDE];
+        uint32_t s_planes_a[32][PLANE_STRIDE];
+        uint32_t s_planes_b[32][PLANE_STRIDE];
+        uint16_t s_src[GPACK_QSRC_CAP];
+
+        auto load_reg = [&](uint32_t r, uint32_t grp) -> uint32_t {
+            if (!HYBRID_REGS || r < smem_regs) return s_regs[(r << SHIFT_G) | grp];
+            return g_regs[((size_t)(r - smem_regs) << SHIFT_G) | grp];
+        };
+        auto store_reg = [&](uint32_t r, uint32_t grp, uint32_t v) {
+            if (!HYBRID_REGS || r < smem_regs) s_regs[(r << SHIFT_G) | grp] = v;
+            else g_regs[((size_t)(r - smem_regs) << SHIFT_G) | grp] = v;
+        };
+
+        for (uint32_t item = blk; item < total_items; item += grid_dim) {
+            const uint32_t tile = item % row_tiles;
+            const uint32_t sb = item / row_tiles;
+            const GpuPackSubblockDesc& desc = build.subblocks[sb];
+            const uint32_t sb_start = desc.gate_start;
+            const uint32_t sb_end = desc.gate_end;
+            const uint32_t sb_num_regs = desc.local_num_regs;
+            const uint32_t sink_reg = sb_num_regs - 1u;
+
+            const uint32_t tile_row_base = tile << SHIFT_TILE;
+            const uint32_t rows_rem = n_t - tile_row_base;
+            const uint32_t active_groups = (rows_rem >= ROWS_PER_TILE) ? G : ((rows_rem + 31u) >> 5);
+
+            uint32_t one_word[G];
+            for (uint32_t grp = 0; grp < G; ++grp) {
+                const uint32_t group_row_base = tile_row_base + (grp << 5);
+                const uint32_t rem = (group_row_base < n_t) ? (n_t - group_row_base) : 0u;
+                one_word[grp] = (rem >= 32u) ? 0xFFFFFFFFu : ((rem == 0u) ? 0u : ((1u << rem) - 1u));
+            }
+
+            const uint32_t s_clear = std::min<uint32_t>(sb_num_regs, smem_regs);
+            std::fill(s_regs.begin(), s_regs.begin() + (size_t)s_clear * G, 0u);
+            if (HYBRID_REGS && sb_num_regs > smem_regs) {
+                std::memset(g_regs, 0, (size_t)(sb_num_regs - smem_regs) * G * sizeof(uint32_t));
+            }
+
+            for (uint32_t wi = 0; wi < desc.in_words_len; ++wi) {
+                const uint32_t orig_w = build.sb_in_words[desc.in_words_off + wi];
+                for (uint32_t g_idx = 0; g_idx < active_groups; ++g_idx) {
+                    uint32_t words[32];
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        const uint32_t row = tile_row_base + (g_idx << 5) + lane;
+                        words[lane] = (row < n_t) ? inputs[(size_t)row * input_u32s + orig_w] : 0u;
+                    }
+                    warp_transpose_plane32(words);
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        const uint32_t dst_r = build.sb_in_map[desc.in_map_off + (wi << 5) + lane];
+                        if (dst_r != GPACK_UNUSED_IN_REG) store_reg(dst_r, g_idx, words[lane]);
+                    }
+                }
+            }
+
+            const uint32_t q_first = sb_start >> 5;
+            const uint32_t q_last = (sb_end - 1u) >> 5;
+            for (uint32_t gq = q_first; gq <= q_last; ++gq) {
+                const uint32_t word = gq >> 2;
+                const uint32_t q = gq & 3u;
+                const uint32_t q_gate_base = gq << 5;
+                const size_t word_off = (size_t)word * n_t + tile_row_base;
+                uint32_t* dst_q = reinterpret_cast<uint32_t*>(out_q.data() + word_off);
+                uint32_t* dst_a = reinterpret_cast<uint32_t*>(out_a.data() + word_off);
+                uint32_t* dst_b = reinterpret_cast<uint32_t*>(out_b.data() + word_off);
+
+                const uint32_t j_first = (q_gate_base < sb_start) ? (sb_start - q_gate_base) : 0u;
+                const uint32_t j_end = std::min<uint32_t>(32u, sb_end - q_gate_base);
+                const uint32_t j_last = j_end - 1u;
+
+                PackedGate16 g_lane[32] = {};
+                for (uint32_t lane = 0; lane < 32u; ++lane) {
+                    const uint32_t gi = q_gate_base + lane;
+                    if (gi >= sb_start && gi < sb_end) g_lane[lane] = build.packed_gates[gi];
+                }
+                const uint32_t q_src_base = g_lane[j_first].src_off;
+                const uint32_t last_gx = g_lane[j_last].tag_lens;
+                const uint32_t last_tag = last_gx & 0xFFu;
+                const uint32_t last_cnt = (last_tag == GPACK_TAG_INPUT) ? 0u
+                    : ((last_tag == GPACK_TAG_PRODUCT)
+                        ? (((last_gx >> 8) & 0xFFu) + ((last_gx >> 16) & 0xFFu))
+                        : ((last_gx >> 8) & 0xFFu));
+                const uint32_t q_src_total = (g_lane[j_last].src_off + last_cnt) - q_src_base;
+                const uint32_t q_src_cached = std::min<uint32_t>(q_src_total, GPACK_QSRC_CAP);
+                for (uint32_t idx = 0; idx < q_src_cached; ++idx) {
+                    s_src[idx] = build.remapped_sources[q_src_base + idx];
+                }
+
+                for (uint32_t j = 0; j < 32u; ++j) {
+                    uint32_t zw[G] = {0}, aw[G] = {0}, bw[G] = {0};
+                    if (j >= j_first && j < j_end) {
+                        const PackedGate16& gdesc = g_lane[j];
+                        const uint32_t tag = gdesc.tag_lens & 0xFFu;
+                        const uint32_t len0 = (gdesc.tag_lens >> 8) & 0xFFu;
+                        const uint32_t len1 = (gdesc.tag_lens >> 16) & 0xFFu;
+                        const uint32_t expr0_dst = gdesc.expr_dsts & 0xFFFFu;
+                        const uint32_t expr1_dst = gdesc.expr_dsts >> 16;
+                        const uint32_t gate_dst = gdesc.gate_dst;
+                        const uint32_t src_off = gdesc.src_off;
+
+                        // Exact adaptive-length shuffle mirror of `gpu_pack_coop_warp_kernel::eval_xor`.
+                        auto eval_xor_coop = [&](uint32_t off, uint32_t len, uint32_t out_g[G]) {
+                            if (len == 0u) {
+                                for (uint32_t grp = 0; grp < G; ++grp) out_g[grp] = 0u;
+                                return;
+                            }
+                            uint32_t lane_acc[32] = {0};
+                            const uint32_t rel = off - q_src_base;
+                            const bool in_smem = (rel + len <= q_src_cached);
+                            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                                const uint32_t grp = lane >> SHIFT_K;
+                                const uint32_t sub = lane & (K - 1u);
+                                uint32_t acc = 0u;
+                                for (uint32_t k = sub; k < len; k += K) {
+                                    uint32_t sr = in_smem ? s_src[rel + k] : build.remapped_sources[off + k];
+                                    acc ^= load_reg(sr, grp);
+                                }
+                                lane_acc[lane] = acc;
+                            }
+                            auto shfl_step = [&](uint32_t delta) {
+                                uint32_t next[32];
+                                for (uint32_t lane = 0; lane < 32u; ++lane)
+                                    next[lane] = lane_acc[lane] ^ lane_acc[lane ^ delta];
+                                std::memcpy(lane_acc, next, sizeof(next));
+                            };
+                            if constexpr (K >= 32u) { if (len > 16u) shfl_step(16u); }
+                            if constexpr (K >= 16u) { if (len > 8u)  shfl_step(8u); }
+                            if constexpr (K >= 8u)  { if (len > 4u)  shfl_step(4u); }
+                            if constexpr (K >= 4u)  { if (len > 2u)  shfl_step(2u); }
+                            if (len > 1u)                            shfl_step(1u);
+                            // Only lane `sub == 0` commits results in the device kernel.
+                            for (uint32_t grp = 0; grp < G; ++grp) out_g[grp] = lane_acc[grp << SHIFT_K];
+                        };
+
+                        if (tag == GPACK_TAG_INPUT) {
+                            for (uint32_t grp = 0; grp < G; ++grp) {
+                                zw[grp] = load_reg(gate_dst, grp);
+                                aw[grp] = zw[grp];
+                                bw[grp] = zw[grp];
+                            }
+                        } else {
+                            uint32_t x[G];
+                            eval_xor_coop(src_off, len0, x);
+                            if (expr0_dst != sink_reg) {
+                                for (uint32_t grp = 0; grp < G; ++grp) store_reg(expr0_dst, grp, x[grp]);
+                            }
+                            if (tag == GPACK_TAG_LINEAR) {
+                                for (uint32_t grp = 0; grp < G; ++grp) {
+                                    zw[grp] = x[grp] & one_word[grp];
+                                    if (gate_dst != sink_reg && gate_dst != expr0_dst) store_reg(gate_dst, grp, zw[grp]);
+                                    aw[grp] = x[grp];
+                                    bw[grp] = one_word[grp];
+                                }
+                            } else if (tag == GPACK_TAG_PRODUCT) {
+                                uint32_t y[G];
+                                eval_xor_coop(src_off + len0, len1, y);
+                                if (expr1_dst != sink_reg) {
+                                    for (uint32_t grp = 0; grp < G; ++grp) store_reg(expr1_dst, grp, y[grp]);
+                                }
+                                for (uint32_t grp = 0; grp < G; ++grp) {
+                                    zw[grp] = x[grp] & y[grp];
+                                    if (gate_dst != sink_reg) store_reg(gate_dst, grp, zw[grp]);
+                                    aw[grp] = x[grp];
+                                    bw[grp] = y[grp];
+                                }
+                            } else {
+                                for (uint32_t grp = 0; grp < G; ++grp) {
+                                    zw[grp] = 0u;
+                                    aw[grp] = one_word[grp];
+                                    bw[grp] = x[grp];
+                                }
+                            }
+                        }
+                    }
+                    for (uint32_t grp = 0; grp < G; ++grp) {
+                        s_planes_z[j][grp] = zw[grp];
+                        s_planes_a[j][grp] = aw[grp];
+                        s_planes_b[j][grp] = bw[grp];
+                    }
+                }
+
+                const bool is_partial =
+                    (gq == q_first && (sb_start & 31u) != 0u) ||
+                    (gq == q_last  && (sb_end & 31u) != 0u && sb_end < gates_len);
+
+                for (uint32_t c = 0; c < active_groups; ++c) {
+                    uint32_t vz[32], va[32], vb[32];
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        vz[lane] = s_planes_z[lane][c];
+                        va[lane] = s_planes_a[lane][c];
+                        vb[lane] = s_planes_b[lane][c];
+                    }
+                    warp_transpose_plane32(vz);
+                    warp_transpose_plane32(va);
+                    warp_transpose_plane32(vb);
+                    for (uint32_t lane = 0; lane < 32u; ++lane) {
+                        const uint32_t local_row = (c << 5) + lane;
+                        if (tile_row_base + local_row < n_t) {
+                            const uint32_t dst_idx = (local_row << 2) | q;
+                            if (is_partial) {
+                                if (vz[lane] != 0u) dst_q[dst_idx] |= vz[lane];
+                                if (va[lane] != 0u) dst_a[dst_idx] |= va[lane];
+                                if (vb[lane] != 0u) dst_b[dst_idx] |= vb[lane];
+                            } else {
+                                dst_q[dst_idx] = vz[lane];
+                                dst_a[dst_idx] = va[lane];
+                                dst_b[dst_idx] = vb[lane];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_subblock_partitioning_and_execution() {
+    // Construct a multi-channel program covering all subtle subblock corner cases:
+    //  1) IO header (non-32-aligned length: 69 input gates + 3 linear zero-pin gates)
+    //  2) 12 independent compute channels of varying non-32-aligned gate counts
+    //  3) Recycled input registers (overwritten after read in ch 0, overwritten before read in ch 1)
+    //  4) Intra-gate PRODUCT dependency (`expr0_dst` immediately read by `expr1`)
+    //  5) Wide XOR fan-in (`len = 0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 25, 33`) AND >256 sources in one quarter
+    //  6) Trailing partial last word + padding quarters (`gates_len` non-multiple of 128)
+    const uint32_t num_inputs = 69u;
+    const uint32_t num_regs = 320u;
+    const uint32_t sink_reg = num_regs - 1u;
+    const uint32_t input_u32s = (num_inputs + 31u) / 32u;
+
+    std::vector<FlockPackGate> gates;
+    std::vector<uint16_t> sources;
+    uint64_t seed = 0x50B10CC123456789ull;
+
+    for (uint32_t i = 0; i < num_inputs; ++i) {
+        FlockPackGate g{};
+        g.tag = GPACK_TAG_INPUT;
+        g.gate_dst = (uint16_t)i;
+        g.expr0_dst = (uint16_t)sink_reg;
+        g.expr1_dst = (uint16_t)sink_reg;
+        gates.push_back(g);
+    }
+    // 3 zero-pin header gates referencing input 0 (simulating `one` / pad pins)
+    for (uint32_t p = 0; p < 3u; ++p) {
+        FlockPackGate g{};
+        g.tag = (p == 1u) ? GPACK_TAG_ZERO : GPACK_TAG_LINEAR;
+        g.len0 = (uint8_t)(p == 0u ? 0u : 1u);
+        if (g.len0 == 1u) sources.push_back((uint16_t)(p == 1u ? 5u : 0u));
+        g.expr0_dst = (uint16_t)sink_reg;
+        g.expr1_dst = (uint16_t)sink_reg;
+        g.gate_dst = (uint16_t)sink_reg;
+        gates.push_back(g);
+    }
+
+    // Reserve input regs 66, 67 for recycling tests; regs 0..65 are read-only inputs.
+    const uint32_t wide_lens[] = {0u, 1u, 2u, 3u, 4u, 5u, 8u, 9u, 16u, 17u, 25u, 33u};
+    const uint32_t num_channels = 12u;
+    for (uint32_t ch = 0; ch < num_channels; ++ch) {
+        const uint32_t scratch_base = num_inputs + (ch % 4u) * 24u;
+        const uint32_t ch_gates = (ch == 3u) ? 40u : (17u + (ch * 7u) % 29u);
+        std::vector<uint16_t> ch_live;
+        for (uint32_t k = 0; k < 8u; ++k) ch_live.push_back((uint16_t)((ch * 5u + k) % 66u));
+
+        // Channel 0: read input 66, then overwrite input 66 (recycled reg) and read new value.
+        if (ch == 0u) {
+            FlockPackGate g1{};
+            g1.tag = GPACK_TAG_LINEAR;
+            g1.len0 = 2u;
+            sources.push_back(66u);
+            sources.push_back(ch_live[0]);
+            g1.expr0_dst = 66u;
+            g1.gate_dst = (uint16_t)scratch_base;
+            g1.expr1_dst = (uint16_t)sink_reg;
+            gates.push_back(g1);
+            ch_live.push_back(66u);
+            ch_live.push_back((uint16_t)scratch_base);
+        }
+        // Channel 1: overwrite input 66 BEFORE reading it (valid independent cut!).
+        if (ch == 1u) {
+            FlockPackGate g1{};
+            g1.tag = GPACK_TAG_LINEAR;
+            g1.len0 = 2u;
+            sources.push_back(ch_live[0]);
+            sources.push_back(ch_live[1]);
+            g1.expr0_dst = 66u;
+            g1.gate_dst = 66u;
+            g1.expr1_dst = (uint16_t)sink_reg;
+            gates.push_back(g1);
+            ch_live.push_back(66u);
+        }
+
+        uint32_t next_s = scratch_base + 1u;
+        for (uint32_t gi = 0; gi < ch_gates; ++gi) {
+            FlockPackGate g{};
+            g.expr0_dst = (uint16_t)sink_reg;
+            g.expr1_dst = (uint16_t)sink_reg;
+            g.gate_dst = (uint16_t)sink_reg;
+
+            if (gi == 0u && ch == 2u) {
+                // Explicit intra-gate PRODUCT dependency: expr0 writes scratch_base+1, expr1 reads it!
+                g.tag = GPACK_TAG_PRODUCT;
+                g.len0 = 3u;
+                g.len1 = 3u;
+                for (uint32_t k = 0; k < 3u; ++k) sources.push_back(ch_live[k % ch_live.size()]);
+                g.expr0_dst = (uint16_t)(scratch_base + 1u);
+                sources.push_back((uint16_t)(scratch_base + 1u));
+                sources.push_back(ch_live[3 % ch_live.size()]);
+                sources.push_back(ch_live[4 % ch_live.size()]);
+                g.expr1_dst = (uint16_t)(scratch_base + 2u);
+                g.gate_dst = (uint16_t)(scratch_base + 3u);
+                ch_live.push_back((uint16_t)(scratch_base + 1u));
+                ch_live.push_back((uint16_t)(scratch_base + 2u));
+                ch_live.push_back((uint16_t)(scratch_base + 3u));
+                next_s = scratch_base + 4u;
+            } else if (ch == 3u) {
+                // Channel 3 deliberately pushes >256 sources into a single 32-gate quarter
+                // (16-25 sources/gate -> ~600 sources/quarter) to test s_src overflow fallback.
+                g.tag = (gi & 1u) ? GPACK_TAG_PRODUCT : GPACK_TAG_LINEAR;
+                g.len0 = (uint8_t)wide_lens[(gi + 6u) % (sizeof(wide_lens) / sizeof(wide_lens[0]))];
+                if (g.len0 < 12u) g.len0 = 14u;
+                for (uint32_t k = 0; k < g.len0; ++k) sources.push_back(ch_live[splitmix64(seed) % ch_live.size()]);
+                if (g.tag == GPACK_TAG_PRODUCT) {
+                    g.len1 = 11u;
+                    for (uint32_t k = 0; k < g.len1; ++k) sources.push_back(ch_live[splitmix64(seed) % ch_live.size()]);
+                    uint16_t dst = (uint16_t)(scratch_base + (next_s++ % 22u));
+                    g.gate_dst = dst;
+                    ch_live.push_back(dst);
+                } else {
+                    uint16_t dst = (uint16_t)(scratch_base + (next_s++ % 22u));
+                    g.expr0_dst = dst;
+                    ch_live.push_back(dst);
+                }
+            } else {
+                const uint32_t len_pick = wide_lens[(ch * 3u + gi) % (sizeof(wide_lens) / sizeof(wide_lens[0]))];
+                g.tag = (uint8_t)(1u + ((ch + gi) % 3u));
+                g.len0 = (uint8_t)len_pick;
+                for (uint32_t k = 0; k < g.len0; ++k) sources.push_back(ch_live[splitmix64(seed) % ch_live.size()]);
+                if (g.tag == GPACK_TAG_PRODUCT) {
+                    g.len1 = (uint8_t)wide_lens[(ch + gi * 2u + 1u) % (sizeof(wide_lens) / sizeof(wide_lens[0]))];
+                    for (uint32_t k = 0; k < g.len1; ++k) sources.push_back(ch_live[splitmix64(seed) % ch_live.size()]);
+                    if (next_s < scratch_base + 22u) {
+                        g.expr0_dst = (uint16_t)(next_s++);
+                        ch_live.push_back(g.expr0_dst);
+                    }
+                    if (next_s < scratch_base + 22u) {
+                        g.gate_dst = (uint16_t)(next_s++);
+                        ch_live.push_back(g.gate_dst);
+                    }
+                } else if (g.tag == GPACK_TAG_LINEAR) {
+                    if (next_s < scratch_base + 22u) {
+                        g.expr0_dst = (uint16_t)(next_s++);
+                        ch_live.push_back(g.expr0_dst);
+                    }
+                }
+            }
+            gates.push_back(g);
+        }
+    }
+
+    const uint32_t gates_len = (uint32_t)gates.size();
+    const uint32_t real_used_words = (gates_len + 127u) / 128u;
+    // Verify non-multiple of 128 so trailing padding quarters are exercised!
+    assert((gates_len & 127u) != 0u);
+
+    const uint32_t row_counts[] = {1u, 7u, 31u, 32u, 33u, 36u, 65u, 255u, 257u, 424u};
+    for (uint32_t n_t : row_counts) {
+        GpuPackSubblockBuild build = build_gpu_pack_subblocks(
+            gates.data(), gates_len, sources.data(), (uint32_t)sources.size(),
+            num_regs, input_u32s, n_t, real_used_words, 188, 64u, true);
+        assert(build.use_subblocks);
+        assert(build.subblocks.size() >= 6u);
+        assert(build.max_sb_regs < num_regs);
+
+        std::vector<uint32_t> inputs((size_t)n_t * input_u32s, 0u);
+        const uint32_t rem_bits = num_inputs & 31u;
+        const uint32_t last_mask = (rem_bits == 0u) ? 0xFFFFFFFFu : ((1u << rem_bits) - 1u);
+        for (uint32_t row = 0; row < n_t; ++row) {
+            for (uint32_t w = 0; w < input_u32s; ++w) {
+                uint32_t v = (uint32_t)splitmix64(seed);
+                if (w + 1u == input_u32s) v &= last_mask;
+                inputs[(size_t)row * input_u32s + w] = v;
+            }
+        }
+
+        std::vector<F128Host> ref_q, ref_a, ref_b;
+        run_scalar_reference(gates, sources, inputs, n_t, real_used_words, num_regs, input_u32s, ref_q, ref_a, ref_b);
+
+        auto check = [&](const char* label, const std::vector<F128Host>& q, const std::vector<F128Host>& a, const std::vector<F128Host>& b) {
+            assert(q.size() == ref_q.size());
+            for (size_t i = 0; i < ref_q.size(); ++i) {
+                if (q[i].lo != ref_q[i].lo || q[i].hi != ref_q[i].hi ||
+                    a[i].lo != ref_a[i].lo || a[i].hi != ref_a[i].hi ||
+                    b[i].lo != ref_b[i].lo || b[i].hi != ref_b[i].hi) {
+                    std::fprintf(stderr, "SUBBLOCK MISMATCH in %s (n_t=%u) at idx=%zu\n", label, n_t, i);
+                    std::abort();
+                }
+            }
+        };
+
+        const uint32_t h_smem = std::max<uint32_t>(1u, build.max_sb_regs / 3u);
+        std::vector<F128Host> q, a, b;
+
+        run_gpu_pack_subblock_bitslice_sim<uint32_t, false>(build, inputs, n_t, real_used_words, gates_len, build.max_sb_regs, input_u32s, 5, q, a, b);
+        check("sb_u32_smem", q, a, b);
+        run_gpu_pack_subblock_bitslice_sim<uint16_t, false>(build, inputs, n_t, real_used_words, gates_len, build.max_sb_regs, input_u32s, 4, q, a, b);
+        check("sb_u16_smem", q, a, b);
+        run_gpu_pack_subblock_bitslice_sim<uint8_t, false>(build, inputs, n_t, real_used_words, gates_len, build.max_sb_regs, input_u32s, 7, q, a, b);
+        check("sb_u8_smem", q, a, b);
+        run_gpu_pack_subblock_bitslice_sim<uint8_t, true>(build, inputs, n_t, real_used_words, gates_len, h_smem, input_u32s, 5, q, a, b);
+        check("sb_u8_hybrid", q, a, b);
+        run_gpu_pack_subblock_bitslice_sim<uint8_t, true>(build, inputs, n_t, real_used_words, gates_len, 0u, input_u32s, 3, q, a, b);
+        check("sb_u8_hybrid_zero_smem", q, a, b);
+
+        auto test_sb_coop = [&](auto tag_g, const char* name) {
+            constexpr uint32_t G = decltype(tag_g)::value;
+            char lbl[64];
+            run_gpu_pack_subblock_coop_sim<G, false>(build, inputs, n_t, real_used_words, gates_len, build.max_sb_regs, input_u32s, 7, q, a, b);
+            std::snprintf(lbl, sizeof(lbl), "sb_%s_smem", name);
+            check(lbl, q, a, b);
+            run_gpu_pack_subblock_coop_sim<G, true>(build, inputs, n_t, real_used_words, gates_len, h_smem, input_u32s, 5, q, a, b);
+            std::snprintf(lbl, sizeof(lbl), "sb_%s_hybrid", name);
+            check(lbl, q, a, b);
+            run_gpu_pack_subblock_coop_sim<G, true>(build, inputs, n_t, real_used_words, gates_len, 0u, input_u32s, 3, q, a, b);
+            std::snprintf(lbl, sizeof(lbl), "sb_%s_hybrid_zero_smem", name);
+            check(lbl, q, a, b);
+        };
+        test_sb_coop(std::integral_constant<uint32_t, 1u>{}, "c32");
+        test_sb_coop(std::integral_constant<uint32_t, 2u>{}, "c16");
+        test_sb_coop(std::integral_constant<uint32_t, 4u>{}, "c8");
+        test_sb_coop(std::integral_constant<uint32_t, 8u>{}, "c4");
+    }
+
+    // Verify a strictly sequential chain (reg 0 carried across all gates) yields no split.
+    std::vector<FlockPackGate> seq_gates;
+    std::vector<uint16_t> seq_srcs;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        FlockPackGate g{};
+        g.tag = GPACK_TAG_LINEAR;
+        g.len0 = 1u;
+        seq_srcs.push_back(0u);
+        g.expr0_dst = 0u;
+        g.gate_dst = 1u;
+        g.expr1_dst = 3u;
+        seq_gates.push_back(g);
+    }
+    GpuPackSubblockBuild no_split = build_gpu_pack_subblocks(
+        seq_gates.data(), (uint32_t)seq_gates.size(), seq_srcs.data(), (uint32_t)seq_srcs.size(),
+        4u, 1u, 32u, 1u, 188, 1u, true);
+    assert(!no_split.use_subblocks);
+}
+
+// Verify adaptive `choose_gpu_pack_plan` directly from `gpu_pack.cuh` across
+// both high-SM and mid-SM GPUs, whole-program and subblocked tables, and multi-warp U8Hybrid.
+void test_gpu_pack_plan_selection() {
+    const int smem_100k = 101376;
+    const int sms_hi = 188;
+    const int l2_96m = 96 << 20;
+    const uint64_t budget = 768ull << 20;
+
+    // Whole-program grid-starved tables -> C32Smem, 0 spill.
+    auto slot = choose_gpu_pack_plan(604, 21410, smem_100k, sms_hi, l2_96m, true, budget);
+    assert(slot.mode == GpackMode::C32Smem && slot.grid == 19 && slot.cold_regs == 0 && slot.total_scratch_u32s == 0);
+
+    // Subblocked Fp64SmallCrtChunk (n_t=36, 64 subblocks, max_sb_regs=650):
+    // expands grid from 2 -> 64+ blocks with 0 global spill!
+    auto scrt_sb = choose_gpu_pack_plan(36, 650, smem_100k, sms_hi, l2_96m, true, budget, 64u, 400u);
+    assert(scrt_sb.grid >= 64u && scrt_sb.cold_regs == 0 && scrt_sb.total_scratch_u32s == 0);
+
+    // Subblocked Fp64CrtReduce (n_t=424, 32 subblocks, max_sb_regs=500):
+    // expands grid from 14 -> 224+ blocks saturating SMs with 0 global spill!
+    auto cred_sb = choose_gpu_pack_plan(424, 500, smem_100k, sms_hi, l2_96m, true, budget, 32u, 320u);
+    assert(cred_sb.grid >= 188u && cred_sb.cold_regs == 0 && cred_sb.total_scratch_u32s == 0);
+
+    // FastBoolTernary64 (46,850 rows, 5,984 regs, ~700 hot regs) -> U8Hybrid with multi-warp bps
+    // when subblocked (items_u8 = 184 * 4 = 736 >= 188 * 3) keeping all hot regs in SMEM!
+    auto fb_sb = choose_gpu_pack_plan(46850, 3400, smem_100k, sms_hi, l2_96m, true, budget, 4u, 700u);
+    assert(fb_sb.mode == GpackMode::U8Hybrid && fb_sb.target_bps >= 3u && fb_sb.smem_regs >= 764u);
+
+    // Whole-program FastBoolTernary64 (46,850 rows, 5,984 regs) -> U8Hybrid.
+    auto fb = choose_gpu_pack_plan(46850, 5984, smem_100k, sms_hi, l2_96m, true, budget, 0u, 700u);
+    assert(fb.mode == GpackMode::U8Hybrid && fb.grid == 184 && fb.smem_regs >= 2048u);
+
+    // Wide SM-saturating mul tables (>1100 regs) -> U16Smem (0 spill).
+    auto ext2_new = choose_gpu_pack_plan(353333, 1336, smem_100k, sms_hi, l2_96m, true, budget);
+    assert(ext2_new.mode == GpackMode::U16Smem && ext2_new.cold_regs == 0 && ext2_new.total_scratch_u32s == 0);
+    auto mul2_new = choose_gpu_pack_plan(134764, 1205, smem_100k, sms_hi, l2_96m, true, budget);
+    assert(mul2_new.mode == GpackMode::U16Smem && mul2_new.cold_regs == 0 && mul2_new.total_scratch_u32s == 0);
+
+    // Compact <=1100 reg table -> C4Smem/C8Smem (0 spill).
+    auto pmul_new = choose_gpu_pack_plan(291656, 949, smem_100k, sms_hi, l2_96m, true, budget);
+    assert((pmul_new.mode == GpackMode::C4Smem || pmul_new.mode == GpackMode::C8Smem) && pmul_new.cold_regs == 0);
+
+    // F128TowerMul (83,914 rows, 1,933 regs) -> C8Smem/C16Smem (0 spill).
+    auto f128 = choose_gpu_pack_plan(83914, 1933, smem_100k, sms_hi, l2_96m, true, budget);
+    assert((f128.mode == GpackMode::C8Smem || f128.mode == GpackMode::C16Smem) && f128.cold_regs == 0);
+
+    // Tight 128 MiB spill budget: caps scratch <= budget.
+    auto ext2_sd_tight = choose_gpu_pack_plan(40166, 32775, smem_100k, 170, l2_96m, true, 128ull << 20);
+    assert(ext2_sd_tight.total_scratch_u32s * 4ull <= (128ull << 20));
+
+    // Tiny row count > max C32Smem regs -> C32Hybrid (G=1, K=32).
+    auto tiny_big = choose_gpu_pack_plan(1000, 32775, smem_100k, sms_hi, l2_96m, true, budget);
+    assert(tiny_big.mode == GpackMode::C32Hybrid && tiny_big.grid == 32 && tiny_big.smem_regs >= 24000u);
+
+    // Hardware-agnostic check on smaller 48 KiB SMEM / 48-SM GPU:
+    // never overruns SMEM and adapts multi-warp bps cleanly.
+    auto fb_48k = choose_gpu_pack_plan(46850, 5984, 49152, 48, 32 << 20, true, 256ull << 20, 0u, 500u);
+    assert(fb_48k.mode == GpackMode::U8Hybrid && fb_48k.smem_bytes <= 49152ull - 1024ull && fb_48k.target_bps >= 2u);
+}
+
+// Host R1CS (`a & b == z`) + mathematical output parity tests for zero-stack native
+// Fp64 packers: Fp64PseudoMersenneMul, Fp64Mul2, Fp64Ext2Mul, Fp64SlotDot, Fp64Ext2SlotDot.
+void test_fp64_native_packers_host() {
+    constexpr uint64_t P = FP64_MUL_MODULUS_U64;
+    auto mul_mod_p = [&](uint64_t a, uint64_t b) -> uint64_t {
+        __uint128_t prod = (static_cast<__uint128_t>(a % P)) * (static_cast<__uint128_t>(b % P));
+        return static_cast<uint64_t>(prod % P);
     };
-    int best_idx = -1;
-    for (int i = 0; i < 4; ++i) {
-        if (!ok[i]) continue;
-        if (best_idx < 0) { best_idx = i; continue; }
-        const auto& cur = cands[best_idx];
-        const auto& nxt = cands[i];
-        const uint32_t cur_ebps = std::min<uint32_t>(4u, cur.target_bps);
-        const uint32_t nxt_ebps = std::min<uint32_t>(4u, nxt.target_bps);
-        const uint32_t cur_waves = (cur.total_tiles + sms * cur_ebps - 1u) / (sms * cur_ebps);
-        const uint32_t nxt_waves = (nxt.total_tiles + sms * nxt_ebps - 1u) / (sms * nxt_ebps);
-        if (cur.total_tiles < sms ||
-            (cur_ebps == 1u && nxt_ebps > 1u && nxt_waves <= cur_waves) ||
-            (nxt_ebps > cur_ebps && nxt_waves < cur_waves)) {
-            best_idx = i;
-        } else {
-            break;
+    auto add_mod_p = [&](uint64_t a, uint64_t b) -> uint64_t {
+        __uint128_t s = static_cast<__uint128_t>(a % P) + static_cast<__uint128_t>(b % P);
+        return static_cast<uint64_t>(s % P);
+    };
+    auto check_r1cs_and_z_parity = [](
+        const std::vector<F128Host>& q,
+        const std::vector<F128Host>& a,
+        const std::vector<F128Host>& b,
+        const std::vector<F128Host>& q_only)
+    {
+        assert(q.size() == a.size() && q.size() == b.size() && q.size() == q_only.size());
+        for (size_t i = 0; i < q.size(); ++i) {
+            assert((a[i].lo & b[i].lo) == q[i].lo);
+            assert((a[i].hi & b[i].hi) == q[i].hi);
+            assert(q[i].lo == q_only[i].lo && q[i].hi == q_only[i].hi);
+        }
+    };
+
+    uint64_t seed = 0xF9640123456789ABull;
+    const uint64_t edge_vals[] = {0ull, 1ull, 2ull, 59ull, P - 1ull, P - 2ull, (1ull << 63), (1ull << 63) - 1ull};
+    const uint32_t n_t = 13u;
+
+    // 1. Fp64PseudoMersenneMul
+    {
+        const uint32_t cols = FP64_MUL_USEFUL_F128;
+        std::vector<F128Host> q((size_t)cols * n_t), a((size_t)cols * n_t), b((size_t)cols * n_t), qo((size_t)cols * n_t);
+        for (uint32_t r = 0; r < n_t; ++r) {
+            uint64_t av = (r < 8u) ? edge_vals[r] : (splitmix64(seed) % P);
+            uint64_t bv = (r < 8u) ? edge_vals[(r * 3u + 1u) & 7u] : (splitmix64(seed) % P);
+            fp64_mul_pack_row_dense<F128Host, true>(av, bv, q.data(), a.data(), b.data(), n_t, r, cols);
+            fp64_mul_pack_row_dense<F128Host, false>(av, bv, qo.data(), nullptr, nullptr, n_t, r, cols);
+            // Words 0..2 lo hold (a, b, c = a * b mod p).
+            assert(q[(size_t)0 * n_t + r].lo == av && q[(size_t)0 * n_t + r].hi == 0ull);
+            assert(q[(size_t)1 * n_t + r].lo == bv && q[(size_t)1 * n_t + r].hi == 0ull);
+            assert(q[(size_t)2 * n_t + r].lo == mul_mod_p(av, bv) && q[(size_t)2 * n_t + r].hi == 0ull);
+        }
+        check_r1cs_and_z_parity(q, a, b, qo);
+    }
+
+    // 2. Fp64Mul2
+    {
+        const uint32_t cols = FP64_MUL2_USEFUL_F128;
+        std::vector<F128Host> q((size_t)cols * n_t), a((size_t)cols * n_t), b((size_t)cols * n_t), qo((size_t)cols * n_t);
+        for (uint32_t r = 0; r < n_t; ++r) {
+            uint64_t a0 = (r < 8u) ? edge_vals[r] : (splitmix64(seed) % P);
+            uint64_t b0 = (r < 8u) ? edge_vals[(r + 4u) & 7u] : (splitmix64(seed) % P);
+            uint64_t a1 = (r < 8u) ? edge_vals[(r * 5u) & 7u] : (splitmix64(seed) % P);
+            uint64_t b1 = (r < 8u) ? edge_vals[(7u - r) & 7u] : (splitmix64(seed) % P);
+            fp64_mul2_pack_row_dense<F128Host, true>(a0, b0, a1, b1, q.data(), a.data(), b.data(), n_t, r, cols);
+            fp64_mul2_pack_row_dense<F128Host, false>(a0, b0, a1, b1, qo.data(), nullptr, nullptr, n_t, r, cols);
+            assert(q[(size_t)0 * n_t + r].lo == a0 && q[(size_t)1 * n_t + r].lo == b0);
+            assert(q[(size_t)2 * n_t + r].lo == a1 && q[(size_t)3 * n_t + r].lo == b1);
+            assert(q[(size_t)4 * n_t + r].lo == mul_mod_p(a0, b0));
+            assert(q[(size_t)5 * n_t + r].lo == mul_mod_p(a1, b1));
+        }
+        check_r1cs_and_z_parity(q, a, b, qo);
+    }
+
+    // 3. Fp64Ext2Mul (mod p, V^2 = 2)
+    {
+        const uint32_t cols = FP64_EXT2_MUL_USEFUL_F128;
+        std::vector<F128Host> q((size_t)cols * n_t), a((size_t)cols * n_t), b((size_t)cols * n_t), qo((size_t)cols * n_t);
+        for (uint32_t r = 0; r < n_t; ++r) {
+            uint64_t a0 = (r < 8u) ? edge_vals[r] : (splitmix64(seed) % P);
+            uint64_t a1 = (r < 8u) ? edge_vals[(r + 2u) & 7u] : (splitmix64(seed) % P);
+            uint64_t b0 = (r < 8u) ? edge_vals[(r * 3u) & 7u] : (splitmix64(seed) % P);
+            uint64_t b1 = (r < 8u) ? edge_vals[(7u - r) & 7u] : (splitmix64(seed) % P);
+            fp64_ext2_mul_pack_row_dense<F128Host, true>(a0, a1, b0, b1, q.data(), a.data(), b.data(), n_t, r, cols);
+            fp64_ext2_mul_pack_row_dense<F128Host, false>(a0, a1, b0, b1, qo.data(), nullptr, nullptr, n_t, r, cols);
+            const uint64_t exp_c0 = add_mod_p(mul_mod_p(a0, b0), mul_mod_p(2ull, mul_mod_p(a1, b1)));
+            const uint64_t exp_c1 = add_mod_p(mul_mod_p(a0, b1), mul_mod_p(a1, b0));
+            assert(q[(size_t)0 * n_t + r].lo == a0 && q[(size_t)1 * n_t + r].lo == a1);
+            assert(q[(size_t)2 * n_t + r].lo == b0 && q[(size_t)3 * n_t + r].lo == b1);
+            assert(q[(size_t)4 * n_t + r].lo == exp_c0 && q[(size_t)5 * n_t + r].lo == exp_c1);
+        }
+        check_r1cs_and_z_parity(q, a, b, qo);
+    }
+
+    // 4. Fp64SlotDot (all 15 subblocks, 2,784 F128 cols)
+    {
+        auto pack_sd_crt = [](uint64_t val) -> FlockF128 {
+            uint64_t lo = 0ull, hi = 0ull;
+            auto ins = [&](uint32_t v, uint32_t off, uint32_t nb) {
+                uint64_t x = (uint64_t)v & ((1ull << nb) - 1ull);
+                if (off < 64u) {
+                    lo |= x << off;
+                    if (off + nb > 64u) hi |= x >> (64u - off);
+                } else {
+                    hi |= x << (off - 64u);
+                }
+            };
+            for (uint32_t i = 0; i < 6u; ++i) {
+                uint32_t d = FP64_SD_MERS_D[i];
+                ins((uint32_t)(val % ((1ull << d) - 1ull)), FP64_SD_MERS_OFF[i], d);
+            }
+            for (uint32_t i = 0; i < 7u; ++i) {
+                uint32_t df = FP64_SD_FERM_D[i];
+                ins((uint32_t)(val % ((1ull << df) + 1ull)), FP64_SD_FERM_OFF[i], df + 1u);
+            }
+            return FlockF128{lo, hi};
+        };
+        auto pack_sd_mod29 = [](const uint64_t vals[4]) -> FlockF128 {
+            uint64_t lo = 0ull, hi = 0ull;
+            const uint64_t mask19 = (1ull << 19) - 1ull;
+            for (uint32_t r = 0; r < 4u; ++r) {
+                uint64_t x = vals[r] & mask19;
+                uint32_t off = r * 19u;
+                if (off < 64u) {
+                    lo |= x << off;
+                    if (off + 19u > 64u) hi |= x >> (64u - off);
+                } else {
+                    hi |= x << (off - 64u);
+                }
+            }
+            return FlockF128{lo, hi};
+        };
+
+        const uint32_t sd_n = 3u;
+        std::vector<FlockFp64SlotDotChunk> chunks(2u);
+        for (uint32_t ci = 0; ci < 2u; ++ci) {
+            std::memset(&chunks[ci], 0, sizeof(FlockFp64SlotDotChunk));
+            for (uint32_t k = 0; k < 30u; ++k) {
+                chunks[ci].w1[k][0] = splitmix64(seed) & 0x3FFFFFFFull;
+                chunks[ci].w1[k][1] = splitmix64(seed) & 0x3FFFFFFFull;
+                chunks[ci].w2[k][0] = splitmix64(seed) & 0x3FFFFFFFull;
+                chunks[ci].w2[k][1] = splitmix64(seed) & 0x3FFFFFFFull;
+                uint64_t ws[4] = {chunks[ci].w1[k][0], chunks[ci].w1[k][1], chunks[ci].w2[k][0], chunks[ci].w2[k][1]};
+                for (uint32_t r = 0; r < 4u; ++r) chunks[ci].wgt_crt[r][k] = pack_sd_crt(ws[r]);
+                chunks[ci].wgt_mod29[k] = pack_sd_mod29(ws);
+            }
+            __uint128_t bias128[4] = {0, 0, 0, 0};
+            for (uint32_t m = 0; m < 15u; ++m) {
+                uint32_t k0 = 2u * m, k1 = 2u * m + 1u;
+                bias128[0] += (__uint128_t)chunks[ci].w1[k0][0] * chunks[ci].w1[k1][0];
+                bias128[1] += (__uint128_t)chunks[ci].w1[k0][1] * chunks[ci].w1[k1][1];
+                bias128[2] += (__uint128_t)chunks[ci].w2[k0][0] * chunks[ci].w2[k1][0];
+                bias128[3] += (__uint128_t)chunks[ci].w2[k0][1] * chunks[ci].w2[k1][1];
+            }
+            for (uint32_t r = 0; r < 4u; ++r) {
+                chunks[ci].bias[r] = (uint64_t)bias128[r];
+                chunks[ci].bias_crt[r] = pack_sd_crt(chunks[ci].bias[r]);
+            }
+            chunks[ci].bias_mod29 = pack_sd_mod29(chunks[ci].bias);
+        }
+        std::vector<FlockFp64SlotDotRow> rows(sd_n);
+        for (uint32_t r = 0; r < sd_n; ++r) {
+            rows[r].chunk = r & 1u;
+            rows[r]._pad0 = 0u;
+            for (uint32_t k = 0; k < 30u; ++k) {
+                rows[r].w[k] = (r == 0u) ? 0ull : ((r == 1u) ? (P - 1ull) : (splitmix64(seed) % P));
+            }
+            for (uint32_t lane = 0; lane < 4u; ++lane) {
+                rows[r].acc_in[lane] = (r == 0u) ? 0ull : (splitmix64(seed) % P);
+            }
+        }
+        const uint32_t cols = FP64_SD_USEFUL_F128;
+        std::vector<F128Host> q((size_t)cols * sd_n, F128Host{0xDEADull, 0xBEEFull});
+        std::vector<F128Host> a((size_t)cols * sd_n, F128Host{0xDEADull, 0xBEEFull});
+        std::vector<F128Host> b((size_t)cols * sd_n, F128Host{0xDEADull, 0xBEEFull});
+        std::vector<F128Host> qo((size_t)cols * sd_n, F128Host{0xDEADull, 0xBEEFull});
+        for (uint32_t bi = 0; bi < FP64_SD_NUM_BOUNDARY_COLS; ++bi) {
+            const uint32_t col = FP64_SD_BOUNDARY_COLS[bi];
+            for (uint32_t r = 0; r < sd_n; ++r) {
+                q[(size_t)col * sd_n + r] = F128Host{0, 0};
+                a[(size_t)col * sd_n + r] = F128Host{0, 0};
+                b[(size_t)col * sd_n + r] = F128Host{0, 0};
+                qo[(size_t)col * sd_n + r] = F128Host{0, 0};
+            }
+        }
+        for (uint32_t sb = 0; sb < FP64_SD_NUM_SUBBLOCKS; ++sb) {
+            for (uint32_t r = 0; r < sd_n; ++r) {
+                fp64_sd_pack_subblock_dense<F128Host, true>(
+                    sb, rows.data(), chunks.data(), sd_n, r, q.data(), a.data(), b.data());
+                fp64_sd_pack_subblock_dense<F128Host, false>(
+                    sb, rows.data(), chunks.data(), sd_n, r, qo.data(), nullptr, nullptr);
+            }
+        }
+        check_r1cs_and_z_parity(q, a, b, qo);
+        // Verify strict subblock order independence (reverse order sb=14..0 catches any
+        // non-atomic clobber on shared boundary columns such as quarter==3 endings).
+        std::vector<F128Host> qr((size_t)cols * sd_n, F128Host{0xDEADull, 0xBEEFull});
+        std::vector<F128Host> ar((size_t)cols * sd_n, F128Host{0xDEADull, 0xBEEFull});
+        std::vector<F128Host> br((size_t)cols * sd_n, F128Host{0xDEADull, 0xBEEFull});
+        for (uint32_t bi = 0; bi < FP64_SD_NUM_BOUNDARY_COLS; ++bi) {
+            const uint32_t col = FP64_SD_BOUNDARY_COLS[bi];
+            for (uint32_t r = 0; r < sd_n; ++r) {
+                qr[(size_t)col * sd_n + r] = F128Host{0, 0};
+                ar[(size_t)col * sd_n + r] = F128Host{0, 0};
+                br[(size_t)col * sd_n + r] = F128Host{0, 0};
+            }
+        }
+        for (int sb = (int)FP64_SD_NUM_SUBBLOCKS - 1; sb >= 0; --sb) {
+            for (uint32_t r = 0; r < sd_n; ++r) {
+                fp64_sd_pack_subblock_dense<F128Host, true>(
+                    (uint32_t)sb, rows.data(), chunks.data(), sd_n, r, qr.data(), ar.data(), br.data());
+            }
+        }
+        for (size_t i = 0; i < q.size(); ++i) {
+            assert(qr[i].lo == q[i].lo && qr[i].hi == q[i].hi);
+            assert(ar[i].lo == a[i].lo && ar[i].hi == a[i].hi);
+            assert(br[i].lo == b[i].lo && br[i].hi == b[i].hi);
         }
     }
-    if (best_idx >= 0) return cands[best_idx];
 
-    const uint32_t t1 = (n_t + 31u) >> 5;
-    const uint32_t tu8 = (n_t + 255u) >> 8;
-    if (t1 <= sms) return build_coop_hybrid_host<1u>(PlanModeHost::C32Hybrid, n_t, num_regs, usable, ab, sms, 1u, max_bytes);
+    // 5. Fp64Ext2SlotDot (all 185 subblocks, 3,134 F128 cols)
     {
-        PlanHost pu8 = build_u8_hybrid_host(n_t, num_regs, usable, ab, sms, 1u, max_bytes);
-        if (tu8 >= (sms >> 1) && pu8.grid >= std::min<uint32_t>(tu8, sms >> 1)) return pu8;
+        auto pack_e2sd_odd = [](const uint32_t res[22]) -> FlockF128 {
+            uint64_t lo = 0ull, hi = 0ull;
+            for (uint32_t i = 0; i < 22u; ++i) {
+                fp64e2sd_insert_bits(lo, hi, res[i], FP64_E2SD_ODD_OFFS[i]);
+            }
+            return FlockF128{lo, hi};
+        };
+
+        const uint32_t e2_n = 2u;
+        std::vector<FlockFp64Ext2SlotDotWChunk> wcs(2u);
+        std::vector<FlockFp64Ext2SlotDotXChunk> xcs(2u);
+        for (uint32_t wi = 0; wi < 2u; ++wi) {
+            std::memset(&wcs[wi], 0, sizeof(FlockFp64Ext2SlotDotWChunk));
+            for (uint32_t r = 0; r < 4u; ++r) {
+                uint32_t wvals[32][22];
+                uint16_t w16[32];
+                for (uint32_t k = 0; k < 32u; ++k) {
+                    w16[k] = (uint16_t)splitmix64(seed);
+                    for (uint32_t i = 0; i < 22u; ++i) wvals[k][i] = (uint32_t)(splitmix64(seed) % FP64_E2SD_ODD_MODS[i]);
+                    wcs[wi].w_crt_odd[r][k] = pack_e2sd_odd(wvals[k]);
+                }
+                for (uint32_t g = 0; g < 4u; ++g) {
+                    uint64_t lo = 0, hi = 0;
+                    for (uint32_t j = 0; j < 4u; ++j) lo |= ((uint64_t)w16[g * 8u + j] << (j * 16u));
+                    for (uint32_t j = 0; j < 4u; ++j) hi |= ((uint64_t)w16[g * 8u + 4u + j] << (j * 16u));
+                    wcs[wi].w_mod16[r][g] = FlockF128{lo, hi};
+                }
+                uint32_t bw_odd[22];
+                for (uint32_t i = 0; i < 22u; ++i) {
+                    uint32_t s = 0u;
+                    for (uint32_t k = 0; k < 16u; ++k) s += wvals[2u * k][i] * wvals[2u * k + 1u][i];
+                    bw_odd[i] = s % FP64_E2SD_ODD_MODS[i];
+                }
+                wcs[wi].bw_odd[r] = pack_e2sd_odd(bw_odd);
+                uint16_t bp2 = 0u;
+                for (uint32_t k = 0; k < 16u; ++k) bp2 = (uint16_t)(bp2 + (uint16_t)(w16[2u * k] * w16[2u * k + 1u]));
+                wcs[wi].bw_pow2 |= ((uint64_t)bp2 << (r * 16u));
+            }
+        }
+        for (uint32_t xi = 0; xi < 2u; ++xi) {
+            std::memset(&xcs[xi], 0, sizeof(FlockFp64Ext2SlotDotXChunk));
+            for (uint32_t c = 0; c < 2u; ++c) {
+                uint32_t xvals[32][22];
+                uint16_t x16[32];
+                for (uint32_t k = 0; k < 32u; ++k) {
+                    x16[k] = (uint16_t)splitmix64(seed);
+                    for (uint32_t i = 0; i < 22u; ++i) xvals[k][i] = (uint32_t)(splitmix64(seed) % FP64_E2SD_ODD_MODS[i]);
+                    xcs[xi].x_crt_odd[c][k] = pack_e2sd_odd(xvals[k]);
+                }
+                for (uint32_t g = 0; g < 4u; ++g) {
+                    uint64_t lo = 0, hi = 0;
+                    for (uint32_t j = 0; j < 4u; ++j) lo |= ((uint64_t)x16[g * 8u + j] << (j * 16u));
+                    for (uint32_t j = 0; j < 4u; ++j) hi |= ((uint64_t)x16[g * 8u + 4u + j] << (j * 16u));
+                    xcs[xi].x_mod16[c][g] = FlockF128{lo, hi};
+                }
+                uint32_t bx_odd[22];
+                for (uint32_t i = 0; i < 22u; ++i) {
+                    uint32_t s = 0u;
+                    for (uint32_t k = 0; k < 16u; ++k) s += xvals[2u * k][i] * xvals[2u * k + 1u][i];
+                    bx_odd[i] = s % FP64_E2SD_ODD_MODS[i];
+                }
+                xcs[xi].bx_odd[c] = pack_e2sd_odd(bx_odd);
+                uint16_t bp2 = 0u;
+                for (uint32_t k = 0; k < 16u; ++k) bp2 = (uint16_t)(bp2 + (uint16_t)(x16[2u * k] * x16[2u * k + 1u]));
+                xcs[xi].bx_pow2[c] = bp2;
+            }
+        }
+        std::vector<FlockFp64Ext2SlotDotRow> rows(e2_n);
+        for (uint32_t ri = 0; ri < e2_n; ++ri) {
+            rows[ri].w_chunk_idx = ri & 1u;
+            rows[ri].x_chunk_idx = ri & 1u;
+            for (uint32_t l = 0; l < 8u; ++l) {
+                uint32_t av[22];
+                for (uint32_t i = 0; i < 22u; ++i) av[i] = (uint32_t)(splitmix64(seed) % FP64_E2SD_ODD_MODS[i]);
+                rows[ri].acc_in_odd[l] = pack_e2sd_odd(av);
+            }
+            rows[ri].acc_in_pow2 = FlockF128{splitmix64(seed), splitmix64(seed)};
+        }
+        const uint32_t cols = FP64_E2SD_USEFUL_F128;
+        std::vector<F128Host> q((size_t)cols * e2_n, F128Host{0xDEADull, 0xBEEFull});
+        std::vector<F128Host> a((size_t)cols * e2_n, F128Host{0xDEADull, 0xBEEFull});
+        std::vector<F128Host> b((size_t)cols * e2_n, F128Host{0xDEADull, 0xBEEFull});
+        std::vector<F128Host> qo((size_t)cols * e2_n, F128Host{0xDEADull, 0xBEEFull});
+        for (uint32_t bi = 0; bi < FP64_E2SD_NUM_BOUNDARY_COLS; ++bi) {
+            const uint32_t col = FP64_E2SD_BOUNDARY_COLS[bi];
+            for (uint32_t r = 0; r < e2_n; ++r) {
+                q[(size_t)col * e2_n + r] = F128Host{0, 0};
+                a[(size_t)col * e2_n + r] = F128Host{0, 0};
+                b[(size_t)col * e2_n + r] = F128Host{0, 0};
+                qo[(size_t)col * e2_n + r] = F128Host{0, 0};
+            }
+        }
+        for (uint32_t sb = 0; sb < FP64_E2SD_NUM_SUBBLOCKS; ++sb) {
+            for (uint32_t r = 0; r < e2_n; ++r) {
+                fp64_e2sd_pack_subblock_dense<F128Host, true>(
+                    sb, rows.data(), wcs.data(), xcs.data(), e2_n, r, q.data(), a.data(), b.data());
+                fp64_e2sd_pack_subblock_dense<F128Host, false>(
+                    sb, rows.data(), wcs.data(), xcs.data(), e2_n, r, qo.data(), nullptr, nullptr);
+            }
+        }
+        check_r1cs_and_z_parity(q, a, b, qo);
     }
-    return build_coop_hybrid_host<2u>(PlanModeHost::C16Hybrid, n_t, num_regs, usable, ab, sms, 2u, max_bytes);
-}
-
-void test_blackwell_plan_selection() {
-    const int smem = 101376;
-    const int sms = 188;
-    const uint64_t budget96g = 768ull << 20;
-
-    // Grid-starved tables -> C32Smem, 0.0 MiB spill, 6x-8x more SMs!
-    auto slot = choose_plan_host(604, 21410, smem, sms, true, budget96g);
-    assert(slot.mode == PlanModeHost::C32Smem && slot.grid == 19 && slot.cold_regs == 0 && slot.spill_bytes == 0);
-
-    auto scrt = choose_plan_host(2228, 10759, smem, sms, true, budget96g);
-    assert(scrt.mode == PlanModeHost::C32Smem && scrt.grid == 70 && scrt.cold_regs == 0 && scrt.spill_bytes == 0);
-
-    auto cred = choose_plan_host(5344, 4361, smem, sms, true, budget96g);
-    assert(cred.mode == PlanModeHost::C32Smem && cred.grid == 167 && cred.cold_regs == 0 && cred.spill_bytes == 0);
-
-    auto s2d = choose_plan_host(4873, 5169, smem, sms, true, budget96g);
-    assert(s2d.mode == PlanModeHost::C32Smem && s2d.grid == 153 && s2d.cold_regs == 0 && s2d.spill_bytes == 0);
-
-    // FastBoolTernary64 (46,850 rows, 5,984 regs) -> U8Hybrid (K=1, 1 wave of 184 blks, 42ms vs 87ms C32Smem)
-    auto fb = choose_plan_host(46850, 5984, smem, sms, true, budget96g);
-    assert(fb.mode == PlanModeHost::U8Hybrid && fb.grid == 184 && fb.smem_regs == 3028);
-
-    // Wide SM-saturating mul tables (>1100 regs) -> U16Smem (K=1, 512 rows/warp, 62ms vs 126ms C8Smem)
-    auto ext2_new = choose_plan_host(353333, 1336, smem, sms, true, budget96g);
-    assert(ext2_new.mode == PlanModeHost::U16Smem && ext2_new.cold_regs == 0 && ext2_new.spill_bytes == 0);
-    auto mul2_new = choose_plan_host(134764, 1205, smem, sms, true, budget96g);
-    assert(mul2_new.mode == PlanModeHost::U16Smem && mul2_new.cold_regs == 0 && mul2_new.spill_bytes == 0);
-
-    // Compact <=1100 reg table (Fp64PseudoMersenneMul 949 regs) -> C4Smem/C8Smem (0 spill)
-    auto pmul_new = choose_plan_host(291656, 949, smem, sms, true, budget96g);
-    assert((pmul_new.mode == PlanModeHost::C4Smem || pmul_new.mode == PlanModeHost::C8Smem) && pmul_new.cold_regs == 0 && pmul_new.spill_bytes == 0);
-
-    // F128TowerMul (83,914 rows, 1,933 regs) -> C8Smem/C16Smem (0 spill)
-    auto f128 = choose_plan_host(83914, 1933, smem, sms, true, budget96g);
-    assert((f128.mode == PlanModeHost::C8Smem || f128.mode == PlanModeHost::C16Smem) && f128.cold_regs == 0 && f128.spill_bytes == 0);
-
-    // Fp64Ext2SlotDot (40,166 rows, 32,775 regs) -> U8Hybrid (157 blks, 370ms vs 733ms C16Hybrid!)
-    auto ext2_sd = choose_plan_host(40166, 32775, smem, sms, true, budget96g);
-    assert(ext2_sd.mode == PlanModeHost::U8Hybrid && ext2_sd.grid == 157 && ext2_sd.smem_regs == 3028);
-
-    // Tight 128 MiB spill budget: gracefully caps grid <= budget
-    auto ext2_sd_32g = choose_plan_host(40166, 32775, smem, 170, true, 128ull << 20);
-    assert(ext2_sd_32g.spill_bytes <= (128ull << 20));
-
-    // Tiny row count > 24,992 regs: C32Hybrid (G=1, K=32, 24,992 SMEM regs)!
-    auto tiny_big = choose_plan_host(1000, 32775, smem, sms, true, budget96g);
-    assert(tiny_big.mode == PlanModeHost::C32Hybrid && tiny_big.grid == 32 && tiny_big.smem_regs == 24992);
 }
 
 // Reference gate-by-gate Keccak-f[1600] R1CS oracle matching `KeccakF1600Table::builder()`
@@ -1366,11 +2329,13 @@ int main() {
         // Case C: large register count exercising multi-word inputs
         test_program_all_modes(130u, 260u, 520u, n_t, seed++);
     }
-    test_blackwell_plan_selection();
+    test_subblock_partitioning_and_execution();
+    test_gpu_pack_plan_selection();
+    test_fp64_native_packers_host();
     test_keccak_gpu_witness_host();
     test_publics_digest_mt_host();
     test_lincheck_step10_11_host();
-    std::printf("PASS: test_gpu_pack_host (all %zu row counts x 3 shapes x 33 modes incl. C4/C8/C16/C32 + Blackwell plan + KeccakF1600Gpu + publics_digest MT + lincheck Step10/11 bit-exact!)\n",
+    std::printf("PASS: test_gpu_pack_host (all %zu row counts x 3 shapes x 33 modes + subblocks + adaptive plan + Fp64 native packers + KeccakF1600Gpu + publics_digest MT + lincheck Step10/11 bit-exact!)\n",
                 sizeof(row_counts) / sizeof(row_counts[0]));
     return 0;
 }

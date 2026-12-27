@@ -928,8 +928,10 @@ pub(crate) struct TraceBuilder<'a> {
     wire_cells: Vec<Vec<CellRef>>,
     uf_parent: Vec<u32>,
     const_cache: Box<[FastHashMap<F128, WireId>; CONST_CACHE_SHARDS]>,
+    small_const_cache: [Option<WireId>; 64],
     sink_const_cache: FastHashMap<F128, WireId>,
-    is_shared_const: Vec<bool>,
+    last_blake3: Option<([u32; 8], [u32; 16], u64, u32, u32, [u32; 16])>,
+    pub(crate) is_shared_const: Vec<bool>,
     fixed_public: Vec<Option<F128>>,
     public_values: Vec<F128>,
     pub(crate) blake3_rows: Vec<Blake3RowData>,
@@ -999,7 +1001,9 @@ impl<'a> TraceBuilder<'a> {
             const_cache: Box::new(std::array::from_fn(|_| {
                 FastHashMap::with_hasher(BuildFxHasher)
             })),
+            small_const_cache: [None; 64],
             sink_const_cache: FastHashMap::with_hasher(BuildFxHasher),
+            last_blake3: None,
             is_shared_const: Vec::new(),
             fixed_public: Vec::new(),
             public_values: Vec::new(),
@@ -1042,6 +1046,7 @@ impl<'a> TraceBuilder<'a> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn new_wire(&mut self, val: F128) -> WireId {
         let id = self.wires.len() as u32;
         self.wires.push(WireEntry { val });
@@ -1051,6 +1056,18 @@ impl<'a> TraceBuilder<'a> {
         }
         self.is_shared_const.push(false);
         WireId(id)
+    }
+
+    #[inline]
+    pub(crate) fn push_new_wires_bulk(&mut self, vals: &[F128]) -> u32 {
+        debug_assert!(!self.record_wiring);
+        let base = self.wires.len() as u32;
+        let n = vals.len();
+        self.wires.reserve(n);
+        self.wires.extend(vals.iter().map(|&val| WireEntry { val }));
+        self.is_shared_const
+            .resize(self.is_shared_const.len() + n, false);
+        base
     }
 
     #[inline(always)]
@@ -1068,6 +1085,7 @@ impl<'a> TraceBuilder<'a> {
         x
     }
 
+    #[inline(always)]
     pub(crate) fn bind_gate(&mut self, w: WireId, kind: TableKind, row: usize, io_idx: usize) {
         if self.record_wiring {
             self.wire_cells[w.0 as usize].push(CellRef::Gate {
@@ -1078,7 +1096,21 @@ impl<'a> TraceBuilder<'a> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn pub_const(&mut self, val: F128) -> WireId {
+        if val.hi == 0 && val.lo < 64 {
+            let idx = val.lo as usize;
+            if let Some(w) = self.small_const_cache[idx] {
+                return w;
+            }
+            let w = self.pub_const_slow(val);
+            self.small_const_cache[idx] = Some(w);
+            return w;
+        }
+        self.pub_const_slow(val)
+    }
+
+    fn pub_const_slow(&mut self, val: F128) -> WireId {
         use std::collections::hash_map::Entry;
         let shard = const_cache_shard(val);
         match self.const_cache[shard].entry(val) {
@@ -1447,6 +1479,75 @@ impl<'a> TraceBuilder<'a> {
         );
     }
 
+    /// Pre-reserves exact aggregate row capacities across `chunks` and merges them in order.
+    pub(crate) fn merge_witness_chunks(&mut self, chunks: Vec<TraceBuilder<'_>>) {
+        if chunks.is_empty() {
+            return;
+        }
+        let mut add = [0usize; 28];
+        for c in &chunks {
+            add[0] += c.blake3_rows.len();
+            add[1] += c.ternary_rows.len();
+            add[2] += c.slot_pack_rows.len();
+            add[3] += c.slot_dot_rows.len();
+            add[4] += c.tail_dot_rows.len();
+            add[5] += c.ext2_fold_rows.len();
+            add[6] += c.ext2_mul_rows.len();
+            add[7] += c.weight_crt_rows.len();
+            add[8] += c.pack_4x29_rows.len();
+            add[9] += c.mul_rows.len();
+            add[10] += c.mul2_rows.len();
+            add[11] += c.add_sub_rows.len();
+            add[12] += c.add_sub2_rows.len();
+            add[13] += c.keccak_rows.len();
+            add[14] += c.xor_rows.len();
+            add[15] += c.pair_pack_rows.len();
+            add[16] += c.word_check_rows.len();
+            add[17] += c.golomb_step_rows.len();
+            add[18] += c.select256_rows.len();
+            add[19] += c.sparse_to_dense64_rows.len();
+            add[20] += c.f128_tower_mul_rows.len();
+            add[21] += c.f128_lift_eval_rows.len();
+            add[22] += c.lift_coeff_check32_rows.len();
+            add[23] += c.fast_bool_ternary64_rows.len();
+            add[24] += c.fact_lookup256_rows.len();
+            add[25] += c.small_crt_chunk_rows.len();
+            add[26] += c.ext2_slot_dot_rows.len();
+            add[27] += c.crt_reduce_rows.len();
+        }
+        if add[0] > 0 { self.blake3_rows.reserve(add[0]); }
+        if add[1] > 0 { self.ternary_rows.reserve(add[1]); }
+        if add[2] > 0 { self.slot_pack_rows.reserve(add[2]); }
+        if add[3] > 0 { self.slot_dot_rows.reserve(add[3]); }
+        if add[4] > 0 { self.tail_dot_rows.reserve(add[4]); }
+        if add[5] > 0 { self.ext2_fold_rows.reserve(add[5]); }
+        if add[6] > 0 { self.ext2_mul_rows.reserve(add[6]); }
+        if add[7] > 0 { self.weight_crt_rows.reserve(add[7]); }
+        if add[8] > 0 { self.pack_4x29_rows.reserve(add[8]); }
+        if add[9] > 0 { self.mul_rows.reserve(add[9]); }
+        if add[10] > 0 { self.mul2_rows.reserve(add[10]); }
+        if add[11] > 0 { self.add_sub_rows.reserve(add[11]); }
+        if add[12] > 0 { self.add_sub2_rows.reserve(add[12]); }
+        if add[13] > 0 { self.keccak_rows.reserve(add[13]); }
+        if add[14] > 0 { self.xor_rows.reserve(add[14]); }
+        if add[15] > 0 { self.pair_pack_rows.reserve(add[15]); }
+        if add[16] > 0 { self.word_check_rows.reserve(add[16]); }
+        if add[17] > 0 { self.golomb_step_rows.reserve(add[17]); }
+        if add[18] > 0 { self.select256_rows.reserve(add[18]); }
+        if add[19] > 0 { self.sparse_to_dense64_rows.reserve(add[19]); }
+        if add[20] > 0 { self.f128_tower_mul_rows.reserve(add[20]); }
+        if add[21] > 0 { self.f128_lift_eval_rows.reserve(add[21]); }
+        if add[22] > 0 { self.lift_coeff_check32_rows.reserve(add[22]); }
+        if add[23] > 0 { self.fast_bool_ternary64_rows.reserve(add[23]); }
+        if add[24] > 0 { self.fact_lookup256_rows.reserve(add[24]); }
+        if add[25] > 0 { self.small_crt_chunk_rows.reserve(add[25]); }
+        if add[26] > 0 { self.ext2_slot_dot_rows.reserve(add[26]); }
+        if add[27] > 0 { self.crt_reduce_rows.reserve(add[27]); }
+        for chunk in chunks {
+            self.merge_witness_chunk(chunk);
+        }
+    }
+
     /// Merges a witness-only worker `TraceBuilder` chunk into `self` in deterministic order.
     /// Replays `chunk.public_values` via `pub_const` (caller must guarantee `chunk` only emitted
     /// `pub_const`, never `pub_input` or `sink_const`) and appends all table row vectors verbatim.
@@ -1598,12 +1699,12 @@ impl<'a> TraceBuilder<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn u64_wire_val(w: &WireEntry) -> u64 {
         w.val.lo
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn const_u64(&self, w: WireId) -> Option<u64> {
         let idx = w.0 as usize;
         if self.is_shared_const[idx] && self.wires[idx].val.hi == 0 {
@@ -1613,6 +1714,7 @@ impl<'a> TraceBuilder<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn emit_mul(&mut self, a: WireId, b: WireId) -> WireId {
         match (self.const_u64(a), self.const_u64(b)) {
             (Some(av), Some(bv)) => return self.pub_const(F128::new(fp64_mul(av, bv), 0)),
@@ -1637,6 +1739,7 @@ impl<'a> TraceBuilder<'a> {
 
     /// Emits two guaranteed-independent `Fp64` multiplications in one 2-lane `Fp64Mul2` row
     /// (falls back to constant-folded `emit_mul` if either lane folds to a constant/shift).
+    #[inline]
     pub(crate) fn emit_mul_pair(
         &mut self,
         a0: WireId,
@@ -1681,6 +1784,7 @@ impl<'a> TraceBuilder<'a> {
         (c0, c1)
     }
 
+    #[inline]
     pub(crate) fn emit_add_sub(&mut self, a: WireId, b: WireId, is_sub: bool) -> WireId {
         match (self.const_u64(a), self.const_u64(b)) {
             (Some(av), Some(bv)) => {
@@ -1711,6 +1815,7 @@ impl<'a> TraceBuilder<'a> {
     }
 
     /// Emits two guaranteed-independent `Fp64` add/sub ops in one 2-lane `Fp64ModAddSub2` row.
+    #[inline]
     pub(crate) fn emit_add_sub_pair(
         &mut self,
         a0: WireId,
@@ -1761,6 +1866,7 @@ impl<'a> TraceBuilder<'a> {
         (c0, c1)
     }
 
+    #[inline]
     pub(crate) fn emit_ext2_mul_u64(
         &mut self,
         a0: WireId,
@@ -1820,6 +1926,7 @@ impl<'a> TraceBuilder<'a> {
         out
     }
 
+    #[inline]
     pub(crate) fn emit_xor(&mut self, x: WireId, y: WireId) -> WireId {
         let xv = self.wires[x.0 as usize].val;
         let yv = self.wires[y.0 as usize].val;
@@ -1833,6 +1940,7 @@ impl<'a> TraceBuilder<'a> {
         z
     }
 
+    #[inline]
     pub(crate) fn emit_pair_pack(&mut self, a: WireId, b: WireId) -> WireId {
         let av = Self::u64_wire_val(&self.wires[a.0 as usize]);
         let bv = Self::u64_wire_val(&self.wires[b.0 as usize]);
@@ -1896,7 +2004,24 @@ impl<'a> TraceBuilder<'a> {
 
         let params_val = F128::new(counter, (block_len as u64) | ((flags as u64) << 32));
         let params_w = self.pub_const(params_val);
-        let out_state = blake3_compress(&cv_u32, &m_u32, counter, block_len, flags);
+        // Reuse the previous compression output when identical inputs repeat back-to-back
+        // (common in gated tape-hashing and Golomb decoding steps when a step does not advance).
+        let out_state = match self.last_blake3 {
+            Some((c_cv, c_m, c_cnt, c_blen, c_fl, c_out))
+                if c_cv == cv_u32
+                    && c_m == m_u32
+                    && c_cnt == counter
+                    && c_blen == block_len
+                    && c_fl == flags =>
+            {
+                c_out
+            }
+            _ => {
+                let out = blake3_compress(&cv_u32, &m_u32, counter, block_len, flags);
+                self.last_blake3 = Some((cv_u32, m_u32, counter, block_len, flags, out));
+                out
+            }
+        };
 
         let u32s_to_f128 = |s: &[u32]| -> F128 {
             let lo = (s[0] as u64) | ((s[1] as u64) << 32);
@@ -1931,6 +2056,7 @@ impl<'a> TraceBuilder<'a> {
         ([out_lo_0, out_lo_1], [out_hi_0, out_hi_1])
     }
 
+    #[inline]
     pub(crate) fn emit_word_check(
         &mut self,
         val: WireId,
@@ -2007,6 +2133,7 @@ impl<'a> TraceBuilder<'a> {
         (z_w, acc_l2_out_w, st_out_w, next_st_in_w, chain_flags_w)
     }
 
+    #[inline]
     pub(crate) fn emit_select256(
         &mut self,
         cond: WireId,
@@ -2098,7 +2225,7 @@ impl<'a> TraceBuilder<'a> {
         (dense_w, sel_w)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn const_f128(&self, w: WireId) -> Option<F128> {
         let idx = w.0 as usize;
         if self.is_shared_const[idx] {
@@ -2199,6 +2326,7 @@ impl<'a> TraceBuilder<'a> {
 
     /// Emits one `FactLookup256` row returning `(x! mod p, if x==0 {0} else {((x-1)!)^{-1} mod p})`
     /// and constraining `x < 256` (bits 8..128 == 0).
+    #[inline]
     pub(crate) fn emit_fact_lookup256(&mut self, x_wire: WireId) -> (WireId, WireId) {
         let xv = self.wires[x_wire.0 as usize].val;
         self.soft_assert(xv.hi == 0 && xv.lo < 256, || {
@@ -2653,24 +2781,28 @@ fn build_flock_lnps_part1_inner(
     } else {
         let mut tb = TraceBuilder::new_witness_only(wcrt, mode);
         if n >= 1024 {
-            tb.wires.reserve(10_500_000);
-            tb.is_shared_const.reserve(10_500_000);
-            tb.public_values.reserve(3_500_000);
-            tb.fixed_public.reserve(3_500_000);
+            tb.wires.reserve(4_200_000);
+            tb.is_shared_const.reserve(4_200_000);
+            tb.public_values.reserve(200_000);
+            tb.fixed_public.reserve(200_000);
             tb.ext2_slot_dot_rows.reserve(4_000);
             tb.small_crt_chunk_rows.reserve(1_000);
             tb.crt_reduce_rows.reserve(1_000);
-            tb.fast_bool_ternary64_rows.reserve(220_000);
-            tb.blake3_rows.reserve(120_000);
-            tb.ext2_mul_rows.reserve(700_000);
-            tb.pair_pack_rows.reserve(1_250_000);
-            tb.add_sub_rows.reserve(750_000);
-            tb.add_sub2_rows.reserve(660_000);
-            tb.word_check_rows.reserve(480_000);
-            tb.mul_rows.reserve(420_000);
-            tb.mul2_rows.reserve(270_000);
-            tb.fact_lookup256_rows.reserve(190_000);
-            tb.xor_rows.reserve(140_000);
+            tb.fast_bool_ternary64_rows.reserve(64_000);
+            tb.blake3_rows.reserve(45_000);
+            tb.ext2_mul_rows.reserve(450_000);
+            tb.pair_pack_rows.reserve(900_000);
+            tb.add_sub_rows.reserve(520_000);
+            tb.add_sub2_rows.reserve(520_000);
+            tb.word_check_rows.reserve(360_000);
+            tb.mul_rows.reserve(260_000);
+            tb.mul2_rows.reserve(96_000);
+            tb.fact_lookup256_rows.reserve(175_000);
+            tb.xor_rows.reserve(64_000);
+            tb.select256_rows.reserve(160_000);
+            tb.f128_tower_mul_rows.reserve(100_000);
+            tb.golomb_step_rows.reserve(20_000);
+            tb.sparse_to_dense64_rows.reserve(8_000);
         }
         tb
     };

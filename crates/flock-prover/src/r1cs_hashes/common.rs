@@ -445,21 +445,69 @@ where
 /// Sort `v` and remove pairs of duplicates (GF(2) cancellation). Keeps R1CS
 /// rows in canonical (sorted, square-free) form.
 pub(crate) fn xor_dedup(mut v: Vec<usize>) -> Vec<usize> {
-    v.sort();
-    let mut out = Vec::with_capacity(v.len());
-    let mut i = 0;
-    while i < v.len() {
-        let val = v[i];
-        let mut count = 0;
-        while i < v.len() && v[i] == val {
-            count += 1;
-            i += 1;
+    let n = v.len();
+    if n <= 1 {
+        return v;
+    }
+    if n == 2 {
+        if v[0] == v[1] {
+            v.clear();
+        } else if v[0] > v[1] {
+            v.swap(0, 1);
         }
-        if count % 2 == 1 {
-            out.push(val);
+        return v;
+    }
+
+    // Fast O(n + max_val/64) stack-bitset toggle when all indices fit in 32,768 bits (4 KiB),
+    // covering every row of the BLAKE3 (K = 16,384) and SHA-256 (K = 32,768) R1CS matrices
+    // without sorting or allocating.
+    const BITSET_WORDS: usize = 512;
+    const BITSET_LIMIT: usize = BITSET_WORDS * 64;
+    if n > 32 {
+        let mut max_val = 0usize;
+        for &x in &v {
+            if x > max_val {
+                max_val = x;
+            }
+        }
+        if max_val < BITSET_LIMIT {
+            let n_words = (max_val >> 6) + 1;
+            let mut bits = [0u64; BITSET_WORDS];
+            for &x in &v {
+                bits[x >> 6] ^= 1u64 << (x & 63);
+            }
+            v.clear();
+            for (wi, &word_init) in bits[..n_words].iter().enumerate() {
+                let mut w = word_init;
+                let base = wi << 6;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    v.push(base + tz);
+                    w &= w - 1;
+                }
+            }
+            return v;
         }
     }
-    out
+
+    // General path (small vectors or unbounded indices): unstable sort + in-place pair cancellation.
+    v.sort_unstable();
+    let mut write = 0usize;
+    let mut read = 0usize;
+    while read < n {
+        let val = v[read];
+        let start = read;
+        read += 1;
+        while read < n && v[read] == val {
+            read += 1;
+        }
+        if (read - start) & 1 == 1 {
+            v[write] = val;
+            write += 1;
+        }
+    }
+    v.truncate(write);
+    v
 }
 
 // ---------------------------------------------------------------------------
@@ -1402,4 +1450,47 @@ where
         )
         .map(|(s, _, _, _)| s)
         .reduce(&init_state, merge)
+}
+
+#[cfg(test)]
+mod xor_dedup_tests {
+    use super::xor_dedup;
+
+    fn xor_dedup_ref(mut v: Vec<usize>) -> Vec<usize> {
+        v.sort();
+        let mut out = Vec::with_capacity(v.len());
+        let mut i = 0;
+        while i < v.len() {
+            if i + 1 < v.len() && v[i] == v[i + 1] {
+                i += 2;
+            } else {
+                out.push(v[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn xor_dedup_all_paths_match_reference() {
+        let cases: Vec<Vec<usize>> = vec![
+            vec![],
+            vec![7],
+            vec![5, 5],
+            vec![9, 3],
+            vec![3, 9],
+            // Bitset path (n > 32, max < 32_768)
+            (0..200).map(|i| (i * 37) % 1024).collect(),
+            (0..400).map(|i| (i * 13) % 17).collect(),
+            (0..100).map(|i| 32_700 + (i % 67)).collect(),
+            // Unstable-sort fallback (max >= 32_768)
+            (0..200).map(|i| 40_000 + ((i * 29) % 128)).collect(),
+            vec![0, 32_768, 0, 32_768, 99_999],
+        ];
+        for c in cases {
+            let expected = xor_dedup_ref(c.clone());
+            let got = xor_dedup(c);
+            assert_eq!(got, expected);
+        }
+    }
 }

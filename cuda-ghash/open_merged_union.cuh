@@ -20,7 +20,14 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <thread>
 #include <vector>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDA_ARCH__)
+#include <emmintrin.h>
+#include <wmmintrin.h>
+#define OM_HAS_X86_PCLMUL 1
+#endif
 
 #include "blake3_challenger.hpp"
 #include "f128.cuh"
@@ -1384,6 +1391,289 @@ inline F128 eq_at_hd(const std::vector<F128>& a, const std::vector<F128>& b) {
     return acc;
 }
 
+// ---- Fast Host PCLMUL Helpers for Frobenius Assist & Tail Sumcheck ---------
+
+struct AssistSparseTrans {
+    uint8_t i0, o0, i1, o1;
+};
+
+#if defined(OM_HAS_X86_PCLMUL)
+inline bool om_cpu_has_pclmul() {
+#ifdef __PCLMUL__
+    return true;
+#else
+    static const bool has = __builtin_cpu_supports("pclmul");
+    return has;
+#endif
+}
+
+__attribute__((target("pclmul,sse2")))
+inline __m128i om_f128_load_xmm(F128 a) {
+    return _mm_set_epi64x((long long)a.hi, (long long)a.lo);
+}
+
+__attribute__((target("pclmul,sse2")))
+inline F128 om_f128_store_xmm(__m128i v) {
+    F128 out;
+    out.lo = (u64)_mm_cvtsi128_si64(v);
+    out.hi = (u64)_mm_cvtsi128_si64(_mm_srli_si128(v, 8));
+    return out;
+}
+
+__attribute__((target("pclmul,sse2")))
+inline __m128i om_karatsuba_reduce_xmm(__m128i acc0, __m128i accm, __m128i acc2, __m128i poly) {
+    __m128i t1 = _mm_xor_si128(accm, _mm_xor_si128(acc0, acc2));
+    t1 = _mm_xor_si128(t1, _mm_xor_si128(_mm_slli_si128(acc2, 8), _mm_clmulepi64_si128(acc2, poly, 0x01)));
+    return _mm_xor_si128(acc0, _mm_xor_si128(_mm_slli_si128(t1, 8), _mm_clmulepi64_si128(t1, poly, 0x01)));
+}
+
+__attribute__((target("pclmul,sse2")))
+inline __m128i om_mul_xmm(__m128i va, __m128i vb, __m128i poly) {
+    __m128i t0 = _mm_clmulepi64_si128(va, vb, 0x00);
+    __m128i t2 = _mm_clmulepi64_si128(va, vb, 0x11);
+    __m128i vax = _mm_xor_si128(va, _mm_srli_si128(va, 8));
+    __m128i vbx = _mm_xor_si128(vb, _mm_srli_si128(vb, 8));
+    __m128i tm = _mm_clmulepi64_si128(vax, vbx, 0x00);
+    return om_karatsuba_reduce_xmm(t0, tm, t2, poly);
+}
+
+__attribute__((target("pclmul,sse2")))
+inline void om_assist_level_sfx_pclmul(
+    const AssistSparseTrans sparse[4][4],
+    const std::array<F128, 4>& eq4_l,
+    const uint8_t* cd_l,
+    const uint32_t* par_l,
+    size_t n_blocks,
+    const std::array<F128, 4>* src_base,
+    std::array<F128, 4>* dst_base)
+{
+    const __m128i poly = _mm_set_epi64x(0, 0x87LL);
+    __m128i eqv[4], eqx[4];
+    for (int i = 0; i < 4; i++) {
+        eqv[i] = om_f128_load_xmm(eq4_l[i]);
+        eqx[i] = _mm_xor_si128(eqv[i], _mm_srli_si128(eqv[i], 8));
+    }
+    for (size_t b = 0; b < n_blocks; b++) {
+        uint8_t tag = cd_l[b];
+        const auto& src = src_base[par_l[b]];
+        __m128i sv[4], sx[4];
+        for (int j = 0; j < 4; j++) {
+            sv[j] = om_f128_load_xmm(src[j]);
+            sx[j] = _mm_xor_si128(sv[j], _mm_srli_si128(sv[j], 8));
+        }
+        auto& dst = dst_base[b];
+        for (int s = 0; s < 4; s++) {
+            const auto& tr = sparse[tag][s];
+            __m128i a0 = eqv[tr.i0], ax0 = eqx[tr.i0], b0 = sv[tr.o0], bx0 = sx[tr.o0];
+            __m128i a1 = eqv[tr.i1], ax1 = eqx[tr.i1], b1 = sv[tr.o1], bx1 = sx[tr.o1];
+            __m128i t0 = _mm_xor_si128(_mm_clmulepi64_si128(a0, b0, 0x00),
+                                       _mm_clmulepi64_si128(a1, b1, 0x00));
+            __m128i t2 = _mm_xor_si128(_mm_clmulepi64_si128(a0, b0, 0x11),
+                                       _mm_clmulepi64_si128(a1, b1, 0x11));
+            __m128i tm = _mm_xor_si128(_mm_clmulepi64_si128(ax0, bx0, 0x00),
+                                       _mm_clmulepi64_si128(ax1, bx1, 0x00));
+            dst[s] = om_f128_store_xmm(om_karatsuba_reduce_xmm(t0, tm, t2, poly));
+        }
+    }
+}
+
+__attribute__((target("pclmul,sse2")))
+inline F128 om_assist_init_v_pclmul(
+    const F128* p,
+    const std::array<F128, 4>* sfx0,
+    size_t nb)
+{
+    const __m128i poly = _mm_set_epi64x(0, 0x87LL);
+    __m128i acc0 = _mm_setzero_si128();
+    __m128i accm = _mm_setzero_si128();
+    __m128i acc2 = _mm_setzero_si128();
+    for (size_t b = 0; b < nb; b++) {
+        F128 w = p[b];
+        if ((w.lo | w.hi) == 0ull) continue;
+        __m128i vw = om_f128_load_xmm(w);
+        __m128i vwx = _mm_xor_si128(vw, _mm_srli_si128(vw, 8));
+        __m128i vs = om_f128_load_xmm(sfx0[b][0]);
+        __m128i vsx = _mm_xor_si128(vs, _mm_srli_si128(vs, 8));
+        acc0 = _mm_xor_si128(acc0, _mm_clmulepi64_si128(vw, vs, 0x00));
+        acc2 = _mm_xor_si128(acc2, _mm_clmulepi64_si128(vw, vs, 0x11));
+        accm = _mm_xor_si128(accm, _mm_clmulepi64_si128(vwx, vsx, 0x00));
+    }
+    return om_f128_store_xmm(om_karatsuba_reduce_xmm(acc0, accm, acc2, poly));
+}
+
+__attribute__((target("pclmul,sse2")))
+inline void om_assist_fold_p_pclmul(
+    const uint32_t* kids,
+    size_t n_kids,
+    const uint8_t* prev_cd,
+    const F128* prev_p,
+    size_t prev_n,
+    const std::array<F128, 4>& ch4,
+    F128* np_out)
+{
+    const __m128i poly = _mm_set_epi64x(0, 0x87LL);
+    __m128i cv[4], cx[4];
+    for (int i = 0; i < 4; i++) {
+        cv[i] = om_f128_load_xmm(ch4[i]);
+        cx[i] = _mm_xor_si128(cv[i], _mm_srli_si128(cv[i], 8));
+    }
+    for (size_t b = 0; b < n_kids; b++) {
+        size_t lo = kids[b];
+        size_t hi = (b + 1 < n_kids) ? (size_t)kids[b + 1] : prev_n;
+        __m128i acc0 = _mm_setzero_si128();
+        __m128i accm = _mm_setzero_si128();
+        __m128i acc2 = _mm_setzero_si128();
+        for (size_t c = lo; c < hi; c++) {
+            F128 w = prev_p[c];
+            if ((w.lo | w.hi) == 0ull) continue;
+            uint8_t t = prev_cd[c];
+            __m128i vw = om_f128_load_xmm(w);
+            __m128i vwx = _mm_xor_si128(vw, _mm_srli_si128(vw, 8));
+            acc0 = _mm_xor_si128(acc0, _mm_clmulepi64_si128(cv[t], vw, 0x00));
+            acc2 = _mm_xor_si128(acc2, _mm_clmulepi64_si128(cv[t], vw, 0x11));
+            accm = _mm_xor_si128(accm, _mm_clmulepi64_si128(cx[t], vwx, 0x00));
+        }
+        np_out[b] = om_f128_store_xmm(om_karatsuba_reduce_xmm(acc0, accm, acc2, poly));
+    }
+}
+
+__attribute__((target("pclmul,sse2")))
+inline void om_assist_accum_bk_pclmul(
+    const F128* p,
+    size_t n_p,
+    const uint8_t* cd_l,
+    const uint32_t* par_l,
+    const std::array<F128, 4>* sfx_base,
+    std::array<std::array<F128, 4>, 4>& bk_out)
+{
+    const __m128i poly = _mm_set_epi64x(0, 0x87LL);
+    __m128i a0[4][4], am[4][4], a2[4][4];
+    for (int t = 0; t < 4; t++) {
+        for (int j = 0; j < 4; j++) {
+            a0[t][j] = _mm_setzero_si128();
+            am[t][j] = _mm_setzero_si128();
+            a2[t][j] = _mm_setzero_si128();
+        }
+    }
+    for (size_t b = 0; b < n_p; b++) {
+        F128 w = p[b];
+        if ((w.lo | w.hi) == 0ull) continue;
+        uint8_t t = cd_l[b];
+        const auto& svec = sfx_base[par_l[b]];
+        __m128i vw = om_f128_load_xmm(w);
+        __m128i vwx = _mm_xor_si128(vw, _mm_srli_si128(vw, 8));
+        for (int j = 0; j < 4; j++) {
+            __m128i vs = om_f128_load_xmm(svec[j]);
+            __m128i vsx = _mm_xor_si128(vs, _mm_srli_si128(vs, 8));
+            a0[t][j] = _mm_xor_si128(a0[t][j], _mm_clmulepi64_si128(vw, vs, 0x00));
+            a2[t][j] = _mm_xor_si128(a2[t][j], _mm_clmulepi64_si128(vw, vs, 0x11));
+            am[t][j] = _mm_xor_si128(am[t][j], _mm_clmulepi64_si128(vwx, vsx, 0x00));
+        }
+    }
+    for (int t = 0; t < 4; t++) {
+        for (int j = 0; j < 4; j++) {
+            bk_out[t][j] = om_f128_store_xmm(om_karatsuba_reduce_xmm(a0[t][j], am[t][j], a2[t][j], poly));
+        }
+    }
+}
+
+__attribute__((target("pclmul,sse2")))
+inline void om_mp_fold_inplace_pclmul(
+    F128* arr,
+    uint64_t cur_len,
+    uint64_t nxt_len,
+    __m128i vr,
+    __m128i vrx,
+    __m128i poly)
+{
+    for (uint64_t u = 0; u < nxt_len; u++) {
+        __m128i vx0 = om_f128_load_xmm(arr[2ull * u]);
+        __m128i vx1 = (2ull * u + 1ull < cur_len) ? om_f128_load_xmm(arr[2ull * u + 1ull]) : _mm_setzero_si128();
+        __m128i vd = _mm_xor_si128(vx0, vx1);
+        __m128i vdx = _mm_xor_si128(vd, _mm_srli_si128(vd, 8));
+        __m128i prod = om_karatsuba_reduce_xmm(
+            _mm_clmulepi64_si128(vr, vd, 0x00),
+            _mm_clmulepi64_si128(vrx, vdx, 0x00),
+            _mm_clmulepi64_si128(vr, vd, 0x11),
+            poly);
+        arr[u] = om_f128_store_xmm(_mm_xor_si128(vx0, prod));
+    }
+}
+
+__attribute__((target("pclmul,sse2")))
+inline void om_mp_host_fold_and_msg_pclmul(
+    F128* ha_mp,
+    F128* hb_mp,
+    size_t n_rs,
+    uint32_t n_g,
+    uint64_t cur_len,
+    uint64_t nxt_len,
+    F128 r,
+    const F128* heq,
+    const F128* partner_tab,
+    F128 partner_scale_g,
+    F128& g1_out,
+    F128& gi_out)
+{
+    const __m128i poly = _mm_set_epi64x(0, 0x87LL);
+    const __m128i vr = om_f128_load_xmm(r);
+    const __m128i vrx = _mm_xor_si128(vr, _mm_srli_si128(vr, 8));
+
+    if (n_rs > 0) om_mp_fold_inplace_pclmul(ha_mp, cur_len, nxt_len, vr, vrx, poly);
+    if (n_g > 0) om_mp_fold_inplace_pclmul(hb_mp, cur_len, nxt_len, vr, vrx, poly);
+
+    uint64_t np = (nxt_len + 1ull) >> 1;
+    __m128i s1_0 = _mm_setzero_si128(), s1_m = _mm_setzero_si128(), s1_2 = _mm_setzero_si128();
+    __m128i si_0 = _mm_setzero_si128(), si_m = _mm_setzero_si128(), si_2 = _mm_setzero_si128();
+    const __m128i vpg = om_f128_load_xmm(partner_scale_g);
+
+    for (uint64_t p = 0; p < np; p++) {
+        uint64_t u0 = 2ull * p, u1 = u0 + 1ull;
+        F128 eq0 = heq[u0], eq1 = heq[u1];
+        if (n_rs > 0) {
+            F128 a0 = ha_mp[u0], a1_v = (u1 < nxt_len) ? ha_mp[u1] : F128{0, 0};
+            F128 g0 = fold_one_slot_hd(eq0, partner_tab);
+            F128 g1 = fold_one_slot_hd(eq1, partner_tab);
+            __m128i va1 = om_f128_load_xmm(a1_v), vg1 = om_f128_load_xmm(g1);
+            __m128i va1x = _mm_xor_si128(va1, _mm_srli_si128(va1, 8));
+            __m128i vg1x = _mm_xor_si128(vg1, _mm_srli_si128(vg1, 8));
+            s1_0 = _mm_xor_si128(s1_0, _mm_clmulepi64_si128(va1, vg1, 0x00));
+            s1_2 = _mm_xor_si128(s1_2, _mm_clmulepi64_si128(va1, vg1, 0x11));
+            s1_m = _mm_xor_si128(s1_m, _mm_clmulepi64_si128(va1x, vg1x, 0x00));
+
+            __m128i vad = _mm_xor_si128(om_f128_load_xmm(a0), va1);
+            __m128i vgd = _mm_xor_si128(om_f128_load_xmm(g0), vg1);
+            __m128i vadx = _mm_xor_si128(vad, _mm_srli_si128(vad, 8));
+            __m128i vgdx = _mm_xor_si128(vgd, _mm_srli_si128(vgd, 8));
+            si_0 = _mm_xor_si128(si_0, _mm_clmulepi64_si128(vad, vgd, 0x00));
+            si_2 = _mm_xor_si128(si_2, _mm_clmulepi64_si128(vad, vgd, 0x11));
+            si_m = _mm_xor_si128(si_m, _mm_clmulepi64_si128(vadx, vgdx, 0x00));
+        }
+        if (n_g > 0) {
+            F128 b0 = hb_mp[u0], b1_v = (u1 < nxt_len) ? hb_mp[u1] : F128{0, 0};
+            __m128i ve0 = om_mul_xmm(vpg, om_f128_load_xmm(eq0), poly);
+            __m128i ve1 = om_mul_xmm(vpg, om_f128_load_xmm(eq1), poly);
+            __m128i vb1 = om_f128_load_xmm(b1_v);
+            __m128i vb1x = _mm_xor_si128(vb1, _mm_srli_si128(vb1, 8));
+            __m128i ve1x = _mm_xor_si128(ve1, _mm_srli_si128(ve1, 8));
+            s1_0 = _mm_xor_si128(s1_0, _mm_clmulepi64_si128(vb1, ve1, 0x00));
+            s1_2 = _mm_xor_si128(s1_2, _mm_clmulepi64_si128(vb1, ve1, 0x11));
+            s1_m = _mm_xor_si128(s1_m, _mm_clmulepi64_si128(vb1x, ve1x, 0x00));
+
+            __m128i vbd = _mm_xor_si128(om_f128_load_xmm(b0), vb1);
+            __m128i ved = _mm_xor_si128(ve0, ve1);
+            __m128i vbdx = _mm_xor_si128(vbd, _mm_srli_si128(vbd, 8));
+            __m128i vedx = _mm_xor_si128(ved, _mm_srli_si128(ved, 8));
+            si_0 = _mm_xor_si128(si_0, _mm_clmulepi64_si128(vbd, ved, 0x00));
+            si_2 = _mm_xor_si128(si_2, _mm_clmulepi64_si128(vbd, ved, 0x11));
+            si_m = _mm_xor_si128(si_m, _mm_clmulepi64_si128(vbdx, vedx, 0x00));
+        }
+    }
+    g1_out = om_f128_store_xmm(om_karatsuba_reduce_xmm(s1_0, s1_m, s1_2, poly));
+    gi_out = om_f128_store_xmm(om_karatsuba_reduce_xmm(si_0, si_m, si_2, poly));
+}
+#endif
+
 inline FrobeniusAssistProofOut prove_frobenius_assist_host(
     const JaggedParamsHost& params,
     const std::vector<std::pair<const F128*, const F128*>>& rs_points, // (z_row, z_col)
@@ -1400,8 +1690,7 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
 {
     uint32_t m = params.m;
     // Build sparse transitions[cd][s][2] = (idx_eq4, next_state)
-    struct Trans { uint8_t i0, o0, i1, o1; };
-    Trans sparse[4][4]{};
+    AssistSparseTrans sparse[4][4]{};
     for (int cd = 0; cd < 4; cd++) {
         bool c = (cd & 1) != 0, d = (cd & 2) != 0;
         for (int s = 0; s < 4; s++) {
@@ -1555,6 +1844,7 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
         std::vector<std::array<F128, 4>> eq4s;
         std::vector<std::array<F128, 4>> sfx;
         std::vector<F128> p;
+        std::vector<F128> p_tmp;
         std::array<F128, 4> prefix_row{};
     };
     std::vector<Stmt> sts(merged.size());
@@ -1562,6 +1852,10 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
     for (const auto& sp : merged) max_zr_len = std::max(max_zr_len, sp.z_row.size());
     uint32_t lo_shared = std::min<uint32_t>(m + 1u, (uint32_t)max_zr_len);
     if (lo_shared < 1u) lo_shared = 1u;
+
+#if defined(OM_HAS_X86_PCLMUL)
+    const bool use_pclmul = om_cpu_has_pclmul();
+#endif
 
     size_t tail_base = blk.off[lo_shared];
     std::vector<std::array<F128, 4>> shared_tail(blk.total() - tail_base, std::array<F128, 4>{});
@@ -1571,6 +1865,14 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
         F128 b0 = f128_add_hd(f128_one(), b), b1 = b;
         std::array<F128, 4> eq4s_l = {{b0, F128{0, 0}, b1, F128{0, 0}}};
         size_t dbase = blk.off[l] - tail_base, sbase = blk.off[l + 1] - tail_base;
+#if defined(OM_HAS_X86_PCLMUL)
+        if (use_pclmul) {
+            om_assist_level_sfx_pclmul(
+                sparse, eq4s_l, blk.cd[l].data(), blk.parent[l].data(),
+                blk.starts[l].size(), shared_tail.data() + sbase, shared_tail.data() + dbase);
+            continue;
+        }
+#endif
         for (size_t b_i = 0; b_i < blk.starts[l].size(); b_i++) {
             uint8_t tag = blk.cd[l][b_i];
             uint32_t par = blk.parent[l][b_i];
@@ -1602,6 +1904,14 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
             const auto& src_vec = parent_in_tail ? shared_tail : st.sfx;
             size_t dbase = blk.off[l];
             size_t sbase = parent_in_tail ? 0ull : blk.off[l + 1];
+#if defined(OM_HAS_X86_PCLMUL)
+            if (use_pclmul) {
+                om_assist_level_sfx_pclmul(
+                    sparse, st.eq4s[l], blk.cd[l].data(), blk.parent[l].data(),
+                    blk.starts[l].size(), src_vec.data() + sbase, st.sfx.data() + dbase);
+                continue;
+            }
+#endif
             for (size_t b = 0; b < blk.starts[l].size(); b++) {
                 uint8_t tag = blk.cd[l][b];
                 uint32_t par = blk.parent[l][b];
@@ -1614,14 +1924,23 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
                 }
             }
         }
-        st.p = merged[si].col_w;
+        st.p = std::move(merged[si].col_w);
+        st.p_tmp.reserve(st.p.size());
         st.prefix_row = std::array<F128, 4>{{f128_one(), F128{0, 0}, F128{0, 0}, F128{0, 0}}};
     }
 
     F128 v{0, 0};
     for (const auto& st : sts) {
+#if defined(OM_HAS_X86_PCLMUL)
+        if (use_pclmul) {
+            v = f128_add_hd(v, om_assist_init_v_pclmul(st.p.data(), st.sfx.data() + blk.off[0], nb));
+            continue;
+        }
+#endif
         for (size_t b = 0; b < nb; b++) {
-            v = f128_add_hd(v, fast_affine::fa_mul_host(st.p[b], st.sfx[blk.off[0] + b][0]));
+            F128 w = st.p[b];
+            if ((w.lo | w.hi) == 0ull) continue;
+            v = f128_add_hd(v, fast_affine::fa_mul_host(w, st.sfx[blk.off[0] + b][0]));
         }
     }
 
@@ -1651,33 +1970,77 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
     std::array<F128, 4> ch4{};
     bool has_ch4 = false;
 
+    std::vector<std::array<std::array<F128, 4>, 4>> per_u(sts.size()), per_bk(sts.size());
+    std::vector<std::pair<std::array<F128, 4>, std::array<F128, 4>>> folded(sts.size());
+    auto grind_or_sample_assist = [&](F128& r_out) {
+        if (round_grinding_bits != 0u) {
+            uint64_t nonce = 0;
+            if (round_grinding_bits <= 10u) {
+                nonce = ch.grind_pow(round_grinding_bits);
+                blake3_ch::ChF128 s = ch.sample_f128();
+                r_out = F128{s.lo, s.hi};
+            } else {
+                fast_affine::fa_blake3_pow_grind_and_sample_f128(
+                    ch, round_grinding_bits, nonce, r_out, pow_state, stream);
+            }
+            out.grinding_nonces.push_back(nonce);
+        } else {
+            blake3_ch::ChF128 s = ch.sample_f128();
+            r_out = F128{s.lo, s.hi};
+        }
+    };
+
     for (uint32_t l = 0; l <= m; l++) {
-        std::vector<std::array<std::array<F128, 4>, 4>> per_u(sts.size()), per_bk(sts.size());
         for (size_t si = 0; si < sts.size(); si++) {
             auto& st = sts[si];
             if (has_ch4) {
                 const auto& kids = blk.first_child[l - 1];
                 const auto& prev_cd = blk.cd[l - 1];
                 size_t nc = st.p.size();
-                std::vector<F128> np(kids.size(), F128{0, 0});
-                for (size_t b = 0; b < kids.size(); b++) {
-                    size_t lo = kids[b], hi = (b + 1 < kids.size()) ? kids[b + 1] : nc;
-                    F128 acc{0, 0};
-                    for (size_t c = lo; c < hi; c++) acc = f128_add_hd(acc, fast_affine::fa_mul_host(ch4[prev_cd[c]], st.p[c]));
-                    np[b] = acc;
+                st.p_tmp.resize(kids.size());
+#if defined(OM_HAS_X86_PCLMUL)
+                if (use_pclmul) {
+                    om_assist_fold_p_pclmul(
+                        kids.data(), kids.size(), prev_cd.data(),
+                        st.p.data(), nc, ch4, st.p_tmp.data());
+                } else
+#endif
+                {
+                    for (size_t b = 0; b < kids.size(); b++) {
+                        size_t lo = kids[b], hi = (b + 1 < kids.size()) ? kids[b + 1] : nc;
+                        F128 acc{0, 0};
+                        for (size_t c = lo; c < hi; c++) {
+                            F128 w = st.p[c];
+                            if ((w.lo | w.hi) == 0ull) continue;
+                            acc = f128_add_hd(acc, fast_affine::fa_mul_host(ch4[prev_cd[c]], w));
+                        }
+                        st.p_tmp[b] = acc;
+                    }
                 }
-                st.p = std::move(np);
+                st.p.swap(st.p_tmp);
             }
             std::array<std::array<F128, 4>, 4> bk{};
             size_t pbase = blk.off[l + 1];
             bool in_tail = (pbase >= tail_base);
             const auto& sfx_src = in_tail ? shared_tail : st.sfx;
             size_t adj_base = in_tail ? (pbase - tail_base) : pbase;
-            for (size_t b = 0; b < st.p.size(); b++) {
-                F128 w = st.p[b];
-                uint8_t t = blk.cd[l][b];
-                const auto& svec = sfx_src[adj_base + blk.parent[l][b]];
-                for (int j = 0; j < 4; j++) bk[t][j] = f128_add_hd(bk[t][j], fast_affine::fa_mul_host(w, svec[j]));
+#if defined(OM_HAS_X86_PCLMUL)
+            if (use_pclmul) {
+                om_assist_accum_bk_pclmul(
+                    st.p.data(), st.p.size(), blk.cd[l].data(),
+                    blk.parent[l].data(), sfx_src.data() + adj_base, bk);
+            } else
+#endif
+            {
+                for (size_t b = 0; b < st.p.size(); b++) {
+                    F128 w = st.p[b];
+                    if ((w.lo | w.hi) == 0ull) continue;
+                    uint8_t t = blk.cd[l][b];
+                    const auto& svec = sfx_src[adj_base + blk.parent[l][b]];
+                    for (int j = 0; j < 4; j++) {
+                        bk[t][j] = f128_add_hd(bk[t][j], fast_affine::fa_mul_host(w, svec[j]));
+                    }
+                }
             }
             per_bk[si] = bk;
 
@@ -1702,18 +2065,11 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
         ch.observe_f128(blake3_ch::ChF128{g1.lo, g1.hi});
         ch.observe_f128(blake3_ch::ChF128{gi.lo, gi.hi});
         F128 rc{};
-        if (round_grinding_bits != 0) {
-            uint64_t nonce = 0;
-            fast_affine::fa_blake3_pow_grind_and_sample_f128(ch, round_grinding_bits, nonce, rc, pow_state, stream);
-            out.grinding_nonces.push_back(nonce);
-        } else {
-            blake3_ch::ChF128 s = ch.sample_f128(); rc = F128{s.lo, s.hi};
-        }
+        grind_or_sample_assist(rc);
         out.rounds.push_back({g1, gi});
 
         F128 rc1 = f128_add_hd(f128_one(), rc);
         F128 dg1{0, 0}, dgi{0, 0};
-        std::vector<std::pair<std::array<F128, 4>, std::array<F128, 4>>> folded(sts.size());
         for (size_t si = 0; si < sts.size(); si++) {
             auto ud0 = comb4(rc1, per_u[si][0], rc, per_u[si][1]);
             auto ud1 = comb4(rc1, per_u[si][2], rc, per_u[si][3]);
@@ -1726,13 +2082,7 @@ inline FrobeniusAssistProofOut prove_frobenius_assist_host(
         ch.observe_f128(blake3_ch::ChF128{dg1.lo, dg1.hi});
         ch.observe_f128(blake3_ch::ChF128{dgi.lo, dgi.hi});
         F128 rd{};
-        if (round_grinding_bits != 0) {
-            uint64_t nonce = 0;
-            fast_affine::fa_blake3_pow_grind_and_sample_f128(ch, round_grinding_bits, nonce, rd, pow_state, stream);
-            out.grinding_nonces.push_back(nonce);
-        } else {
-            blake3_ch::ChF128 s = ch.sample_f128(); rd = F128{s.lo, s.hi};
-        }
+        grind_or_sample_assist(rd);
         out.rounds.push_back({dg1, dgi});
 
         F128 rd1 = f128_add_hd(f128_one(), rd);
@@ -2139,8 +2489,21 @@ inline int prove_open_batch_merged_union_gpu(
 
     out_proof.q_eval = q_eval;
 
-    // 4. Fork ch_a = challenger.fork("flock-par-assist-v1") for multipoint_twisted
+    // 4. Fork ch_a = challenger.fork("flock-par-assist-v1") for multipoint_twisted.
+    // The anchor Frobenius assist uses only `ch_a` and host inputs; when its
+    // grinding is host-side (<= 10 bits), run it concurrently on a background
+    // thread overlapped with GPU `fast_affine::prove_affine_l0`, joining before
+    // merging `ch_a` back into `challenger`.
     Blake3Challenger ch_a = challenger.fork("flock-par-assist-v1");
+    std::vector<F128> cached_bound_weights;
+    size_t cached_nb = 0;
+    std::vector<F128> gpow_anchor;
+    std::vector<F128> mp_point_anchor;
+    struct AnchorJoinGuard {
+        std::thread th;
+        ~AnchorJoinGuard() { if (th.joinable()) th.join(); }
+        void join_now() { if (th.joinable()) th.join(); }
+    } anchor_guard;
     {
         auto& mp = out_proof.frobenius;
         mp.values.resize(n_rs);
@@ -2157,8 +2520,6 @@ inline int prove_open_batch_merged_union_gpu(
         if (int rc = fast_affine::fa_build_eq_device(d_eq_lo.ptr, rho.data(), (int)lo_b, stream)) return rc;
         if (int rc = fast_affine::fa_build_eq_device(d_eq_hi.ptr, rho.data() + lo_b, (int)hi_b, stream)) return rc;
 
-        std::vector<F128> cached_bound_weights;
-        size_t cached_nb = 0;
         uint32_t total_dp_tasks = (uint32_t)(n_rs * 128ull + n_g);
         if (total_dp_tasks > 0 && area > 0) {
             struct DpBound { uint64_t tc, tn; uint32_t run; };
@@ -2296,7 +2657,7 @@ inline int prove_open_batch_merged_union_gpu(
         std::vector<F128> images(128, F128{0, 0});
         std::vector<F128> partner_tab(4096, F128{0, 0});
         std::vector<F128> partner_nib(512, F128{0, 0});
-        auto rebuild_partner_tab = [&]() {
+        auto rebuild_partner_tab = [&](bool need_nibble) {
             std::fill(partner_tab.begin(), partner_tab.end(), F128{0, 0});
             for (int k = 0; k < 16; k++) {
                 for (int v = 1; v < 256; v++) {
@@ -2306,7 +2667,9 @@ inline int prove_open_batch_merged_union_gpu(
                         images[k * 8 + __builtin_ctz((unsigned)lb)]);
                 }
             }
-            partner_nib = build_fold_nibble_table_hd(images);
+            if (need_nibble) {
+                partner_nib = build_fold_nibble_table_hd(images);
+            }
         };
         if (n_rs > 0) {
             for (size_t b = 0; b < 128; b++) {
@@ -2316,7 +2679,7 @@ inline int prove_open_batch_merged_union_gpu(
                     cur = frob_inv_hd(cur, sqrt_basis.data());
                 }
             }
-            rebuild_partner_tab();
+            rebuild_partner_tab(true);
         }
         F128 partner_scale_g = f128_one();
 
@@ -2391,7 +2754,7 @@ inline int prove_open_batch_merged_union_gpu(
                     nxt[b] = f128_add_hd(applied, fast_affine::fa_mul_host(r, images[b]));
                 }
                 images = std::move(nxt);
-                rebuild_partner_tab();
+                rebuild_partner_tab(!mp_on_host);
                 if (!mp_on_host) {
                     UNION_CUDA_TRY(cudaMemcpyAsync(d_partner_nib.ptr, partner_nib.data(), 512 * sizeof(F128), cudaMemcpyHostToDevice, stream));
                 }
@@ -2448,47 +2811,53 @@ inline int prove_open_batch_merged_union_gpu(
 
                 if (mp_on_host) {
                     auto heq = build_eq_table_hd(rho.data() + i + 1u, rem);
-                    if (n_rs > 0) {
-                        std::vector<F128> na(nxt_len, F128{0, 0});
-                        for (uint64_t u = 0; u < nxt_len; u++) {
-                            F128 x0 = ha_mp[2ull * u];
-                            F128 x1 = (2ull * u + 1ull < cur_mp_len) ? ha_mp[2ull * u + 1ull] : F128{0, 0};
-                            na[u] = f128_add_hd(x0, fast_affine::fa_mul_host(r, f128_add_hd(x0, x1)));
-                        }
-                        ha_mp = std::move(na);
-                    }
-                    if (n_g > 0) {
-                        std::vector<F128> nb_v(nxt_len, F128{0, 0});
-                        for (uint64_t u = 0; u < nxt_len; u++) {
-                            F128 x0 = hb_mp[2ull * u];
-                            F128 x1 = (2ull * u + 1ull < cur_mp_len) ? hb_mp[2ull * u + 1ull] : F128{0, 0};
-                            nb_v[u] = f128_add_hd(x0, fast_affine::fa_mul_host(r, f128_add_hd(x0, x1)));
-                        }
-                        hb_mp = std::move(nb_v);
-                    }
-                    cur_mp_len = nxt_len;
-                    uint64_t np = (cur_mp_len + 1ull) >> 1;
-                    F128 s1{0, 0}, si{0, 0};
-                    for (uint64_t p = 0; p < np; p++) {
-                        uint64_t u0 = 2ull * p, u1 = u0 + 1ull;
-                        F128 eq0 = heq[u0], eq1 = heq[u1];
+#if defined(OM_HAS_X86_PCLMUL)
+                    if (om_cpu_has_pclmul()) {
+                        om_mp_host_fold_and_msg_pclmul(
+                            ha_mp.data(), hb_mp.data(), n_rs, n_g, cur_mp_len, nxt_len,
+                            r, heq.data(), partner_tab.data(), partner_scale_g, g1_mp, gi_mp);
+                        cur_mp_len = nxt_len;
+                    } else
+#endif
+                    {
                         if (n_rs > 0) {
-                            F128 a0 = ha_mp[u0], a1_v = (u1 < cur_mp_len) ? ha_mp[u1] : F128{0, 0};
-                            F128 g0 = fold_one_slot_hd(eq0, partner_tab.data());
-                            F128 g1 = fold_one_slot_hd(eq1, partner_tab.data());
-                            s1 = f128_add_hd(s1, fast_affine::fa_mul_host(a1_v, g1));
-                            si = f128_add_hd(si, fast_affine::fa_mul_host(f128_add_hd(a0, a1_v), f128_add_hd(g0, g1)));
+                            for (uint64_t u = 0; u < nxt_len; u++) {
+                                F128 x0 = ha_mp[2ull * u];
+                                F128 x1 = (2ull * u + 1ull < cur_mp_len) ? ha_mp[2ull * u + 1ull] : F128{0, 0};
+                                ha_mp[u] = f128_add_hd(x0, fast_affine::fa_mul_host(r, f128_add_hd(x0, x1)));
+                            }
                         }
                         if (n_g > 0) {
-                            F128 b0 = hb_mp[u0], b1_v = (u1 < cur_mp_len) ? hb_mp[u1] : F128{0, 0};
-                            F128 e0 = fast_affine::fa_mul_host(partner_scale_g, eq0);
-                            F128 e1 = fast_affine::fa_mul_host(partner_scale_g, eq1);
-                            s1 = f128_add_hd(s1, fast_affine::fa_mul_host(b1_v, e1));
-                            si = f128_add_hd(si, fast_affine::fa_mul_host(f128_add_hd(b0, b1_v), f128_add_hd(e0, e1)));
+                            for (uint64_t u = 0; u < nxt_len; u++) {
+                                F128 x0 = hb_mp[2ull * u];
+                                F128 x1 = (2ull * u + 1ull < cur_mp_len) ? hb_mp[2ull * u + 1ull] : F128{0, 0};
+                                hb_mp[u] = f128_add_hd(x0, fast_affine::fa_mul_host(r, f128_add_hd(x0, x1)));
+                            }
                         }
+                        cur_mp_len = nxt_len;
+                        uint64_t np = (cur_mp_len + 1ull) >> 1;
+                        F128 s1{0, 0}, si{0, 0};
+                        for (uint64_t p = 0; p < np; p++) {
+                            uint64_t u0 = 2ull * p, u1 = u0 + 1ull;
+                            F128 eq0 = heq[u0], eq1 = heq[u1];
+                            if (n_rs > 0) {
+                                F128 a0 = ha_mp[u0], a1_v = (u1 < cur_mp_len) ? ha_mp[u1] : F128{0, 0};
+                                F128 g0 = fold_one_slot_hd(eq0, partner_tab.data());
+                                F128 g1 = fold_one_slot_hd(eq1, partner_tab.data());
+                                s1 = f128_add_hd(s1, fast_affine::fa_mul_host(a1_v, g1));
+                                si = f128_add_hd(si, fast_affine::fa_mul_host(f128_add_hd(a0, a1_v), f128_add_hd(g0, g1)));
+                            }
+                            if (n_g > 0) {
+                                F128 b0 = hb_mp[u0], b1_v = (u1 < cur_mp_len) ? hb_mp[u1] : F128{0, 0};
+                                F128 e0 = fast_affine::fa_mul_host(partner_scale_g, eq0);
+                                F128 e1 = fast_affine::fa_mul_host(partner_scale_g, eq1);
+                                s1 = f128_add_hd(s1, fast_affine::fa_mul_host(b1_v, e1));
+                                si = f128_add_hd(si, fast_affine::fa_mul_host(f128_add_hd(b0, b1_v), f128_add_hd(e0, e1)));
+                            }
+                        }
+                        g1_mp = s1;
+                        gi_mp = si;
                     }
-                    g1_mp = s1;
-                    gi_mp = si;
                 } else {
                     if (int rc = fast_affine::fa_build_eq_device(d_eq_lo.ptr, rho.data() + i + 1u, (int)lo_b, stream)) return rc;
                     if (int rc = fast_affine::fa_build_eq_device(d_eq_hi.ptr, rho.data() + i + 1u + lo_b, (int)hi_b, stream)) return rc;
@@ -2521,36 +2890,52 @@ inline int prove_open_batch_merged_union_gpu(
         d_eq_lo.reset(); d_eq_hi.reset();
         d_partner_nib.reset(); d_msg2_mp.reset();
 
-        // Anchor Frobenius Assist at mp_point
-        std::vector<std::pair<const F128*, const F128*>> anchor_pts(n_rs);
-        std::vector<std::vector<F128>> anchor_coeffs(n_rs, std::vector<F128>(128, F128{0, 0}));
+        // Anchor Frobenius Assist at mp_point.
+        gpow_anchor = std::move(gpow);
+        mp_point_anchor = std::move(mp_point);
+        auto run_anchor = [n_rs, n_g, nu, cached_nb, &rho, &gpow_anchor, &mp_point_anchor,
+                           &sqrt_basis, &x_outers, &out_proof, &params, &pd_groups,
+                           &grinding, &ch_a, &cached_bound_weights](
+                              fast_affine::FastAffinePowState* ps_arg, cudaStream_t st_arg) {
+            std::vector<std::pair<const F128*, const F128*>> anchor_pts(n_rs);
+            std::vector<std::vector<F128>> anchor_coeffs(n_rs, std::vector<F128>(128, F128{0, 0}));
 
-        // twisted_eq_at(gpow, rho_inverse_powers(rho), mp_point) = sum_j gpow[j] * eq(rho^{2^-j}, mp_point)
-        F128 g_at{0, 0};
-        if (n_rs > 0) {
-            std::vector<F128> rho_cur = rho;
-            for (size_t j = 0; j < 128; j++) {
-                g_at = f128_add_hd(g_at, fast_affine::fa_mul_host(gpow[j], eq_at_hd(rho_cur, mp_point)));
-                for (F128& x : rho_cur) {
-                    x = frob_inv_hd(x, sqrt_basis.data());
+            // twisted_eq_at(gpow, rho_inverse_powers(rho), mp_point)
+            F128 g_at{0, 0};
+            if (n_rs > 0) {
+                std::vector<F128> rho_cur = rho;
+                for (size_t j = 0; j < 128; j++) {
+                    g_at = f128_add_hd(g_at, fast_affine::fa_mul_host(gpow_anchor[j], eq_at_hd(rho_cur, mp_point_anchor)));
+                    for (F128& x : rho_cur) {
+                        x = frob_inv_hd(x, sqrt_basis.data());
+                    }
                 }
             }
-        }
-        F128 e_at = (n_g > 0) ? eq_at_hd(rho, mp_point) : F128{0, 0};
-        for (size_t i = 0; i < n_rs; i++) {
-            anchor_pts[i] = {x_outers[i].data() + 1, x_outers[i].data() + 1 + nu};
-            anchor_coeffs[i][0] = fast_affine::fa_mul_host(gpow[128 * i], g_at);
-        }
-        std::vector<F128> anchor_g_coeffs(n_g);
-        for (uint32_t k = 0; k < n_g; k++) {
-            anchor_g_coeffs[k] = fast_affine::fa_mul_host(gpow[128 * n_rs + k], e_at);
-        }
+            F128 e_at = (n_g > 0) ? eq_at_hd(rho, mp_point_anchor) : F128{0, 0};
+            for (size_t i = 0; i < n_rs; i++) {
+                anchor_pts[i] = {x_outers[i].data() + 1, x_outers[i].data() + 1 + nu};
+                anchor_coeffs[i][0] = fast_affine::fa_mul_host(gpow_anchor[128 * i], g_at);
+            }
+            std::vector<F128> anchor_g_coeffs(n_g);
+            for (uint32_t k = 0; k < n_g; k++) {
+                anchor_g_coeffs[k] = fast_affine::fa_mul_host(gpow_anchor[128 * n_rs + k], e_at);
+            }
 
-        mp.anchor = prove_frobenius_assist_host(
-            params, anchor_pts, anchor_coeffs, pd_groups, anchor_g_coeffs,
-            mp_point, grinding.mp_anchor_round_bits, ch_a, pow_state, stream,
-            cached_bound_weights.empty() ? nullptr : cached_bound_weights.data(),
-            cached_nb);
+            out_proof.frobenius.anchor = prove_frobenius_assist_host(
+                params, anchor_pts, anchor_coeffs, pd_groups, anchor_g_coeffs,
+                mp_point_anchor, grinding.mp_anchor_round_bits, ch_a, ps_arg, st_arg,
+                cached_bound_weights.empty() ? nullptr : cached_bound_weights.data(),
+                cached_nb);
+        };
+
+        if (grinding.mp_anchor_round_bits <= 10u) {
+            // Pure host CPU execution (zero CUDA calls): overlap with GPU prove_affine_l0.
+            anchor_guard.th = std::thread([run_anchor]() {
+                run_anchor(nullptr, nullptr);
+            });
+        } else {
+            run_anchor(pow_state, stream);
+        }
     }
 
     // 5. fast_affine::prove_affine_l0 on parent challenger (gamma = 1, target = q_eval)
@@ -2573,7 +2958,8 @@ inline int prove_open_batch_merged_union_gpu(
         return rc;
     }
 
-    // 6. Merge assist child challenger back into parent challenger
+    // 6. Wait for overlapped host anchor assist, then merge child challenger into parent.
+    anchor_guard.join_now();
     challenger.merge_child(ch_a);
 
     return 0;

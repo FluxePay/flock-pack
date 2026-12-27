@@ -6,23 +6,23 @@
 //   - sb = 1..176:     22 odd prime-power moduli x 8 (r, c) lanes
 //   - sb = 177..184:   mod-2^16 Winograd check x 8 (r, c) lanes
 //
-// 2D launch grid `(ceil(n_t / TPB), 185)` saturates GPU SMs even for small `n_t`,
-// uses zero shared memory, computes per-subblock advice inline with zero temporary
-// advice buffers, pre-zeroes only the 184 shared boundary columns (using atomicOr
-// on partial first/last words), and writes all interior columns via coalesced
-// 16-byte F128 stores. Host-compilable for C++ oracle validation.
+// Zero-stack architecture: per-thread residue buffers and CSA column arrays live
+// in a compact bank-conflict-free shared-memory workspace (`400 B/thread`,
+// `12.5 KiB` per 32-thread warp block -> up to 8 warps/SM), with all device
+// helpers inlined and non-unrolled so the kernel compiles with 0 bytes stack
+// frame and 0 local-memory spills. Host-compilable for C++ oracle validation.
 #pragma once
 #include <cstdint>
 #include "union_ffi.h"
 
 #ifndef __CUDACC__
 #define FP64E2SD_DEV inline
-#define FP64E2SD_NOINLINE inline
 #define FP64E2SD_RODATA static const
+#define FP64E2SD_NO_UNROLL
 #else
 #define FP64E2SD_DEV __device__ __forceinline__
-#define FP64E2SD_NOINLINE __device__ __noinline__
 #define FP64E2SD_RODATA static const __device__
+#define FP64E2SD_NO_UNROLL _Pragma("unroll 1")
 #endif
 
 #include "fp64_ext2_slot_dot_sched.cuh"
@@ -66,6 +66,111 @@ FP64E2SD_DEV uint16_t fp64e2sd_extract_u16(FlockF128 v, uint32_t idx) {
         return (uint16_t)((v.hi >> ((idx - 4u) * 16u)) & 0xFFFFull);
     }
 }
+
+// Bank-conflict-free shared-memory workspace for Fp64Ext2SlotDot (`400 B/thread`).
+// Overlays the disjoint odd-modulus (`sb = 1..176`) and mod-2^16 (`sb = 177..184`)
+// layouts into `w[100][TPB]`:
+//   - Odd moduli (70 u32s):
+//       w[ 0..23]: col_lo[24] (low 32b of 64b CSA column)
+//       w[24..47]: col_hi[24] (high 32b of 64b CSA column)
+//       w[48..53]: col_len[24] (4 x uint8_t packed per u32)
+//       w[54..69]: wx_pair[16] (`w0 | (w1<<8) | (x0<<16) | (x1<<24)`)
+//   - Mod 2^16 (100 u32s):
+//       w[ 0..31]: col_lo[16] (2 u32s per col)
+//       w[32..63]: col_hi[16] (2 u32s per col)
+//       w[64..67]: col_len[16] (4 x uint8_t packed per u32)
+//       w[68..83]: w16_pair[16] (`w0 | (w1<<16)`)
+//       w[84..99]: x16_pair[16] (`x0 | (x1<<16)`)
+template <uint32_t TPB>
+struct Fp64E2sdSmem {
+    uint32_t w[100][TPB];
+
+    static constexpr uint32_t ODD_LO_OFF  = 0u;
+    static constexpr uint32_t ODD_HI_OFF  = 24u;
+    static constexpr uint32_t ODD_LEN_OFF = 48u;
+    static constexpr uint32_t ODD_WX_OFF  = 54u;
+
+    static constexpr uint32_t P2_LO_OFF   = 0u;
+    static constexpr uint32_t P2_HI_OFF   = 32u;
+    static constexpr uint32_t P2_LEN_OFF  = 64u;
+    static constexpr uint32_t P2_W16_OFF  = 68u;
+    static constexpr uint32_t P2_X16_OFF  = 84u;
+
+    FP64E2SD_DEV uint32_t get_len(uint32_t base, uint32_t b, uint32_t tid) const {
+        return (w[base + (b >> 2)][tid] >> ((b & 3u) * 8u)) & 0xFFu;
+    }
+
+    FP64E2SD_DEV void set_len(uint32_t base, uint32_t b, uint32_t val, uint32_t tid) {
+        const uint32_t idx = base + (b >> 2);
+        const uint32_t sh = (b & 3u) * 8u;
+        w[idx][tid] = (w[idx][tid] & ~(0xFFu << sh)) | ((val & 0xFFu) << sh);
+    }
+
+    // ---- Odd-modulus 64-bit column helpers ---------------------------------
+    FP64E2SD_DEV void odd_clear(uint32_t w_bits, uint32_t tid) {
+        FP64E2SD_NO_UNROLL
+        for (uint32_t b = 0u; b < w_bits; ++b) {
+            w[ODD_LO_OFF + b][tid] = 0u;
+            w[ODD_HI_OFF + b][tid] = 0u;
+        }
+        FP64E2SD_NO_UNROLL
+        for (uint32_t p = 0u; p < 6u; ++p) {
+            w[ODD_LEN_OFF + p][tid] = 0u;
+        }
+    }
+
+    FP64E2SD_DEV uint64_t odd_load(uint32_t b, uint32_t tid) const {
+        return (uint64_t)w[ODD_LO_OFF + b][tid] | ((uint64_t)w[ODD_HI_OFF + b][tid] << 32);
+    }
+
+    FP64E2SD_DEV void odd_store(uint32_t b, uint64_t v, uint32_t cl, uint32_t tid) {
+        w[ODD_LO_OFF + b][tid] = (uint32_t)v;
+        w[ODD_HI_OFF + b][tid] = (uint32_t)(v >> 32);
+        set_len(ODD_LEN_OFF, b, cl, tid);
+    }
+
+    FP64E2SD_DEV void odd_push(uint32_t b, uint32_t bit, uint32_t tid) {
+        uint32_t cl = get_len(ODD_LEN_OFF, b, tid);
+        uint32_t bv = bit & 1u;
+        if (cl < 32u) w[ODD_LO_OFF + b][tid] |= (bv << cl);
+        else w[ODD_HI_OFF + b][tid] |= (bv << (cl - 32u));
+        set_len(ODD_LEN_OFF, b, cl + 1u, tid);
+    }
+
+    // ---- Mod-2^16 128-bit column helpers -----------------------------------
+    FP64E2SD_DEV void p2_clear(uint32_t tid) {
+        FP64E2SD_NO_UNROLL
+        for (uint32_t i = 0u; i < 68u; ++i) {
+            w[i][tid] = 0u;
+        }
+    }
+
+    FP64E2SD_DEV uint64_t p2_load_lo(uint32_t b, uint32_t tid) const {
+        return (uint64_t)w[P2_LO_OFF + 2u * b][tid] | ((uint64_t)w[P2_LO_OFF + 2u * b + 1u][tid] << 32);
+    }
+
+    FP64E2SD_DEV uint64_t p2_load_hi(uint32_t b, uint32_t tid) const {
+        return (uint64_t)w[P2_HI_OFF + 2u * b][tid] | ((uint64_t)w[P2_HI_OFF + 2u * b + 1u][tid] << 32);
+    }
+
+    FP64E2SD_DEV void p2_store(uint32_t b, uint64_t lo, uint64_t hi, uint32_t cl, uint32_t tid) {
+        w[P2_LO_OFF + 2u * b][tid] = (uint32_t)lo;
+        w[P2_LO_OFF + 2u * b + 1u][tid] = (uint32_t)(lo >> 32);
+        w[P2_HI_OFF + 2u * b][tid] = (uint32_t)hi;
+        w[P2_HI_OFF + 2u * b + 1u][tid] = (uint32_t)(hi >> 32);
+        set_len(P2_LEN_OFF, b, cl, tid);
+    }
+
+    FP64E2SD_DEV void p2_push(uint32_t b, uint32_t bit, uint32_t tid) {
+        uint32_t cl = get_len(P2_LEN_OFF, b, tid);
+        uint32_t bv = bit & 1u;
+        if (cl < 32u) w[P2_LO_OFF + 2u * b][tid] |= (bv << cl);
+        else if (cl < 64u) w[P2_LO_OFF + 2u * b + 1u][tid] |= (bv << (cl - 32u));
+        else if (cl < 96u) w[P2_HI_OFF + 2u * b][tid] |= (bv << (cl - 64u));
+        else w[P2_HI_OFF + 2u * b + 1u][tid] |= (bv << (cl - 96u));
+        set_len(P2_LEN_OFF, b, cl + 1u, tid);
+    }
+};
 
 // Coalesced column-major subblock bit-packer: plain 16-byte F128 stores on
 // exclusively-owned interior columns, atomicOr only on shared partial boundary columns.
@@ -172,6 +277,7 @@ struct Fp64E2sdSubblockPacker {
     }
 
     FP64E2SD_DEV void push_input_bits(uint32_t val, uint32_t nbits) {
+        FP64E2SD_NO_UNROLL
         for (uint32_t i = 0u; i < nbits; ++i) {
             uint32_t bit = (val >> i) & 1u;
             push1(bit, bit, bit);
@@ -189,13 +295,15 @@ struct Fp64E2sdSubblockPacker {
     }
 };
 
-// Schedule-driven Boolean gate engine for Fp64Ext2SlotDot (xor_gt127 == 0, and_skip == 0).
-template <typename WordT, bool WRITE_AB>
+// Schedule-driven Boolean gate engine for Fp64Ext2SlotDot operating directly on `Fp64E2sdSmem`.
+template <typename WordT, bool WRITE_AB, uint32_t TPB, bool HAS_ZERO_SKIP>
 struct Fp64E2sdEngine {
-    Fp64E2sdSubblockPacker<WordT, WRITE_AB>& pk;
-    const uint32_t* maj_ops;
-    const uint32_t* lin_emit;
-    const uint32_t* zero_skip;
+    Fp64E2sdSubblockPacker<WordT, WRITE_AB> pk;
+    Fp64E2sdSmem<TPB>& smem;
+    uint32_t tid;
+    uint32_t maj_off;
+    uint32_t lin_off;
+    uint32_t zskip_off;
     uint32_t maj_idx;
     uint32_t lin_idx;
     uint32_t zero_idx;
@@ -210,16 +318,16 @@ struct Fp64E2sdEngine {
 
     FP64E2SD_DEV void maybe_lin(uint32_t s) {
         uint32_t idx = lin_idx++;
-        if ((fp64e2sd_ldg_u32(lin_emit + (idx >> 5)) >> (idx & 31u)) & 1u) {
+        if ((fp64e2sd_ldg_u32(FP64_E2SD_LIN_EMIT + lin_off + (idx >> 5)) >> (idx & 31u)) & 1u) {
             uint32_t v = s & 1u;
             pk.push1(v, v, 1u);
         }
     }
 
     FP64E2SD_DEV void zero(uint32_t e) {
-        if (zero_skip != nullptr) {
+        if constexpr (HAS_ZERO_SKIP) {
             uint32_t idx = zero_idx++;
-            if ((fp64e2sd_ldg_u32(zero_skip + (idx >> 5)) >> (idx & 31u)) & 1u) {
+            if ((fp64e2sd_ldg_u32(FP64_E2SD_ZERO_SKIP + zskip_off + (idx >> 5)) >> (idx & 31u)) & 1u) {
                 return;
             }
         }
@@ -229,7 +337,7 @@ struct Fp64E2sdEngine {
     FP64E2SD_DEV uint32_t majority(uint32_t a, uint32_t b, uint32_t c) {
         a &= 1u; b &= 1u; c &= 1u;
         uint32_t idx = maj_idx++;
-        uint32_t op = (fp64e2sd_ldg_u32(maj_ops + (idx >> 3)) >> ((idx & 7u) * 4u)) & 0xfu;
+        uint32_t op = (fp64e2sd_ldg_u32(FP64_E2SD_MAJ_OPS + maj_off + (idx >> 3)) >> ((idx & 7u) * 4u)) & 0xfu;
         if (op == 6u) return (a & b) | (a & c) | (b & c);
         if (op == 7u) return band(b, c);
         if (op == 8u) return band(a, c);
@@ -254,6 +362,7 @@ struct Fp64E2sdEngine {
     FP64E2SD_DEV uint32_t add_with_carry_u32(uint32_t a, uint32_t b, uint32_t n, uint32_t& carry_out) {
         uint32_t carry = 0u;
         uint32_t out = 0u;
+        FP64E2SD_NO_UNROLL
         for (uint32_t i = 0u; i < n; ++i) {
             uint32_t ai = (a >> i) & 1u;
             uint32_t bi = (b >> i) & 1u;
@@ -267,6 +376,7 @@ struct Fp64E2sdEngine {
     FP64E2SD_DEV uint32_t add_trunc_u32(uint32_t a, uint32_t b, uint32_t n) {
         uint32_t carry = 0u;
         uint32_t out = 0u;
+        FP64E2SD_NO_UNROLL
         for (uint32_t i = 0u; i < n; ++i) {
             uint32_t ai = (a >> i) & 1u;
             uint32_t bi = (b >> i) & 1u;
@@ -276,11 +386,12 @@ struct Fp64E2sdEngine {
         return out;
     }
 
-    // FIFO CSA reduction on 64-bit columns (odd moduli: max live depth = 34 <= 64).
-    FP64E2SD_NOINLINE void csa_reduce_fifo64(uint64_t* bits, uint8_t* len, uint32_t width) {
+    // FIFO CSA reduction on 64-bit SMEM columns (odd moduli: max live depth = 34 <= 64).
+    FP64E2SD_DEV void csa_reduce_fifo64(uint32_t width) {
+        FP64E2SD_NO_UNROLL
         for (uint32_t i = 0u; i < width; ++i) {
-            uint64_t cb = bits[i];
-            uint32_t cl = len[i];
+            uint64_t cb = smem.odd_load(i, tid);
+            uint32_t cl = smem.get_len(Fp64E2sdSmem<TPB>::ODD_LEN_OFF, i, tid);
             while (cl > 2u) {
                 uint32_t x = (uint32_t)(cb & 1ull);
                 uint32_t y = (uint32_t)((cb >> 1) & 1ull);
@@ -292,25 +403,20 @@ struct Fp64E2sdEngine {
                 cb |= ((uint64_t)s << cl);
                 cl += 1u;
                 uint32_t carry = majority(x, y, z);
-                if (i + 1u < width) {
-                    uint32_t nl = len[i + 1u];
-                    bits[i + 1u] |= ((uint64_t)carry << nl);
-                    len[i + 1u] = (uint8_t)(nl + 1u);
-                } else {
-                    zero(carry);
-                }
+                if (i + 1u < width) smem.odd_push(i + 1u, carry, tid);
+                else zero(carry);
             }
-            bits[i] = cb;
-            len[i] = (uint8_t)cl;
+            smem.odd_store(i, cb, cl, tid);
         }
     }
 
-    // Truncated FIFO CSA reduction on 128-bit columns (mod 2^16: max live depth = 127 <= 128).
-    FP64E2SD_NOINLINE void csa_reduce_trunc_fifo128(uint64_t* lo, uint64_t* hi, uint8_t* len, uint32_t width) {
+    // Truncated FIFO CSA reduction on 128-bit SMEM columns (mod 2^16: max live depth = 127 <= 128).
+    FP64E2SD_DEV void csa_reduce_trunc_fifo128(uint32_t width) {
+        FP64E2SD_NO_UNROLL
         for (uint32_t i = 0u; i < width; ++i) {
-            uint64_t clo = lo[i];
-            uint64_t chi = hi[i];
-            uint32_t cl = len[i];
+            uint64_t clo = smem.p2_load_lo(i, tid);
+            uint64_t chi = smem.p2_load_hi(i, tid);
+            uint32_t cl = smem.get_len(Fp64E2sdSmem<TPB>::P2_LEN_OFF, i, tid);
             while (cl > 2u) {
                 uint32_t x = (uint32_t)(clo & 1ull);
                 uint32_t y = (uint32_t)((clo >> 1) & 1ull);
@@ -325,15 +431,10 @@ struct Fp64E2sdEngine {
                 cl += 1u;
                 if (i + 1u < width) {
                     uint32_t carry = majority(x, y, z);
-                    uint32_t nl = len[i + 1u];
-                    if (nl < 64u) lo[i + 1u] |= ((uint64_t)carry << nl);
-                    else hi[i + 1u] |= ((uint64_t)carry << (nl - 64u));
-                    len[i + 1u] = (uint8_t)(nl + 1u);
+                    smem.p2_push(i + 1u, carry, tid);
                 }
             }
-            lo[i] = clo;
-            hi[i] = chi;
-            len[i] = (uint8_t)cl;
+            smem.p2_store(i, clo, chi, cl, tid);
         }
     }
 };
@@ -353,6 +454,7 @@ FP64E2SD_DEV void fp64_e2sd_odd_advice_single(
     const uint32_t bx_i = fp64e2sd_extract_bits(xc.bx_odd[c], off, nb);
     const uint32_t acc_in_i = fp64e2sd_extract_bits(row.acc_in_odd[lane], off, nb);
     uint32_t sum_pairs = 0u;
+    FP64E2SD_NO_UNROLL
     for (uint32_t k = 0u; k < 16u; ++k) {
         uint32_t w0 = fp64e2sd_extract_bits(wc.w_crt_odd[r][2u * k], off, nb);
         uint32_t w1 = fp64e2sd_extract_bits(wc.w_crt_odd[r][2u * k + 1u], off, nb);
@@ -377,6 +479,7 @@ FP64E2SD_DEV uint16_t fp64_e2sd_pow2_advice_single(
     uint16_t bw_p2 = (uint16_t)((wc.bw_pow2 >> (r * 16u)) & 0xFFFFull);
     uint16_t bx_p2 = xc.bx_pow2[c];
     uint16_t sum16 = fp64e2sd_extract_u16(row.acc_in_pow2, lane);
+    FP64E2SD_NO_UNROLL
     for (uint32_t k = 0u; k < 16u; ++k) {
         uint32_t g = k >> 2;
         uint32_t j0 = (k & 3u) * 2u;
@@ -391,9 +494,9 @@ FP64E2SD_DEV uint16_t fp64_e2sd_pow2_advice_single(
     return (uint16_t)(sum16 - bw_p2 - bx_p2);
 }
 
-// Execute one subblock (`sb in [0, 185)`) for row `row_idx`.
-template <typename WordT, bool WRITE_AB>
-FP64E2SD_DEV void fp64_e2sd_pack_subblock_dense(
+// Execute one subblock (`sb in [0, 185)`) for row `row_idx` using bank-conflict-free `smem`.
+template <typename WordT, bool WRITE_AB, uint32_t TPB>
+FP64E2SD_DEV void fp64_e2sd_pack_subblock_dense_smem(
     uint32_t sb,
     const FlockFp64Ext2SlotDotRow* __restrict__ rows,
     const FlockFp64Ext2SlotDotWChunk* __restrict__ w_chunks,
@@ -402,8 +505,11 @@ FP64E2SD_DEV void fp64_e2sd_pack_subblock_dense(
     uint64_t row_idx,
     WordT* __restrict__ q_slot,
     WordT* __restrict__ a_slot,
-    WordT* __restrict__ b_slot)
+    WordT* __restrict__ b_slot,
+    Fp64E2sdSmem<TPB>& smem,
+    uint32_t tid)
 {
+    using SmemT = Fp64E2sdSmem<TPB>;
     const FlockFp64Ext2SlotDotRow& row = rows[row_idx];
     const FlockFp64Ext2SlotDotWChunk& wc = w_chunks[row.w_chunk_idx];
     const FlockFp64Ext2SlotDotXChunk& xc = x_chunks[row.x_chunk_idx];
@@ -423,48 +529,49 @@ FP64E2SD_DEV void fp64_e2sd_pack_subblock_dense(
             pk.store_col(col, v.lo, v.hi, v.lo, v.hi, v.lo, v.hi);
         };
 
-        // Words 0..63: X0/X1 odd CRT
+        FP64E2SD_NO_UNROLL
         for (uint32_t k = 0u; k < 32u; ++k) store_odd127(k, xc.x_crt_odd[0][k]);
+        FP64E2SD_NO_UNROLL
         for (uint32_t k = 0u; k < 32u; ++k) store_odd127(32u + k, xc.x_crt_odd[1][k]);
-        // Words 64..71: X0/X1 mod 2^16
+        FP64E2SD_NO_UNROLL
         for (uint32_t g = 0u; g < 4u; ++g) store_full128(64u + g, xc.x_mod16[0][g]);
+        FP64E2SD_NO_UNROLL
         for (uint32_t g = 0u; g < 4u; ++g) store_full128(68u + g, xc.x_mod16[1][g]);
-        // Words 72..73: BX_ODD
         store_odd127(72u, xc.bx_odd[0]);
         store_odd127(73u, xc.bx_odd[1]);
-        // Words 74..75: BX_POW2 (bits 0..15 Input, bits 16..127 Linear([]))
+        FP64E2SD_NO_UNROLL
         for (uint32_t c = 0u; c < 2u; ++c) {
             uint64_t v = (uint64_t)xc.bx_pow2[c];
             pk.store_col(74u + c, v, 0ull, v, 0ull, v | 0xFFFFFFFFFFFF0000ull, ~0ull);
         }
-        // Words 76..203: W_CRT_ODD
+        FP64E2SD_NO_UNROLL
         for (uint32_t r = 0u; r < 4u; ++r) {
+            FP64E2SD_NO_UNROLL
             for (uint32_t k = 0u; k < 32u; ++k) {
                 store_odd127(76u + r * 32u + k, wc.w_crt_odd[r][k]);
             }
         }
-        // Words 204..219: W_MOD16
+        FP64E2SD_NO_UNROLL
         for (uint32_t r = 0u; r < 4u; ++r) {
+            FP64E2SD_NO_UNROLL
             for (uint32_t g = 0u; g < 4u; ++g) {
                 store_full128(204u + r * 4u + g, wc.w_mod16[r][g]);
             }
         }
-        // Words 220..223: BW_ODD
+        FP64E2SD_NO_UNROLL
         for (uint32_t r = 0u; r < 4u; ++r) store_odd127(220u + r, wc.bw_odd[r]);
-        // Word 224: BW_POW2 (bits 0..63 Input, bits 64..127 Linear([]))
         pk.store_col(224u, wc.bw_pow2, 0ull, wc.bw_pow2, 0ull, wc.bw_pow2, ~0ull);
-        // Words 225..232: ACC_IN_ODD
+        FP64E2SD_NO_UNROLL
         for (uint32_t lane = 0u; lane < 8u; ++lane) store_odd127(225u + lane, row.acc_in_odd[lane]);
-        // Word 233: ACC_IN_POW2
         store_full128(233u, row.acc_in_pow2);
 
-        // Compute & store ACC_OUT_ODD (words 234..241), ACC_OUT_POW2 (word 242),
-        // and stream q_dot (words 243..259 bits 0..23) + one (word 259 bit 24).
         uint64_t p2_lo = 0ull, p2_hi = 0ull;
+        FP64E2SD_NO_UNROLL
         for (uint32_t lane = 0u; lane < 8u; ++lane) {
             uint32_t r = lane >> 1;
             uint32_t c = lane & 1u;
             uint64_t out_lo = 0ull, out_hi = 0ull;
+            FP64E2SD_NO_UNROLL
             for (uint32_t i = 0u; i < 22u; ++i) {
                 uint32_t out_i = 0u, q_i = 0u;
                 fp64_e2sd_odd_advice_single(i, r, c, lane, row, wc, xc, out_i, q_i);
@@ -482,7 +589,6 @@ FP64E2SD_DEV void fp64_e2sd_pack_subblock_dense(
         }
         FlockF128 acc_out_p2{p2_lo, p2_hi};
         store_full128(242u, acc_out_p2);
-        // Bit 33176: const one (Gate::Input = 1).
         pk.push1(1u, 1u, 1u);
         pk.finish();
         return;
@@ -503,19 +609,15 @@ FP64E2SD_DEV void fp64_e2sd_pack_subblock_dense(
         const uint32_t g_start = fp64e2sd_ldg_u32(FP64_E2SD_ODD_BASE + i)
                                + lane * fp64e2sd_ldg_u32(FP64_E2SD_ODD_STRIDE + i);
 
-        // Extract 32 residues once into tiny byte arrays and compute inline (out_i, q_i).
-        uint8_t w_m[32];
-        uint8_t x_m[32];
+        // Extract 16 Winograd residue pairs once into SMEM and compute inline (out_i, q_i).
         uint32_t sum_pairs = 0u;
+        FP64E2SD_NO_UNROLL
         for (uint32_t k = 0u; k < 16u; ++k) {
             uint32_t w0 = fp64e2sd_extract_bits(wc.w_crt_odd[r][2u * k], off, nb);
             uint32_t w1 = fp64e2sd_extract_bits(wc.w_crt_odd[r][2u * k + 1u], off, nb);
             uint32_t x0 = fp64e2sd_extract_bits(xc.x_crt_odd[c][2u * k], off, nb);
             uint32_t x1 = fp64e2sd_extract_bits(xc.x_crt_odd[c][2u * k + 1u], off, nb);
-            w_m[2u * k] = (uint8_t)w0;
-            w_m[2u * k + 1u] = (uint8_t)w1;
-            x_m[2u * k] = (uint8_t)x0;
-            x_m[2u * k + 1u] = (uint8_t)x1;
+            smem.w[SmemT::ODD_WX_OFF + k][tid] = w0 | (w1 << 8) | (x0 << 16) | (x1 << 24);
             sum_pairs += (w0 + x1) * (w1 + x0);
         }
         const uint32_t bw_i = fp64e2sd_extract_bits(wc.bw_odd[r], off, nb);
@@ -527,86 +629,93 @@ FP64E2SD_DEV void fp64_e2sd_pack_subblock_dense(
         const uint32_t out_i = num - q_num * m;
         const uint32_t q_i = q_num - 2u;
 
-        Fp64E2sdSubblockPacker<WordT, WRITE_AB> pk;
-        pk.init(q_slot, a_slot, b_slot, n_t, row_idx, g_start);
-        Fp64E2sdEngine<WordT, WRITE_AB> eng{
-            pk,
-            FP64_E2SD_MAJ_OPS + fp64e2sd_ldg_u32(FP64_E2SD_ODD_MAJ_OFF + i),
-            FP64_E2SD_LIN_EMIT + fp64e2sd_ldg_u32(FP64_E2SD_ODD_LIN_OFF + i),
-            FP64_E2SD_ZERO_SKIP + fp64e2sd_ldg_u32(FP64_E2SD_ODD_ZSKIP_OFF + i),
+        Fp64E2sdEngine<WordT, WRITE_AB, TPB, true> eng{
+            {}, smem, tid,
+            fp64e2sd_ldg_u32(FP64_E2SD_ODD_MAJ_OFF + i),
+            fp64e2sd_ldg_u32(FP64_E2SD_ODD_LIN_OFF + i),
+            fp64e2sd_ldg_u32(FP64_E2SD_ODD_ZSKIP_OFF + i),
             0u, 0u, 0u};
+        eng.pk.init(q_slot, a_slot, b_slot, n_t, row_idx, g_start);
 
-        uint64_t col_bits[24];
-        uint8_t col_len[24];
-        for (uint32_t b = 0u; b < w_bits; ++b) {
-            col_bits[b] = 0ull;
-            col_len[b] = 0u;
-        }
-        auto push_col = [&](uint32_t b, uint32_t bit) {
-            uint32_t cl = col_len[b];
-            col_bits[b] |= ((uint64_t)(bit & 1u) << cl);
-            col_len[b] = (uint8_t)(cl + 1u);
-        };
+        smem.odd_clear(w_bits, tid);
 
-        // Add constant 2*m + acc_in[lane]
         const uint32_t two_m = 2u * m;
+        FP64E2SD_NO_UNROLL
         for (uint32_t b = 0u; b < w_bits; ++b) {
-            if ((two_m >> b) & 1u) push_col(b, 1u);
+            if ((two_m >> b) & 1u) smem.odd_push(b, 1u, tid);
         }
+        FP64E2SD_NO_UNROLL
         for (uint32_t b = 0u; b < nb; ++b) {
-            push_col(b, (acc_in_i >> b) & 1u);
+            smem.odd_push(b, (acc_in_i >> b) & 1u, tid);
         }
 
         // 16 Winograd pairs: (w[2k] + x[2k+1]) * (w[2k+1] + x[2k])
+        FP64E2SD_NO_UNROLL
         for (uint32_t k = 0u; k < 16u; ++k) {
+            const uint32_t pk_wx = smem.w[SmemT::ODD_WX_OFF + k][tid];
+            const uint32_t w0 = pk_wx & 0xFFu;
+            const uint32_t w1 = (pk_wx >> 8) & 0xFFu;
+            const uint32_t x0 = (pk_wx >> 16) & 0xFFu;
+            const uint32_t x1 = pk_wx >> 24;
             uint32_t c1 = 0u, c2 = 0u;
-            uint32_t s1 = eng.add_with_carry_u32((uint32_t)w_m[2u * k], (uint32_t)x_m[2u * k + 1u], nb, c1);
+            uint32_t s1 = eng.add_with_carry_u32(w0, x1, nb, c1);
             s1 |= (c1 << nb);
-            uint32_t s2 = eng.add_with_carry_u32((uint32_t)w_m[2u * k + 1u], (uint32_t)x_m[2u * k], nb, c2);
+            uint32_t s2 = eng.add_with_carry_u32(w1, x0, nb, c2);
             s2 |= (c2 << nb);
+            FP64E2SD_NO_UNROLL
             for (uint32_t ab = 0u; ab <= nb; ++ab) {
                 uint32_t sa = (s1 >> ab) & 1u;
+                FP64E2SD_NO_UNROLL
                 for (uint32_t bb = 0u; bb <= nb; ++bb) {
-                    push_col(ab + bb, eng.band(sa, (s2 >> bb) & 1u));
+                    smem.odd_push(ab + bb, eng.band(sa, (s2 >> bb) & 1u), tid);
                 }
             }
             if (((k + 1u) & 1u) == 0u) {
-                eng.csa_reduce_fifo64(col_bits, col_len, w_bits);
+                eng.csa_reduce_fifo64(w_bits);
             }
         }
 
         // Complement RHS: acc_out + bw + bx + q * m
         uint64_t c_rhs = 0ull;
-        for (uint32_t j = 0u; j < nb; ++j) push_col(j, ((out_i >> j) & 1u) ^ 1u);
+        FP64E2SD_NO_UNROLL
+        for (uint32_t j = 0u; j < nb; ++j) smem.odd_push(j, ((out_i >> j) & 1u) ^ 1u, tid);
         c_rhs += (1ull << nb) - 1ull;
-        for (uint32_t j = 0u; j < nb; ++j) push_col(j, ((bw_i >> j) & 1u) ^ 1u);
+        FP64E2SD_NO_UNROLL
+        for (uint32_t j = 0u; j < nb; ++j) smem.odd_push(j, ((bw_i >> j) & 1u) ^ 1u, tid);
         c_rhs += (1ull << nb) - 1ull;
-        for (uint32_t j = 0u; j < nb; ++j) push_col(j, ((bx_i >> j) & 1u) ^ 1u);
+        FP64E2SD_NO_UNROLL
+        for (uint32_t j = 0u; j < nb; ++j) smem.odd_push(j, ((bx_i >> j) & 1u) ^ 1u, tid);
         c_rhs += (1ull << nb) - 1ull;
+        FP64E2SD_NO_UNROLL
         for (uint32_t s = 0u; s < 16u; ++s) {
             if ((m >> s) & 1u) {
+                FP64E2SD_NO_UNROLL
                 for (uint32_t j = 0u; j < nb + 6u; ++j) {
-                    push_col(s + j, ((q_i >> j) & 1u) ^ 1u);
+                    smem.odd_push(s + j, ((q_i >> j) & 1u) ^ 1u, tid);
                     c_rhs += (1ull << (s + j));
                 }
             }
         }
 
-        eng.csa_reduce_fifo64(col_bits, col_len, w_bits);
+        eng.csa_reduce_fifo64(w_bits);
         uint32_t s0 = 0u, s1 = 0u;
+        FP64E2SD_NO_UNROLL
         for (uint32_t b = 0u; b < w_bits; ++b) {
-            if (col_len[b] > 0u) s0 |= ((uint32_t)(col_bits[b] & 1ull) << b);
-            if (col_len[b] > 1u) s1 |= ((uint32_t)((col_bits[b] >> 1) & 1ull) << b);
+            uint32_t cl = smem.get_len(SmemT::ODD_LEN_OFF, b, tid);
+            uint32_t lo = smem.w[SmemT::ODD_LO_OFF + b][tid];
+            if (cl > 0u) s0 |= ((lo & 1u) << b);
+            if (cl > 1u) s1 |= (((lo >> 1) & 1u) << b);
         }
         uint32_t sum_carry = 0u;
         uint32_t sum = eng.add_with_carry_u32(s0, s1, w_bits, sum_carry);
         eng.zero(sum_carry);
+        FP64E2SD_NO_UNROLL
         for (uint32_t b = 0u; b < w_bits; ++b) {
             uint32_t sb_bit = (sum >> b) & 1u;
             if ((c_rhs >> b) & 1ull) eng.zero(sb_bit ^ 1u);
             else eng.zero(sb_bit);
         }
-        pk.finish();
+        eng.pk.finish();
         return;
     }
 
@@ -617,81 +726,94 @@ FP64E2SD_DEV void fp64_e2sd_pack_subblock_dense(
         const uint32_t c = lane & 1u;
         const uint32_t g_start = FP64_E2SD_POW2_BASE + lane * FP64_E2SD_POW2_STRIDE;
 
-        uint16_t w16[32];
-        uint16_t x16[32];
-        for (uint32_t g = 0u; g < 4u; ++g) {
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                w16[g * 8u + j] = fp64e2sd_extract_u16(wc.w_mod16[r][g], j);
-                x16[g * 8u + j] = fp64e2sd_extract_u16(xc.x_mod16[c][g], j);
-            }
-        }
         const uint16_t bw_p2 = (uint16_t)((wc.bw_pow2 >> (r * 16u)) & 0xFFFFull);
         const uint16_t bx_p2 = xc.bx_pow2[c];
         const uint16_t acc_in_p2 = fp64e2sd_extract_u16(row.acc_in_pow2, lane);
         uint16_t sum16 = acc_in_p2;
+        FP64E2SD_NO_UNROLL
         for (uint32_t k = 0u; k < 16u; ++k) {
-            uint16_t a = (uint16_t)(w16[2u * k] + x16[2u * k + 1u]);
-            uint16_t b = (uint16_t)(w16[2u * k + 1u] + x16[2u * k]);
+            uint32_t g = k >> 2;
+            uint32_t j0 = (k & 3u) * 2u;
+            uint16_t w0 = fp64e2sd_extract_u16(wc.w_mod16[r][g], j0);
+            uint16_t w1 = fp64e2sd_extract_u16(wc.w_mod16[r][g], j0 + 1u);
+            uint16_t x0 = fp64e2sd_extract_u16(xc.x_mod16[c][g], j0);
+            uint16_t x1 = fp64e2sd_extract_u16(xc.x_mod16[c][g], j0 + 1u);
+            smem.w[SmemT::P2_W16_OFF + k][tid] = (uint32_t)w0 | ((uint32_t)w1 << 16);
+            smem.w[SmemT::P2_X16_OFF + k][tid] = (uint32_t)x0 | ((uint32_t)x1 << 16);
+            uint16_t a = (uint16_t)(w0 + x1);
+            uint16_t b = (uint16_t)(w1 + x0);
             sum16 = (uint16_t)(sum16 + (uint16_t)(a * b));
         }
         const uint16_t acc_out_p2 = (uint16_t)(sum16 - bw_p2 - bx_p2);
 
-        Fp64E2sdSubblockPacker<WordT, WRITE_AB> pk;
-        pk.init(q_slot, a_slot, b_slot, n_t, row_idx, g_start);
-        Fp64E2sdEngine<WordT, WRITE_AB> eng{
-            pk,
-            FP64_E2SD_MAJ_OPS + FP64_E2SD_POW2_MAJ_OFF,
-            FP64_E2SD_LIN_EMIT + FP64_E2SD_POW2_LIN_OFF,
-            nullptr,
-            0u, 0u, 0u};
+        Fp64E2sdEngine<WordT, WRITE_AB, TPB, false> eng{
+            {}, smem, tid,
+            FP64_E2SD_POW2_MAJ_OFF,
+            FP64_E2SD_POW2_LIN_OFF,
+            0u, 0u, 0u, 0u};
+        eng.pk.init(q_slot, a_slot, b_slot, n_t, row_idx, g_start);
 
-        uint64_t col_lo[16];
-        uint64_t col_hi[16];
-        uint8_t col_len[16];
+        smem.p2_clear(tid);
+        FP64E2SD_NO_UNROLL
         for (uint32_t b = 0u; b < 16u; ++b) {
-            col_lo[b] = 0ull;
-            col_hi[b] = 0ull;
-            col_len[b] = 0u;
+            smem.p2_push(b, (acc_in_p2 >> b) & 1u, tid);
+            smem.p2_push(b, ((acc_out_p2 >> b) & 1u) ^ 1u, tid);
+            smem.p2_push(b, ((bw_p2 >> b) & 1u) ^ 1u, tid);
+            smem.p2_push(b, ((bx_p2 >> b) & 1u) ^ 1u, tid);
         }
-        auto push_col128 = [&](uint32_t b, uint32_t bit) {
-            uint32_t cl = col_len[b];
-            if (cl < 64u) col_lo[b] |= ((uint64_t)(bit & 1u) << cl);
-            else col_hi[b] |= ((uint64_t)(bit & 1u) << (cl - 64u));
-            col_len[b] = (uint8_t)(cl + 1u);
-        };
+        smem.p2_push(0u, 1u, tid);
+        smem.p2_push(1u, 1u, tid);
 
-        for (uint32_t b = 0u; b < 16u; ++b) {
-            push_col128(b, (acc_in_p2 >> b) & 1u);
-            push_col128(b, ((acc_out_p2 >> b) & 1u) ^ 1u);
-            push_col128(b, ((bw_p2 >> b) & 1u) ^ 1u);
-            push_col128(b, ((bx_p2 >> b) & 1u) ^ 1u);
-        }
-        push_col128(0u, 1u);
-        push_col128(1u, 1u);
-
+        FP64E2SD_NO_UNROLL
         for (uint32_t k = 0u; k < 16u; ++k) {
-            uint32_t s1 = eng.add_trunc_u32((uint32_t)w16[2u * k], (uint32_t)x16[2u * k + 1u], 16u);
-            uint32_t s2 = eng.add_trunc_u32((uint32_t)w16[2u * k + 1u], (uint32_t)x16[2u * k], 16u);
+            const uint32_t wp = smem.w[SmemT::P2_W16_OFF + k][tid];
+            const uint32_t xp = smem.w[SmemT::P2_X16_OFF + k][tid];
+            uint32_t s1 = eng.add_trunc_u32(wp & 0xFFFFu, xp >> 16, 16u);
+            uint32_t s2 = eng.add_trunc_u32(wp >> 16, xp & 0xFFFFu, 16u);
+            FP64E2SD_NO_UNROLL
             for (uint32_t ab = 0u; ab < 16u; ++ab) {
                 uint32_t sa = (s1 >> ab) & 1u;
+                FP64E2SD_NO_UNROLL
                 for (uint32_t bb = 0u; bb < 16u - ab; ++bb) {
-                    push_col128(ab + bb, eng.band(sa, (s2 >> bb) & 1u));
+                    smem.p2_push(ab + bb, eng.band(sa, (s2 >> bb) & 1u), tid);
                 }
             }
             if (((k + 1u) & 3u) == 0u) {
-                eng.csa_reduce_trunc_fifo128(col_lo, col_hi, col_len, 16u);
+                eng.csa_reduce_trunc_fifo128(16u);
             }
         }
-        eng.csa_reduce_trunc_fifo128(col_lo, col_hi, col_len, 16u);
+        eng.csa_reduce_trunc_fifo128(16u);
         uint32_t s0 = 0u, s1 = 0u;
+        FP64E2SD_NO_UNROLL
         for (uint32_t b = 0u; b < 16u; ++b) {
-            if (col_len[b] > 0u) s0 |= ((uint32_t)(col_lo[b] & 1ull) << b);
-            if (col_len[b] > 1u) s1 |= ((uint32_t)((col_lo[b] >> 1) & 1ull) << b);
+            uint32_t cl = smem.get_len(SmemT::P2_LEN_OFF, b, tid);
+            uint32_t lo = smem.w[SmemT::P2_LO_OFF + 2u * b][tid];
+            if (cl > 0u) s0 |= ((lo & 1u) << b);
+            if (cl > 1u) s1 |= (((lo >> 1) & 1u) << b);
         }
         uint32_t sum = eng.add_trunc_u32(s0, s1, 16u);
+        FP64E2SD_NO_UNROLL
         for (uint32_t b = 0u; b < 16u; ++b) eng.zero((sum >> b) & 1u);
-        pk.finish();
+        eng.pk.finish();
     }
+}
+
+// Host-callable overload preserving the original signature for C++ oracle validation.
+template <typename WordT, bool WRITE_AB>
+FP64E2SD_DEV void fp64_e2sd_pack_subblock_dense(
+    uint32_t sb,
+    const FlockFp64Ext2SlotDotRow* __restrict__ rows,
+    const FlockFp64Ext2SlotDotWChunk* __restrict__ w_chunks,
+    const FlockFp64Ext2SlotDotXChunk* __restrict__ x_chunks,
+    uint64_t n_t,
+    uint64_t row_idx,
+    WordT* __restrict__ q_slot,
+    WordT* __restrict__ a_slot,
+    WordT* __restrict__ b_slot)
+{
+    Fp64E2sdSmem<1u> local_smem{};
+    fp64_e2sd_pack_subblock_dense_smem<WordT, WRITE_AB, 1u>(
+        sb, rows, w_chunks, x_chunks, n_t, row_idx, q_slot, a_slot, b_slot, local_smem, 0u);
 }
 
 #ifdef __CUDACC__
@@ -724,11 +846,11 @@ __global__ void fp64_e2sd_pack_dense_kernel(
     WordT* __restrict__ a_slot,
     WordT* __restrict__ b_slot)
 {
-    uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ Fp64E2sdSmem<32u> smem;
+    uint64_t row = (uint64_t)blockIdx.x * 32ull + threadIdx.x;
     if (row >= n_t) return;
-    uint32_t sb = blockIdx.y;
-    fp64_e2sd_pack_subblock_dense<WordT, WRITE_AB>(
-        sb, rows, w_chunks, x_chunks, n_t, row, q_slot, a_slot, b_slot);
+    fp64_e2sd_pack_subblock_dense_smem<WordT, WRITE_AB, 32u>(
+        blockIdx.y, rows, w_chunks, x_chunks, n_t, row, q_slot, a_slot, b_slot, smem, threadIdx.x);
 }
 
 template <typename WordT>
@@ -743,23 +865,23 @@ inline cudaError_t launch_fp64_ext2_slot_dot_gpu_pack_dense(
     cudaStream_t stream)
 {
     if (n_t == 0ull) return cudaSuccess;
-    const uint32_t tpb = (n_t < 256ull) ? 64u : 128u;
-    const uint32_t gx = (uint32_t)((n_t + tpb - 1ull) / tpb);
+    constexpr uint32_t TPB = 32u;
+    const uint32_t gx = (uint32_t)((n_t + TPB - 1ull) / TPB);
     dim3 zgrid(gx, FP64_E2SD_NUM_BOUNDARY_COLS, 1u);
     dim3 pgrid(gx, FP64_E2SD_NUM_SUBBLOCKS, 1u);
     if (d_a_slot && d_b_slot) {
-        fp64_e2sd_zero_boundary_cols_kernel<WordT, true><<<zgrid, tpb, 0, stream>>>(
+        fp64_e2sd_zero_boundary_cols_kernel<WordT, true><<<zgrid, TPB, 0, stream>>>(
             n_t, d_q_slot, d_a_slot, d_b_slot);
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return err;
-        fp64_e2sd_pack_dense_kernel<WordT, true><<<pgrid, tpb, 0, stream>>>(
+        fp64_e2sd_pack_dense_kernel<WordT, true><<<pgrid, TPB, 0, stream>>>(
             d_rows, d_w_chunks, d_x_chunks, n_t, d_q_slot, d_a_slot, d_b_slot);
     } else {
-        fp64_e2sd_zero_boundary_cols_kernel<WordT, false><<<zgrid, tpb, 0, stream>>>(
+        fp64_e2sd_zero_boundary_cols_kernel<WordT, false><<<zgrid, TPB, 0, stream>>>(
             n_t, d_q_slot, nullptr, nullptr);
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) return err;
-        fp64_e2sd_pack_dense_kernel<WordT, false><<<pgrid, tpb, 0, stream>>>(
+        fp64_e2sd_pack_dense_kernel<WordT, false><<<pgrid, TPB, 0, stream>>>(
             d_rows, d_w_chunks, d_x_chunks, n_t, d_q_slot, nullptr, nullptr);
     }
     return cudaGetLastError();

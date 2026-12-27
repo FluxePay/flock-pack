@@ -409,6 +409,7 @@ fn run_pipeline(
             {
                 let cuda_ctx = gpu_stage_a_ctx.as_ref().unwrap();
                 let compact_ref = compact_batch.as_ref().unwrap();
+                let stage_b_session_resident = stage_b_gpu_session.is_some();
                 let pp_ref = &pp;
                 let matrices_ref = &matrices;
                 let pubs_ref = &pubs;
@@ -461,9 +462,18 @@ fn run_pipeline(
                                 },
                             )
                             .expect("Stage-A CUDA prove_compact_batch_cuda_with_hook");
-                        cuda_ctx
-                            .release_stmt_scratch()
-                            .expect("Stage-A release_stmt_scratch");
+                        if stage_b_session_resident {
+                            // Stage-B GPU context is already resident in VRAM; request only
+                            // incremental headroom so the Stage-A async mempool stays warm.
+                            const STAGE_B_INCREMENTAL_RESERVE_BYTES: usize = 2usize << 30;
+                            cuda_ctx
+                                .release_stmt_scratch_with_reserve(STAGE_B_INCREMENTAL_RESERVE_BYTES)
+                                .expect("Stage-A release_stmt_scratch_with_reserve");
+                        } else {
+                            cuda_ctx
+                                .release_stmt_scratch()
+                                .expect("Stage-A release_stmt_scratch");
+                        }
                         let t_stage_a = t_a.elapsed().as_secs_f64();
 
                         let t_jw = Instant::now();

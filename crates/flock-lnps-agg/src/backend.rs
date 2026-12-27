@@ -335,41 +335,49 @@ impl FlockLnpsCompiledShape {
                 "Stage-A matrix_seed mismatch".into(),
             ));
         }
-        let expected_d_pub = compute_d_pub(st.pubs);
+        // Overlap single-threaded `D_pub` SHAKE256 hashing with the independent native public
+        // binding checks while enforcing every check unconditionally with identical precedence.
+        let (expected_d_pub, native_checks_res) = rayon::join(
+            || compute_d_pub(st.pubs),
+            || -> Result<&crate::sponge_circuit::SetupMleBinding, FlockLnpsVerifyError> {
+                // 1. Native Stage-B verifier `FoldSponge` `PubWord` + `SpendCcs` `fee` checks.
+                if !bindings.verify_against_pubs(st.pubs) {
+                    return Err(FlockLnpsVerifyError::MalformedStatement(
+                        "Stage-B native sponge/fee public binding check failed against batch public inputs"
+                            .into(),
+                    ));
+                }
+                // 1b. Native Stage-B verifier `SetupMleBinding` check against `setup_exp.shared_matrix`.
+                let setup_mle = bindings.setup_mle_binding.as_ref().ok_or_else(|| {
+                    FlockLnpsVerifyError::MalformedStatement(
+                        "Stage-B public bindings missing required SetupMleBinding".into(),
+                    )
+                })?;
+                let setup_u64s =
+                    crate::akita_verifier_circuit::cached_setup_u64s(st.verifier_setup);
+                if !setup_mle.verify_against_setup(&setup_u64s) {
+                    return Err(FlockLnpsVerifyError::MalformedStatement(
+                        "Stage-B native SetupMleBinding evaluation failed against verifier setup matrix"
+                            .into(),
+                    ));
+                }
+                // 2. Native `digests` <-> `pubs` + MLE check.
+                pa.digests_check
+                    .verify_native(st.pubs, st.digests)
+                    .map_err(|e| {
+                        FlockLnpsVerifyError::MalformedStatement(format!(
+                            "Stage-B native digests_check failed: {e}"
+                        ))
+                    })?;
+                Ok(setup_mle)
+            },
+        );
         if expected_d_pub != pa.d_pub {
             return Err(FlockLnpsVerifyError::MalformedStatement(
                 "Stage-A D_pub mismatch against batch public inputs".into(),
             ));
         }
-
-        // 1. Native Stage-B verifier `FoldSponge` `PubWord` + `SpendCcs` `fee` checks.
-        if !bindings.verify_against_pubs(st.pubs) {
-            return Err(FlockLnpsVerifyError::MalformedStatement(
-                "Stage-B native sponge/fee public binding check failed against batch public inputs"
-                    .into(),
-            ));
-        }
-        // 1b. Native Stage-B verifier `SetupMleBinding` check against `setup_exp.shared_matrix`.
-        let setup_mle = bindings.setup_mle_binding.as_ref().ok_or_else(|| {
-            FlockLnpsVerifyError::MalformedStatement(
-                "Stage-B public bindings missing required SetupMleBinding".into(),
-            )
-        })?;
-        let setup_u64s = crate::akita_verifier_circuit::cached_setup_u64s(st.verifier_setup);
-        if !setup_mle.verify_against_setup(&setup_u64s) {
-            return Err(FlockLnpsVerifyError::MalformedStatement(
-                "Stage-B native SetupMleBinding evaluation failed against verifier setup matrix"
-                    .into(),
-            ));
-        }
-        // 2. Native `digests` <-> `pubs` + MLE check.
-        pa.digests_check
-            .verify_native(st.pubs, st.digests)
-            .map_err(|e| {
-                FlockLnpsVerifyError::MalformedStatement(format!(
-                    "Stage-B native digests_check failed: {e}"
-                ))
-            })?;
+        let setup_mle = native_checks_res?;
 
         let commit_g = CommittedGroup::<AggBaseField>::deserialize_with_mode(
             &pa.commit_g_bytes[..],

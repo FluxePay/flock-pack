@@ -806,140 +806,145 @@ pub fn build_block_r1cs(n_blocks_log: usize) -> BlockR1cs {
 }
 
 // ---------------------------------------------------------------------------
-// Lincheck circuit walker — mirrors `build_matrices`. Same structure as
-// `blake3::Blake3LincheckCircuit` but uses this module's I/O-aligned slot
-// positions (chaining_value_bit/m_bit/etc.).
+// Lincheck circuit walker — reverse-mode linear adjoint of `build_matrices`.
+//
+// Each forward round applies GF(2)-linear XOR/rotate/carry-sum transitions over
+// the 16 32-bit state words without materializing sum slots. Evaluating
+// `comb = eq_inner^T · (α·A_0 + B_0)` in reverse over the 56 G-functions
+// propagates `[F128; 32]` adjoint accumulators directly in O(K) time and zero
+// intermediate allocations, avoiding expanding the 48.3M-nonzero forward table.
 // ---------------------------------------------------------------------------
 
+type AdjWord = [F128; WORD_BITS];
+
+/// Adjoint of `y = rotr(x0 ^ x1, rot)`: `y[i] = x0[(i + rot) % 32] ^ x1[(i + rot) % 32]`.
+#[inline(always)]
+fn adj_rotr_xor<const ROT: usize>(adj_y: &AdjWord, adj_x0: &mut AdjWord, adj_x1: &mut AdjWord) {
+    for i in 0..WORD_BITS {
+        let v = adj_y[i];
+        let dst = (i + ROT) & 31;
+        adj_x0[dst] += v;
+        adj_x1[dst] += v;
+    }
+}
+
+/// Reverse-mode adjoint of `write_add_carry_rows`: accumulates the carry-row
+/// weights (`α·eq` on A, `eq` on B) and downstream `adj_sum` back into `adj_x`,
+/// `adj_y`, and `comb[carry_base..carry_base + 31]`.
 #[inline]
-fn scatter_add_carry_rows(
+fn adj_add_carry_rows(
     comb: &mut [F128],
     alpha: F128,
     eq_inner: &[F128],
-    x: &Word,
-    y: &Word,
+    adj_sum: &AdjWord,
+    adj_x: &mut AdjWord,
+    adj_y: &mut AdjWord,
     carry_base: usize,
-) -> Word {
-    for i in 0..CARRY_BITS_PER_ADD {
-        let row = carry_base + i;
-        let e = eq_inner[row];
+) {
+    let s31 = adj_sum[WORD_BITS - 1];
+    adj_x[WORD_BITS - 1] += s31;
+    adj_y[WORD_BITS - 1] += s31;
+    let mut carry_suffix = s31;
+
+    for i in (0..CARRY_BITS_PER_ADD).rev() {
+        comb[carry_base + i] += carry_suffix;
+        let si = adj_sum[i];
+        let e = eq_inner[carry_base + i];
         let ea = alpha * e;
-        for &slot in x.bits[i].iter() {
-            comb[slot] += ea;
-        }
-        for j in 0..i {
-            comb[carry_base + j] += ea;
-        }
-        for &slot in y.bits[i].iter() {
-            comb[slot] += e;
-        }
-        for j in 0..i {
-            comb[carry_base + j] += e;
-        }
+        adj_x[i] += si + ea;
+        adj_y[i] += si + e;
+        carry_suffix += si + ea + e;
     }
-    Word::add_sum(x, y, carry_base)
 }
 
-/// Scatter mirror of [`write_fused_add_rows`]. Duplicate slot adds cancel
-/// in char 2, matching the matrix builder's `xor_dedup`.
+/// Reverse-mode adjoint of `write_fused_add_rows`: propagates downstream
+/// `adj_sum` and the 31 majority + 30 ripple rows back into `adj_x`, `adj_y`,
+/// message slot `m_base..+32`, and `maj_base`/`rip_base` slots.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn scatter_fused_add_rows(
+fn adj_fused_add_rows(
     comb: &mut [F128],
     alpha: F128,
     eq_inner: &[F128],
-    x: &Word,
-    y: &Word,
-    m: &Word,
+    adj_sum: &AdjWord,
+    adj_x: &mut AdjWord,
+    adj_y: &mut AdjWord,
+    m_base: usize,
     maj_base: usize,
     rip_base: usize,
-) -> Word {
-    for i in 0..CARRY_BITS_PER_ADD {
-        let e = eq_inner[maj_base + i];
-        let ea = alpha * e;
-        for &slot in x.bits[i].iter() {
-            comb[slot] += ea;
-        }
-        for &slot in y.bits[i].iter() {
-            comb[slot] += e;
-        }
-        for &slot in m.bits[i].iter() {
-            comb[slot] += ea;
-            comb[slot] += e;
-        }
+) {
+    let s31 = adj_sum[WORD_BITS - 1];
+    adj_x[WORD_BITS - 1] += s31;
+    adj_y[WORD_BITS - 1] += s31;
+    comb[m_base + WORD_BITS - 1] += s31;
+    comb[maj_base + CARRY_BITS_PER_ADD - 1] += s31;
+    comb[m_base + WORD_BITS - 2] += s31;
+    let mut rip_suffix = s31;
+
+    for j in (1..=RIPPLE_BITS_PER_FADD).rev() {
+        comb[rip_base + j - 1] += rip_suffix;
+        let sj = adj_sum[j];
+        let e_m = eq_inner[maj_base + j];
+        let ea_m = alpha * e_m;
+        let e_r = eq_inner[rip_base + j - 1];
+        let ea_r = alpha * e_r;
+        adj_x[j] += sj + ea_m + ea_r;
+        adj_y[j] += sj + e_m + ea_r;
+        comb[m_base + j] += sj + ea_m + e_m + ea_r;
+        comb[maj_base + j - 1] += sj + e_r;
+        comb[m_base + j - 1] += sj + e_r;
+        rip_suffix += sj + ea_r + e_r;
     }
-    for j in 1..=RIPPLE_BITS_PER_FADD {
-        let e = eq_inner[rip_base + j - 1];
-        let ea = alpha * e;
-        for &slot in x.bits[j].iter() {
-            comb[slot] += ea;
-        }
-        for &slot in y.bits[j].iter() {
-            comb[slot] += ea;
-        }
-        for &slot in m.bits[j].iter() {
-            comb[slot] += ea;
-        }
-        comb[maj_base + j - 1] += e;
-        for &slot in m.bits[j - 1].iter() {
-            comb[slot] += e;
-        }
-        for l in 1..j {
-            comb[rip_base + l - 1] += ea;
-            comb[rip_base + l - 1] += e;
-        }
-    }
-    Word::fused_add_sum(x, y, m, maj_base, rip_base)
+
+    let s0 = adj_sum[0];
+    let e_m0 = eq_inner[maj_base];
+    let ea_m0 = alpha * e_m0;
+    adj_x[0] += s0 + ea_m0;
+    adj_y[0] += s0 + e_m0;
+    comb[m_base] += s0 + ea_m0 + e_m0;
 }
 
-/// Scatter mirror of [`write_const_add_rows`].
+/// Reverse-mode adjoint of `write_const_add_rows` for round-1 column G's (`g < 4`).
 #[inline]
-fn scatter_const_add_rows(
+#[allow(clippy::too_many_arguments)]
+fn adj_const_add_rows(
     comb: &mut [F128],
     alpha: F128,
     eq_inner: &[F128],
     k: u32,
-    y: &Word,
+    adj_sum: &AdjWord,
+    adj_y: &mut AdjWord,
     base: usize,
     n_rows: usize,
-) -> Word {
+) {
     let t = CARRY_BITS_PER_ADD - n_rows;
-    for i in t..WORD_BITS - 1 {
+    let s31 = adj_sum[WORD_BITS - 1];
+    adj_y[WORD_BITS - 1] += s31;
+    if (k >> (WORD_BITS - 1)) & 1 == 1 {
+        comb[Z_CONST_POS] += s31;
+    }
+    let mut carry_suffix = s31;
+
+    for i in (t..CARRY_BITS_PER_ADD).rev() {
+        comb[base + i - t] += carry_suffix;
+        let si = adj_sum[i];
         let e = eq_inner[base + i - t];
         let ea = alpha * e;
-        // carry(i) = seed ⊕ products t..i-1, on both sides
-        for &slot in y.bits[t - 1].iter() {
-            comb[slot] += ea;
-            comb[slot] += e;
-        }
-        for j in t..i {
-            comb[base + j - t] += ea;
-            comb[base + j - t] += e;
-        }
+        adj_y[i] += si + e;
         if (k >> i) & 1 == 1 {
-            comb[Z_CONST_POS] += ea;
+            comb[Z_CONST_POS] += si + ea;
         }
-        for &slot in y.bits[i].iter() {
-            comb[slot] += e;
-        }
+        carry_suffix += si + ea + e;
     }
-    Word::const_add_sum(k, y, base, n_rows)
-}
 
-#[inline]
-fn scatter_lin_id_row(
-    comb: &mut [F128],
-    alpha: F128,
-    eq_inner: &[F128],
-    row: usize,
-    word_bits_i: &[usize],
-) {
-    let e = eq_inner[row];
-    let ea = alpha * e;
-    for &slot in word_bits_i.iter() {
-        comb[slot] += ea;
+    adj_y[t - 1] += carry_suffix;
+    for i in 0..t {
+        let si = adj_sum[i];
+        adj_y[i] += si;
+        if (k >> i) & 1 == 1 {
+            comb[Z_CONST_POS] += si;
+        }
     }
-    comb[Z_CONST_POS] += e;
 }
 
 pub struct Blake3LincheckCircuit;
@@ -963,8 +968,7 @@ impl LincheckCircuit for Blake3LincheckCircuit {
 
         // Const row.
         let e0 = eq_inner[Z_CONST_POS];
-        comb[Z_CONST_POS] += alpha * e0;
-        comb[Z_CONST_POS] += e0;
+        comb[Z_CONST_POS] += alpha * e0 + e0;
 
         // Input self-loops for cv, m, counter, blen, flags.
         let input_emit = |comb: &mut [F128], base: usize, len: usize| {
@@ -982,87 +986,143 @@ impl LincheckCircuit for Blake3LincheckCircuit {
         input_emit(&mut comb, BLEN_BASE, WORD_BITS);
         input_emit(&mut comb, FLAGS_BASE, WORD_BITS);
 
-        let msg_idx = per_round_msg_idx();
-        let mut state: [Word; 16] = initial_lane_words();
+        // Seed adjoints from finalization output rows:
+        //   out_lo[w] = state[w] ^ state[w+8]
+        //   out_hi[w] = state[w+8] ^ cv[w]
+        let mut adj_state: [AdjWord; 16] = [[F128::ZERO; WORD_BITS]; 16];
+        for w in 0..8 {
+            for i in 0..WORD_BITS {
+                let s_lo = out_lo_bit(w, i);
+                let e_lo = eq_inner[s_lo];
+                let ea_lo = alpha * e_lo;
+                adj_state[w][i] += ea_lo;
+                adj_state[w + 8][i] += ea_lo;
+                comb[Z_CONST_POS] += e_lo;
 
-        for r in 0..N_ROUNDS {
-            for g_in_round in 0..N_G_PER_ROUND {
+                let s_hi = out_hi_bit(w, i);
+                let e_hi = eq_inner[s_hi];
+                let ea_hi = alpha * e_hi;
+                adj_state[w + 8][i] += ea_hi;
+                comb[chaining_value_bit(w, i)] += ea_hi;
+                comb[Z_CONST_POS] += e_hi;
+            }
+        }
+
+        // Walk all 7 rounds × 8 G-functions in reverse order.
+        let msg_idx = per_round_msg_idx();
+        for r in (0..N_ROUNDS).rev() {
+            for g_in_round in (0..N_G_PER_ROUND).rev() {
                 let g = r * N_G_PER_ROUND + g_in_round;
                 let [la, lb, lc, ld] = G_LANES[g_in_round];
                 let [mx_idx, my_idx] = msg_idx[r][g_in_round];
 
-                let a = state[la].clone();
-                let b = state[lb].clone();
-                let c = state[lc].clone();
-                let d = state[ld].clone();
-                let mx = Word::from_slot_base(m_bit(mx_idx, 0));
-                let my = Word::from_slot_base(m_bit(my_idx, 0));
+                let mut adj_a2 = adj_state[la];
+                let adj_b2 = adj_state[lb];
+                let mut adj_c2 = adj_state[lc];
+                let mut adj_d2 = adj_state[ld];
 
-                let a_1 = scatter_fused_add_rows(
+                let mut adj_a1 = [F128::ZERO; WORD_BITS];
+                let mut adj_b1 = [F128::ZERO; WORD_BITS];
+                let mut adj_c1 = [F128::ZERO; WORD_BITS];
+                let mut adj_d1 = [F128::ZERO; WORD_BITS];
+
+                let mut adj_a = [F128::ZERO; WORD_BITS];
+                let mut adj_b = [F128::ZERO; WORD_BITS];
+                let mut adj_c = [F128::ZERO; WORD_BITS];
+                let mut adj_d = [F128::ZERO; WORD_BITS];
+
+                // Step 8: b_new = rotr7(b_1 ^ c_2)
+                adj_rotr_xor::<7>(&adj_b2, &mut adj_b1, &mut adj_c2);
+                // Step 7: c_2 = c_1 + d_2
+                adj_add_carry_rows(
                     &mut comb,
                     alpha,
                     eq_inner,
-                    &a,
-                    &b,
-                    &mx,
-                    g_bit(g, OFF_MAJ1),
-                    g_bit(g, OFF_RIP1),
+                    &adj_c2,
+                    &mut adj_c1,
+                    &mut adj_d2,
+                    g_bit(g, off_c2(g)),
                 );
-                let d_1 = d.xor(&a_1).dedup().rotr(16);
-                let c_1 = if g < 4 {
-                    scatter_const_add_rows(
+                // Step 6: d_2 = rotr8(d_1 ^ a_2)
+                adj_rotr_xor::<8>(&adj_d2, &mut adj_d1, &mut adj_a2);
+                // Step 5: a_2 = a_1 + b_1 + my
+                adj_fused_add_rows(
+                    &mut comb,
+                    alpha,
+                    eq_inner,
+                    &adj_a2,
+                    &mut adj_a1,
+                    &mut adj_b1,
+                    m_bit(my_idx, 0),
+                    g_bit(g, off_maj2(g)),
+                    g_bit(g, off_rip2(g)),
+                );
+                // Step 4: b_1 = rotr12(b ^ c_1)
+                adj_rotr_xor::<12>(&adj_b1, &mut adj_b, &mut adj_c1);
+                // Step 3: c_1 = IV[g] + d_1 (g < 4) or c + d_1
+                if g < 4 {
+                    adj_const_add_rows(
                         &mut comb,
                         alpha,
                         eq_inner,
                         BLAKE3_IV[g],
-                        &d_1,
+                        &adj_c1,
+                        &mut adj_d1,
                         g_bit(g, OFF_C1),
                         g_c1_rows(g),
-                    )
+                    );
                 } else {
-                    scatter_add_carry_rows(&mut comb, alpha, eq_inner, &c, &d_1, g_bit(g, OFF_C1))
-                };
-                let b_1 = b.xor(&c_1).dedup().rotr(12);
-                let a_2 = scatter_fused_add_rows(
+                    adj_add_carry_rows(
+                        &mut comb,
+                        alpha,
+                        eq_inner,
+                        &adj_c1,
+                        &mut adj_c,
+                        &mut adj_d1,
+                        g_bit(g, OFF_C1),
+                    );
+                }
+                // Step 2: d_1 = rotr16(d ^ a_1)
+                adj_rotr_xor::<16>(&adj_d1, &mut adj_d, &mut adj_a1);
+                // Step 1: a_1 = a + b + mx
+                adj_fused_add_rows(
                     &mut comb,
                     alpha,
                     eq_inner,
-                    &a_1,
-                    &b_1,
-                    &my,
-                    g_bit(g, off_maj2(g)),
-                    g_bit(g, off_rip2(g)),
-                );
-                let d_2 = d_1.xor(&a_2).dedup().rotr(8);
-                let c_2 = scatter_add_carry_rows(
-                    &mut comb,
-                    alpha,
-                    eq_inner,
-                    &c_1,
-                    &d_2,
-                    g_bit(g, off_c2(g)),
+                    &adj_a1,
+                    &mut adj_a,
+                    &mut adj_b,
+                    m_bit(mx_idx, 0),
+                    g_bit(g, OFF_MAJ1),
+                    g_bit(g, OFF_RIP1),
                 );
 
-                let b_new_word = b_1.xor(&c_2).dedup().rotr(7);
-                state[la] = a_2;
-                state[lb] = b_new_word;
-                state[lc] = c_2;
-                state[ld] = d_2;
+                adj_state[la] = adj_a;
+                adj_state[lb] = adj_b;
+                adj_state[lc] = adj_c;
+                adj_state[ld] = adj_d;
             }
         }
 
+        // Flush initial lane adjoints into their witness / constant columns.
         for w in 0..8 {
-            let lo = state[w].xor(&state[w + 8]).dedup();
             for i in 0..WORD_BITS {
-                let s = out_lo_bit(w, i);
-                scatter_lin_id_row(&mut comb, alpha, eq_inner, s, &lo.bits[i]);
+                comb[chaining_value_bit(w, i)] += adj_state[w][i];
             }
-            let cv_w = Word::from_slot_base(chaining_value_bit(w, 0));
-            let hi = state[w + 8].xor(&cv_w).dedup();
+        }
+        for iv_idx in 0..4 {
+            let iv = BLAKE3_IV[iv_idx];
             for i in 0..WORD_BITS {
-                let s = out_hi_bit(w, i);
-                scatter_lin_id_row(&mut comb, alpha, eq_inner, s, &hi.bits[i]);
+                if (iv >> i) & 1 == 1 {
+                    comb[Z_CONST_POS] += adj_state[8 + iv_idx][i];
+                }
             }
+        }
+        for i in 0..WORD_BITS {
+            comb[T_LO_BASE + i] += adj_state[12][i];
+            comb[T_HI_BASE + i] += adj_state[13][i];
+            comb[BLEN_BASE + i] += adj_state[14][i];
+            comb[FLAGS_BASE + i] += adj_state[15][i];
         }
 
         comb
@@ -2885,6 +2945,42 @@ mod tests {
         let csc = CscCircuit::from_matrices(&a_0, &b_0);
         let got_csc = csc.fold_alpha_batched(alpha, &eq_inner);
         assert_eq!(expected, got_csc, "CSC fold mismatch");
+    }
+
+    #[test]
+    fn blake3_adjoint_fold_alpha_batched_linearity() {
+        let mut rng = Rng::new(0x5EED_CAFE);
+        let walker = Blake3LincheckCircuit;
+        let n_cols = walker.n_cols();
+        let alpha = F128 {
+            lo: ((rng.next_u32() as u64) << 32) | rng.next_u32() as u64,
+            hi: ((rng.next_u32() as u64) << 32) | rng.next_u32() as u64,
+        };
+        let eq1: Vec<F128> = (0..n_cols)
+            .map(|_| F128 {
+                lo: ((rng.next_u32() as u64) << 32) | rng.next_u32() as u64,
+                hi: ((rng.next_u32() as u64) << 32) | rng.next_u32() as u64,
+            })
+            .collect();
+        let eq2: Vec<F128> = (0..n_cols)
+            .map(|_| F128 {
+                lo: ((rng.next_u32() as u64) << 32) | rng.next_u32() as u64,
+                hi: ((rng.next_u32() as u64) << 32) | rng.next_u32() as u64,
+            })
+            .collect();
+        let eq12: Vec<F128> = eq1.iter().zip(&eq2).map(|(&a, &b)| a + b).collect();
+
+        let t0 = std::time::Instant::now();
+        let c1 = walker.fold_alpha_batched(alpha, &eq1);
+        let dt_us = t0.elapsed().as_micros();
+        let c2 = walker.fold_alpha_batched(alpha, &eq2);
+        let c12 = walker.fold_alpha_batched(alpha, &eq12);
+        for i in 0..n_cols {
+            assert_eq!(c1[i] + c2[i], c12[i], "linearity mismatch at col {i}");
+        }
+        if std::env::var_os("PQ_PROFILE").is_some() {
+            eprintln!("Blake3LincheckCircuit::fold_alpha_batched single call: {dt_us} us");
+        }
     }
 
     /// to `pack_z_lincheck_from_packed(z)`.

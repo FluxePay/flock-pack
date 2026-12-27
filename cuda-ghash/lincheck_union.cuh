@@ -211,7 +211,67 @@ __global__ void lc_add_const_pins_kernel(
     d_comb_vec[off] = F128{v.lo ^ b.lo, v.hi ^ b.hi};
 }
 
-// Compute CSC comb vector on GPU (zero atomics): `comb[c] = sum_{r in col[c]} eq_inner[r]`
+// Query and cache the current device SM count for hardware-agnostic grid sizing.
+inline uint32_t lc_cached_sm_count() {
+    static int cached_dev = -1;
+    static uint32_t cached_sms = 0u;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 1u;
+    if (dev != cached_dev || cached_sms == 0u) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            cached_dev = dev;
+            cached_sms = (uint32_t)sms;
+        } else {
+            return 1u;
+        }
+    }
+    return cached_sms;
+}
+
+// Binary search returning unique column c in [lo, hi) with col_ptr[c] <= k < col_ptr[c + 1].
+// Precondition: lo < hi and col_ptr[lo] <= k < col_ptr[hi].
+__device__ __forceinline__ uint32_t lc_csc_find_col(
+    const uint32_t* __restrict__ col_ptr,
+    uint32_t lo,
+    uint32_t hi,
+    uint32_t k)
+{
+    while (lo + 1u < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (__ldg(&col_ptr[mid]) <= k) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+__device__ __forceinline__ void lc_csc_emit_col(
+    F128* __restrict__ d_comb_out,
+    uint32_t col,
+    uint64_t lo,
+    uint64_t hi,
+    bool is_interior)
+{
+    if (is_interior) {
+        d_comb_out[col] = F128{lo, hi};
+    } else {
+        if (lo != 0ull) atomicXor((unsigned long long*)&d_comb_out[col].lo, (unsigned long long)lo);
+        if (hi != 0ull) atomicXor((unsigned long long*)&d_comb_out[col].hi, (unsigned long long)hi);
+    }
+}
+
+// Load-balanced NZ-partitioned CSC comb vector on GPU:
+//   comb[c] = XOR_{r in col[c], r < eq_len} eq_inner[r]
+// Precondition: d_comb_out[0..num_cols) is pre-zeroed.
+// Each block processes contiguous tiles of `tile_nz` nonzeros (multiple of 256):
+//   - Single-column tiles (e.g. high-fanout constant-wire columns) execute a
+//     block-wide 4x-unrolled coalesced gather + block XOR reduce with 1 atomicXor.
+//   - Multi-column tiles split across 8 warps; each warp uses a warp-wide loop
+//     for single-column sub-slices and a 32-lane coalesced Hillis-Steele
+//     segmented XOR scan with direct stores for interior columns.
 template <int Tag = 0>
 __global__ void lc_comb_csc_kernel(
     const F128* __restrict__ d_eq_inner,
@@ -219,22 +279,234 @@ __global__ void lc_comb_csc_kernel(
     uint32_t num_cols,
     const uint32_t* __restrict__ d_csc_col_ptr,
     const uint32_t* __restrict__ d_csc_row_idx,
+    uint32_t tile_nz,
     F128* __restrict__ d_comb_out)
 {
-    uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= num_cols) return;
-    uint32_t p0 = d_csc_col_ptr[c];
-    uint32_t p1 = d_csc_col_ptr[c + 1];
-    F128 acc{0, 0};
-    for (uint32_t k = p0; k < p1; k++) {
-        uint32_t r = d_csc_row_idx[k];
-        if (r < eq_len) {
-            F128 e = d_eq_inner[r];
-            acc.lo ^= e.lo;
-            acc.hi ^= e.hi;
+    const uint32_t total_nnz = __ldg(&d_csc_col_ptr[num_cols]);
+    if (total_nnz == 0u || num_cols == 0u) return;
+
+    __shared__ uint32_t s_c_bounds[2];
+    __shared__ uint64_t s_warp_lo[8];
+    __shared__ uint64_t s_warp_hi[8];
+
+    const ulonglong2* __restrict__ eq_u2 = reinterpret_cast<const ulonglong2*>(d_eq_inner);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint64_t grid_stride = (uint64_t)gridDim.x * (uint64_t)tile_nz;
+
+    for (uint64_t k0_64 = (uint64_t)blockIdx.x * (uint64_t)tile_nz;
+         k0_64 < (uint64_t)total_nnz;
+         k0_64 += grid_stride)
+    {
+        const uint32_t k0 = (uint32_t)k0_64;
+        const uint32_t k1 = (k0_64 + (uint64_t)tile_nz < (uint64_t)total_nnz)
+                                ? (k0 + tile_nz)
+                                : total_nnz;
+
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t cf = lc_csc_find_col(d_csc_col_ptr, 0u, num_cols, k0);
+            uint32_t cl = lc_csc_find_col(d_csc_col_ptr, cf, num_cols, k1 - 1u);
+            s_c_bounds[0] = cf;
+            s_c_bounds[1] = cl;
+        }
+        __syncthreads();
+
+        const uint32_t c_first = s_c_bounds[0];
+        const uint32_t c_last = s_c_bounds[1];
+
+        if (c_first == c_last) {
+            // Fast path: entire tile belongs to one high-degree column.
+            uint64_t acc_lo = 0ull, acc_hi = 0ull;
+            uint32_t k = k0 + tid;
+            for (; k + 768u < k1; k += 1024u) {
+                uint32_t r0 = __ldg(&d_csc_row_idx[k]);
+                uint32_t r1 = __ldg(&d_csc_row_idx[k + 256u]);
+                uint32_t r2 = __ldg(&d_csc_row_idx[k + 512u]);
+                uint32_t r3 = __ldg(&d_csc_row_idx[k + 768u]);
+                if (r0 < eq_len) { ulonglong2 e = __ldg(&eq_u2[r0]); acc_lo ^= e.x; acc_hi ^= e.y; }
+                if (r1 < eq_len) { ulonglong2 e = __ldg(&eq_u2[r1]); acc_lo ^= e.x; acc_hi ^= e.y; }
+                if (r2 < eq_len) { ulonglong2 e = __ldg(&eq_u2[r2]); acc_lo ^= e.x; acc_hi ^= e.y; }
+                if (r3 < eq_len) { ulonglong2 e = __ldg(&eq_u2[r3]); acc_lo ^= e.x; acc_hi ^= e.y; }
+            }
+            for (; k < k1; k += 256u) {
+                uint32_t r = __ldg(&d_csc_row_idx[k]);
+                if (r < eq_len) {
+                    ulonglong2 e = __ldg(&eq_u2[r]);
+                    acc_lo ^= e.x;
+                    acc_hi ^= e.y;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc_lo ^= __shfl_down_sync(0xffffffffu, acc_lo, off);
+                acc_hi ^= __shfl_down_sync(0xffffffffu, acc_hi, off);
+            }
+            if (lane == 0u) {
+                s_warp_lo[warp_id] = acc_lo;
+                s_warp_hi[warp_id] = acc_hi;
+            }
+            __syncthreads();
+            if (tid < 8u) {
+                uint64_t wlo = s_warp_lo[tid];
+                uint64_t whi = s_warp_hi[tid];
+                wlo ^= __shfl_down_sync(0xffu, wlo, 4);
+                whi ^= __shfl_down_sync(0xffu, whi, 4);
+                wlo ^= __shfl_down_sync(0xffu, wlo, 2);
+                whi ^= __shfl_down_sync(0xffu, whi, 2);
+                wlo ^= __shfl_down_sync(0xffu, wlo, 1);
+                whi ^= __shfl_down_sync(0xffu, whi, 1);
+                if (tid == 0u) {
+                    bool full_col = (__ldg(&d_csc_col_ptr[c_first]) == k0) &&
+                                    (__ldg(&d_csc_col_ptr[c_first + 1u]) == k1);
+                    lc_csc_emit_col(d_comb_out, c_first, wlo, whi, full_col);
+                }
+            }
+            continue;
+        }
+
+        // Multi-column tile: partition [k0, k1) into 32-aligned warp sub-slices.
+        const uint32_t block_nz = k1 - k0;
+        const uint32_t warp_chunk = (((block_nz + 7u) >> 3) + 31u) & ~31u;
+        const uint32_t wk0 = k0 + warp_id * warp_chunk;
+        if (wk0 >= k1) continue;
+        const uint32_t wk1 = (wk0 + warp_chunk < k1) ? (wk0 + warp_chunk) : k1;
+
+        uint32_t wc_first = 0u, wc_last = 0u;
+        if (lane == 0u) {
+            wc_first = lc_csc_find_col(d_csc_col_ptr, c_first, c_last + 1u, wk0);
+            wc_last = lc_csc_find_col(d_csc_col_ptr, wc_first, c_last + 1u, wk1 - 1u);
+        }
+        wc_first = __shfl_sync(0xffffffffu, wc_first, 0);
+        wc_last = __shfl_sync(0xffffffffu, wc_last, 0);
+
+        if (wc_first == wc_last) {
+            uint64_t acc_lo = 0ull, acc_hi = 0ull;
+            for (uint32_t k = wk0 + lane; k < wk1; k += 32u) {
+                uint32_t r = __ldg(&d_csc_row_idx[k]);
+                if (r < eq_len) {
+                    ulonglong2 e = __ldg(&eq_u2[r]);
+                    acc_lo ^= e.x;
+                    acc_hi ^= e.y;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc_lo ^= __shfl_down_sync(0xffffffffu, acc_lo, off);
+                acc_hi ^= __shfl_down_sync(0xffffffffu, acc_hi, off);
+            }
+            if (lane == 0u) {
+                bool full_col = (__ldg(&d_csc_col_ptr[wc_first]) == wk0) &&
+                                (__ldg(&d_csc_col_ptr[wc_first + 1u]) == wk1);
+                lc_csc_emit_col(d_comb_out, wc_first, acc_lo, acc_hi, full_col);
+            }
+            continue;
+        }
+
+        // General warp sub-slice spanning [wc_first, wc_last] in 32-element coalesced steps.
+        uint32_t carry_col = UINT32_MAX;
+        uint64_t carry_lo = 0ull, carry_hi = 0ull;
+        uint32_t cur_lo_col = wc_first;
+
+        for (uint32_t base = wk0; base < wk1; base += 32u) {
+            const uint32_t end = (base + 32u < wk1) ? (base + 32u) : wk1;
+            const uint32_t cnt = end - base;
+
+            uint32_t sc0 = 0u, sc1 = 0u;
+            if (lane == 0u) {
+                sc0 = lc_csc_find_col(d_csc_col_ptr, cur_lo_col, wc_last + 1u, base);
+                sc1 = (cnt == 1u) ? sc0
+                                  : lc_csc_find_col(d_csc_col_ptr, sc0, wc_last + 1u, end - 1u);
+                cur_lo_col = sc1;
+            }
+            sc0 = __shfl_sync(0xffffffffu, sc0, 0);
+            sc1 = __shfl_sync(0xffffffffu, sc1, 0);
+
+            uint64_t v_lo = 0ull, v_hi = 0ull;
+            if (lane < cnt) {
+                uint32_t r = __ldg(&d_csc_row_idx[base + lane]);
+                if (r < eq_len) {
+                    ulonglong2 e = __ldg(&eq_u2[r]);
+                    v_lo = e.x;
+                    v_hi = e.y;
+                }
+            }
+
+            if (sc0 == sc1) {
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    v_lo ^= __shfl_down_sync(0xffffffffu, v_lo, off);
+                    v_hi ^= __shfl_down_sync(0xffffffffu, v_hi, off);
+                }
+                if (lane == 0u) {
+                    if (carry_col == sc0) {
+                        carry_lo ^= v_lo;
+                        carry_hi ^= v_hi;
+                    } else {
+                        if (carry_col != UINT32_MAX) {
+                            bool interior = (carry_col != wc_first) && (carry_col != wc_last);
+                            lc_csc_emit_col(d_comb_out, carry_col, carry_lo, carry_hi, interior);
+                        }
+                        carry_col = sc0;
+                        carry_lo = v_lo;
+                        carry_hi = v_hi;
+                    }
+                }
+            } else {
+                uint32_t my_col = (lane < cnt)
+                    ? lc_csc_find_col(d_csc_col_ptr, sc0, sc1 + 1u, base + lane)
+                    : UINT32_MAX;
+
+                if (lane == 0u && carry_col != UINT32_MAX) {
+                    if (carry_col == sc0) {
+                        v_lo ^= carry_lo;
+                        v_hi ^= carry_hi;
+                    } else {
+                        bool interior = (carry_col != wc_first) && (carry_col != wc_last);
+                        lc_csc_emit_col(d_comb_out, carry_col, carry_lo, carry_hi, interior);
+                    }
+                    carry_col = UINT32_MAX;
+                    carry_lo = 0ull;
+                    carry_hi = 0ull;
+                }
+
+#pragma unroll
+                for (int delta = 1; delta < 32; delta <<= 1) {
+                    uint32_t prev_col = __shfl_up_sync(0xffffffffu, my_col, delta);
+                    uint64_t prev_lo = __shfl_up_sync(0xffffffffu, v_lo, delta);
+                    uint64_t prev_hi = __shfl_up_sync(0xffffffffu, v_hi, delta);
+                    if ((int)lane >= delta && prev_col == my_col) {
+                        v_lo ^= prev_lo;
+                        v_hi ^= prev_hi;
+                    }
+                }
+
+                uint32_t next_col = __shfl_down_sync(0xffffffffu, my_col, 1);
+                bool has_more = (end < wk1);
+                uint32_t tail_col = __shfl_sync(0xffffffffu, my_col, 31);
+                uint64_t tail_lo = __shfl_sync(0xffffffffu, v_lo, 31);
+                uint64_t tail_hi = __shfl_sync(0xffffffffu, v_hi, 31);
+                if (has_more && lane == 0u) {
+                    carry_col = tail_col;
+                    carry_lo = tail_lo;
+                    carry_hi = tail_hi;
+                }
+
+                bool is_seg_end = (lane < cnt) &&
+                                  ((lane + 1u == cnt) ? !has_more : (next_col != my_col));
+                if (is_seg_end) {
+                    bool interior = (my_col != wc_first) && (my_col != wc_last);
+                    lc_csc_emit_col(d_comb_out, my_col, v_lo, v_hi, interior);
+                }
+            }
+        }
+
+        if (lane == 0u && carry_col != UINT32_MAX) {
+            bool interior = (carry_col != wc_first) && (carry_col != wc_last);
+            lc_csc_emit_col(d_comb_out, carry_col, carry_lo, carry_hi, interior);
         }
     }
-    d_comb_out[c] = acc;
 }
 
 // Compute CSR comb vector on GPU (via atomicXor, zero extra CSC memory):
@@ -624,7 +896,26 @@ inline int prove_lincheck_union_gpu(
     if (sum_comb_len > 0) {
         if (int rc = d_ca_all.allocate(alloc, sum_comb_len)) return rc;
         if (int rc = d_cb_all.allocate(alloc, sum_comb_len)) return rc;
+        UNION_CUDA_TRY(cudaMemsetAsync(d_ca_all.ptr, 0, sum_comb_len * sizeof(F128), stream));
+        UNION_CUDA_TRY(cudaMemsetAsync(d_cb_all.ptr, 0, sum_comb_len * sizeof(F128), stream));
     }
+    const uint32_t sm_count = lc_cached_sm_count();
+    auto launch_csc_comb = [&](uint64_t comb_len, uint32_t raw_cols, uint64_t nnz_hint,
+                               const uint32_t* d_col_ptr, const uint32_t* d_row_idx,
+                               F128* d_out) {
+        uint32_t ncols = std::min<uint32_t>(raw_cols, (uint32_t)comb_len);
+        if (ncols == 0u || nnz_hint == 0ull) return;
+        uint64_t target_blocks = std::max<uint64_t>(1ull, (uint64_t)sm_count * 4ull);
+        uint64_t tile_nz = (nnz_hint + target_blocks - 1ull) / target_blocks;
+        tile_nz = ((tile_nz + 255ull) / 256ull) * 256ull;
+        if (tile_nz < 512ull) tile_nz = 512ull;
+        if (tile_nz > 4096ull) tile_nz = 4096ull;
+        unsigned grid = (unsigned)std::min<uint64_t>((nnz_hint + tile_nz - 1ull) / tile_nz, 65535ull);
+        if (grid == 0u) grid = 1u;
+        lc_comb_csc_kernel<0><<<grid, 256, 0, stream>>>(
+            d_eq_in.ptr, (uint32_t)comb_len, ncols,
+            d_col_ptr, d_row_idx, (uint32_t)tile_nz, d_out);
+    };
     if (max_comb_len > 0) {
         if (int rc = d_eq_in.allocate(alloc, max_comb_len)) return rc;
         if (int rc = d_eq_rest.allocate(alloc, std::max<uint64_t>(1ull, max_comb_len >> K_SKIP))) return rc;
@@ -661,19 +952,9 @@ inline int prove_lincheck_union_gpu(
         }
 
         if (tb.d_a_csc_col_ptr && tb.d_a_csc_row_idx) {
-            uint32_t ncols = std::min<uint32_t>(tb.a_num_cols, (uint32_t)comb_len);
-            if (ncols < comb_len) {
-                UNION_CUDA_TRY(cudaMemsetAsync(
-                    d_ca_t + ncols, 0, (comb_len - ncols) * sizeof(F128), stream));
-            }
-            unsigned grid = (ncols + 255u) / 256u;
-            if (grid > 0) {
-                lc_comb_csc_kernel<0><<<grid, 256, 0, stream>>>(
-                    d_eq_in.ptr, (uint32_t)comb_len, ncols,
-                    tb.d_a_csc_col_ptr, tb.d_a_csc_row_idx, d_ca_t);
-            }
+            launch_csc_comb(comb_len, tb.a_num_cols, tb.a_nnz,
+                            tb.d_a_csc_col_ptr, tb.d_a_csc_row_idx, d_ca_t);
         } else {
-            UNION_CUDA_TRY(cudaMemsetAsync(d_ca_t, 0, comb_len * sizeof(F128), stream));
             unsigned grid = std::min<unsigned>((tb.a_num_rows + 7u) / 8u, 8192u);
             if (grid == 0) grid = 1;
             lc_comb_csr_kernel<0><<<grid, 256, 0, stream>>>(
@@ -682,19 +963,9 @@ inline int prove_lincheck_union_gpu(
         }
 
         if (tb.d_b_csc_col_ptr && tb.d_b_csc_row_idx) {
-            uint32_t ncols = std::min<uint32_t>(tb.b_num_cols, (uint32_t)comb_len);
-            if (ncols < comb_len) {
-                UNION_CUDA_TRY(cudaMemsetAsync(
-                    d_cb_t + ncols, 0, (comb_len - ncols) * sizeof(F128), stream));
-            }
-            unsigned grid = (ncols + 255u) / 256u;
-            if (grid > 0) {
-                lc_comb_csc_kernel<0><<<grid, 256, 0, stream>>>(
-                    d_eq_in.ptr, (uint32_t)comb_len, ncols,
-                    tb.d_b_csc_col_ptr, tb.d_b_csc_row_idx, d_cb_t);
-            }
+            launch_csc_comb(comb_len, tb.b_num_cols, tb.b_nnz,
+                            tb.d_b_csc_col_ptr, tb.d_b_csc_row_idx, d_cb_t);
         } else {
-            UNION_CUDA_TRY(cudaMemsetAsync(d_cb_t, 0, comb_len * sizeof(F128), stream));
             unsigned grid = std::min<unsigned>((tb.b_num_rows + 7u) / 8u, 8192u);
             if (grid == 0) grid = 1;
             lc_comb_csr_kernel<0><<<grid, 256, 0, stream>>>(

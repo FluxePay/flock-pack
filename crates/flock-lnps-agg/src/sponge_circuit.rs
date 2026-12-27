@@ -3,19 +3,21 @@
 //! and batched `Fp64SlotDotTable` dot products.
 
 use crate::circuit::{
-    BuildMode, CachedPublicExt2SlotDotMatrix, CrtReduceRowData, Ext2SlotDotChunkPrecomp,
-    Ext2SlotDotRowData, Ext2SlotDotXChunkPrecomp, SlotDotChunkPrecomp, SlotDotRowData,
-    SmallCrtChunkRowData, TableKind, TraceBuilder, WireId,
+    AddSub2RowData, BuildMode, CachedPublicExt2SlotDotMatrix, CrtReduceRowData, Ext2MulRowData,
+    Ext2SlotDotChunkPrecomp, Ext2SlotDotRowData, Ext2SlotDotXChunkPrecomp, SlotDotChunkPrecomp,
+    SlotDotRowData, SmallCrtChunkRowData, TableKind, TraceBuilder, WireId,
 };
 use crate::tables::{
-    FP64_MODULUS, Fp64CrtReduceTable, Fp64Ext2, Fp64Ext2SlotDotTable, Fp64SlotDotTable,
-    Fp64SmallCrtChunkTable, SMALL_CRT_CHUNKS_PER_FLUSH, SMALL_CRT_M, WeightCrtTable, add_u192,
-    div_rem_fp64_u192, fp64_add, fp64_mul, fp64_sub, small_crt_chunk_bias_from_packed,
-    small_crt_pack_8x16, small_crt_pack_odd_u64,
+    FP64_MODULUS, Fp64CrtReduceTable, Fp64Ext2, Fp64Ext2MulTable, Fp64Ext2SlotDotTable,
+    Fp64SlotDotTable, Fp64SmallCrtChunkTable, SMALL_CRT_CHUNKS_PER_FLUSH, SMALL_CRT_M,
+    WeightCrtTable, add_u192, div_rem_fp64_u192, fp64_add, fp64_mul, fp64_sub,
+    small_crt_chunk_bias_from_packed, small_crt_pack_8x16, small_crt_pack_odd_u64,
 };
 use akita_transcript::{COMMITMENT_DIGEST_TAG, PROTOCOL_TAG, STANDALONE_SESSION_TAG};
 use flock_field::F128;
-use rayon::prelude::{IntoParallelIterator, ParallelIterator};
+use rayon::prelude::{
+    IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSliceMut,
+};
 use std::collections::BTreeMap;
 
 /// `|Fp64| = 2^64 - 59` `ChallengeCodec::challenge_bytes(len) / 8` (number of `u64` candidates squeezed).
@@ -1348,6 +1350,105 @@ fn mle_eval_prefix_circuit(
         let one_m_rb = CircuitExt2::sub(tb, one_c, rb);
         let len = cur.len();
         let next_len = len.div_ceil(2);
+        let num_pairs = len / 2;
+        if !tb.record_wiring
+            && num_pairs >= 1024
+            && !tb.is_shared_const_wire(rb.c0)
+            && !tb.is_shared_const_wire(rb.c1)
+            && cur
+                .iter()
+                .all(|c| !tb.is_shared_const_wire(c.c0) && !tb.is_shared_const_wire(c.c1))
+        {
+            let mut next = Vec::with_capacity(next_len);
+            // Emit pair 0 through the canonical helpers so `pub_const(3)` / `pub_const(0)` are
+            // registered in exact sequential order.
+            {
+                let lo = cur[0];
+                let hi = cur[1];
+                let diff = CircuitExt2::sub(tb, hi, lo);
+                let scaled = CircuitExt2::mul(tb, rb, diff);
+                next.push(CircuitExt2::add(tb, lo, scaled));
+            }
+            let rb0 = tb.wires[rb.c0.0 as usize].val.lo;
+            let rb1 = tb.wires[rb.c1.0 as usize].val.lo;
+            let rem_pairs = num_pairs - 1;
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_pairs = (rem_pairs / (n_threads * 2)).clamp(256, 4096);
+            let n_chunks = rem_pairs.div_ceil(chunk_pairs);
+            let wires_ref = &tb.wires;
+            let cur_ref = &cur;
+            let chunk_outs: Vec<(Vec<AddSub2RowData>, Vec<Ext2MulRowData>, Vec<F128>)> =
+                (0..n_chunks)
+                    .into_par_iter()
+                    .map(|ci| {
+                        let p_lo = 1 + ci * chunk_pairs;
+                        let p_hi = (p_lo + chunk_pairs).min(num_pairs);
+                        let cnt = p_hi - p_lo;
+                        let mut add_sub2 = Vec::with_capacity(cnt * 2);
+                        let mut ext2_mul = Vec::with_capacity(cnt);
+                        let mut out_vals = Vec::with_capacity(cnt * 2);
+                        for p in p_lo..p_hi {
+                            let lo = cur_ref[2 * p];
+                            let hi = cur_ref[2 * p + 1];
+                            let lo0 = wires_ref[lo.c0.0 as usize].val.lo;
+                            let lo1 = wires_ref[lo.c1.0 as usize].val.lo;
+                            let hi0 = wires_ref[hi.c0.0 as usize].val.lo;
+                            let hi1 = wires_ref[hi.c1.0 as usize].val.lo;
+                            let d0 = fp64_sub(hi0, lo0);
+                            let d1 = fp64_sub(hi1, lo1);
+                            let (_, _, s0, s1) = Fp64Ext2MulTable::advice(rb0, rb1, d0, d1);
+                            let o0 = fp64_add(lo0, s0);
+                            let o1 = fp64_add(lo1, s1);
+                            add_sub2.push(AddSub2RowData {
+                                a0: hi0,
+                                b0: lo0,
+                                is_sub0: true,
+                                a1: hi1,
+                                b1: lo1,
+                                is_sub1: true,
+                            });
+                            add_sub2.push(AddSub2RowData {
+                                a0: lo0,
+                                b0: s0,
+                                is_sub0: false,
+                                a1: lo1,
+                                b1: s1,
+                                is_sub1: false,
+                            });
+                            ext2_mul.push(Ext2MulRowData {
+                                a0: rb0,
+                                a1: rb1,
+                                b0: d0,
+                                b1: d1,
+                            });
+                            out_vals.push(F128::new(o0, 0));
+                            out_vals.push(F128::new(o1, 0));
+                        }
+                        (add_sub2, ext2_mul, out_vals)
+                    })
+                    .collect();
+            tb.add_sub2_rows.reserve(rem_pairs * 2);
+            tb.ext2_mul_rows.reserve(rem_pairs);
+            tb.wires.reserve(rem_pairs * 2);
+            tb.is_shared_const.reserve(rem_pairs * 2);
+            for (mut as2, mut em, ov) in chunk_outs {
+                tb.add_sub2_rows.append(&mut as2);
+                tb.ext2_mul_rows.append(&mut em);
+                let base = tb.push_new_wires_bulk(&ov);
+                for k in 0..(ov.len() / 2) {
+                    let id = base + (2 * k) as u32;
+                    next.push(CircuitExt2 {
+                        c0: WireId(id),
+                        c1: WireId(id + 1),
+                    });
+                }
+            }
+            if (len & 1) == 1 {
+                next.push(CircuitExt2::mul(tb, cur[len - 1], one_m_rb));
+            }
+            cur = next;
+            continue;
+        }
         let mut next = Vec::with_capacity(next_len);
         let mut j = 0usize;
         while j + 1 < len {
@@ -1525,7 +1626,23 @@ pub(crate) fn flush_deferred_setup_dots_sumcheck(
     } else {
         let betas_nat: Vec<Fp64Ext2> = betas.iter().map(|b| b.val(tb)).collect();
         let u_nat: Vec<Fp64Ext2> = u_vec.iter().map(|u| u.val(tb)).collect();
-        let mut w_buf = vec![Fp64Ext2::ZERO; dom_len];
+        let mut w_buf: Vec<Fp64Ext2> = Vec::with_capacity(dom_len);
+        if dom_len >= 65_536 {
+            w_buf
+                .spare_capacity_mut()
+                .par_chunks_mut(16_384)
+                .for_each(|ch| {
+                    for slot in ch {
+                        slot.write(Fp64Ext2::ZERO);
+                    }
+                });
+            // SAFETY: every element in `0..dom_len` was initialized above.
+            unsafe {
+                w_buf.set_len(dom_len);
+            }
+        } else {
+            w_buf.resize(dom_len, Fp64Ext2::ZERO);
+        }
         let mut bi = 0usize;
         for d in &dots {
             let w_nat: Vec<Fp64Ext2> = d.weights.iter().map(|w| w.val(tb)).collect();
@@ -1538,7 +1655,6 @@ pub(crate) fn flush_deferred_setup_dots_sumcheck(
                         .collect();
                     bi += 1;
                     if p0 * p1 >= 32_768 {
-                        use rayon::prelude::{IndexedParallelIterator, ParallelSliceMut};
                         w_buf[..p0 * p1]
                             .par_chunks_mut(p1)
                             .enumerate()
@@ -1567,18 +1683,40 @@ pub(crate) fn flush_deferred_setup_dots_sumcheck(
                     let n_a = d.p0;
                     let n_a_cols = d.p1;
                     let d_a = d.p2;
-                    for row in 0..n_a {
-                        let bu: Vec<Fp64Ext2> = (0..d_a)
-                            .map(|k| ext2_mul_nat(betas_nat[bi], u_nat[k]))
-                            .collect();
-                        bi += 1;
-                        for col in 0..n_a_cols {
-                            let wc = w_nat[col];
-                            if wc != Fp64Ext2::ZERO {
-                                let base = (row * n_a_cols + col) * d_a;
-                                for k in 0..d_a {
-                                    w_buf[base + k] =
-                                        ext2_add_nat(w_buf[base + k], ext2_mul_nat(wc, bu[k]));
+                    let bi_base = bi;
+                    bi += n_a;
+                    let row_stride = n_a_cols * d_a;
+                    if n_a > 1 && n_a * row_stride >= 16_384 {
+                        w_buf[..n_a * row_stride]
+                            .par_chunks_mut(row_stride)
+                            .enumerate()
+                            .for_each(|(row, row_dst)| {
+                                let bu: Vec<Fp64Ext2> = (0..d_a)
+                                    .map(|k| ext2_mul_nat(betas_nat[bi_base + row], u_nat[k]))
+                                    .collect();
+                                for col in 0..n_a_cols {
+                                    let wc = w_nat[col];
+                                    if wc != Fp64Ext2::ZERO {
+                                        let dst = &mut row_dst[col * d_a..(col + 1) * d_a];
+                                        for k in 0..d_a {
+                                            dst[k] = ext2_add_nat(dst[k], ext2_mul_nat(wc, bu[k]));
+                                        }
+                                    }
+                                }
+                            });
+                    } else {
+                        for row in 0..n_a {
+                            let bu: Vec<Fp64Ext2> = (0..d_a)
+                                .map(|k| ext2_mul_nat(betas_nat[bi_base + row], u_nat[k]))
+                                .collect();
+                            for col in 0..n_a_cols {
+                                let wc = w_nat[col];
+                                if wc != Fp64Ext2::ZERO {
+                                    let base = (row * n_a_cols + col) * d_a;
+                                    for k in 0..d_a {
+                                        w_buf[base + k] =
+                                            ext2_add_nat(w_buf[base + k], ext2_mul_nat(wc, bu[k]));
+                                    }
                                 }
                             }
                         }
@@ -1592,12 +1730,29 @@ pub(crate) fn flush_deferred_setup_dots_sumcheck(
                         .map(|c| ext2_mul_nat(betas_nat[bi], u_nat[c]))
                         .collect();
                     bi += 1;
-                    for (t, &wt) in w_nat.iter().enumerate() {
-                        if wt != Fp64Ext2::ZERO {
-                            let base = (t * ratio + chunk) * p1;
-                            for c in 0..p1 {
-                                w_buf[base + c] =
-                                    ext2_add_nat(w_buf[base + c], ext2_mul_nat(wt, bu[c]));
+                    let group_stride = ratio * p1;
+                    if w_nat.len() * p1 >= 16_384 && group_stride > 0 {
+                        let span = w_buf.len().min(w_nat.len() * group_stride);
+                        w_buf[..span]
+                            .par_chunks_mut(group_stride)
+                            .enumerate()
+                            .for_each(|(t, grp)| {
+                                let wt = w_nat[t];
+                                if wt != Fp64Ext2::ZERO {
+                                    let dst = &mut grp[chunk * p1..(chunk + 1) * p1];
+                                    for c in 0..p1 {
+                                        dst[c] = ext2_add_nat(dst[c], ext2_mul_nat(wt, bu[c]));
+                                    }
+                                }
+                            });
+                    } else {
+                        for (t, &wt) in w_nat.iter().enumerate() {
+                            if wt != Fp64Ext2::ZERO {
+                                let base = (t * ratio + chunk) * p1;
+                                for c in 0..p1 {
+                                    w_buf[base + c] =
+                                        ext2_add_nat(w_buf[base + c], ext2_mul_nat(wt, bu[c]));
+                                }
                             }
                         }
                     }
@@ -1607,7 +1762,9 @@ pub(crate) fn flush_deferred_setup_dots_sumcheck(
         }
         w_buf
     };
+    let mut w_next: Vec<Fp64Ext2> = Vec::new();
     let mut s_cur: Vec<Fp64Ext2> = Vec::new();
+    let mut s_next: Vec<Fp64Ext2> = Vec::new();
 
     let mut claim = c_total;
     let mut r_wires = Vec::with_capacity(m);
@@ -1615,105 +1772,138 @@ pub(crate) fn flush_deferred_setup_dots_sumcheck(
     let setup_slice = setup_arc.as_slice();
     let setup_len = setup_slice.len();
 
+    // Deferred 3-channel `u192` accumulator for `sum_k a_k * b_k` in `Fp64Ext2` (`u^2 = 2`).
+    #[derive(Clone, Copy, Default)]
+    struct Ext2Acc {
+        c00: (u64, u128),
+        c11: (u64, u128),
+        c01: (u64, u128),
+    }
+    impl Ext2Acc {
+        #[inline(always)]
+        fn add_prod(&mut self, a: Fp64Ext2, b: Fp64Ext2) {
+            let a0 = a.c0 as u128;
+            let a1 = a.c1 as u128;
+            let b0 = b.c0 as u128;
+            let b1 = b.c1 as u128;
+            add_u192(&mut self.c00, a0 * b0);
+            add_u192(&mut self.c11, a1 * b1);
+            add_u192(&mut self.c01, a0 * b1);
+            add_u192(&mut self.c01, a1 * b0);
+        }
+        #[inline(always)]
+        fn finish(self) -> Fp64Ext2 {
+            let r00 = div_rem_fp64_u192(self.c00.0, self.c00.1).1;
+            let r11 = div_rem_fp64_u192(self.c11.0, self.c11.1).1;
+            let r01 = div_rem_fp64_u192(self.c01.0, self.c01.1).1;
+            Fp64Ext2::new(fp64_add(r00, fp64_add(r11, r11)), r01)
+        }
+    }
+
+    #[inline(always)]
+    fn fold_ext2(a0: Fp64Ext2, a1: Fp64Ext2, r: Fp64Ext2) -> Fp64Ext2 {
+        ext2_add_nat(a0, ext2_mul_nat(r, ext2_sub_nat(a1, a0)))
+    }
+
+    #[inline(always)]
+    fn fold_base(s0: u64, s1: u64, r: Fp64Ext2) -> Fp64Ext2 {
+        let diff = fp64_sub(s1, s0);
+        Fp64Ext2::new(
+            fp64_add(s0, fp64_mul(r.c0, diff)),
+            fp64_mul(r.c1, diff),
+        )
+    }
+
+    #[inline(always)]
+    fn accum_eval_pair(
+        g0_acc: &mut Ext2Acc,
+        g2_acc: &mut Ext2Acc,
+        w0: Fp64Ext2,
+        w1: Fp64Ext2,
+        s0: Fp64Ext2,
+        s1: Fp64Ext2,
+    ) {
+        g0_acc.add_prod(w0, s0);
+        let w2 = Fp64Ext2::new(
+            fp64_sub(fp64_add(w1.c0, w1.c0), w0.c0),
+            fp64_sub(fp64_add(w1.c1, w1.c1), w0.c1),
+        );
+        let s2 = Fp64Ext2::new(
+            fp64_sub(fp64_add(s1.c0, s1.c0), s0.c0),
+            fp64_sub(fp64_add(s1.c1, s1.c1), s0.c1),
+        );
+        g2_acc.add_prod(w2, s2);
+    }
+
+    // Round 0 evaluation (base-field `setup_slice`); subsequent rounds' `(g0, g2)` are fused
+    // directly into the previous round's folding pass with two-buffer ping-pong reuse.
+    let (mut next_g0, mut next_g2) = if is_shape {
+        (Fp64Ext2::ZERO, Fp64Ext2::ZERO)
+    } else {
+        let half = dom_len / 2;
+        let eval_r0 = |range: std::ops::Range<usize>| -> (Fp64Ext2, Fp64Ext2) {
+            let mut a0_c0 = (0u64, 0u128);
+            let mut a0_c1 = (0u64, 0u128);
+            let mut a2_c0 = (0u64, 0u128);
+            let mut a2_c1 = (0u64, 0u128);
+            for j in range {
+                let i0 = 2 * j;
+                let i1 = i0 + 1;
+                let w0 = w_cur[i0];
+                let w1 = w_cur[i1];
+                let s0 = if i0 < setup_len { setup_slice[i0] } else { 0 };
+                let s1 = if i1 < setup_len { setup_slice[i1] } else { 0 };
+                if s0 != 0 {
+                    add_u192(&mut a0_c0, (w0.c0 as u128) * (s0 as u128));
+                    add_u192(&mut a0_c1, (w0.c1 as u128) * (s0 as u128));
+                }
+                let s2 = fp64_sub(fp64_add(s1, s1), s0);
+                if s2 != 0 {
+                    let w2_c0 = fp64_sub(fp64_add(w1.c0, w1.c0), w0.c0);
+                    let w2_c1 = fp64_sub(fp64_add(w1.c1, w1.c1), w0.c1);
+                    add_u192(&mut a2_c0, (w2_c0 as u128) * (s2 as u128));
+                    add_u192(&mut a2_c1, (w2_c1 as u128) * (s2 as u128));
+                }
+            }
+            (
+                Fp64Ext2::new(
+                    div_rem_fp64_u192(a0_c0.0, a0_c0.1).1,
+                    div_rem_fp64_u192(a0_c1.0, a0_c1.1).1,
+                ),
+                Fp64Ext2::new(
+                    div_rem_fp64_u192(a2_c0.0, a2_c0.1).1,
+                    div_rem_fp64_u192(a2_c1.0, a2_c1.1).1,
+                ),
+            )
+        };
+        if half >= 8_192 {
+            let n_chunks = (rayon::current_num_threads() * 2).max(1);
+            let chunk = half.div_ceil(n_chunks);
+            (0..n_chunks)
+                .into_par_iter()
+                .map(|ci| {
+                    let lo = ci * chunk;
+                    let hi = (lo + chunk).min(half);
+                    if lo >= hi {
+                        (Fp64Ext2::ZERO, Fp64Ext2::ZERO)
+                    } else {
+                        eval_r0(lo..hi)
+                    }
+                })
+                .reduce(
+                    || (Fp64Ext2::ZERO, Fp64Ext2::ZERO),
+                    |(x0, x2), (y0, y2)| (ext2_add_nat(x0, y0), ext2_add_nat(x2, y2)),
+                )
+        } else {
+            eval_r0(0..half)
+        }
+    };
+
     for round in 0..m {
         let (g0_nat, g2_nat) = if is_shape {
             (Fp64Ext2::ZERO, Fp64Ext2::ZERO)
-        } else if round == 0 {
-            let half = dom_len / 2;
-            let eval_chunk = |range: std::ops::Range<usize>| -> (Fp64Ext2, Fp64Ext2) {
-                let mut a0_c0 = (0u64, 0u128);
-                let mut a0_c1 = (0u64, 0u128);
-                let mut a2_c0 = (0u64, 0u128);
-                let mut a2_c1 = (0u64, 0u128);
-                for j in range {
-                    let i0 = 2 * j;
-                    let i1 = i0 + 1;
-                    let w0 = w_cur[i0];
-                    let w1 = w_cur[i1];
-                    let s0 = if i0 < setup_len { setup_slice[i0] } else { 0 };
-                    let s1 = if i1 < setup_len { setup_slice[i1] } else { 0 };
-                    if s0 != 0 {
-                        add_u192(&mut a0_c0, (w0.c0 as u128) * (s0 as u128));
-                        add_u192(&mut a0_c1, (w0.c1 as u128) * (s0 as u128));
-                    }
-                    let s2 = fp64_sub(fp64_add(s1, s1), s0);
-                    if s2 != 0 {
-                        let w2_c0 = fp64_sub(fp64_add(w1.c0, w1.c0), w0.c0);
-                        let w2_c1 = fp64_sub(fp64_add(w1.c1, w1.c1), w0.c1);
-                        add_u192(&mut a2_c0, (w2_c0 as u128) * (s2 as u128));
-                        add_u192(&mut a2_c1, (w2_c1 as u128) * (s2 as u128));
-                    }
-                }
-                (
-                    Fp64Ext2::new(
-                        div_rem_fp64_u192(a0_c0.0, a0_c0.1).1,
-                        div_rem_fp64_u192(a0_c1.0, a0_c1.1).1,
-                    ),
-                    Fp64Ext2::new(
-                        div_rem_fp64_u192(a2_c0.0, a2_c0.1).1,
-                        div_rem_fp64_u192(a2_c1.0, a2_c1.1).1,
-                    ),
-                )
-            };
-            if half >= 8_192 {
-                let n_chunks = (rayon::current_num_threads() * 2).max(1);
-                let chunk = half.div_ceil(n_chunks);
-                (0..n_chunks)
-                    .into_par_iter()
-                    .map(|ci| {
-                        let lo = ci * chunk;
-                        let hi = (lo + chunk).min(half);
-                        if lo >= hi {
-                            (Fp64Ext2::ZERO, Fp64Ext2::ZERO)
-                        } else {
-                            eval_chunk(lo..hi)
-                        }
-                    })
-                    .reduce(
-                        || (Fp64Ext2::ZERO, Fp64Ext2::ZERO),
-                        |(x0, x2), (y0, y2)| (ext2_add_nat(x0, y0), ext2_add_nat(x2, y2)),
-                    )
-            } else {
-                eval_chunk(0..half)
-            }
         } else {
-            let half = w_cur.len() / 2;
-            let eval_chunk = |range: std::ops::Range<usize>| -> (Fp64Ext2, Fp64Ext2) {
-                let mut g0 = Fp64Ext2::ZERO;
-                let mut g2 = Fp64Ext2::ZERO;
-                for j in range {
-                    let w0 = w_cur[2 * j];
-                    let w1 = w_cur[2 * j + 1];
-                    let s0 = s_cur[2 * j];
-                    let s1 = s_cur[2 * j + 1];
-                    g0 = ext2_add_nat(g0, ext2_mul_nat(w0, s0));
-                    let w2 = ext2_sub_nat(ext2_add_nat(w1, w1), w0);
-                    let s2 = ext2_sub_nat(ext2_add_nat(s1, s1), s0);
-                    g2 = ext2_add_nat(g2, ext2_mul_nat(w2, s2));
-                }
-                (g0, g2)
-            };
-            if half >= 8_192 {
-                let n_chunks = (rayon::current_num_threads() * 2).max(1);
-                let chunk = half.div_ceil(n_chunks);
-                (0..n_chunks)
-                    .into_par_iter()
-                    .map(|ci| {
-                        let lo = ci * chunk;
-                        let hi = (lo + chunk).min(half);
-                        if lo >= hi {
-                            (Fp64Ext2::ZERO, Fp64Ext2::ZERO)
-                        } else {
-                            eval_chunk(lo..hi)
-                        }
-                    })
-                    .reduce(
-                        || (Fp64Ext2::ZERO, Fp64Ext2::ZERO),
-                        |(x0, x2), (y0, y2)| (ext2_add_nat(x0, y0), ext2_add_nat(x2, y2)),
-                    )
-            } else {
-                eval_chunk(0..half)
-            }
+            (next_g0, next_g2)
         };
 
         let g0 = CircuitExt2::from_canonical_witness(tb, g0_nat);
@@ -1729,59 +1919,204 @@ pub(crate) fn flush_deferred_setup_dots_sumcheck(
         r_nat.push(ri_nat);
 
         if !is_shape {
-            let half = w_cur.len() / 2;
-            if round == 0 {
-                let fold_w = |j: usize| -> Fp64Ext2 {
-                    let w0 = w_cur[2 * j];
-                    let w1 = w_cur[2 * j + 1];
-                    ext2_add_nat(w0, ext2_mul_nat(ri_nat, ext2_sub_nat(w1, w0)))
-                };
-                let fold_s = |j: usize| -> Fp64Ext2 {
-                    let i0 = 2 * j;
-                    let i1 = i0 + 1;
-                    let s0 = if i0 < setup_len { setup_slice[i0] } else { 0 };
-                    let s1 = if i1 < setup_len { setup_slice[i1] } else { 0 };
-                    let diff = fp64_sub(s1, s0);
-                    Fp64Ext2::new(
-                        fp64_add(s0, fp64_mul(ri_nat.c0, diff)),
-                        fp64_mul(ri_nat.c1, diff),
-                    )
-                };
-                if half >= 8_192 {
-                    w_cur = (0..half).into_par_iter().map(fold_w).collect();
-                    s_cur = (0..half).into_par_iter().map(fold_s).collect();
+            let cur_len = dom_len >> round;
+            let half = cur_len / 2;
+            if round + 1 == m {
+                debug_assert_eq!(half, 1);
+                w_cur[0] = fold_ext2(w_cur[0], w_cur[1], ri_nat);
+                if round == 0 {
+                    let s0 = if 0 < setup_len { setup_slice[0] } else { 0 };
+                    let s1 = if 1 < setup_len { setup_slice[1] } else { 0 };
+                    s_cur = vec![fold_base(s0, s1, ri_nat)];
                 } else {
-                    w_cur = (0..half).map(fold_w).collect();
-                    s_cur = (0..half).map(fold_s).collect();
+                    s_cur[0] = fold_ext2(s_cur[0], s_cur[1], ri_nat);
                 }
-            } else if half >= 8_192 {
-                w_cur = (0..half)
-                    .into_par_iter()
-                    .map(|j| {
-                        let w0 = w_cur[2 * j];
-                        let w1 = w_cur[2 * j + 1];
-                        ext2_add_nat(w0, ext2_mul_nat(ri_nat, ext2_sub_nat(w1, w0)))
-                    })
-                    .collect();
-                s_cur = (0..half)
-                    .into_par_iter()
-                    .map(|j| {
-                        let s0 = s_cur[2 * j];
-                        let s1 = s_cur[2 * j + 1];
-                        ext2_add_nat(s0, ext2_mul_nat(ri_nat, ext2_sub_nat(s1, s0)))
-                    })
-                    .collect();
+            } else if round == 0 {
+                let pairs = half / 2;
+                w_next = Vec::with_capacity(half);
+                s_cur = Vec::with_capacity(half);
+                let w_src = &w_cur[..cur_len];
+                if half >= 4_096 {
+                    let n_chunks = (rayon::current_num_threads() * 2).max(1);
+                    let chunk_pairs = pairs.div_ceil(n_chunks).max(1);
+                    let chunk_elems = chunk_pairs * 2;
+                    let (g0_sum, g2_sum) = w_next
+                        .spare_capacity_mut()
+                        .par_chunks_mut(chunk_elems)
+                        .zip(s_cur.spare_capacity_mut().par_chunks_mut(chunk_elems))
+                        .enumerate()
+                        .map(|(ci, (wd, sd))| {
+                            let base_j = ci * chunk_elems;
+                            let mut g0_acc = Ext2Acc::default();
+                            let mut g2_acc = Ext2Acc::default();
+                            let local_pairs = wd.len() / 2;
+                            for p in 0..local_pairs {
+                                let i0 = 2 * (base_j + 2 * p);
+                                let fw0 = fold_ext2(w_src[i0], w_src[i0 + 1], ri_nat);
+                                let fw1 = fold_ext2(w_src[i0 + 2], w_src[i0 + 3], ri_nat);
+                                let s0 = if i0 < setup_len { setup_slice[i0] } else { 0 };
+                                let s1 = if i0 + 1 < setup_len { setup_slice[i0 + 1] } else { 0 };
+                                let s2 = if i0 + 2 < setup_len { setup_slice[i0 + 2] } else { 0 };
+                                let s3 = if i0 + 3 < setup_len { setup_slice[i0 + 3] } else { 0 };
+                                let fs0 = fold_base(s0, s1, ri_nat);
+                                let fs1 = fold_base(s2, s3, ri_nat);
+                                wd[2 * p].write(fw0);
+                                wd[2 * p + 1].write(fw1);
+                                sd[2 * p].write(fs0);
+                                sd[2 * p + 1].write(fs1);
+                                accum_eval_pair(&mut g0_acc, &mut g2_acc, fw0, fw1, fs0, fs1);
+                            }
+                            (g0_acc.finish(), g2_acc.finish())
+                        })
+                        .reduce(
+                            || (Fp64Ext2::ZERO, Fp64Ext2::ZERO),
+                            |(x0, x2), (y0, y2)| (ext2_add_nat(x0, y0), ext2_add_nat(x2, y2)),
+                        );
+                    next_g0 = g0_sum;
+                    next_g2 = g2_sum;
+                } else {
+                    let wd = w_next.spare_capacity_mut();
+                    let sd = s_cur.spare_capacity_mut();
+                    let mut g0_acc = Ext2Acc::default();
+                    let mut g2_acc = Ext2Acc::default();
+                    for p in 0..pairs {
+                        let i0 = 4 * p;
+                        let fw0 = fold_ext2(w_src[i0], w_src[i0 + 1], ri_nat);
+                        let fw1 = fold_ext2(w_src[i0 + 2], w_src[i0 + 3], ri_nat);
+                        let s0 = if i0 < setup_len { setup_slice[i0] } else { 0 };
+                        let s1 = if i0 + 1 < setup_len { setup_slice[i0 + 1] } else { 0 };
+                        let s2 = if i0 + 2 < setup_len { setup_slice[i0 + 2] } else { 0 };
+                        let s3 = if i0 + 3 < setup_len { setup_slice[i0 + 3] } else { 0 };
+                        let fs0 = fold_base(s0, s1, ri_nat);
+                        let fs1 = fold_base(s2, s3, ri_nat);
+                        wd[2 * p].write(fw0);
+                        wd[2 * p + 1].write(fw1);
+                        sd[2 * p].write(fs0);
+                        sd[2 * p + 1].write(fs1);
+                        accum_eval_pair(&mut g0_acc, &mut g2_acc, fw0, fw1, fs0, fs1);
+                    }
+                    next_g0 = g0_acc.finish();
+                    next_g2 = g2_acc.finish();
+                }
+                // SAFETY: every element in `0..half` of `w_next` and `s_cur` was initialized above.
+                unsafe {
+                    w_next.set_len(half);
+                    s_cur.set_len(half);
+                }
+                std::mem::swap(&mut w_cur, &mut w_next);
             } else {
-                for j in 0..half {
-                    let w0 = w_cur[2 * j];
-                    let w1 = w_cur[2 * j + 1];
-                    w_cur[j] = ext2_add_nat(w0, ext2_mul_nat(ri_nat, ext2_sub_nat(w1, w0)));
-                    let s0 = s_cur[2 * j];
-                    let s1 = s_cur[2 * j + 1];
-                    s_cur[j] = ext2_add_nat(s0, ext2_mul_nat(ri_nat, ext2_sub_nat(s1, s0)));
+                let pairs = half / 2;
+                let init_s_next = s_next.len() < half;
+                if init_s_next {
+                    s_next = Vec::with_capacity(half);
                 }
-                w_cur.truncate(half);
-                s_cur.truncate(half);
+                let w_src = &w_cur[..cur_len];
+                let s_src = &s_cur[..cur_len];
+                if half >= 4_096 {
+                    let n_chunks = (rayon::current_num_threads() * 2).max(1);
+                    let chunk_pairs = pairs.div_ceil(n_chunks).max(1);
+                    let chunk_elems = chunk_pairs * 2;
+                    let (g0_sum, g2_sum) = if init_s_next {
+                        w_next[..half]
+                            .par_chunks_mut(chunk_elems)
+                            .zip(s_next.spare_capacity_mut().par_chunks_mut(chunk_elems))
+                            .enumerate()
+                            .map(|(ci, (wd, sd))| {
+                                let base_j = ci * chunk_elems;
+                                let mut g0_acc = Ext2Acc::default();
+                                let mut g2_acc = Ext2Acc::default();
+                                let local_pairs = wd.len() / 2;
+                                for p in 0..local_pairs {
+                                    let i0 = 2 * (base_j + 2 * p);
+                                    let fw0 = fold_ext2(w_src[i0], w_src[i0 + 1], ri_nat);
+                                    let fw1 = fold_ext2(w_src[i0 + 2], w_src[i0 + 3], ri_nat);
+                                    let fs0 = fold_ext2(s_src[i0], s_src[i0 + 1], ri_nat);
+                                    let fs1 = fold_ext2(s_src[i0 + 2], s_src[i0 + 3], ri_nat);
+                                    wd[2 * p] = fw0;
+                                    wd[2 * p + 1] = fw1;
+                                    sd[2 * p].write(fs0);
+                                    sd[2 * p + 1].write(fs1);
+                                    accum_eval_pair(&mut g0_acc, &mut g2_acc, fw0, fw1, fs0, fs1);
+                                }
+                                (g0_acc.finish(), g2_acc.finish())
+                            })
+                            .reduce(
+                                || (Fp64Ext2::ZERO, Fp64Ext2::ZERO),
+                                |(x0, x2), (y0, y2)| (ext2_add_nat(x0, y0), ext2_add_nat(x2, y2)),
+                            )
+                    } else {
+                        w_next[..half]
+                            .par_chunks_mut(chunk_elems)
+                            .zip(s_next[..half].par_chunks_mut(chunk_elems))
+                            .enumerate()
+                            .map(|(ci, (wd, sd))| {
+                                let base_j = ci * chunk_elems;
+                                let mut g0_acc = Ext2Acc::default();
+                                let mut g2_acc = Ext2Acc::default();
+                                let local_pairs = wd.len() / 2;
+                                for p in 0..local_pairs {
+                                    let i0 = 2 * (base_j + 2 * p);
+                                    let fw0 = fold_ext2(w_src[i0], w_src[i0 + 1], ri_nat);
+                                    let fw1 = fold_ext2(w_src[i0 + 2], w_src[i0 + 3], ri_nat);
+                                    let fs0 = fold_ext2(s_src[i0], s_src[i0 + 1], ri_nat);
+                                    let fs1 = fold_ext2(s_src[i0 + 2], s_src[i0 + 3], ri_nat);
+                                    wd[2 * p] = fw0;
+                                    wd[2 * p + 1] = fw1;
+                                    sd[2 * p] = fs0;
+                                    sd[2 * p + 1] = fs1;
+                                    accum_eval_pair(&mut g0_acc, &mut g2_acc, fw0, fw1, fs0, fs1);
+                                }
+                                (g0_acc.finish(), g2_acc.finish())
+                            })
+                            .reduce(
+                                || (Fp64Ext2::ZERO, Fp64Ext2::ZERO),
+                                |(x0, x2), (y0, y2)| (ext2_add_nat(x0, y0), ext2_add_nat(x2, y2)),
+                            )
+                    };
+                    next_g0 = g0_sum;
+                    next_g2 = g2_sum;
+                } else {
+                    let mut g0_acc = Ext2Acc::default();
+                    let mut g2_acc = Ext2Acc::default();
+                    if init_s_next {
+                        let sd = s_next.spare_capacity_mut();
+                        for p in 0..pairs {
+                            let i0 = 4 * p;
+                            let fw0 = fold_ext2(w_src[i0], w_src[i0 + 1], ri_nat);
+                            let fw1 = fold_ext2(w_src[i0 + 2], w_src[i0 + 3], ri_nat);
+                            let fs0 = fold_ext2(s_src[i0], s_src[i0 + 1], ri_nat);
+                            let fs1 = fold_ext2(s_src[i0 + 2], s_src[i0 + 3], ri_nat);
+                            w_next[2 * p] = fw0;
+                            w_next[2 * p + 1] = fw1;
+                            sd[2 * p].write(fs0);
+                            sd[2 * p + 1].write(fs1);
+                            accum_eval_pair(&mut g0_acc, &mut g2_acc, fw0, fw1, fs0, fs1);
+                        }
+                    } else {
+                        for p in 0..pairs {
+                            let i0 = 4 * p;
+                            let fw0 = fold_ext2(w_src[i0], w_src[i0 + 1], ri_nat);
+                            let fw1 = fold_ext2(w_src[i0 + 2], w_src[i0 + 3], ri_nat);
+                            let fs0 = fold_ext2(s_src[i0], s_src[i0 + 1], ri_nat);
+                            let fs1 = fold_ext2(s_src[i0 + 2], s_src[i0 + 3], ri_nat);
+                            w_next[2 * p] = fw0;
+                            w_next[2 * p + 1] = fw1;
+                            s_next[2 * p] = fs0;
+                            s_next[2 * p + 1] = fs1;
+                            accum_eval_pair(&mut g0_acc, &mut g2_acc, fw0, fw1, fs0, fs1);
+                        }
+                    }
+                    next_g0 = g0_acc.finish();
+                    next_g2 = g2_acc.finish();
+                }
+                if init_s_next {
+                    // SAFETY: every element in `0..half` of `s_next` was initialized above.
+                    unsafe {
+                        s_next.set_len(half);
+                    }
+                }
+                std::mem::swap(&mut w_cur, &mut w_next);
+                std::mem::swap(&mut s_cur, &mut s_next);
             }
         }
     }
@@ -1984,8 +2319,7 @@ pub(crate) fn dot_public_setup_view_with_ext2_slot_dot(
                                 .collect()
                         }
                         3 => {
-                            let mut out = Vec::with_capacity(p0 * p2);
-                            for row in 0..p0 {
+                            let eval_row = |row: usize| -> Vec<Fp64Ext2> {
                                 let mut acc = vec![((0u64, 0u128), (0u64, 0u128)); p2];
                                 for col in 0..p1 {
                                     let wc = w_nat[col];
@@ -2001,33 +2335,84 @@ pub(crate) fn dot_public_setup_view_with_ext2_slot_dot(
                                         add_u192(&mut acc[k].1, wc1 * sv);
                                     }
                                 }
-                                for (a0, a1) in acc {
-                                    out.push(Fp64Ext2::new(
-                                        div_rem_fp64_u192(a0.0, a0.1).1,
-                                        div_rem_fp64_u192(a1.0, a1.1).1,
-                                    ));
+                                acc.into_iter()
+                                    .map(|(a0, a1)| {
+                                        Fp64Ext2::new(
+                                            div_rem_fp64_u192(a0.0, a0.1).1,
+                                            div_rem_fp64_u192(a1.0, a1.1).1,
+                                        )
+                                    })
+                                    .collect()
+                            };
+                            if p0 > 1 && p0 * p1 * p2 >= 16_384 {
+                                let rows: Vec<Vec<Fp64Ext2>> =
+                                    (0..p0).into_par_iter().map(eval_row).collect();
+                                let mut out = Vec::with_capacity(p0 * p2);
+                                for r in rows {
+                                    out.extend_from_slice(&r);
                                 }
+                                out
+                            } else {
+                                let mut out = Vec::with_capacity(p0 * p2);
+                                for row in 0..p0 {
+                                    out.extend_from_slice(&eval_row(row));
+                                }
+                                out
                             }
-                            out
                         }
                         4 => {
                             let ratio = p2 >> 16;
                             let chunk = p2 & 0xFFFF;
-                            let mut acc = vec![((0u64, 0u128), (0u64, 0u128)); p1];
-                            for (t, &wt) in w_nat.iter().enumerate() {
-                                if wt == Fp64Ext2::ZERO {
-                                    continue;
+                            let reduce_t = |range: std::ops::Range<usize>| -> Vec<((u64, u128), (u64, u128))> {
+                                let mut acc = vec![((0u64, 0u128), (0u64, 0u128)); p1];
+                                for t in range {
+                                    let wt = w_nat[t];
+                                    if wt == Fp64Ext2::ZERO {
+                                        continue;
+                                    }
+                                    let b_idx = t * ratio + chunk;
+                                    let row = &s[b_idx * p1..(b_idx + 1) * p1];
+                                    let wc0 = wt.c0 as u128;
+                                    let wc1 = wt.c1 as u128;
+                                    for c in 0..p1 {
+                                        let sv = row[c] as u128;
+                                        add_u192(&mut acc[c].0, wc0 * sv);
+                                        add_u192(&mut acc[c].1, wc1 * sv);
+                                    }
                                 }
-                                let b_idx = t * ratio + chunk;
-                                let row = &s[b_idx * p1..(b_idx + 1) * p1];
-                                let wc0 = wt.c0 as u128;
-                                let wc1 = wt.c1 as u128;
-                                for c in 0..p1 {
-                                    let sv = row[c] as u128;
-                                    add_u192(&mut acc[c].0, wc0 * sv);
-                                    add_u192(&mut acc[c].1, wc1 * sv);
-                                }
-                            }
+                                acc
+                            };
+                            let acc = if w_nat.len() * p1 >= 65_536 {
+                                let n_chunks = (rayon::current_num_threads() * 2).max(1);
+                                let step = w_nat.len().div_ceil(n_chunks);
+                                (0..n_chunks)
+                                    .into_par_iter()
+                                    .map(|ci| {
+                                        let lo = ci * step;
+                                        let hi = (lo + step).min(w_nat.len());
+                                        if lo >= hi {
+                                            vec![((0u64, 0u128), (0u64, 0u128)); p1]
+                                        } else {
+                                            reduce_t(lo..hi)
+                                        }
+                                    })
+                                    .reduce(
+                                        || vec![((0u64, 0u128), (0u64, 0u128)); p1],
+                                        |mut a, b| {
+                                            for c in 0..p1 {
+                                                let (l0, ov0) = a[c].0.1.overflowing_add(b[c].0.1);
+                                                a[c].0.1 = l0;
+                                                a[c].0.0 += b[c].0.0 + ov0 as u64;
+                                                let (l1, ov1) = a[c].1.1.overflowing_add(b[c].1.1);
+                                                a[c].1.1 = l1;
+                                                a[c].1.0 += b[c].1.0 + ov1 as u64;
+                                            }
+                                            a
+                                        },
+                                    )
+                            } else {
+                                reduce_t(0..w_nat.len())
+                            };
                             acc.into_iter()
                                 .map(|(a0, a1)| {
                                     Fp64Ext2::new(
