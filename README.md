@@ -31,6 +31,10 @@ The workspace contains these crates:
 - **`crates/flock-bn254`** — BN254 Groth16 and SnarkPack aggregate verifier
   circuits compiled into Flock R1CS-over-GF(2), producing a single compact Flock
   outer proof over batches of up to 65,536 Groth16 proofs.
+- **`crates/flock-lnps-agg`**: Post-quantum lattice aggregation outer verifier
+  circuit compiled into Flock R1CS-over-GF(2), verifying in-flight Akita batch
+  proofs over up to 65,536 lattice-based client proofs and providing a general
+  GF(2) circuit substrate for composing state transition functions (STFs).
 - **`crates/flock-cuda-ffi`** — the optional interface to CUDA prover kernels.
 
 Architecture-specific field and Merkle kernels live in their owning crates.
@@ -108,6 +112,126 @@ ordinary BN254 Groth16 proofs (`m = 37`, `Q = 2^30` committed F₁₂₈ words,
 > `scripts/affine_fold_params.py` Lemma 3.1; see `docs/affine-fold-f128.tex` for
 > open formalization items on Lemma 2 subfield challenges and combined
 > agreement-loss + OOD list-reduction accounting).
+
+## Post-Quantum Lattice & Akita Aggregation
+
+Flock also includes a post-quantum end-to-end aggregation pipeline
+(`crates/flock-lnps-agg`) that wraps batches of lattice-based client proofs
+into a single compact Flock outer proof while leaving a general-purpose
+R1CS-over-GF(2) circuit layer for block-level state transitions:
+
+1. **End-Client Lattice Proofs (`ClientPqProof`):** Individual client proofs
+   are post-quantum lattice proofs over the cyclotomic ring
+   `R_p = Z_p[X]/(X^64 + 1)` (`p = 2^64 - 59`, quadratic extension
+   `F_{p^2} = F_p[V]/(V^2 - 2)`), combining local ring-folding with
+   zero-knowledge LNPS masking (`~75.4 KiB` / median `77,223 B` per client
+   proof).
+2. **In-Flight Aggregation via Akita (Stage A):** Aggregates `N` lattice-based
+   client proofs (`N = 2^k`, up to `65,536`) in flight into a single succinct
+   Akita proof (`341,859 B` / `333.8 KiB` at `N = 65,536`). Akita folds all
+   `N` client ring equations, norm bounds, local folding commitments, and
+   Poseidon2 Fiat-Shamir transcripts into one non-ZK lattice aggregate,
+   avoiding the cost of checking `N` individual client proofs directly inside
+   the binary-field outer circuit.
+3. **Outer Flock Verifier & STF Layer (`crates/flock-lnps-agg`, Stage B):**
+   Verifies the in-flight Akita aggregate proof and public-input bindings inside
+   a Flock R1CS-over-GF(2) circuit using specialized `Fp64` (`p = 2^64 - 59`),
+   `Fp64Ext2`, `Keccak-f[1600]`, `BLAKE3`, and `F128` typed boolean tables and
+   the `FastAffine` F₁₂₈ Ligerito PCS profile (`m = 34`, `Q = 2^27` committed
+   F₁₂₈ words, `D = 128,211,566` dense words at `N = 65,536`), emitting a
+   single **`552,827 B`** (`539.9 KiB`) outer proof. Because the outer proof is
+   a general Flock GF(2) circuit rather than a fixed-function algebraic
+   aggregator, arbitrary **State Transition Function (STF)** logic (such as
+   Merkle state-tree updates, nullifier set transitions, balance/fee
+   accounting, and recursive Ligerito IVC block composition) can be attached
+   directly over the verified aggregated client proofs in the same outer proof.
+
+### Building & Testing Post-Quantum Lattice Aggregation
+
+```sh
+# CPU-only build & end-to-end N = 65,536 benchmark
+# (on Zen 4 CPUs, pass -C target-feature=-avx512f alongside -C target-cpu=native)
+RUSTFLAGS="-C target-cpu=native" cargo build --release -p flock-lnps-agg --example e2e_pipeline
+MIMALLOC_PURGE_DELAY=-1 ./target/release/examples/e2e_pipeline 65536 --cpu --iters 3
+
+# Full CUDA GPU pipeline (in-flight Akita CUDA + Flock CUDA outer prover)
+cargo build --release -p flock-lnps-agg --features cuda-e2e --example e2e_pipeline
+MIMALLOC_PURGE_DELAY=-1 ./target/release/examples/e2e_pipeline 65536 --gpu --iters 3
+```
+
+Parallelism uses Rayon's default pool unless `RAYON_NUM_THREADS` is set. Both
+CPU and GPU routes are explicit (`--cpu` / `--gpu`) with no silent fallback
+between backends.
+
+### Post-Quantum Aggregation Benchmarks (CPU, N = 65,536 Lattice Client Proofs)
+
+End-to-end per-batch proving (in-flight Akita aggregation + outer Flock witness
+generation, packing, and proving) for **N = 65,536** lattice-based client
+proofs (`m = 34`, `Q = 2^27` committed F₁₂₈ words, `D = 128,211,566` dense
+words):
+
+- **Hardware:** AWS `r7a.16xlarge` (AMD EPYC 9R14 Zen 4, 64 physical cores /
+  64 vCPUs, 493 GiB RAM, Linux x86-64, zero swap)
+- **Build:** `cargo build --release` with
+  `-C target-cpu=native -C target-feature=-avx512f`
+  (AVX2 + VPCLMULQDQ + BMI2 + ADX + VAES + GFNI + SHA-NI, release ThinLTO,
+  `mimalloc` with `MIMALLOC_PURGE_DELAY=-1`)
+- **Methodology:** Steady-state per-batch E2E after 1 verified warm-up
+  iteration, excluding one-time setup (public parameters and batch-invariant
+  circuit compilation) and pre-batch client admission (`~1.9-2.0 s` to verify
+  all 65,536 client proofs). Every Akita and outer Flock proof is verified;
+  outer verification completes in `0.12 s` on CPU.
+
+| Configuration | Per-Batch E2E (s) | In-Flight Akita (s) | Outer Witness (s) | Outer Flock Prover (s) | Effective Throughput | Peak RAM | Outer Proof Size |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **32 physical cores** (`RAYON_NUM_THREADS=32`) | **59.97 s** | 57.91 s | 0.19 s | 1.87 s | ~1,093 proofs/s | **77.9 GiB** | **552,827 B** (539.9 KiB) |
+| **64 physical cores** (`RAYON_NUM_THREADS=64`) | **38.31 s** | 36.62 s | 0.16 s | 1.53 s | ~1,711 proofs/s | **81.1 GiB** | **552,827 B** (539.9 KiB) |
+
+> **CPU profile note:** On 64 physical cores, the outer Flock GF(2) prover
+> completes in **1.53 s** (`m = 34`, ~4.3× faster than the `m = 37` BN254
+> Groth16 outer prover on CPU), while in-flight Akita spends `2.30 s` in
+> commitments, `32.14 s` in batch statement sumchecks, and `1.63 s` in the
+> 8-level PCS open.
+
+### Post-Quantum Aggregation Benchmarks (GPU & Speedup vs. CPU)
+
+Full CUDA pipeline (`--features cuda-e2e`: GPU in-flight Akita aggregation +
+GPU outer Flock prover, overlapping initial outer witness construction with the
+final GPU Akita opening step):
+
+- **Hardware:** AWS `g7e.2xlarge` (1× NVIDIA RTX PRO 6000 Blackwell `sm_120`,
+  96 GiB VRAM, 8 vCPUs, 62 GiB host RAM, Linux x86-64)
+- **Build:** `cargo build --release -p flock-lnps-agg --features cuda-e2e --example e2e_pipeline`
+  (`mimalloc` with `MIMALLOC_PURGE_DELAY=-1`)
+- **Methodology:** Steady-state per-batch E2E after 1 verified warm-up
+  iteration (`1.965 s` at `N = 65,536`), excluding one-time setup and pre-batch
+  admission. GPU memory footprint at `N = 65,536` is `17.4 GiB` peak VRAM and
+  `21.5 GiB` peak host RAM; outer verification runs on CPU in `77 ms` with the
+  same `552,827 B` (`539.9 KiB`) proof size.
+
+#### N = 65,536 Full GPU Pipeline & Relative Speedup
+
+| Stage | 32-Core CPU (`r7a.16xlarge`) | 64-Core CPU (`r7a.16xlarge`) | 1× GPU (`g7e.2xlarge`) | Speedup vs. 32T | Speedup vs. 64T |
+|---|---:|---:|---:|---:|---:|
+| **In-Flight Akita** | 57.91 s | 36.62 s | **1.61 s** | **35.9×** | **22.7×** |
+| **Outer Flock (Witness + Prover)** | 2.06 s | 1.69 s | **0.35 s** | **5.8×** | **4.8×** |
+| **Per-Batch E2E Total** | **59.97 s** | **38.31 s** | **1.97 s** | **30.5×** | **19.5×** |
+| **Effective Throughput** | ~1,093 proofs/s | ~1,711 proofs/s | **33,344 proofs/s** | **30.5×** | **19.5×** |
+
+#### Batch-Size Scaling (CPU vs. GPU)
+
+| Batch Size (`N`) | 64-Core CPU E2E | 1× GPU E2E | GPU Throughput | GPU Speedup | Outer Proof Size |
+|---:|---:|---:|---:|---:|---:|
+| **64** | 1.93 s | **0.38 s** | 168 proofs/s | **5.1×** | 473,459 B |
+| **4,096** | 5.20 s | **0.58 s** | 7,098 proofs/s | **9.0×** | 509,883 B |
+| **65,536** | 38.31 s | **1.97 s** | **33,344 proofs/s** | **19.5×** | 552,827 B |
+
+> **Security profile note:** At `m = 34`, the outer PCS uses the same
+> `FastAffine` F₁₂₈ Ligerito profile certified at 128-bit security for
+> `m = 24..=44`. On `g7e.2xlarge`, the CUDA backend achieves `33,344 proofs/s`
+> at `N = 65,536` (~5.2× higher throughput than the 64-core CPU BN254 Groth16
+> pipeline above) while producing a smaller outer proof (`539.9 KiB` vs.
+> `577.8 KiB`) and requiring `17.4 GiB` VRAM / `21.5 GiB` peak host RAM.
 
 ## Benchmarks
 
